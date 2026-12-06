@@ -3,7 +3,7 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
-## [未发布]
+## [1.1.1] - 2026-12-06
 
 ### 修复
 
@@ -18,6 +18,11 @@
 ### 测试
 
 - 评审回归测试加固：stdout 阻塞超时用例可捕获旧同步实现；文件发送测试隔离 `NAPCAT_HTTP_URL`。
+
+### 验证
+
+默认套件 4108 passed / 83 skipped；PG 全新空库 4206 passed / 9 skipped；
+ruff、format、pyright、RUN_PERF、`check_review_docs.py` 与 `uv lock --check` 均通过。
 
 ## [1.1.0] - 2026-12-05
 

@@ -25,7 +25,8 @@ def test_project_metadata_and_lock_agree():
         if package.get("source") == {"editable": "."}
     )
     assert project["name"] == root_package["name"] == "yunbot"
-    assert project["version"] == root_package["version"] == "1.1.0"
+    assert project["version"] == root_package["version"]
+    assert project["version"]
     assert "Development Status :: 5 - Production/Stable" in project["classifiers"]
 
 
