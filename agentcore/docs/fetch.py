@@ -16,6 +16,7 @@ import asyncio
 import ipaddress
 import logging
 import os
+import re
 import socket
 from pathlib import Path
 
@@ -152,6 +153,18 @@ async def download_document(
         raise DocFetchError("下载超时") from e
     except httpx.HTTPError as e:
         tmp.unlink(missing_ok=True)
+        host = ""
+        try:
+            host = httpx.URL(current).host or ""
+        except Exception:
+            pass
+        detail = re.sub(r"https?://\S+", "<url>", str(e))[:200]
+        logger.warning(
+            "document fetch failed: host=%s err=%s detail=%s",
+            host,
+            type(e).__name__,
+            detail,
+        )
         raise DocFetchError(f"网络错误：{type(e).__name__}") from e
     except DocFetchError:
         tmp.unlink(missing_ok=True)

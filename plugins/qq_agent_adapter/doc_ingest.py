@@ -19,6 +19,7 @@ import logging
 import re
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from agentcore.docs import config, extract, fetch, store
 from agentcore.tz import fmt_ts
@@ -262,6 +263,14 @@ async def _ingest_one(
             reason="协议端没有提供可下载地址",
         )
         return f"[文件「{_clean(name)}」拿不到下载地址，未读取]"
+
+    try:
+        host = urlsplit(url).hostname or ""
+    except Exception:
+        host = ""
+    logger.info(
+        "[doc] fetch start: name=%s host=%s size=%s", _clean(name, 40), host, size
+    )
 
     tmp = _tmp_path(name, file_id)
     try:
