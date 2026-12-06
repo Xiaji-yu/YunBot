@@ -155,8 +155,12 @@ class TestEnvCommand:
 
     def _patch_paths(self, monkeypatch, tmp_path: Path):
         monkeypatch.setattr(deploy, "ENV_EXAMPLE", tmp_path / ".env.example")
+        monkeypatch.setattr(deploy, "ENV_MINIMAL", tmp_path / ".env.minimal.example")
         monkeypatch.setattr(deploy, "ENV_FILE", tmp_path / ".env")
         (tmp_path / ".env.example").write_text(
+            "LLM_MODEL=x\nSUPERUSERS=\n", encoding="utf-8"
+        )
+        (tmp_path / ".env.minimal.example").write_text(
             "LLM_MODEL=x\nSUPERUSERS=\n", encoding="utf-8"
         )
 
@@ -223,6 +227,36 @@ class TestEnvCommand:
         backups = list(tmp_path.glob(".env.bak-*"))
         assert len(backups) == 1
         assert stat.S_IMODE(backups[0].stat().st_mode) == 0o600
+
+    def test_full_flag_uses_full_template(self, monkeypatch, tmp_path: Path):
+        self._patch_paths(monkeypatch, tmp_path)
+        (tmp_path / ".env.example").write_text("FULL_ONLY=1\n", encoding="utf-8")
+        (tmp_path / ".env.minimal.example").write_text(
+            "MINI_ONLY=1\n", encoding="utf-8"
+        )
+        assert deploy.cmd_env(full=True) == 0
+        assert deploy.read_env_file(tmp_path / ".env") == {"FULL_ONLY": "1"}
+
+
+def test_minimal_env_template_is_subset_and_has_core_keys():
+    """最小模板恰好 6 个核心键，且必须是全量模板的子集（防两处漂移）。"""
+    import re
+
+    root = Path(__file__).resolve().parents[1]
+    pat = re.compile(r"^([A-Z][A-Z0-9_]*)=", re.MULTILINE)
+    minimal = set(
+        pat.findall((root / ".env.minimal.example").read_text(encoding="utf-8"))
+    )
+    full = set(pat.findall((root / ".env.example").read_text(encoding="utf-8")))
+    assert minimal == {
+        "LLM_BASE_URL",
+        "LLM_API_KEY",
+        "LLM_MODEL",
+        "SUPERUSERS",
+        "ALLOWED_GROUPS",
+        "ONEBOT_ONEV11_ACCESS_TOKEN",
+    }
+    assert minimal <= full
 
 
 class TestCheckSoftMode:
@@ -317,9 +351,11 @@ class TestDockerBootstrap:
 
         monkeypatch.setattr(deploy, "REPO_ROOT", tmp_path)
         monkeypatch.setattr(deploy, "ENV_EXAMPLE", tmp_path / ".env.example")
+        monkeypatch.setattr(deploy, "ENV_MINIMAL", tmp_path / ".env.minimal.example")
         monkeypatch.setattr(deploy, "ENV_FILE", tmp_path / ".env")
         monkeypatch.setattr(deploy, "COMPOSE_FILE", tmp_path / "docker-compose.yml")
         (tmp_path / ".env.example").write_text(self.TEMPLATE, encoding="utf-8")
+        (tmp_path / ".env.minimal.example").write_text(self.TEMPLATE, encoding="utf-8")
         (tmp_path / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
         if env_text is not None:
             (tmp_path / ".env").write_text(env_text, encoding="utf-8")

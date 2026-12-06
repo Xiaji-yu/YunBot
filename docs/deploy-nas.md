@@ -34,7 +34,7 @@ python3 scripts/deploy.py docker          # 或 --up 直接起服务
 
 | 产物 | 说明 |
 |---|---|
-| `.env`（0600） | 从 `.env.example` 复制；你的密钥在里面，别提交进 git |
+| `.env`（0600） | 从 `.env.minimal.example` 复制（6 个核心键；`deploy.py env --full` 用全量模板）；你的密钥在里面，别提交进 git |
 | `data/` 下 14 个运行期子目录 | 清单与 compose 挂载点由 `tests/test_deploy.py` 锁死，漏一个就是容器里某功能静默降级 |
 | `config.yaml` | **必须预先存在**：compose 是单文件挂载，源路径不存在时 Docker 会补一个目录绑上去，bot 直接起不来 |
 | `docker compose config -q` | 解析期预检；缺 `.env` 连 `db` 都起不来，这步把错误提前到人话 |

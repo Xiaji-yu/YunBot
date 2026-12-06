@@ -51,11 +51,11 @@ flush 要过全局 LLM 闸门，无界等待会被 SIGKILL 反而全丢。
   `docker login ghcr.io` 用 PAT）
 
 `docker compose` 在**解析期**就要求 `env_file` 指向的 `.env` 存在，缺了连 `db` 都起不来
-（实测 fresh clone：`env file …/.env: no such file or directory`）。而 `.env.example`
-是隐藏文件、`data/` 下的运行期子目录也不在版本控制里——纯手工很容易卡在这三步。自举命令：
+（实测 fresh clone：`env file …/.env: no such file or directory`）。而模板
+（`.env.minimal.example` / `.env.example`）是隐藏文件、`data/` 下的运行期子目录也不在版本控制里——纯手工很容易卡在这三步。自举命令：
 
 ```bash
-python scripts/deploy.py docker        # 生成 .env(0600) + 建 data 子目录 + compose 预检
+python scripts/deploy.py docker        # 生成 .env(0600，最小模板) + 建 data 子目录 + compose 预检
 python scripts/deploy.py docker --up   # 再进一步，直接 docker compose up -d db bot
 ```
 
@@ -73,7 +73,7 @@ python scripts/deploy.py docker --up   # 再进一步，直接 docker compose up
 `COMPOSE_PROJECT_NAME=yunbot`。
 
 **只有图形界面、连不上 SSH 的 NAS**（Docker 管理页只能粘贴 compose 或上传文件）：
-页面没有生成文件的入口，等价操作是把 `.env.example` 复制一份改名 `.env`（NAS 文件管理器
+页面没有生成文件的入口，等价操作是把 `.env.minimal.example` 复制一份改名 `.env`（NAS 文件管理器
 默认隐藏以点开头的文件，要先打开「显示隐藏文件」），再在编辑器里填 LLM 三件套；
 `data/` 下那 10 个子目录会被 Docker 自动创建成 `root:root`，镜像的
 `docker-entrypoint.sh` 启动时会把它们修成 `1000:1000`，**不需要手工 mkdir**。
