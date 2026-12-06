@@ -1489,6 +1489,27 @@ class TestScratchDbGuards:
             asyncio.run(mod.create(False))
         with pytest.raises(SystemExit):
             asyncio.run(mod.drop(False))
+        with pytest.raises(SystemExit):
+            asyncio.run(mod.drop_legacy(False))
+
+    def test_legacy_scratch_drop_uses_literal_name(self, monkeypatch):
+        mod = self._load_module()
+        monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@db.example:5432/qqagent")
+        executed = []
+
+        class Admin:
+            async def execute(self, sql):
+                executed.append(sql)
+
+            async def close(self):
+                pass
+
+        async def connect(_url):
+            return Admin()
+
+        monkeypatch.setattr(mod, "_connect", connect)
+        asyncio.run(mod.drop_legacy(True))
+        assert executed == ["DROP DATABASE IF EXISTS agent_demo_scratch WITH (FORCE)"]
 
 
 @pg_only2

@@ -72,7 +72,7 @@ uv sync --locked --extra dev   # 按 uv.lock 装依赖，且校验 lock 新鲜�
 cp .env.example .env      # LLM_BASE_URL/API_KEY/MODEL、DATABASE_URL、协议端鉴权等全部 env 驱动
 docker compose up -d db   # PostgreSQL + pgvector（M1+ 需要）
 
-# 全量默认套件（~2 分钟：110 文件 4169 条，PG 用例跳过；2026-12-05 实测）
+# 全量默认套件（~2 分钟：110 文件 4191 条，PG 用例跳过；2026-12-06 实测）
 .venv/bin/python -m pytest -q
 
 # 带 PG 的完整套件（PG 用例是真的建表/TRUNCATE，绝不能用生产库）

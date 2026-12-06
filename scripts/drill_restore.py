@@ -226,16 +226,26 @@ async def check_migration_selfheal(scratch_url: str, dim: int) -> list[str]:
     pool = await asyncpg.create_pool(scratch_url)
     try:
         result = await migrate(pool, dim=dim)
-        await repair_schema(pool, dim=dim, allow_destructive=False)
+        repair = await repair_schema(pool, dim=dim, allow_destructive=False)
     except Exception as exc:
         return [f"migrate/repair 失败（恢复库无法自愈）：{type(exc).__name__}: {exc}"]
     finally:
         await pool.close()
+    problems: list[str] = []
     expected = str(latest_version())
     if str(result.current) != expected:
-        problems = [f"账本版本 {result.current} != 代码最新 {expected}（自愈不完整）"]
-        return problems
-    return []
+        problems.append(
+            f"账本版本 {result.current} != 代码最新 {expected}（自愈不完整）"
+        )
+    if repair.get("skipped"):
+        problems.append("repair_schema 被跳过（迁移锁被其它实例持有）")
+    if not repair.get("unique_index_ok"):
+        problems.append("sessions 唯一索引未建成（并发保护不可用）")
+    if repair.get("vector_migrated"):
+        problems.append(
+            f"repair_schema 意外执行了破坏性维度迁移：{repair['vector_migrated']}"
+        )
+    return problems
 
 
 def _dim_from_env() -> int:
@@ -316,8 +326,8 @@ async def run(args) -> int:
             if s_fmt != r_fmt:
                 problems.append(f"{table}: 向量列类型不一致 恢复{r_fmt} vs 源{s_fmt}")
             parsed = _dim_from_format(r_fmt) or _dim_from_format(s_fmt)
-            if parsed:
-                dim = parsed
+            if parsed is not None and parsed != dim:
+                problems.append(f"{table}: 向量维度 {parsed} 与运行时期望 {dim} 不一致")
 
         if VECTOR_TABLE in scratch_counts:
             s_health = await vector_health(scratch, VECTOR_TABLE)

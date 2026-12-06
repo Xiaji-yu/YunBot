@@ -101,13 +101,14 @@ class TestPreflight:
 
         monkeypatch.setattr(update, "_run", fake_run)
         monkeypatch.setattr(update, "_pid_runs_this_checkout", lambda pid: False)
+        assert update.UNIT_CANDIDATES == ("yunbot", "agent-demo")
         assert update.main_pid() is None
         assert seen == [
             ["systemctl", "show", "-p", "MainPID", "--value", unit]
-            for unit in update.UNIT_CANDIDATES
+            for unit in ("yunbot", "agent-demo")
         ] + [
             ["systemctl", "--user", "show", "-p", "MainPID", "--value", unit]
-            for unit in update.UNIT_CANDIDATES
+            for unit in ("yunbot", "agent-demo")
         ], "system 总线的 PID 归属不对时还要试 user 总线与旧 unit（升级兼容）"
 
         monkeypatch.setattr(update, "_pid_runs_this_checkout", lambda pid: True)

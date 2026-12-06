@@ -266,7 +266,7 @@ async def list_all(store=None) -> dict:
     reminders: list[dict] = []
     if store is not None:
         try:
-            rows = await store.schedule_list(None, include_disabled=True)
+            rows = await store.schedule_list(None, include_disabled=False)
             reminders = [r for r in rows if (r.get("action") or "remind") == "remind"]
         except Exception:
             logger.warning("读取提醒列表失败", exc_info=True)

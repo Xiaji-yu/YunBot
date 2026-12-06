@@ -922,7 +922,7 @@ class TestRestoreSqlNoDeadlock:
         class _Stdout:
             def read(self):
                 read_started.set()
-                release.wait(timeout=5)
+                release.wait()
                 return b""
 
         class _Proc:
@@ -948,14 +948,27 @@ class TestRestoreSqlNoDeadlock:
             B.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0)
         )
         monkeypatch.setattr(B.subprocess, "Popen", lambda cmd, **k: _Proc(cmd))
-        try:
-            with pytest.raises(RuntimeError, match="恢复超时"):
+        errors: list[Exception] = []
+
+        def run_restore():
+            try:
                 B._restore_sql(
                     "postgresql://u:S3cr3t!pw@h:5432/yunbot_scratch", dump, False
                 )
+            except Exception as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=run_restore, daemon=True)
+        thread.start()
+        thread.join(timeout=2)
+        try:
+            assert not thread.is_alive(), "stdout 未释放时 wait(timeout) 仍必须可达"
             assert read_started.is_set()
+            assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+            assert "恢复超时" in str(errors[0])
         finally:
             release.set()
+            thread.join(timeout=2)
 
 
 # ==========================================================================

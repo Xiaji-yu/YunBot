@@ -140,17 +140,19 @@ def test_rank_adds_brand_height_without_changing_row_geometry():
     assert _open(png).height == expected
 
 
-def test_cloud_keeps_words_out_of_brand_bar():
-    png = _cloud_png()
-    assert _open(png).size == (cloud.W, cloud.CONTENT_H + branding.BRAND_HEIGHT)
-    boxes = []
-    for idx, (word, count) in enumerate([("服务器", 10), ("机器人", 8)]):
-        layer, w, h = cloud._text_layer(word, cloud._font_size(count, 10), 0)
-        pos = cloud._place(boxes, w, h, idx)
-        assert pos is not None
-        x, y = pos
-        assert y >= branding.BRAND_HEIGHT
-        boxes.append((x, y, x + w, y + h))
+def test_cloud_bottom_word_is_not_clipped_by_brand_bar(monkeypatch):
+    """坐标属于最终画布；粘贴到内容图时必须先扣掉品牌栏高度。"""
+    final_y = branding.BRAND_HEIGHT + cloud.CONTENT_H - cloud.PAD - 10
+    monkeypatch.setattr(
+        cloud,
+        "_text_layer",
+        lambda *_args: (Image.new("RGBA", (10, 10), (255, 255, 255, 255)), 10, 10),
+    )
+    monkeypatch.setattr(cloud, "_place", lambda *_args: (100, final_y))
+    img = _open(cloud._render("词云", [("测试", 1)]))
+    assert img.size == (cloud.W, cloud.CONTENT_H + branding.BRAND_HEIGHT)
+    assert img.getpixel((105, final_y + 5)) != branding.PAPER
+    assert img.getpixel((105, img.height - 1)) == branding.PAPER
 
 
 def test_review_adds_brand_height_without_changing_fact_panel_geometry():
@@ -193,4 +195,4 @@ def test_text_card_embedded_table_suppresses_inner_brand(monkeypatch):
 
     monkeypatch.setattr(text_card, "render_table_png", spy)
     assert text_card._table_image(TABLE, 500, 500) is not None
-    assert seen == [{"show_brand": False, "embedded": True}]
+    assert seen == [{"show_brand": False, "embedded": True, "max_width": 500}]

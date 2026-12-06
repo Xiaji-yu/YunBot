@@ -176,7 +176,9 @@ def _render(title: str, words: list[tuple[str, int]]) -> bytes | None:
         tinted = Image.new("RGBA", layer.size, (0, 0, 0, 0))
         solid = Image.new("RGBA", layer.size, _COLORS[idx % len(_COLORS)] + (255,))
         tinted.paste(solid, (0, 0), layer)
-        img.paste(tinted, (x, y), tinted)
+        # _place 的坐标属于“含品牌栏”的最终画布；当前 img 仍是内容图，
+        # add_brand_bar 随后会整体下移 BRAND_HEIGHT，粘贴前必须先扣掉。
+        img.paste(tinted, (x, y - BRAND_HEIGHT), tinted)
         boxes.append((x, y, x + w, y + h))
     if dropped:
         logger.info("cloud: %d 个词因画布不足被丢弃", dropped)

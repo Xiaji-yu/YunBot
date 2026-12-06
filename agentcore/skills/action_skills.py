@@ -317,7 +317,8 @@ async def docker_ctrl(action: str, container: str) -> str:
     if not at_least("medium"):
         return _LOW_DENIED.format("容器控制")
     pg = (os.getenv("PG_CONTAINER") or "").strip()
-    if pg and container == pg:
+    # 显式配置可能在新旧项目名迁移期间写错；两个已知默认名始终受保护。
+    if container == pg or container in {"yunbot-db-1", "agent-demo-db-1"}:
         return (
             f"拒绝：{container} 是本机器人的数据库容器。停止它等于让 bot 自断粮"
             "（记忆/知识库全部不可用），确需操作请直接在宿主机执行。"

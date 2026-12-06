@@ -1227,6 +1227,10 @@ class TestReadonlyMemoryCommands:
             ["-b", "-Mhost"],
             ["-b", "-bMhost"],
             ["-b", "--mach=host"],
+            ["-b", "--m=host"],
+            ["-b", "--ma=host"],
+            ["-b", "--mac=host"],
+            ["-b", "--machi=host"],
         ):
             ok, reason = permitted("systemd-cgtop", args)
             assert not ok, args

@@ -785,7 +785,7 @@ def _systemd_cgtop_ok(args: list[str]) -> tuple[bool, str]:
         if (
             a == "-M"
             or (a.startswith("-") and not a.startswith("--") and "M" in a[1:])
-            or key.startswith("--mach")
+            or (key.startswith("--") and len(key) >= 3 and "--machine".startswith(key))
         ):
             return False, "systemd-cgtop 不接受 --machine/-M（只看本机 cgroup）"
         if not a.startswith("-") and not (a.isascii() and a.isdigit()):
