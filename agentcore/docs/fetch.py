@@ -67,11 +67,14 @@ async def host_ips_are_safe(host: str) -> tuple[bool, str]:
 
 
 def normalize_doc_url(url: str) -> str:
-    """只允许 https；http 一律升级为 https（协议端文件通道常见 http）。"""
-    text = (url or "").strip()
-    if text.lower().startswith("http://"):
-        return "https://" + text[len("http://") :]
-    return text
+    """只做去空白，**不改 scheme**。
+
+    协议端私聊文件通道实测会给 ``http://<公网IP>:port/...``（2026-12-07
+    生产日志 host=122.97.71.47）；把 http 强升 https 会因 IP 证书不匹配
+    直接 ConnectError。明文链路的暴露面由「签名 URL + 公网 IP 校验」兜底，
+    不再为了升级而牺牲可用性。
+    """
+    return (url or "").strip()
 
 
 async def _safe_url(url: str) -> tuple[bool, str]:
@@ -79,8 +82,8 @@ async def _safe_url(url: str) -> tuple[bool, str]:
         parsed = httpx.URL(url)
     except Exception:
         return False, "URL 无法解析"
-    if parsed.scheme != "https":
-        return False, f"只允许 https（实际 {parsed.scheme or '空'}）"
+    if parsed.scheme not in ("http", "https"):
+        return False, f"只允许 http/https（实际 {parsed.scheme or '空'}）"
     return await host_ips_are_safe(parsed.host or "")
 
 

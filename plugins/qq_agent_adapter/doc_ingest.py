@@ -265,11 +265,20 @@ async def _ingest_one(
         return f"[文件「{_clean(name)}」拿不到下载地址，未读取]"
 
     try:
-        host = urlsplit(url).hostname or ""
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        scheme = parts.scheme or ""
+        port = parts.port or ""
     except Exception:
-        host = ""
+        host = scheme = ""
+        port = ""
     logger.info(
-        "[doc] fetch start: name=%s host=%s size=%s", _clean(name, 40), host, size
+        "[doc] fetch start: name=%s scheme=%s host=%s port=%s size=%s",
+        _clean(name, 40),
+        scheme,
+        host,
+        port,
+        size,
     )
 
     tmp = _tmp_path(name, file_id)

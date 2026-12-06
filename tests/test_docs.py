@@ -99,6 +99,14 @@ def test_has_intent(text, expected):
     assert config.has_intent(text) is expected
 
 
+def test_normalize_doc_url_keeps_scheme():
+    """协议端私聊文件通道给 http IP 直连；不能强升 https（IP 无证书）。"""
+    from agentcore.docs.fetch import normalize_doc_url
+
+    assert normalize_doc_url("http://1.2.3.4:8080/a") == "http://1.2.3.4:8080/a"
+    assert normalize_doc_url("  https://a.example/b  ") == "https://a.example/b"
+
+
 # ---------------------------------------------------------------- digest
 def test_digest_short_passthrough():
     body, truncated = digest.compress(["第一段\n第二段"], 1000)
