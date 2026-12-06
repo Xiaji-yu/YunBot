@@ -133,7 +133,7 @@ self_id / 提问者        ────►  运行时                           
 | `agent.extract_facts` | `true` | 每轮是否抽取长期事实 |
 | `agent.memory_facts_top_k` / `memory_facts_threshold` | `5` / `0.15` | 召回条数与相似度下限 |
 | `agent.history_token_budget` | `3000` | 单轮历史预算（时间前缀另计津贴） |
-| `agent.summary_enabled` | `true` | 超预算才激活；`false` = 永不裁剪/摘要 |
+| `agent.summary_enabled` | `true` | `false` = 关闭 token 预算裁剪与摘要；年龄边界/时间前缀/警示仍生效 |
 | `agent.summary_fetch_limit` / `summary_max_chars` / `summary_max_tokens` | `200` / `2000` / `4096` | 取数窗口 / 注入截断 / 输出上限 |
 | `agent.history_stale_after` | `21600` | 超 6 小时注入时间线警示；`0` = 关闭 |
 | `agent.history_max_age_hours` | `72` | 超龄原文不进 prompt（交给摘要）；`0` = 关闭 |

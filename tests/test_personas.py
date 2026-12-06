@@ -439,6 +439,21 @@ class TestSeedRuntimeDir:
         assert copied == ["yun.md"]
         assert not (runtime / "mine.md").exists()
 
+    def test_corrupt_tombstone_blocks_seed_and_save(self, tmp_path, monkeypatch):
+        from agentcore.personas import manager as mgr
+
+        monkeypatch.setattr(mgr, "TEMPLATES_DIR", self._fake_package(tmp_path))
+        runtime = tmp_path / "data" / "personas"
+        runtime.mkdir(parents=True)
+        (runtime / mgr._TOMBSTONE_NAME).write_text("{bad", encoding="utf-8")
+        with pytest.raises(OSError):
+            mgr._seed_runtime_dir(runtime)
+        assert not (runtime / "mine.md").exists()
+        pm = mgr.PersonaManager(runtime)
+        with pytest.raises(OSError):
+            pm.save("mine", "重新添加", "正文")
+        assert not (runtime / "mine.md").exists()
+
     def test_delete_persists_across_reseed(self, tmp_path, monkeypatch):
         from agentcore.personas import manager as mgr
 

@@ -309,6 +309,7 @@ class _FakeDrillConn:
 
 def _patch_happy_path(monkeypatch, tmp_path, *, keep: bool = False):
     """把 run() 的外部依赖全部桩掉，主链路走通。"""
+    monkeypatch.setenv("EMBEDDING_DIM", "1024")
     calls = {"dropped": 0, "scratched": 0, "restored": 0, "healed": 0}
     backup = tmp_path / "fake.sql.gz"
     backup.write_bytes(b"x")  # run() 会先 is_file() 探测
@@ -382,12 +383,49 @@ class TestMigrationSelfheal:
 
         async def repair(_pool, *, dim, allow_destructive):
             calls.append(f"repair:{dim}:{allow_destructive}")
+            return {
+                "skipped": False,
+                "unique_index_ok": True,
+                "vector_migrated": [],
+            }
 
         monkeypatch.setattr(asyncpg, "create_pool", create_pool)
         monkeypatch.setattr(migrate_mod, "migrate", migrate)
         monkeypatch.setattr(repair_mod, "repair_schema", repair)
         assert await drill.check_migration_selfheal("unused", 2048) == []
         assert calls == ["migrate:2048", "repair:2048:False", "close"]
+
+    @pytest.mark.asyncio
+    async def test_repair_skip_or_missing_unique_index_fails(self, monkeypatch):
+        import asyncpg
+
+        from agentcore.memory import migrate as migrate_mod
+        from agentcore.memory import schema_repair as repair_mod
+        from agentcore.memory.migrations import latest_version
+
+        class Pool:
+            async def close(self):
+                pass
+
+        async def create_pool(_url):
+            return Pool()
+
+        async def migrate(_pool, *, dim):
+            return SimpleNamespace(current=latest_version())
+
+        async def repair(_pool, *, dim, allow_destructive):
+            return {
+                "skipped": True,
+                "unique_index_ok": False,
+                "vector_migrated": [],
+            }
+
+        monkeypatch.setattr(asyncpg, "create_pool", create_pool)
+        monkeypatch.setattr(migrate_mod, "migrate", migrate)
+        monkeypatch.setattr(repair_mod, "repair_schema", repair)
+        problems = await drill.check_migration_selfheal("unused", 2048)
+        assert any("跳过" in p for p in problems)
+        assert any("唯一索引" in p for p in problems)
 
 
 class TestRunFlow:
@@ -471,6 +509,17 @@ class TestRunFlow:
         assert calls["dropped"] == 1, "成功必须清场"
         cap = capsys.readouterr()
         assert "S3cr3t!pw" not in cap.out + cap.err
+
+    @pytest.mark.asyncio
+    async def test_runtime_dim_mismatch_fails_before_selfheal(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        calls = _patch_happy_path(monkeypatch, tmp_path)
+        monkeypatch.setenv("EMBEDDING_DIM", "2048")
+        assert await drill.run(_args()) == 1
+        assert calls["healed"] == 0
+        cap = capsys.readouterr()
+        assert "运行时期望 2048" in cap.out + cap.err
 
     @pytest.mark.asyncio
     async def test_keep_scratch_skips_drop(self, monkeypatch, tmp_path):

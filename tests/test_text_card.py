@@ -12,6 +12,7 @@ import io
 
 import pytest
 
+from agentcore.render import table
 from agentcore.render import text_card as tc
 
 pytest.importorskip("PIL")
@@ -102,6 +103,16 @@ class TestTableBlocks:
         lines = ["这是正文  含有双空格", "另一行  也有双空格"]
         assert tc._plain_table_at(lines, 0) is None
 
+    def test_numeric_prose_with_double_spaces_is_not_a_table(self):
+        lines = ["版本 2  已发布", "更新 3  已修复"]
+        assert tc._plain_table_at(lines, 0) is None
+
+    def test_two_row_plain_table_with_text_header_still_parses(self):
+        lines = ["项目  数值", "攻击  100"]
+        found = tc._plain_table_at(lines, 0)
+        assert found is not None
+        assert found[0] == [["项目", "数值"], ["攻击", "100"]]
+
     def test_bullet_lines_are_not_a_table(self):
         lines = ["· 项目一  数值 10", "· 项目二  数值 20"]
         assert tc._plain_table_at(lines, 0) is None
@@ -185,7 +196,26 @@ class TestTableBlocks:
         assert tc._table_image(
             "| 项目 | 数值 |\n| --- | --- |\n| 攻击 | 100 |", 500, 500
         )
-        assert seen == [{"show_brand": False, "embedded": True}]
+        assert seen == [{"show_brand": False, "embedded": True, "max_width": 500}]
+
+    def test_wide_embedded_table_keeps_minimum_readable_font(self):
+        headers = [f"列{i}" for i in range(12)]
+        row = ["汉字" * 50 for _ in range(12)]
+        markdown = (
+            "| "
+            + " | ".join(headers)
+            + " |\n| "
+            + " | ".join(["---"] * 12)
+            + " |\n| "
+            + " | ".join(row)
+            + " |"
+        )
+        max_w = tc.W - 2 * tc.PAD - 2 * tc.BODY_PAD_X
+        img = tc._table_image(markdown, max_w, 1000)
+        assert img is not None
+        assert img.width <= max_w
+        # 10px 字号 + 上下 padding 的两行表格至少约 52px；旧实现整图缩放只有 26px。
+        assert img.height >= 50
 
     def test_pipe_table_without_separator_is_normalized(self, monkeypatch):
         seen: list[str] = []
@@ -211,6 +241,17 @@ class TestTableBlocks:
     def test_pipe_lines_with_drifting_columns_stay_prose(self):
         lines = ["| 项目 | 数值 |", "| 攻击 | 100 | 备注 |"]
         assert tc._markdown_table_at(lines, 0) is None
+
+    def test_escaped_pipe_does_not_create_a_column(self):
+        lines = [r"| 名称\|别名 | 值 |", r"| A\|B | 1 |"]
+        assert tc._pipe_cells(lines[0]) == [r"名称\|别名", "值"]
+        normalized, end = tc._markdown_table_at(lines, 0)
+        assert end == 2
+        assert normalized[1] == "| --- | --- |"
+        assert table._parse_rows("\n".join(normalized))[1] == [
+            [r"名称\|别名", "值"],
+            [r"A\|B", "1"],
+        ]
 
     def test_real_group_content_renders_with_aligned_table(self, monkeypatch):
         seen: list[str] = []

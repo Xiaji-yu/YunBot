@@ -113,11 +113,11 @@ def _read_tombstones(runtime_dir: Path) -> set[str]:
         data = json.loads((runtime_dir / _TOMBSTONE_NAME).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return set()
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
         logger.warning("personas tombstone 读取失败：%s", runtime_dir, exc_info=True)
-        return set()
+        raise OSError("personas tombstone 读取失败") from exc
     if not isinstance(data, list):
-        return set()
+        raise OSError("personas tombstone 格式损坏：期望 JSON 列表")
     return {str(x) for x in data if isinstance(x, str)}
 
 
@@ -277,6 +277,9 @@ class PersonaManager:
         name = (name or "").strip()
         text = render_persona_md(name, description, body, default)
         self.dir.mkdir(parents=True, exist_ok=True)
+        # tombstone 损坏时必须在写文件前失败；否则同名保存会落盘后才在
+        # _discard_tombstone 报错，调用方看到失败但文件已经被覆盖。
+        _read_tombstones(self.dir)
         # 原子替换：半截文件不会留在目录里被 _scan 读成坏人格（name 已过
         # _NAME_RE，tmp 名不含路径字符）
         tmp = self.dir / f".{name}.{os.getpid()}.tmp"

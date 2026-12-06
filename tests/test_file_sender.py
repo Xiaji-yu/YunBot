@@ -10,6 +10,12 @@ from agentcore.skills.file_sender import (
 
 
 class TestFileSender:
+    @pytest.fixture(autouse=True)
+    def _isolate_napcat_http(self, monkeypatch):
+        import agentcore.skills.file_sender as fs
+
+        monkeypatch.setattr(fs, "NAPCAT_HTTP_URL", "")
+
     def test_safe_filename_basic(self):
         assert _safe_filename("report.md") == "report.md"
 

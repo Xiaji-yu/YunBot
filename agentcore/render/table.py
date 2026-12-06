@@ -12,7 +12,7 @@
 - 无可用中文字体时返回 None——调用方必须降级为原文本（宁可文本错位，
   也不要发出字体缺失的"豆腐块"图片）；进程内首次渲染时探测字体链并打
   **一条**汇总 WARNING（不再每条含表回复刷屏）
-- 单元格内转义竖线 ``\\|`` 不解析（MD 表格里罕见，先不处理）
+- 单元格内转义竖线 ``\\|`` 不拆列（保留原字符，避免无分隔行归一化误判列数）
 """
 
 from __future__ import annotations
@@ -103,6 +103,34 @@ def split_tables(text: str) -> tuple[list[str], str]:
 _TITLE_RE = re.compile(r"^#{1,6}\s+(.*)$")
 
 
+def _pipe_is_escaped(text: str, pos: int) -> bool:
+    backslashes = 0
+    pos -= 1
+    while pos >= 0 and text[pos] == "\\":
+        backslashes += 1
+        pos -= 1
+    return backslashes % 2 == 1
+
+
+def split_pipe_cells(line: str) -> list[str]:
+    """按未转义的 ``|`` 拆列；``\\|`` 保留在原单元格内。"""
+    text = line.strip()
+    if text.startswith("|"):
+        text = text[1:]
+    if text.endswith("|") and not _pipe_is_escaped(text, len(text) - 1):
+        text = text[:-1]
+    cells: list[str] = []
+    buf: list[str] = []
+    for idx, ch in enumerate(text):
+        if ch == "|" and not _pipe_is_escaped(text, idx):
+            cells.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    cells.append("".join(buf).strip())
+    return cells
+
+
 def _parse_rows(table_md: str) -> tuple[list[str], list[list[str]]]:
     """解析 MD 表格块：返回 ``(标题行, 表格行)``。
 
@@ -122,7 +150,7 @@ def _parse_rows(table_md: str) -> tuple[list[str], list[list[str]]]:
             continue
         if _SEP_LINE.match(s):
             continue
-        cells = [c.strip() for c in s.strip("|").split("|")]
+        cells = split_pipe_cells(s)
         rows.append(cells)
     return titles, rows
 
@@ -239,12 +267,17 @@ def render_table_png(
     *,
     show_brand: bool = True,
     embedded: bool = False,
+    max_width: int | None = None,
 ) -> bytes | None:
     """把一个 MD 表格块渲染为 PNG bytes；无可用字体/超规模返回 None。
 
     ``show_brand=False`` 供文字卡片内嵌表格使用：外层已有品牌行，避免双水印。
     ``embedded=True`` 使用卡片内嵌样式：浅灰表头、无外框，与正文融为一体。
+    ``max_width`` 让内嵌渲染直接按正文面板宽度排版，避免整图二次缩放把字号压到不可读。
     """
+    width_limit = _MAX_WIDTH if max_width is None else int(max_width)
+    if width_limit <= 0:
+        return None
     if font_path is None and not ensure_font_probed():
         return None
     titles, rows = _parse_rows(table_md)
@@ -316,8 +349,8 @@ def render_table_png(
         max(_text_w(font, r[c]) for r in rows) + 2 * _CELL_PAD_X for c in range(n_cols)
     ]
     total_w = sum(col_w)
-    if total_w > _MAX_WIDTH:
-        scaled = max(_MIN_FONT_SIZE, int(_BASE_FONT_SIZE * _MAX_WIDTH / total_w))
+    if total_w > width_limit:
+        scaled = max(_MIN_FONT_SIZE, int(_BASE_FONT_SIZE * width_limit / total_w))
         if scaled != _BASE_FONT_SIZE:
             try:
                 font = (
@@ -333,9 +366,9 @@ def render_table_png(
                 for c in range(n_cols)
             ]
             total_w = sum(col_w)
-    if total_w > _MAX_WIDTH:
+    if total_w > width_limit:
         # 最小字号仍超宽：等比分列宽（列数已 ≤ _MAX_COLS，不会出现除零）
-        scale = _MAX_WIDTH / total_w
+        scale = width_limit / total_w
         col_w = [max(1, int(w * scale)) for w in col_w]
         total_w = sum(col_w)
 

@@ -36,7 +36,7 @@ dependencies = [
     # 群聊词云分词：纯 Python 无 C 扩展，缺失时降级内置 bigram（见
     # agentcore/groupstats/tokenize.py 的可选导入），不影响核心
     "jieba>=0.42.1",
-    # QQ 语音 silk 编码。有 cp312 manylinux2014_x86_64 预编译 wheel，无需编译；
+    # QQ 语音 silk 编码。提供 Linux x86_64/aarch64 与 macOS arm64 预编译 wheel，无需编译；
     # 缺失时点歌功能自动不注册（plugins/qq_agent_adapter/music_route.py），不影响核心
     "silk-python>=0.2.6",
 ]

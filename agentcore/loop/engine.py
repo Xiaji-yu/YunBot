@@ -295,6 +295,9 @@ _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]")
 _PER_MESSAGE_OVERHEAD_TOKENS = 4
 # 摘要器单次输入的行数上限；超出的更早行留待下轮续摘（H1，见 _summarize_messages）
 _SUMMARY_MAX_LINES = 200
+# 摘要关闭时保留旧 get_history() 的 20 条窗口；summary_fetch_limit 只服务于摘要抓取，
+# 复用它会绕过 history_token_budget 并把单轮历史放大到 200 条。
+_SUMMARY_DISABLED_HISTORY_LIMIT = 20
 
 
 def _estimate_tokens(text: str) -> int:
@@ -1055,8 +1058,8 @@ class AgentEngine:
 
         这里只做**显式时间标注**、不丢历史；真实的时间边界由
         `_trim_history_by_age` 负责（`agent.history_max_age_hours`）。
-        `summary_enabled=false` 的旧路径取数不带 ts（`get_history` 契约只返
-        role/content），故无警示——与该开关「行为与旧版完全一致」的语义一致。
+        `summary_enabled=false` 仍通过带 ts 的窗口取数应用时间边界、前缀与警示；
+        该开关只关闭 token 预算裁剪与滚动摘要。
         """
         if self.history_stale_after <= 0 or not history:
             return ""
@@ -1070,6 +1073,12 @@ class AgentEngine:
             except (TypeError, ValueError):
                 continue
             if math.isfinite(value):
+                # isfinite 只排除 inf/nan；-1e300 这类有限值仍会让 strftime
+                # 抛 OverflowError。这里先验证可格式化，坏时间戳按缺失处理。
+                try:
+                    tz.fmt_ts(value, "%Y-%m-%d %H:%M")
+                except (OverflowError, OSError, ValueError):
+                    continue
                 timestamps.append(value)
         if not timestamps:
             return ""  # 存储未提供 ts：按无时间信息处理，不猜
@@ -1267,10 +1276,11 @@ class AgentEngine:
             history = _sanitize_history(history)
         else:
             # 摘要开关只关闭摘要，不应同时关闭历史时间边界；get_history 无 ts，
-            # 因此走 window 取时间戳，仅按年龄裁剪、不做 token 预算裁剪。
+            # 因此走 window 取时间戳。条数仍保持旧 get_history() 的 20 条窗口，
+            # 不能复用摘要抓取上限（默认 200）而绕过 history_token_budget。
             history = _sanitize_history(
                 await self.memory.get_history_window(
-                    session_id, limit=self.summary_fetch_limit
+                    session_id, limit=_SUMMARY_DISABLED_HISTORY_LIMIT
                 )
             )
             history, _ = _trim_history_by_age(history, self.history_max_age_seconds)
@@ -1400,10 +1410,11 @@ class AgentEngine:
             )
         else:
             # 摘要开关只关闭摘要，不应同时关闭历史时间边界；get_history 无 ts，
-            # 因此走 window 取时间戳，仅按年龄裁剪、不做 token 预算裁剪。
+            # 因此走 window 取时间戳。条数仍保持旧 get_history() 的 20 条窗口，
+            # 不能复用摘要抓取上限（默认 200）而绕过 history_token_budget。
             history = _sanitize_history(
                 await self.memory.get_history_window(
-                    session_id, limit=self.summary_fetch_limit
+                    session_id, limit=_SUMMARY_DISABLED_HISTORY_LIMIT
                 )
             )
             history, _ = _trim_history_by_age(history, self.history_max_age_seconds)

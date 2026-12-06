@@ -19,6 +19,12 @@ def test_compose_uses_explicit_yunbot_project_and_image():
     assert compose["services"]["bot"]["image"] == "${AGENT_BOT_IMAGE:-yunbot:local}"
     env_example = (root / ".env.example").read_text(encoding="utf-8")
     assert "COMPOSE_PROJECT_NAME=yunbot" in env_example
+    pg_lines = [
+        line for line in env_example.splitlines() if line.startswith("PG_CONTAINER=")
+    ]
+    assert pg_lines == ["PG_CONTAINER="], (
+        "模板必须保留空值自动探测，旧项目名升级才不会被新容器名锁死"
+    )
     assert not list((root / "scripts" / "systemd").glob("agent-demo-*"))
     assert len(list((root / "scripts" / "systemd").glob("yunbot-*"))) == 7
 
@@ -49,6 +55,20 @@ def test_explicit_legacy_or_custom_tag_stays_isolated(tmp_path):
     assert [
         item["name"] for item in db_backup.list_backups(tmp_path, "agent-demo")
     ] == ["agent-demo-2026-12-04.sql.gz"]
+
+
+def test_backup_scripts_default_src_is_script_relative():
+    root = Path(__file__).resolve().parents[1]
+    for name, default in (
+        ("backup_usb.sh", "SRC:-$REPO_ROOT"),
+        ("backup_mirror.sh", "SRC:-$REPO_ROOT/data"),
+    ):
+        text = (root / "scripts" / name).read_text(encoding="utf-8")
+        assert (
+            'SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"' in text
+        )
+        assert f'SRC="${{{default}}}"' in text
+        assert "/home/xiaji/code/yunbot" not in text
 
 
 def test_pg_dump_falls_back_to_legacy_container(monkeypatch):

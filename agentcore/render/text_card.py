@@ -40,6 +40,7 @@ from agentcore.render.table import (
     _TABLE_LINE,
     compact_key_value_table,
     render_table_png,
+    split_pipe_cells,
 )
 
 logger = logging.getLogger(__name__)
@@ -210,13 +211,17 @@ def _plain_table_at(lines: list[str], start: int) -> tuple[list[list[str]], int]
     if len(rows) < 2 or any("|" in cell for row in rows for cell in row):
         return None
     has_number = any(any(ch.isdigit() for ch in cell) for row in rows for cell in row)
-    if not has_number and len(rows) < 3:
+    # 两行散文常含“版本 2  已发布”这类数字；只有无数字表头 + 数值行
+    # 才允许两行纯文本表格，三行以上仍按原规则识别。
+    if len(rows) < 3 and (
+        not has_number or any(ch.isdigit() for ch in "".join(rows[0]))
+    ):
         return None
     return rows, end
 
 
 def _pipe_cells(line: str) -> list[str]:
-    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+    return split_pipe_cells(line)
 
 
 def _markdown_table_at(lines: list[str], start: int) -> tuple[list[str], int] | None:
@@ -241,19 +246,17 @@ def _markdown_table_at(lines: list[str], start: int) -> tuple[list[str], int] | 
 
 
 def _table_image(markdown: str, max_w: int, max_h: int) -> Image.Image | None:
-    """复用表格渲染器的列宽/护栏，再缩到正文面板宽度。"""
+    """直接按正文面板宽度排版，避免整图二次缩放把字号压到不可读。"""
     png = render_table_png(
         compact_key_value_table(markdown, max_w),
         show_brand=False,
         embedded=True,
+        max_width=max_w,
     )
     if png is None:
         return None
     with Image.open(io.BytesIO(png)) as source:
         img = source.convert("RGB")
-    if img.width > max_w:
-        height = max(1, round(img.height * max_w / img.width))
-        img = img.resize((max_w, height), Image.Resampling.LANCZOS)
     if img.height > max_h:
         return None
     return img

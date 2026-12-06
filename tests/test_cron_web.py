@@ -288,6 +288,7 @@ class _FakeStore:
         self._next_id = 0
         self.fail_add = False
         self.fail_cancel_id: str | None = None
+        self.list_include_disabled: bool | None = None
 
     async def schedule_add(self, **kw):
         if self.fail_add:
@@ -305,7 +306,8 @@ class _FakeStore:
         return True
 
     async def schedule_list(self, user_id=None, include_disabled=False):
-        return [
+        self.list_include_disabled = include_disabled
+        rows = [
             {
                 "id": "r1",
                 "kind": "cron",
@@ -316,6 +318,9 @@ class _FakeStore:
                 "next_run": 1,
             }
         ]
+        if include_disabled:
+            rows.append({**rows[0], "id": "r2", "enabled": False})
+        return rows
 
 
 class TestReminder:
@@ -378,6 +383,8 @@ class TestReminder:
 
     @pytest.mark.asyncio
     async def test_list_all_filters_reminders(self, cron_dir):
-        data = await cron_web.list_all(_FakeStore())
+        store = _FakeStore()
+        data = await cron_web.list_all(store)
         assert data["jobs"] == []
         assert len(data["reminders"]) == 1
+        assert store.list_include_disabled is False

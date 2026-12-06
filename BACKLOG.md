@@ -2,7 +2,7 @@
 
 > **基线**：`main @ ba0b33f`（A2 已提交）+ DDL 笔误修复；M0–M5 已落地；M6 仍为空壳；
 > **M7 已全部落地**（调度面五个 job + 成本预算 + 日志归档 + 定时内容推送）
-> **规模**：<!-- DOCS-STATS:BEGIN（机器生成勿手改：scripts/check_review_docs.py --write-stats 维护 / --check-stats 核对） -->测试 110 个文件（**4178 收集：4095 通过 + 83 跳过**——`pytest -q` 实测 2026-12-06）<!-- DOCS-STATS:END -->；上一基线 2026-10-07 REVIEW-de09478..workdir 全量修复
+> **规模**：<!-- DOCS-STATS:BEGIN（机器生成勿手改：scripts/check_review_docs.py --write-stats 维护 / --check-stats 核对） -->测试 110 个文件（**4191 收集：4108 通过 + 83 跳过**——`pytest -q` 实测 2026-12-06）<!-- DOCS-STATS:END -->；上一基线 2026-10-07 REVIEW-de09478..workdir 全量修复
 > （本机 Windows 同套件实测收集 3896 条：3700 通过 + 105 跳过 + 91 条 Windows 存量环境失败〔须 `PYTHONUTF8=1`
 > + O_NOFOLLOW/fcntl shim 才测得：`os.O_NOFOLLOW` 缺失、GBK locale 读 UTF-8、缺 docker/systemctl/cat/ps/df、
 > WinError1314、st_mode 无 POSIX 权限位、负时间戳 OSError〕；本机 105 条跳过里 28 条是 Windows 专属（POSIX
@@ -278,7 +278,7 @@ key-value override，动 store 双实现契约）；"动 .env" 触碰"全部 env
 | 编号 | 项 | 为什么 | 做 |
 |---|---|---|---|
 | **2.1（P0）** | **PG 侧测试进 CI** ⭐ | 实测 32 个跳过**全部**是 `TEST_DATABASE_URL` 门控，CI 无 PG service → store / restore / replay 这些最危险的代码**零回归保护** | CI 加 `postgres:16`+pgvector service 并导出 `TEST_DATABASE_URL`（conftest 已有防误连生产库断言）；顺带加 3.11/3.12 矩阵 |
-| **2.2（P0）** | **恢复演练脚本** ⭐ | ✅ **已落地**（2026-11-08）：① 人工演练通过（生产 `qqagent` 632MB：立即 pg_dump 176M → verify → `yunbot_scratch` restore → 8 表行数差 0 + 向量指纹一致 → migrate 账本自愈 OK → 清场）；② 固化为 `scripts/drill_restore.py`（find 最新备份 → verify → 建临时库 → restore → 行数对比〔容忍备份后增量 `--max-drift-pct` 默认 10%〕→ 向量抽查〔等距样本 md5 + 维度〕→ migrate 账本自愈 → 成功清场/失败留现场）。写面只有固定名临时库、源库只读、密码不进 stdout（cron 日志安全）；`load_dotenv(find_dotenv(usecwd=True))` 必须在部署目录下跑（否则读到另一份部署的 .env、源库对不上必然红——实测踩过）。回归 `tests/test_drill_restore.py` 23+1PG（变异复核 7/7 必红，台账见该文件末注释）；`BACKUP_EXCLUDED_TABLES` 提为 `db_backup` 模块常量（drill 与 pg_dump 排除清单单一事实源）。**注意**：统计四表与 `schema_migrations` 设计内排除，群聚合历史灾难后不可再生；生产部署在 `/home/xiaji/apps/yunbot`（库 `qqagent`），与本仓库 `.env` 指向的 `qqagent_dev` 是两个库。**残余（可选）**：挂 systemd timer / crontab 定期自动跑 |
+| **2.2（P0）** | **恢复演练脚本** ⭐ | ✅ **已落地**（2026-11-08）：① 人工演练通过（生产 `qqagent` 632MB：立即 pg_dump 176M → verify → `yunbot_scratch` restore → 8 表行数差 0 + 向量指纹一致 → migrate 账本自愈 OK → 清场）；② 固化为 `scripts/drill_restore.py`（find 最新备份 → verify → 建临时库 → restore → 行数对比〔容忍备份后增量 `--max-drift-pct` 默认 10%〕→ 向量抽查〔等距样本 md5 + 维度〕→ migrate 账本自愈 → 成功清场/失败留现场）。写面只有固定名临时库、源库只读、密码不进 stdout（cron 日志安全）；`load_dotenv(find_dotenv(usecwd=True))` 必须在部署目录下跑（否则读到另一份部署的 .env、源库对不上必然红——实测踩过）。回归 `tests/test_drill_restore.py` 32+1PG（变异复核 7/7 必红，台账见该文件末注释）；`BACKUP_EXCLUDED_TABLES` 提为 `db_backup` 模块常量（drill 与 pg_dump 排除清单单一事实源）。**注意**：统计四表与 `schema_migrations` 设计内排除，群聚合历史灾难后不可再生；生产部署在 `/home/xiaji/apps/yunbot`（库 `qqagent`），与本仓库 `.env` 指向的 `qqagent_dev` 是两个库。**残余（可选）**：挂 systemd timer / crontab 定期自动跑 |
 | 2.3（P1） | **Dockerfile** | README 自己写「根治方案是容器/独立低权用户运行」，但 compose 里只有 `db`，安全声明未兑现 | 单容器 + 非 root + `--cap-drop ALL` + 出口白名单；**不要挂 `docker.sock`**（改用镜像内 `postgresql-client` 直连 `db`） |
 | 2.4（P2） | `/healthz` + 轻量 `/metrics` | fastapi driver 自带 HTTP 服务，成本很低 | turn 数、LLM 耗时、错误率、缓存命中 |
 | 2.5（P2） | `config.yaml` pydantic 校验 + 结构化日志（turn_id 串联） | 字段写错只静默用默认值；一次 turn 的步骤散在各处 INFO | 启动 fail-fast；turn_id 串起 LLM/skill 调用 |

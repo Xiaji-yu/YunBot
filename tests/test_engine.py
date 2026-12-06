@@ -1765,6 +1765,60 @@ class TestHistoryAgeBoundary:
         assert "刚刚的新话题" in joined
 
     @pytest.mark.asyncio
+    async def test_summary_disabled_keeps_legacy_20_message_window(self):
+        memory = InMemoryMemoryStore()
+        sid = await memory.resolve_session("u1", None)
+        for i in range(200):
+            await memory.append_message(sid, "user", f"历史消息{i}")
+        engine = self._engine(
+            memory,
+            [{"choices": [{"message": {"content": "回复"}}]}],
+            summary_enabled=False,
+            history_max_age_hours=0,
+            history_stale_after=0,
+            history_token_budget=1,
+        )
+        await engine.run({"user_id": "u1"}, "在吗")
+        contents = [
+            str(m.get("content") or "")
+            for m in self._messages(engine)
+            if m.get("role") != "system"
+        ]
+        assert sum("历史消息" in c for c in contents) == 20
+
+    @pytest.mark.asyncio
+    async def test_summary_disabled_keeps_time_prefix_and_timeline(self):
+        memory = InMemoryMemoryStore()
+        sid = await memory.resolve_session("u1", None)
+        await self._append(memory, sid, "两小时前的旧话题", age_seconds=2 * 3600)
+        engine = self._engine(
+            memory,
+            [{"choices": [{"message": {"content": "回复"}}]}],
+            summary_enabled=False,
+            history_max_age_hours=72,
+            history_stale_after=3600,
+        )
+        await engine.run({"user_id": "u1"}, "在吗")
+        joined = "\n".join(str(m.get("content") or "") for m in self._messages(engine))
+        assert "此消息发送于" in joined
+        assert "对话时间线" in joined
+
+    @pytest.mark.asyncio
+    async def test_out_of_range_finite_ts_does_not_break_turn(self):
+        memory = InMemoryMemoryStore()
+        sid = await memory.resolve_session("u1", None)
+        await self._append(memory, sid, "超范围时间戳", age_seconds=1)
+        memory.messages[sid][-1]["ts"] = -1e300
+        engine = self._engine(
+            memory,
+            [{"choices": [{"message": {"content": "回复"}}]}],
+            summary_enabled=False,
+            history_max_age_hours=0,
+            history_stale_after=3600,
+        )
+        assert await engine.run({"user_id": "u1"}, "在吗") == "回复"
+
+    @pytest.mark.asyncio
     async def test_non_finite_ts_does_not_break_turn(self):
         memory = InMemoryMemoryStore()
         sid = await memory.resolve_session("u1", None)
