@@ -55,6 +55,7 @@ DOCKER_DATA_DIRS = (
     "backups",
     "budget",
     "workspace",
+    "docs",
     "cache",
     "sessions",
     "privacy",

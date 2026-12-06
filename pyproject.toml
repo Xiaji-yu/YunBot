@@ -39,6 +39,7 @@ dependencies = [
     # QQ 语音 silk 编码。提供 Linux x86_64/aarch64 与 macOS arm64 预编译 wheel，无需编译；
     # 缺失时点歌功能自动不注册（plugins/qq_agent_adapter/music_route.py），不影响核心
     "silk-python>=0.2.6",
+    "pypdf>=5.0",
 ]
 
 [project.optional-dependencies]

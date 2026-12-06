@@ -494,6 +494,18 @@ def _image_like_file_name(data) -> str:
     return ""
 
 
+def file_segments(segs, limit: int = 3) -> list[dict]:
+    """消息段里的 file 段 data 列表（引用/转发解析用；扩展名由调用方过滤）。"""
+    out: list[dict] = []
+    for seg in _coerce_segments(segs):
+        stype, data = _seg_info(seg)
+        if stype == "file" and isinstance(data, dict):
+            out.append(data)
+            if len(out) >= limit:
+                break
+    return out
+
+
 def media_from_segments(segs) -> list[MediaItem]:
     """从任意消息段列表提取图片（含以 file 段发送的图片）。"""
     out: list[MediaItem] = []
@@ -763,7 +775,7 @@ async def resolve_quoted_media(
     调用方（``pipeline._resolve_reply``）靠这个字段做二段解析。
     ``group_id`` 用于把引用里的 at 段渲染成群名片（查不到名字照旧回落裸号）。
     """
-    result = {"text": "", "images": [], "forward_id": ""}
+    result = {"text": "", "images": [], "forward_id": "", "files": []}
     try:
         data = await bot.get_msg(message_id=_coerce_msg_id(reply_id))
     except Exception:
@@ -779,6 +791,7 @@ async def resolve_quoted_media(
         names=await resolve_at_names(bot, group_id, at_target_ids(segs)),
     )
     result["images"] = images[:max_images]
+    result["files"] = file_segments(segs)
     result["forward_id"] = extract_forward_id(segs) or ""
     if not result["text"] and not result["images"] and not result["forward_id"]:
         # 定位「引用群文件图片」等形状的直接证据；只记形状不记内容（隐私约束 M4）
@@ -967,7 +980,14 @@ async def resolve_forward_content(
     调用方据此给出可见提示而不是静默忽略。
     ``group_id`` 用于把转发正文里的 at 段渲染成群名片（查不到名字照旧回落裸号）。
     """
-    result = {"texts": [], "images": [], "count": 0, "shown": 0, "error": ""}
+    result = {
+        "texts": [],
+        "images": [],
+        "files": [],
+        "count": 0,
+        "shown": 0,
+        "error": "",
+    }
     if bot is None:
         result["error"] = "no bot available to call get_forward_msg"
         logger.warning(
@@ -996,6 +1016,7 @@ async def resolve_forward_content(
         return result
     texts: list[str] = []
     images: list[MediaItem] = []
+    files: list[dict] = []
     total = 0
     extracted_items = 0
     # 先把所有节点的 at 目标收齐一次性查名字（每条消息共用一份 names），
@@ -1018,6 +1039,7 @@ async def resolve_forward_content(
             texts.append(t)
             total += len(t)
         images.extend(media_from_segments(segs))
+        files.extend(file_segments(segs))
     if extracted_items == 0:
         result["error"] = "nodes present but no recognizable segments"
         logger.warning(
@@ -1028,6 +1050,7 @@ async def resolve_forward_content(
         )
     result["texts"] = texts
     result["images"] = images[:MAX_PER_MESSAGE]
+    result["files"] = files[:3]
     result["shown"] = len(messages[:max_items])
     logger.debug(
         "forward msg=%s shape=%s count=%d shown=%d extracted=%d",

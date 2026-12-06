@@ -2358,3 +2358,68 @@ class TestSuperuserTrustedChannelPipeline:
         p = await build_payload(ev, "2224513919", None)
         assert "管理员引用了" in p["text"]
         assert "来自管理员小白" not in p["text"], "原发送者是小白，不是管理员"
+
+
+class TestDocFileIngest:
+    """引用/转发里的 file 段也要进文档登记（方案：一期都做，取不到地址明确回执）。"""
+
+    @pytest.mark.asyncio
+    async def test_quoted_file_is_ingested(self, monkeypatch):
+        calls = []
+
+        async def fake_ingest(**kwargs):
+            calls.append(kwargs)
+            return ["[引用文件已登记]"]
+
+        monkeypatch.setattr(pl, "ingest_documents", fake_ingest)
+        reply = _Reply(
+            [
+                _Seg(
+                    "file",
+                    {
+                        "name": "a.pdf",
+                        "file": "a.pdf",
+                        "file_id": "f1",
+                        "file_size": 10,
+                    },
+                )
+            ],
+            message_id="m1",
+        )
+        ev = _Ev([_txt("看看这个文件")], reply=reply)
+        p = await build_payload(ev, "u1", "g1")
+        assert "[引用文件已登记]" in p["text"]
+        assert calls and calls[0]["message_id"] == ":quote"
+        assert calls[0]["uploader_name"] == "引用消息"
+
+    @pytest.mark.asyncio
+    async def test_forward_file_is_ingested(self, monkeypatch):
+        calls = []
+
+        async def fake_ingest(**kwargs):
+            calls.append(kwargs)
+            return ["[转发文件已登记]"]
+
+        async def fake_forward(*_a, **_k):
+            return {
+                "texts": ["hi"],
+                "images": [],
+                "files": [
+                    {
+                        "name": "b.pdf",
+                        "file": "b.pdf",
+                        "file_id": "f2",
+                        "file_size": 10,
+                    }
+                ],
+                "count": 1,
+                "shown": 1,
+            }
+
+        monkeypatch.setattr(pl, "ingest_documents", fake_ingest)
+        monkeypatch.setattr(pl, "_resolve_forward", fake_forward)
+        ev = _Ev([_Seg("forward", {"id": "fwd1"})])
+        p = await build_payload(ev, "u1", "g1")
+        assert "[转发文件已登记]" in p["text"]
+        assert calls and calls[0]["message_id"] == ":forward"
+        assert calls[0]["uploader_name"] == "转发消息"

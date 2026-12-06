@@ -581,7 +581,7 @@ class TestQuoteForward:
                 raise RuntimeError("api down")
 
         out = await resolve_quoted_media(BoomBot(), "1")
-        assert out == {"text": "", "images": [], "forward_id": ""}
+        assert out == {"text": "", "images": [], "forward_id": "", "files": []}
 
     @pytest.mark.asyncio
     async def test_quoted_forward_id_extracted(self):

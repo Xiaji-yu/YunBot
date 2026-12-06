@@ -1529,7 +1529,7 @@ class TestClusters:
         c, _envf, _cfg = self._mount(monkeypatch, tmp_path)
         d = c.get(f"{web.PREFIX}/api/settings").json()
         clusters = {x["id"]: x for x in d["clusters"]}
-        assert len(clusters) == 18
+        assert len(clusters) == 19
         for cid, cl in clusters.items():
             if cl["gate_key"]:
                 assert cl["items"][0]["key"] == cl["gate_key"], (

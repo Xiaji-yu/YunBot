@@ -89,6 +89,11 @@ data/privacy/
 data/budget/
 data/logs/
 
+# 文档读取缓存（用户上传的原文与抽取文本）与索引/配额
+data/docs/
+data/state/doc_index.json
+data/state/doc_quota.json
+
 # LLM 沙箱工作区（本地临时/缓存）
 data/workspace/
 
