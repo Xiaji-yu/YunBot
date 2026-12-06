@@ -78,12 +78,24 @@ def max_chars() -> int:
     return _env_int("AGENT_DOC_MAX_CHARS", 20000, 1000)
 
 
+def quota_bytes() -> int:
+    """文档临时区总大小上限（默认 500MB；0 = 不限）。"""
+    return _env_int("AGENT_DOC_QUOTA_MB", 500, 0) * 1024 * 1024
+
+
 def doc_root() -> Path:
-    return Path(os.getenv("AGENT_DOC_DIR", "data/docs"))
+    """文档临时区：默认跟随工作区，放 ``workspace/files/``。
 
+    ``AGENT_DOC_DIR`` 显式设置时优先；否则跟随 ``WORKSPACE_DIR``（容器/自定义
+    工作区部署不必再配一遍）。与图片的 ``workspace/media/`` 分开配额，避免
+    几份 PDF 把图片预算挤光。
+    """
+    raw = (os.getenv("AGENT_DOC_DIR") or "").strip()
+    if raw:
+        return Path(raw)
+    from agentcore.workspace.utils import workspace_root
 
-def index_path() -> Path:
-    return Path(os.getenv("AGENT_DOC_INDEX", "data/state/doc_index.json"))
+    return workspace_root() / "files"
 
 
 def quota_path() -> Path:

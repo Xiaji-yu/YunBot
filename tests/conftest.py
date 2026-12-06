@@ -58,15 +58,14 @@ def _isolate_totp(monkeypatch, tmp_path):
 
 @pytest.fixture(autouse=True)
 def _isolate_docs(monkeypatch, tmp_path):
-    """把文档缓存/索引/配额关进 tmp。
+    """把文档临时区与按次配额关进 tmp。
 
-    否则 pipeline 里带 file 段的用例（文件占位、引用解析等）会把测试文件名
-    写进仓库的 ``data/state/doc_index.json`` 与 ``data/docs/``，并且后续用例
-    会读到上一条用例留下的「最近文件」提示，出现跨用例污染。
+    文档现在落在 ``workspace/files/``（跟随 WORKSPACE_DIR），若不隔离，带
+    file 段的用例会把测试文件写进仓库工作区，并让后续用例读到假的「最近文件」。
     """
-    monkeypatch.setenv("AGENT_DOC_DIR", str(tmp_path / "docs"))
-    monkeypatch.setenv("AGENT_DOC_INDEX", str(tmp_path / "state" / "doc_index.json"))
+    monkeypatch.setenv("AGENT_DOC_DIR", str(tmp_path / "files"))
     monkeypatch.setenv("AGENT_DOC_QUOTA", str(tmp_path / "state" / "doc_quota.json"))
+    monkeypatch.setenv("AGENT_DOC_QUOTA_MB", "500")
 
 
 @pytest.fixture(autouse=True)

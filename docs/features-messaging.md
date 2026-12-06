@@ -19,7 +19,7 @@
 | `AGENT_VISION` / `_MAX_IMAGE_KB` / `_TOTAL_KB` / `_KEEP_IN_LOOP` | 选配 | `0`（关闭） / `5120` / `8192` / `1` | 多模态识图 |
 | `AGENT_RECENT_IMAGE_TTL` / `_ENTRIES` / `_GROUP` / `AGENT_RECENT_IMAGE_BYTES` | 选配 | `180` / `32` / `0` / `67108864` | 最近图片缓冲与字节预算 |
 | `AGENT_MEDIA_QUOTA_MB` | 选配 | `200` | 媒体落盘配额 |
-| `AGENT_DOC_ENABLED` / `_MAX_MB` / `_MAX_PAGES` / `_KEEP_DAYS` / `_GROUP_DAILY` / `_RECENT` / `_MAX_CHARS` | 选配 | `1` / `20` / `200` / `7` / `10` / `5` / `20000` | PDF/文本读取与 7 天缓存 |
+| `AGENT_DOC_ENABLED` / `_MAX_MB` / `_MAX_PAGES` / `_KEEP_DAYS` / `_QUOTA_MB` / `_GROUP_DAILY` / `_RECENT` / `_MAX_CHARS` | 选配 | `1` / `20` / `200` / `7` / `500` / `10` / `5` / `20000` | PDF/文本读取、7 天临时区与总大小配额 |
 | `AGENT_IMAGE_HOSTS` / `AGENT_IMAGE_ALLOW_ANY_HOST` | 选配 | 常见图床 / `0` | 图片下载域名白名单 |
 | `AGENT_REPLY_SINGLE_MAX` / `_MERGE_SEGMENTS` / `_FORWARD` / `_FORWARD_MAX` / `_FORWARD_MAX_NODES` / `_FILE_IN_GROUP` | 选配 | `100` / `3` / `1` / `1500` / `30` / `1` | 长回复分层投递阈值 |
 | `AGENT_OUTBOUND_MIN_INTERVAL` / `_GLOBAL_MIN_INTERVAL` / `_PER_MIN` / `_MAX_WAIT` / `_MAX_TARGETS` | 选配 | `1.0` / `0.4` / `20` / `10` / `4096` | 出站节流 |
@@ -226,8 +226,8 @@ AGENT_GROUP_CONTEXT_TTL=900    # 内存保留秒数
 ## 文档读取（PDF / 纯文本）
 
 用户发来 PDF 或纯文本文件时，适配层**收到即下载**（QQ 文件 URL 带签名时效，
-过期就取不到），抽取文本后登记到 `data/docs/`，模型再按需调用 `doc_read` 读取——
-不把整份文档自动塞进每轮上下文。
+过期就取不到），抽取文本后存进工作区临时区 `workspace/files/`，模型再按需调用
+`doc_read` 读取——不把整份文档自动塞进每轮上下文。
 
 - **触发**：私聊直发即可；群聊支持「先发文件、再 @ 总结」（未 @ 的文件消息由
   `handle_group_record` 先行登记，@ 时 `doc_read` 能查到最近 5 份，群内不区分
@@ -239,12 +239,15 @@ AGENT_GROUP_CONTEXT_TTL=900    # 内存保留秒数
   模型一次汇总；用户可指定页码读原文（`start_page` / `end_page`）。
 - **权限**：私聊仅 superuser；群聊所有 @ 的用户可用，但每群每天最多 10 次解析
   （`AGENT_DOC_GROUP_DAILY`，0=不限），成本仍受全局预算约束。
-- **留存**：`AGENT_DOC_KEEP_DAYS=7`，到期自动删除原文、逐页文本与索引；同名文件
-  保留多版本，`doc_read` 默认取最新。
-- **安全**：下载只接受公网 https，逐跳 IP 校验（内网/回环/云元数据拒绝）；抽出的
-  正文按不可信数据围栏注入 prompt；文档内容不写入长期记忆 / facts。
+- **临时区**：默认 `workspace/files/<私聊用户或群>/`，文件名
+  `<上传者>_<原名>_<短hash>.<ext>`，同名保留多版本；每份文件旁有
+  `.pages.json`（逐页文本）与 `.meta.json`（上传者/页数/状态/过期）。
+- **清理**：`AGENT_DOC_KEEP_DAYS=7` 到期删除；总大小超过
+  `AGENT_DOC_QUOTA_MB`（默认 500MB）时按创建时间**最旧优先**淘汰整组文件。
+- **安全**：下载只接受公网 http/https，逐跳 IP 校验（内网/回环/云元数据拒绝）；
+  抽出的正文按不可信数据围栏注入 prompt；文档内容不写入长期记忆 / facts。
 - **配置**：`AGENT_DOC_ENABLED`（默认 1）、`_MAX_MB`、`_MAX_PAGES`、`_KEEP_DAYS`、
-  `_GROUP_DAILY`、`_RECENT`、`_MAX_CHARS`；目录/索引/配额路径可分别覆盖。
+  `_QUOTA_MB`、`_GROUP_DAILY`、`_RECENT`、`_MAX_CHARS`；临时区目录可覆盖。
 
 ## 长回复投递（分层 + 出站节流）
 

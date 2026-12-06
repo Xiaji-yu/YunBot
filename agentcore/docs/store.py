@@ -1,16 +1,23 @@
-"""文档缓存与索引（7 天留存，到期自动清理）。
+"""文档临时区：`workspace/files/` + 每文件 sidecar（7 天 TTL + 总大小配额）。
 
-存储布局::
+布局::
 
-    data/docs/<scope>/<id>/source.pdf|source.txt
-                          pages.json   # 逐页文本，按页读取用
-                          meta.json    # 单条元信息（排查用）
-    data/state/doc_index.json           # 汇总索引（0600，原子写）
+    workspace/files/
+      <scope>/                                  # p_<uid> / g_<gid>
+        <uid>_<原名>_<id前8位>.<ext>            # 原文件（用户发来的）
+        <uid>_<原名>_<id前8位>.<ext>.pages.json # 逐页文本（doc_read 用）
+        <uid>_<原名>_<id前8位>.<ext>.meta.json  # 元信息（上传者/页数/状态/过期）
+
+为什么不再用全局 JSON 索引：
+- 文件本身就是事实源，sidecar 跟着文件走，手工排查/删除都直观；
+- 不会出现「索引里有、盘上没有」或反之的漂移；
+- 清理按目录扫描即可，TTL 与总大小配额互不干扰。
 
 安全约束：
-- 目录 0700、文件 0600；文件名不取自用户输入（固定 source.ext），杜绝路径穿越；
-- 索引只存相对目录名，不存绝对路径；过期条目连同目录一起删；
-- 单进程单事件循环下读写都在同步临界区完成（无 await），不需要锁。
+- 目录 0700、文件 0600；文件名由「uid + 清洗后的原名 + id 前 8 位」组成，
+  清洗会剥掉路径分隔符/控制字符/首尾点，杜绝路径穿越；
+- 原名只用于可读与关联，不参与任何路径拼接（目录固定为 scope）；
+- 过期条目连同源文件、逐页文本、sidecar 一起删除。
 """
 
 from __future__ import annotations
@@ -20,17 +27,19 @@ import json
 import logging
 import os
 import re
-import shutil
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from .config import doc_root, index_path, keep_days
+from .config import doc_root, keep_days, quota_bytes
 
 logger = logging.getLogger(__name__)
 
-INDEX_VERSION = 1
 _OK_STATES = {"ok", "scanned"}
+_META_SUFFIX = ".meta.json"
+_PAGES_SUFFIX = ".pages.json"
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_UNSAFE_NAME_RE = re.compile(r"[\\/]+")
 
 
 @dataclass
@@ -53,11 +62,11 @@ class DocEntry:
     rel_dir: str
     message_id: str = ""
     file_id: str = ""
+    file_name: str = ""
     extra: dict = field(default_factory=dict)
 
     @property
     def usable(self) -> bool:
-        """有正文可读（扫描件没有文本层，但条目仍可告知用户原因）。"""
         return self.state == "ok"
 
     def to_dict(self) -> dict:
@@ -70,31 +79,39 @@ class DocEntry:
 
 
 def _safe_scope(scope: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.-]+", "_", scope) or "unknown"
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", scope or "") or "unknown"
 
 
-def _new_id(scope, message_id, file_id, name) -> str:
-    """幂等键：同一消息里的同一个文件只登记一次。
+def _safe_stem(name: str, limit: int = 50) -> tuple[str, str]:
+    """原名 → (清洗后的主名, 扩展名)。只用于可读，不参与路径拼接。"""
+    base = _UNSAFE_NAME_RE.sub("_", Path(name or "file").name)
+    base = _CONTROL_RE.sub("_", base).strip(" .")
+    if not base:
+        base = "file"
+    stem, suffix = os.path.splitext(base)
+    stem = stem.strip(" .") or "file"
+    stem = stem[:limit]
+    suffix = re.sub(r"[^A-Za-z0-9.]", "", suffix)[:10]
+    return stem, suffix
 
-    **不含 size**：协议端 size 可能为 0，而下载后才知道真实大小；若把 size
-    放进 id，下载前判重永远命中不了已登记条目，同一文件会被下载两遍。
-    """
+
+def _safe_uid(uploader: str) -> str:
+    return re.sub(r"[^0-9A-Za-z]", "_", uploader or "")[:20] or "anon"
+
+
+def _new_id(scope: str, message_id: str, file_id: str, name: str) -> str:
     raw = f"{scope}\n{message_id}\n{file_id}\n{name}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
-def exists(scope: str, message_id: str, file_id: str, name: str) -> bool:
-    """同一 (scope, message_id, file_id, name) 是否已登记。
-
-    供适配层在**下载前**判重：群聊文件消息会同时被 group_recorder 与
-    pipeline 看到，若不先判重就会把同一份 20MB 文件下载两遍。
-    """
-    entry_id = _new_id(scope, message_id, file_id, name)
-    return any(e.id == entry_id and e.scope == scope for e in _load_index())
+def _file_name(uploader: str, name: str, entry_id: str) -> str:
+    stem, suffix = _safe_stem(name)
+    return f"{_safe_uid(uploader)}_{stem}_{entry_id[:8]}{suffix}"
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
     tmp = path.with_name(path.name + ".part")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
@@ -107,61 +124,98 @@ def _atomic_write(path: Path, data: bytes) -> None:
         raise
 
 
-def _load_index() -> list[DocEntry]:
-    path = index_path()
+def _scope_dir(scope: str) -> Path:
+    return doc_root() / _safe_scope(scope)
+
+
+def _meta_path(entry: DocEntry) -> Path:
+    return doc_root() / entry.rel_dir / (entry.file_name + _META_SUFFIX)
+
+
+def _pages_path(entry: DocEntry) -> Path:
+    return doc_root() / entry.rel_dir / (entry.file_name + _PAGES_SUFFIX)
+
+
+def _read_meta(path: Path) -> DocEntry | None:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return []
     except Exception:
-        logger.warning("doc index 读取失败，按空索引处理: %s", path, exc_info=True)
-        return []
-    if not isinstance(raw, dict) or raw.get("version") != INDEX_VERSION:
-        return []
-    entries = raw.get("entries")
-    if not isinstance(entries, list):
-        return []
-    out = []
-    for item in entries:
-        if not isinstance(item, dict):
-            continue
-        try:
-            out.append(DocEntry.from_dict(item))
-        except Exception:
-            continue
-    return out
+        return None
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return DocEntry.from_dict(raw)
+    except Exception:
+        return None
 
 
-def _save_index(entries: list[DocEntry]) -> None:
-    payload = {
-        "version": INDEX_VERSION,
-        "entries": [e.to_dict() for e in entries],
-    }
+def _write_meta(entry: DocEntry) -> None:
     _atomic_write(
-        index_path(),
-        json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8"),
+        _meta_path(entry),
+        json.dumps(entry.to_dict(), ensure_ascii=False, indent=1).encode("utf-8"),
     )
 
 
-def purge_expired(now: float | None = None) -> int:
-    """删除过期条目与目录，返回删除条数。"""
-    now = time.time() if now is None else now
-    entries = _load_index()
-    kept: list[DocEntry] = []
-    removed = 0
-    for entry in entries:
-        if entry.expires_at > now:
-            kept.append(entry)
-            continue
-        removed += 1
+def _entry_files(entry: DocEntry) -> list[Path]:
+    base = doc_root() / entry.rel_dir / entry.file_name
+    return [base, base.with_name(base.name + _PAGES_SUFFIX), _meta_path(entry)]
+
+
+def _entry_size(entry: DocEntry) -> int:
+    total = 0
+    for path in _entry_files(entry):
         try:
-            shutil.rmtree(doc_root() / entry.rel_dir, ignore_errors=True)
-        except Exception:
-            logger.warning("doc purge failed: %s", entry.rel_dir, exc_info=True)
+            total += path.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def _remove_entry(entry: DocEntry) -> None:
+    for path in _entry_files(entry):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("doc remove failed: %s", path, exc_info=True)
+
+
+def _iter_entries(root: Path):
+    if not root.is_dir():
+        return
+    for meta in root.glob(f"*/*{_META_SUFFIX}"):
+        entry = _read_meta(meta)
+        if entry is not None:
+            yield entry
+
+
+def purge_expired(now: float | None = None) -> int:
+    """删除过期条目（源文件 + 逐页文本 + sidecar），返回删除条数。"""
+    now = time.time() if now is None else now
+    removed = 0
+    for entry in list(_iter_entries(doc_root())):
+        if entry.expires_at <= now:
+            _remove_entry(entry)
+            removed += 1
     if removed:
-        _save_index(kept)
         logger.info("doc cache purged: %d expired entries", removed)
     return removed
+
+
+def _prune_for_incoming(incoming: int) -> None:
+    """总大小超配额时按创建时间最旧优先删除整组文件。"""
+    limit = quota_bytes()
+    if limit <= 0:
+        return
+    entries = list(_iter_entries(doc_root()))
+    total = sum(_entry_size(e) for e in entries)
+    if total + incoming <= limit:
+        return
+    for entry in sorted(entries, key=lambda e: e.created_at):
+        if total + incoming <= limit:
+            break
+        total -= _entry_size(entry)
+        _remove_entry(entry)
+        logger.info("doc quota prune: removed %s (%s)", entry.file_name, entry.scope)
 
 
 def add_entry(
@@ -180,39 +234,29 @@ def add_entry(
     state: str,
     reason: str = "",
 ) -> DocEntry:
-    """登记一条文档。同一 (scope, message_id, file_id, name, size) 幂等。"""
+    """登记一条文档；同一 (scope, message_id, file_id, name) 幂等。"""
     purge_expired()
-    entries = _load_index()
+    scope_dir = _scope_dir(scope)
     entry_id = _new_id(scope, message_id, file_id, name)
-    for existing in entries:
-        if existing.id == entry_id and existing.scope == scope:
-            return existing
+    existing = _find_by_id(scope_dir, entry_id)
+    if existing is not None:
+        return existing
 
     now = time.time()
-    rel_dir = f"{_safe_scope(scope)}/{entry_id}"
-    dest_dir = doc_root() / rel_dir
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(dest_dir.parent, 0o700)
-    os.chmod(dest_dir, 0o700)
-
+    file_name = _file_name(uploader, name, entry_id)
     texts = page_texts or []
     keep_source = state in _OK_STATES and source_path is not None
     if keep_source and source_path is not None:
-        suffix = ".pdf" if kind == "pdf" else ".txt"
+        _prune_for_incoming(size)
         try:
-            os.replace(source_path, dest_dir / f"source{suffix}")
-            os.chmod(dest_dir / f"source{suffix}", 0o600)
+            scope_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(scope_dir, 0o700)
+            dest = scope_dir / file_name
+            os.replace(source_path, dest)
+            os.chmod(dest, 0o600)
         except OSError:
             logger.warning("doc source move failed: %s", source_path, exc_info=True)
             keep_source = False
-    if keep_source:
-        try:
-            _atomic_write(
-                dest_dir / "pages.json",
-                json.dumps(texts, ensure_ascii=False).encode("utf-8"),
-            )
-        except Exception:
-            logger.warning("doc pages write failed: %s", dest_dir, exc_info=True)
 
     entry = DocEntry(
         id=entry_id,
@@ -228,26 +272,44 @@ def add_entry(
         reason=reason,
         created_at=now,
         expires_at=now + keep_days() * 86400,
-        rel_dir=rel_dir,
+        rel_dir=_safe_scope(scope),
         message_id=message_id,
         file_id=file_id,
+        file_name=file_name,
     )
     if keep_source:
         try:
             _atomic_write(
-                dest_dir / "meta.json",
-                json.dumps(entry.to_dict(), ensure_ascii=False, indent=1).encode(
-                    "utf-8"
-                ),
+                _pages_path(entry),
+                json.dumps(texts, ensure_ascii=False).encode("utf-8"),
             )
         except Exception:
-            logger.warning("doc meta write failed: %s", dest_dir, exc_info=True)
-    else:
-        shutil.rmtree(dest_dir, ignore_errors=True)
-
-    entries.append(entry)
-    _save_index(entries)
+            logger.warning(
+                "doc pages write failed: %s", _pages_path(entry), exc_info=True
+            )
+    try:
+        _write_meta(entry)
+    except Exception:
+        logger.warning("doc meta write failed: %s", entry.file_name, exc_info=True)
     return entry
+
+
+def _find_by_id(scope_dir: Path, entry_id: str) -> DocEntry | None:
+    if not scope_dir.is_dir():
+        return None
+    for meta in scope_dir.glob(f"*{_META_SUFFIX}"):
+        entry = _read_meta(meta)
+        if entry is not None and entry.id == entry_id:
+            return entry
+    return None
+
+
+def exists(scope: str, message_id: str, file_id: str, name: str) -> bool:
+    """同一 (scope, message_id, file_id, name) 是否已登记（下载前判重用）。"""
+    return (
+        _find_by_id(_scope_dir(scope), _new_id(scope, message_id, file_id, name))
+        is not None
+    )
 
 
 def recent(
@@ -255,7 +317,14 @@ def recent(
 ) -> list[DocEntry]:
     """当前作用域最近上传的条目（最新优先，已过期的不返回）。"""
     now = time.time() if now is None else now
-    rows = [e for e in _load_index() if e.scope == scope and e.expires_at > now]
+    scope_dir = _scope_dir(scope)
+    if not scope_dir.is_dir():
+        return []
+    rows: list[DocEntry] = []
+    for meta in scope_dir.glob(f"*{_META_SUFFIX}"):
+        entry = _read_meta(meta)
+        if entry is not None and entry.expires_at > now:
+            rows.append(entry)
     rows.sort(key=lambda e: e.created_at, reverse=True)
     return rows[: (limit or 5)]
 
@@ -283,7 +352,7 @@ def find(scope: str, ref: str, now: float | None = None) -> DocEntry | None:
 
 def read_pages(entry: DocEntry) -> list[str]:
     """读取逐页文本；文件缺失/损坏返回空列表。"""
-    path = doc_root() / entry.rel_dir / "pages.json"
+    path = _pages_path(entry)
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
@@ -294,6 +363,9 @@ def read_pages(entry: DocEntry) -> list[str]:
 
 
 def delete_entry(entry: DocEntry) -> None:
-    entries = [e for e in _load_index() if e.id != entry.id]
-    _save_index(entries)
-    shutil.rmtree(doc_root() / entry.rel_dir, ignore_errors=True)
+    _remove_entry(entry)
+
+
+def root_size() -> int:
+    """当前临时区总字节数（排查/运维用）。"""
+    return sum(_entry_size(e) for e in _iter_entries(doc_root()))

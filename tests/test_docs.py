@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
@@ -46,9 +47,9 @@ def build_pdf(text: str = "Hello PDF 2026") -> bytes:
 
 @pytest.fixture
 def doc_env(monkeypatch, tmp_path):
-    monkeypatch.setenv("AGENT_DOC_DIR", str(tmp_path / "docs"))
-    monkeypatch.setenv("AGENT_DOC_INDEX", str(tmp_path / "state" / "doc_index.json"))
+    monkeypatch.setenv("AGENT_DOC_DIR", str(tmp_path / "files"))
     monkeypatch.setenv("AGENT_DOC_QUOTA", str(tmp_path / "state" / "doc_quota.json"))
+    monkeypatch.setenv("AGENT_DOC_QUOTA_MB", "500")
     monkeypatch.setenv("AGENT_DOC_MAX_MB", "20")
     monkeypatch.setenv("AGENT_DOC_MAX_PAGES", "200")
     monkeypatch.setenv("AGENT_DOC_KEEP_DAYS", "7")
@@ -198,8 +199,9 @@ def test_store_roundtrip_find_and_pages(doc_env):
     assert store.find("p:2224513919", "alpha").name == "alpha.pdf"
     assert store.find("p:2224513919", entry.id[:6]).name == "alpha.pdf"
     assert store.read_pages(entry) == ["第一页正文"]
-    # 文件权限：目录 0700、源文件 0600
-    src = config.doc_root() / entry.rel_dir / "source.pdf"
+    # 文件权限：scope 目录 0700、源文件 0600
+    src = config.doc_root() / entry.rel_dir / entry.file_name
+    assert src.exists()
     assert src.stat().st_mode & 0o777 == 0o600
     assert (config.doc_root() / entry.rel_dir).stat().st_mode & 0o777 == 0o700
 
@@ -213,12 +215,38 @@ def test_store_idempotent_same_message(doc_env):
 
 def test_store_expired_hidden_and_purged(doc_env):
     entry = add_ok(doc_env, name="old.pdf")
-    entry.expires_at = time.time() - 1
-    entries = [e for e in store._load_index() if e.id != entry.id] + [entry]
-    store._save_index(entries)
+    meta = config.doc_root() / entry.rel_dir / (entry.file_name + ".meta.json")
+    data = json.loads(meta.read_text(encoding="utf-8"))
+    data["expires_at"] = time.time() - 1
+    meta.write_text(json.dumps(data), encoding="utf-8")
     assert store.recent("p:2224513919") == []
     assert store.purge_expired() == 1
-    assert not (config.doc_root() / entry.rel_dir).exists()
+    assert not meta.exists()
+    assert not (config.doc_root() / entry.rel_dir / entry.file_name).exists()
+
+
+def test_store_quota_prunes_oldest(doc_env, monkeypatch):
+    monkeypatch.setenv("AGENT_DOC_QUOTA_MB", "1")
+    payload = b"x" * (600 * 1024)
+    for i in range(2):
+        src = doc_env / f"q{i}.pdf"
+        src.write_bytes(payload)
+        store.add_entry(
+            scope="p:2224513919",
+            name=f"q{i}.pdf",
+            uploader="2224513919",
+            uploader_name="测试",
+            message_id=f"q{i}",
+            file_id=f"q{i}",
+            kind="pdf",
+            source_path=src,
+            page_texts=["x"],
+            pages=1,
+            size=len(payload),
+            state="ok",
+        )
+    rows = store.recent("p:2224513919", 10)
+    assert [e.name for e in rows] == ["q1.pdf"], "超配额应按最旧淘汰"
 
 
 # ---------------------------------------------------------------- quota

@@ -33,9 +33,9 @@ def main() -> int:
         return 2
 
     tmp = Path(tempfile.mkdtemp(prefix="yunbot-doc-selftest-"))
-    os.environ["AGENT_DOC_DIR"] = str(tmp / "docs")
-    os.environ["AGENT_DOC_INDEX"] = str(tmp / "state" / "doc_index.json")
+    os.environ["AGENT_DOC_DIR"] = str(tmp / "files")
     os.environ["AGENT_DOC_QUOTA"] = str(tmp / "state" / "doc_quota.json")
+    os.environ["AGENT_DOC_QUOTA_MB"] = "500"
     os.environ["AGENT_DOC_MAX_CHARS"] = str(args.max_chars)
     os.environ.setdefault("SUPERUSERS", "selftest")
 
@@ -69,7 +69,7 @@ def main() -> int:
         state="scanned" if result.scanned else "ok",
         reason=result.error if result.scanned else "",
     )
-    print(f"缓存：{entry.state}｜{entry.rel_dir}")
+    print(f"缓存：{entry.state}｜{entry.rel_dir}/{entry.file_name}")
 
     reg = SkillRegistry()
     doc_skills.register_doc_skills(reg)
