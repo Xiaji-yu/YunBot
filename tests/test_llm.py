@@ -6,6 +6,10 @@ import 即构造）抛 ValueError → bot 根本起不来。空值/脏值必须�
 主备切换通知（LLM_FALLBACK_NOTIFY）：逐请求无状态的切换 + 边沿触发 + 按类型
 冷却。AGENTS.md §5 的坑（哨兵用 0.0 吞掉首次告警）由
 TestFallbackNotify.test_first_notify_survives_fresh_boot 钉住。
+
+provider 模式下事件里的模型名必须取自 provider 链（2026-12-07 线上反馈：主模型
+早已切成 deepseek，主模型失效时的推送仍报 .env 里的旧模型）——见
+TestProviderFallbackNotify。
 """
 
 import asyncio
@@ -1048,3 +1052,138 @@ class TestProviderRouting:
         client.set_active_provider("a")
         assert [p.id for p in client.provider_chain()] == ["a", "o"]
         assert client.provider_config().active == "a"
+
+
+class TestProviderFallbackNotify:
+    """provider 模式的主备切换通知：模型名必须取自 provider 链（权威值）。
+
+    来源：2026-12-07 线上反馈——主模型早已用 web「模型」标签切成 deepseek，主模型
+    失效时的私聊推送仍报 .env 里的旧模型。provider 文件一旦存在就是权威值，
+    ``.env`` 的 ``LLM_MODEL`` / ``LLM_FALLBACK_*`` 只参与首次迁移，运行时完全不
+    参与决策，所以事件里的两个模型名都不能再从 env 取。
+    """
+
+    def _client(self, monkeypatch, *, active="ds", providers=None):
+        import agentcore.llm.client as lc
+        from agentcore.llm import providers as ps
+        from agentcore.llm.providers import Provider
+
+        if providers is None:
+            providers = [
+                Provider(
+                    "ds", "DeepSeek", "openai", "http://ds", "deepseek-flash", "k-ds"
+                ),
+                Provider(
+                    "step5", "Step", "openai", "http://st", "step-5-preview", "k-st"
+                ),
+            ]
+        ps.save(
+            ps.ProviderConfig(active=active, providers=providers), ps.providers_path()
+        )
+        # env 侧摆一个"早已不用"的活跃位 + 独立备用线：provider 模式下都不该出现
+        cfg = _Cfg(fallback=True)
+        cfg.model = "env-stale-model"
+        monkeypatch.setattr(lc, "_CFG", cfg)
+        # 通知开关不依赖本机 .env（AGENTS.md §5：测试需要的环境必须用例内显式给）
+        monkeypatch.setenv("LLM_FALLBACK_NOTIFY", "1")
+        client = lc.LLMClient(clock=lambda: 1000.0)
+        events: list = []
+
+        async def on_fallback(ev):
+            events.append(ev)
+
+        client.on_fallback = on_fallback
+        return client, events
+
+    @pytest.mark.asyncio
+    async def test_switched_reports_provider_chain_not_env(self, monkeypatch):
+        client, events = self._client(monkeypatch)
+
+        async def fake(self, url, headers, payload, client=None):
+            if url.startswith("http://ds"):
+                raise httpx.ReadTimeout("ds down")
+            return {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+
+        monkeypatch.setattr(client.__class__, "_post_raw", fake)
+        await client.chat(_MSG)
+        assert [e["kind"] for e in events] == ["switched"]
+        ev = events[0]
+        assert ev["primary_model"] == "deepseek-flash", "主模型必须报 provider 链首"
+        assert ev["fallback_model"] == "step-5-preview", "备用必须是实际服务的那一个"
+        blob = str(ev)
+        assert "env-stale-model" not in blob, "provider 模式下不得再报 .env 的活跃位"
+        assert "fallback-model" not in blob, "provider 模式下不得报 .env 的独立备用线"
+
+    @pytest.mark.asyncio
+    async def test_recovered_reports_the_model_that_was_serving(self, monkeypatch):
+        client, events = self._client(monkeypatch)
+
+        async def ds_down(self, url, headers, payload, client=None):
+            if url.startswith("http://ds"):
+                raise httpx.ReadTimeout("ds down")
+            return {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+
+        monkeypatch.setattr(client.__class__, "_post_raw", ds_down)
+        await client.chat(_MSG)  # 降级到 step-5-preview
+
+        async def all_ok(self, url, headers, payload, client=None):
+            return {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+
+        monkeypatch.setattr(client.__class__, "_post_raw", all_ok)
+        await client.chat(_MSG)  # 主模型恢复
+        assert [e["kind"] for e in events] == ["switched", "recovered"]
+        rec = events[1]
+        assert rec["primary_model"] == "deepseek-flash"
+        assert rec["fallback_model"] == "step-5-preview", (
+            "恢复通知要报刚停用的那个备用模型，而不是 .env 的 LLM_FALLBACK_MODEL"
+        )
+        assert "fallback-model" not in str(rec)
+
+    @pytest.mark.asyncio
+    async def test_direct_notify_defaults_to_chain(self, monkeypatch):
+        """调用方没给模型名时按链推断（与 model_status 的 provider 分支同口径）。"""
+        client, events = self._client(monkeypatch)
+        await client._notify_fallback("switched", error="ReadTimeout")
+        ev = events[0]
+        assert ev["primary_model"] == "deepseek-flash"
+        assert ev["fallback_model"] == "step-5-preview"
+
+    @pytest.mark.asyncio
+    async def test_recovered_names_the_model_that_actually_served(self, monkeypatch):
+        """链上第二位也挂时，恢复通知要报真正在服务的第三位，而不是链次。"""
+        from agentcore.llm.providers import Provider
+
+        client, events = self._client(
+            monkeypatch,
+            providers=[
+                Provider(
+                    "ds", "DeepSeek", "openai", "http://ds", "deepseek-flash", "k-ds"
+                ),
+                Provider(
+                    "step5", "Step", "openai", "http://st", "step-5-preview", "k-st"
+                ),
+                Provider(
+                    "s37", "Step37", "openai", "http://s37", "step-3.7-flash", "k-s37"
+                ),
+            ],
+        )
+
+        async def first_two_down(self, url, headers, payload, client=None):
+            if url.startswith(("http://ds", "http://st")):
+                raise httpx.ReadTimeout("down")
+            return {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+
+        monkeypatch.setattr(client.__class__, "_post_raw", first_two_down)
+        await client.chat(_MSG)  # 链首与第二位都挂 → 第三位服务
+        assert events[0]["fallback_model"] == "step-3.7-flash"
+
+        async def all_ok(self, url, headers, payload, client=None):
+            return {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+
+        monkeypatch.setattr(client.__class__, "_post_raw", all_ok)
+        await client.chat(_MSG)
+        assert [e["kind"] for e in events] == ["switched", "recovered"]
+        assert events[1]["primary_model"] == "deepseek-flash"
+        assert events[1]["fallback_model"] == "step-3.7-flash", (
+            "恢复通知要报真正在服务的那个，而不是链上第二位"
+        )

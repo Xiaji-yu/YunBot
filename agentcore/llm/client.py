@@ -386,6 +386,17 @@ class LLMClient:
 
     async def _chat_providers(self, providers, messages, tools, max_tokens) -> dict:
         entered_degraded = self._using_fallback
+        # 恢复通知要报「刚停用的那个备用模型」：成功路径会覆盖 _last_served_provider，
+        # 所以进入时先快照；快照缺失或已指向链首（并发下别的请求先恢复过）时留空，
+        # 交由 _notify_fallback 按链推断。
+        served_before = self._last_served_provider
+        degraded_model = (
+            served_before.model
+            if entered_degraded
+            and served_before is not None
+            and served_before.model != providers[0].model
+            else ""
+        )
         last_err: Exception | None = None
         for idx, provider in enumerate(providers):
             proto = get_protocol(provider.protocol)
@@ -427,7 +438,9 @@ class LLMClient:
                     )
                 elif entered_degraded and self._using_fallback:
                     self._using_fallback = False
-                    await self._notify_fallback("recovered")
+                    await self._notify_fallback(
+                        "recovered", degraded_model=degraded_model
+                    )
                 return data
             logger.warning(
                 "LLM provider failed (%s: %s), id=%s model=%s",
@@ -614,7 +627,12 @@ class LLMClient:
         return data
 
     async def _notify_fallback(
-        self, kind: str, *, to_model: str = "", error: str = ""
+        self,
+        kind: str,
+        *,
+        to_model: str = "",
+        error: str = "",
+        degraded_model: str = "",
     ) -> None:
         """触发 on_fallback 回调（同类事件冷却内只发一次；首次必发）。
 
@@ -622,8 +640,15 @@ class LLMClient:
         通过判定，不会出现"N 个请求同时失败就发 N 条通知"。
 
         ``to_model`` = 实际切到的那个模型（池内候选可能不是 _CFG.fallback_model）；
+        ``degraded_model`` = 恢复前真正在服务的那个备用模型（recovered 用）。
         事件键名保持 ``primary_model`` / ``fallback_model`` 不变——插件层的通知
         文案读这两个键，改键名会让线上通知静默失真。
+
+        两个模型名都必须取自**权威配置**：provider 文件一旦存在就是权威值
+        （``.env`` 的 ``LLM_MODEL`` / ``LLM_FALLBACK_*`` 只参与首次迁移），而
+        ``active_entry()`` / ``_CFG.fallback_model`` 读的正是那份 env 值——照它报
+        会把早已不在用的模型推给主人（2026-12-07 线上：主模型早已切到 deepseek，
+        推送仍报 .env 里的旧模型）。
         """
         if not self._notify_enabled or self.on_fallback is None:
             return
@@ -632,10 +657,18 @@ class LLMClient:
         if last is not None and now - last < self._notify_cooldown:
             return
         self._last_notify[kind] = now
+        chain = self.provider_chain()
+        if chain:
+            # 与 model_status() 的 provider 分支同口径：链首=主，链次=缺省备用
+            primary = chain[0].model
+            default_fallback = chain[1].model if len(chain) > 1 else ""
+        else:
+            primary = self.active_entry().model
+            default_fallback = _CFG.fallback_model
         event = {
             "kind": kind,
-            "primary_model": self.active_entry().model,
-            "fallback_model": to_model or _CFG.fallback_model,
+            "primary_model": primary,
+            "fallback_model": to_model or degraded_model or default_fallback,
             "cooldown": self._notify_cooldown,
             "error": error,
         }

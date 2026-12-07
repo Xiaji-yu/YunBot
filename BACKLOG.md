@@ -2,7 +2,7 @@
 
 > **基线**：`main @ ba0b33f`（A2 已提交）+ DDL 笔误修复；M0–M5 已落地；M6 仍为空壳；
 > **M7 已全部落地**（调度面五个 job + 成本预算 + 日志归档 + 定时内容推送）
-> **规模**：<!-- DOCS-STATS:BEGIN（机器生成勿手改：scripts/check_review_docs.py --write-stats 维护 / --check-stats 核对） -->测试 111 个文件（**4608 收集：4518 通过 + 90 跳过**——`pytest -q` 实测 2026-12-07）<!-- DOCS-STATS:END -->；上一基线 2026-10-07 REVIEW-de09478..workdir 全量修复
+> **规模**：<!-- DOCS-STATS:BEGIN（机器生成勿手改：scripts/check_review_docs.py --write-stats 维护 / --check-stats 核对） -->测试 111 个文件（**4612 收集：4522 通过 + 90 跳过**——`pytest -q` 实测 2026-12-07）<!-- DOCS-STATS:END -->；上一基线 2026-10-07 REVIEW-de09478..workdir 全量修复
 > （本机 Windows 同套件实测收集 3896 条：3700 通过 + 105 跳过 + 91 条 Windows 存量环境失败〔须 `PYTHONUTF8=1`
 > + O_NOFOLLOW/fcntl shim 才测得：`os.O_NOFOLLOW` 缺失、GBK locale 读 UTF-8、缺 docker/systemctl/cat/ps/df、
 > WinError1314、st_mode 无 POSIX 权限位、负时间戳 OSError〕；本机 105 条跳过里 28 条是 Windows 专属（POSIX
@@ -683,3 +683,15 @@ P1 七组已随 1.0.7 落地（FIX §7/§9，main 侧 commit 号映射见其 §7
 CHANGELOG/日期 flake/QQ 打码守卫及文档漂移。
 待真机验证：默认 OneBot base64 路径不登记 file_id，需抓取真实回声字段后再定防误吞策略。
 长代码块按拍板保持 `SINGLE_MAX` 长度切分，文档已收窄。
+
+### 6.24 线上事故：主模型失效的推送文案报的是 `.env` 里的旧模型（2026-12-07，已修）
+
+| 项 | 内容 |
+|---|---|
+| 现象 | 主模型早已用 web「模型」标签切成 deepseek-flash，主模型失效时的私聊推送仍报旧模型（`主模型：step-3.7-flash`）；恢复通知还把主模型说成"已停用备用模型 deepseek-flash" |
+| 根因 | `LLMClient._notify_fallback` 的两个模型名取自 legacy env 路径：`primary_model = self.active_entry().model`（= `.env` 的 `LLM_MODEL`）、`fallback_model = to_model or _CFG.fallback_model`（= `.env` 的 `LLM_FALLBACK_MODEL`）。而 provider 文件一旦存在就是权威值，`.env` 的 `LLM_*` 只参与首次迁移、运行时不参与任何决策（`providers.ensure_migrated` 每次启动都为此打 WARNING）。于是事件与 `model_status()`（provider 分支读链）口径撕裂：skill 报得对，推送报得错 |
+| 佐证 | 生产 `/home/xiaji/apps/agent-demo`：`data/llm-providers.json` active=deepseek-flash（数组序 deepseek-flash / step5 / step-3-7-flash / qvqv），`.env` `LLM_MODEL=step-3.7-flash`、`LLM_FALLBACK_MODEL=deepseek-flash`；`data/logs/agent.log` 2026-12-07 03:55:37 `LLM provider failed (HTTPStatusError: 400 …), id=deepseek-flash model=deepseek-flash`（deepseek 拒收超大图片），03:55:45 由链上第二位服务成功；每次启动都有 `env 里的 LLM_MODEL/LLM_BASE_URL/LLM_API_KEY 与 data/llm-providers.json 不一致——以文件为准` |
+| 修复 | `_notify_fallback` 改为按权威配置取值：provider 模式 `primary_model` = 链首、缺省备用 = 链次（与 `model_status()` provider 分支同口径）；新增 `degraded_model` 形参，`_chat_providers` 进入时快照 `_last_served_provider`（成功路径会覆盖它），recovered 事件报**刚停用的那个备用模型**；legacy（无 provider 文件）路径取值不变 |
+| 回归 | `tests/test_llm.py::TestProviderFallbackNotify` 4 条（切换事件报链首 + 实际服务模型且不含 env 值 / 恢复事件报刚停用的备用 / 直接调用按链推断 / 链上第二位也挂时恢复报真正服务的第三位）。**变异复核 3/3**：主模型改回 `active_entry()` → 4 红；备用改回 `to_model or _CFG.fallback_model` → 3 红；去掉 degraded 快照 → 1 红（第四例专为此设）；均反向编辑还原后复绿 |
+| 验收 | `pytest -q`：**4522 通过 + 90 跳过**（4612 收集，较上轮 +4）；`ruff check` + `ruff format --check` 全绿；`pyright agentcore` 0 错误。按生产配置同构复现（临时脚本，不碰生产）：修复前 `主模型：step-3.7-flash`、恢复 `已停用备用模型 deepseek-flash`；修复后 `主模型：deepseek-flash` / `备用模型：step-5-preview`、恢复 `已停用备用模型 step-5-preview` |
+| 教训 | ①「配置权威值」从 env 迁到独立文件后，**所有读 env 的旁路都要跟着迁**——`model_status()` 迁了、推送事件没迁，同一个问题在 skill 里是对的、在私聊里是错的；② 通知文案的字段必须与实际路由同源，宁可多传一个"实际服务 / 刚停用的模型"，也不要靠默认值兜（多候选链上默认值必然报错人）；③ 链上第二位（step5）由 provider 文件的数组序决定、不是 bug——想让备用换人，调 web「模型」标签里的顺序 |
