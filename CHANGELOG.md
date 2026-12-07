@@ -3,13 +3,13 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
-## [Unreleased]
+## [1.2.0] - 2026-12-07
 
 ### 新增
 
 - **最小配置模板**：新增 `.env.minimal.example`，只保留 6 个核心键（LLM 三件套、
   `SUPERUSERS`、`ALLOWED_GROUPS`、协议端 token）；`python scripts/deploy.py env`
-  默认用它生成 `.env`，`--full` 仍用全量 `.env.example`。新部署不必在 195 个键里
+  默认用它生成 `.env`，`--full` 仍用全量 `.env.example`。新部署不必在 196 个键里
   找必需项。程序加载逻辑不变，已有 `.env` 不受影响。
 
 - **文档读取（PDF / 纯文本）**：收到文件消息即下载到 `workspace/files/`（默认 7 天
