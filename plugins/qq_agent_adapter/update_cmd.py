@@ -24,6 +24,8 @@ import os
 import subprocess
 import sys
 import time
+from asyncio import to_thread as _to_thread
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from nonebot import get_bot, get_driver, on_command
@@ -53,6 +55,7 @@ _TERMINAL_WAIT = 1500.0
 _NOTIFY_POLL = 1.0
 # 超过这个窗口的旧结果不再重播：一次几小时前的失败不该在每次重启后又弹一遍
 _STALE_WINDOW = 600.0
+_WATCHER_TASKS: set[asyncio.Task] = set()
 
 update_cmd = on_command("update", priority=5, block=True, rule=_not_self_message)
 
@@ -210,6 +213,21 @@ def _update_lock_held() -> bool:
         handle.close()
 
 
+def try_acquire_update_lock():
+    """非阻塞取得更新锁并持有到调用方关闭；供 reboot 跨停机编排互锁。"""
+    lock_path = STATE_DIR / "update.lock"
+    handle = None
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        handle = lock_path.open("a+")
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if handle is not None:
+            handle.close()
+        return None
+    return handle
+
+
 def update_in_progress() -> str:
     """/update 的更新窗口是否正开着：开着则返回拒绝原因，否则空串。
 
@@ -296,8 +314,27 @@ async def _send(target: str, text: str) -> bool:
 
 
 def _start_watcher(target: str) -> None:
-    """挂后台回执任务；抽成函数便于测试替换（不把 asyncio 细节漏进用例）。"""
-    asyncio.create_task(_watch_result(target))
+    """挂后台回执任务并持强引用，避免任务被 GC 中途回收。"""
+    task = asyncio.create_task(_watch_result(target))
+    _WATCHER_TASKS.add(task)
+    task.add_done_callback(_WATCHER_TASKS.discard)
+
+
+@asynccontextmanager
+async def _notice_guard():
+    """串行化“检查未通知→发送→置 notified”，防多 bot/多进程重复回执。"""
+    path = UPDATE_STATE.with_name(UPDATE_STATE.name + ".notice.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        await _to_thread(fcntl.flock, fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            await _to_thread(fcntl.flock, fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 async def _watch_result(target: str) -> None:
@@ -310,9 +347,15 @@ async def _watch_result(target: str) -> None:
         if status in {"restarting", "rolling_back"}:
             return  # 交给新进程的 on_bot_connect
         if status in _TERMINAL and not data.get("notified"):
-            if await _send(target, format_notice(data)):
-                data["notified"] = True
-                _write(data)
+            async with _notice_guard():
+                data = _read(UPDATE_STATE)
+                if str(data.get("status") or "") not in _TERMINAL or data.get(
+                    "notified"
+                ):
+                    return
+                if await _send(target, format_notice(data)):
+                    data["notified"] = True
+                    _write(data)
             return
 
 
@@ -327,31 +370,33 @@ async def _notify_after_boot(bot) -> None:
         # 脚本还在等 boot marker（最坏 90s）。别把「restarting」当结果发出去；
         # 下一次连接会再来看，回滚成功也还有一次连接。
         return
-    if is_stale_notice(data, _read(BOOT_STATE).get("started_at")):
-        logger.info("update notice skipped (stale result)")
-        return
-    if not data or data.get("notified"):
-        return
-    target = str(data.get("notify_to") or "")
-    if not target:
-        return
-    try:
-        kind, _, ident = target.partition(":")
-        if kind == "group" and ident.isdigit():
-            await bot.call_api(
-                "send_group_msg", group_id=int(ident), message=format_notice(data)
-            )
-        elif kind == "private" and ident.isdigit():
-            await bot.call_api(
-                "send_private_msg", user_id=int(ident), message=format_notice(data)
-            )
-        else:
+    async with _notice_guard():
+        data = _read(UPDATE_STATE)
+        if is_stale_notice(data, _read(BOOT_STATE).get("started_at")):
+            logger.info("update notice skipped (stale result)")
             return
-    except Exception:
-        logger.warning("update notice send failed", exc_info=True)
-        return
-    data["notified"] = True
-    _write(data)
+        if not data or data.get("notified"):
+            return
+        target = str(data.get("notify_to") or "")
+        if not target:
+            return
+        try:
+            kind, _, ident = target.partition(":")
+            if kind == "group" and ident.isdigit():
+                await bot.call_api(
+                    "send_group_msg", group_id=int(ident), message=format_notice(data)
+                )
+            elif kind == "private" and ident.isdigit():
+                await bot.call_api(
+                    "send_private_msg", user_id=int(ident), message=format_notice(data)
+                )
+            else:
+                return
+        except Exception:
+            logger.warning("update notice send failed", exc_info=True)
+            return
+        data["notified"] = True
+        _write(data)
 
 
 get_driver().on_bot_connect(_notify_after_boot)

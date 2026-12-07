@@ -44,6 +44,8 @@ _TOMBSTONE_NAME = ".deleted.json"
 # 这两个上限防的是误操作导入巨型文件，不是防攻击。
 _BODY_MAX = 20000
 _DESCRIPTION_MAX = 500
+# 旧文件可能绕过 save 校验；扫描时先按字符上限的 UTF-8 上界限制读取规模。
+_MAX_SCAN_BYTES = (_BODY_MAX + _DESCRIPTION_MAX + 4096) * 4
 
 
 def render_persona_md(
@@ -203,6 +205,14 @@ class PersonaManager:
             return personas
         for md in sorted(self.dir.glob("*.md")):
             try:
+                if md.stat().st_size > _MAX_SCAN_BYTES:
+                    self._warn_once(
+                        ("size", md.name),
+                        "persona file %s exceeds scan limit %d bytes, skipped",
+                        md.name,
+                        _MAX_SCAN_BYTES,
+                    )
+                    continue
                 text = md.read_text(encoding="utf-8")
             except Exception:
                 self._warn_once(("read", md.name), "cannot read persona file %s", md)
@@ -221,9 +231,17 @@ class PersonaManager:
                     ("badname", md.name), "persona name %r invalid, skipped", name
                 )
                 continue
+            description = str(meta.get("description") or "")
+            if len(body) > _BODY_MAX or len(description) > _DESCRIPTION_MAX:
+                self._warn_once(
+                    ("limits", md.name),
+                    "persona file %s exceeds body/description limit, skipped",
+                    md.name,
+                )
+                continue
             personas[name] = Persona(
                 name=name,
-                description=str(meta.get("description") or ""),
+                description=description,
                 body=body,
                 default=bool(meta.get("default", False)),
                 file=str(md),
@@ -298,7 +316,14 @@ class PersonaManager:
             os.replace(tmp, self.dir / f"{name}.md")
         finally:
             tmp.unlink(missing_ok=True)
-        _discard_tombstone(self.dir, f"{name}.md")
+        try:
+            _discard_tombstone(self.dir, f"{name}.md")
+        except OSError:
+            # 文件已原子替换成功，tombstone 清理失败不能再把整次 save 报成失败。
+            # 保留响亮告警；现存文件仍会正常扫描，最坏只影响下次删除后的播种语义。
+            logger.warning(
+                "persona %s 已保存，但清理 tombstone 失败", name, exc_info=True
+            )
         self.refresh()
         persona = self.get(name)
         if persona is None:  # refresh 后仍读不到 = 落盘没成功，别让调用方以为写好了

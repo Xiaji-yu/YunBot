@@ -14,6 +14,7 @@ from agentcore.boolenv import env_flag
 from agentcore.budget import record_chat_usage, record_embedding_usage
 from agentcore.llm import providers as provider_store
 from agentcore.llm.protocols import apply_prompt_cache, get_protocol
+from agentcore.logging_setup import log_text
 
 logger = logging.getLogger(__name__)
 
@@ -137,14 +138,15 @@ def _parse_pool(text: str) -> tuple[ModelEntry, ...]:
     一个坏条目不能让 bot 起不来——告警后丢弃该条目（与 _LLMCfg 数值兜底同纪律）。
     """
     out: list[ModelEntry] = []
-    for raw in (text or "").split(","):
+    for index, raw in enumerate((text or "").split(","), start=1):
         item = raw.strip()
         if not item:
             continue
         try:
             out.append(parse_model_spec(item))
         except ValueError as e:
-            logger.warning("LLM_MODELS 条目 %r 不合法，已忽略：%s", item[:80], e)
+            # 原始条目可能含 api_key；日志只保留序号与安全错误原因。
+            logger.warning("LLM_MODELS 条目 #%d 不合法，已忽略：%s", index, e)
     return tuple(out)
 
 
@@ -587,7 +589,7 @@ class LLMClient:
                 "LLM API %s error: %s body=%s",
                 resp.status_code,
                 resp.url,
-                resp.text[:800],
+                log_text(resp.text, 800),
             )
         resp.raise_for_status()
         return resp.json()

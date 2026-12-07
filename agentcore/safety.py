@@ -13,26 +13,55 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
+import unicodedata
 
 # 围栏靠「----- 标题开始…-----」/「----- 标题结束 -----」两行划分信任边界。
 # 内容若自带同样形状的一行，就能**提前闭合围栏**，让它后面的文字落到围栏之外
 # （那是系统提示的位置）——这是与 H2 同类的注入面，故在唯一入口处统一打散。
 _FENCE_LOOKALIKE_RE = re.compile(r"^\s*-{5,}.*-{5,}\s*$")
 _HYPHEN_RUN_RE = re.compile(r"-{5,}")
+# 全角破折号、en/em dash 等在视觉上都是围栏分隔符；匹配前统一成 ASCII hyphen。
+_DASH_TRANSLATION = str.maketrans({char: "-" for char in "‐‑‒–—―−－﹘﹣⁃⸺⸻"})
 
 # RFC6598 共享地址空间（100.64.0.0/10）：不属于 private/reserved，需显式拒绝
 _CGNAT_SHARED = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _strip_fence_controls(line: str) -> str:
+    """非匹配行保留 tab/普通空白，其余 Cc/Cf 替换为空格防止下游删除后重新拼合。"""
+    return "".join(
+        char if char == "\t" or unicodedata.category(char) not in {"Cc", "Cf"} else " "
+        for char in line
+    )
+
+
+def _normalize_fence_line(line: str) -> str:
+    """匹配行去除控制字符并归一破折号；tab 保留，避免把缩进误拼成连续横线。"""
+    normalized = unicodedata.normalize("NFKC", line)
+    normalized = "".join(
+        char if char == "\t" or unicodedata.category(char) not in {"Cc", "Cf"} else ""
+        for char in normalized
+    )
+    return normalized.translate(_DASH_TRANSLATION)
 
 
 def _neutralize_fence_lookalikes(content: str) -> str:
     """把内容中形如围栏分隔线的整行打散（``----- 引用消息结束 -----`` → ``- - - - - …``）。
 
     只动这一种形状的行：其余内容原样保留，避免影响 markdown 水平线等正常写法。
+    Unicode 零宽字符与全角/中文破折号也必须先归一，否则同形围栏可提前闭合边界。
     """
     lines: list[str] = []
-    for line in content.split("\n"):
-        if _FENCE_LOOKALIKE_RE.match(line):
-            line = _HYPHEN_RUN_RE.sub(lambda m: " ".join("-" * len(m.group(0))), line)
+    # splitlines 统一 CR/CRLF、NEL、VT/FF、U+2028/U+2029 等行分隔符；
+    # 归一为 LF 后，下游 _safe_text 删除控制字符也不会把两行重新粘成伪围栏。
+    for line in content.splitlines():
+        normalized = _normalize_fence_line(line)
+        if _FENCE_LOOKALIKE_RE.match(normalized):
+            line = _HYPHEN_RUN_RE.sub(
+                lambda m: " ".join("-" * len(m.group(0))), normalized
+            )
+        else:
+            line = _strip_fence_controls(line)
         lines.append(line)
     return "\n".join(lines)
 

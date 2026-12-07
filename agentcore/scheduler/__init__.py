@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import math
 from collections.abc import Awaitable, Callable
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -36,6 +38,8 @@ class AgentScheduler:
             AsyncIOScheduler(timezone=timezone) if timezone else AsyncIOScheduler()
         )
         self._started = False
+        self._draining = False
+        self._inflight: set[asyncio.Task] = set()
 
     def add_cron(
         self, job_id: str, cron: str, func: Callable[[], Awaitable], *, name: str = ""
@@ -47,7 +51,7 @@ class AgentScheduler:
             logger.exception("invalid cron %r for job %s, job skipped", cron, job_id)
             return False
         self._scheduler.add_job(
-            _guard(func, job_id),
+            _guard(func, job_id, self._inflight, lambda: self._draining),
             trigger=trigger,
             id=job_id,
             name=name or job_id,
@@ -62,7 +66,7 @@ class AgentScheduler:
         """注册一个固定间隔任务（如每 30 秒检查一次到点提醒）。"""
         seconds = max(5, int(seconds))
         self._scheduler.add_job(
-            _guard(func, job_id),
+            _guard(func, job_id, self._inflight, lambda: self._draining),
             trigger="interval",
             seconds=seconds,
             id=job_id,
@@ -84,6 +88,31 @@ class AgentScheduler:
             "scheduler started, jobs=%s", [j.id for j in self._scheduler.get_jobs()]
         )
 
+    async def drain(self, timeout: float = 30.0) -> None:
+        """停止新触发，等待在飞任务到 deadline；超时后取消并收尾。"""
+        self._draining = True
+        if self._started:
+            self._scheduler.pause()
+        if not math.isfinite(timeout) or timeout < 0:
+            timeout = 30.0
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout if timeout > 0 else None
+        while self._inflight:
+            remaining = None if deadline is None else max(0.0, deadline - loop.time())
+            _done, pending = await asyncio.wait(self._inflight, timeout=remaining)
+            if pending:
+                logger.error(
+                    "scheduler drain 超过 %.1fs，取消 %d 个在飞任务",
+                    timeout,
+                    len(pending),
+                )
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+        if self._started:
+            self._scheduler.shutdown(wait=True)
+            self._started = False
+
     def shutdown(self, wait: bool = False) -> None:
         if self._started:
             self._scheduler.shutdown(wait=wait)
@@ -98,11 +127,24 @@ class AgentScheduler:
         return out
 
 
-def _guard(func: Callable[[], Awaitable], job_id: str):
+def _guard(
+    func: Callable[[], Awaitable],
+    job_id: str,
+    inflight: set[asyncio.Task] | None = None,
+    draining=None,
+):
     async def _wrapper():
+        if draining is not None and draining():
+            return
+        task = asyncio.current_task()
+        if inflight is not None and task is not None:
+            inflight.add(task)
         try:
             await func()
         except Exception:
             logger.exception("scheduled job %s failed", job_id)
+        finally:
+            if inflight is not None and task is not None:
+                inflight.discard(task)
 
     return _wrapper

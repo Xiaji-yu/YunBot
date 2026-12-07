@@ -4,6 +4,8 @@
 """
 
 import logging
+import os
+import stat
 from pathlib import Path
 
 import agentcore.logging_setup as mod
@@ -50,6 +52,40 @@ def test_success_creates_file_and_writes(tmp_path):
     finally:
         lg.removeHandler(handler)
         handler.close()
+
+
+def test_log_files_and_rollover_stay_private(tmp_path):
+    """H10（REVIEW-full-4aa677a）：已有宽权限文件与轮转新文件都收紧到 0600。"""
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(mode=0o775)
+    log_dir.chmod(0o775)
+    current = log_dir / "agent.log"
+    current.write_text("old\n", encoding="utf-8")
+    current.chmod(0o644)
+    stale = log_dir / "agent.log.2000-01-01"
+    stale.write_text("stale\n", encoding="utf-8")
+    stale.chmod(0o644)
+
+    lg = _logger("t.private")
+    old_umask = os.umask(0)
+    try:
+        handler = mod.setup_file_logging(keep_raw="3", log_dir=log_dir, root=lg)
+        assert handler is not None
+        try:
+            assert stat.S_IMODE(log_dir.stat().st_mode) == 0o700
+            assert stat.S_IMODE(current.stat().st_mode) == 0o600
+            assert stat.S_IMODE(stale.stat().st_mode) == 0o600
+            handler.doRollover()
+            rotated = [p for p in log_dir.glob("agent.log.*") if p != stale]
+            assert rotated, "rollover 必须产生归档文件"
+            assert stat.S_IMODE(current.stat().st_mode) == 0o600
+            assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in rotated)
+            assert stat.S_IMODE(stale.stat().st_mode) == 0o600
+        finally:
+            lg.removeHandler(handler)
+            handler.close()
+    finally:
+        os.umask(old_umask)
 
 
 def test_unwritable_dir_falls_back(monkeypatch, tmp_path, caplog):
@@ -131,6 +167,23 @@ class TestLoguruBridge:
         text = (tmp_path / "agent.log").read_text(encoding="utf-8")
         assert "TESTMARKER framework failure" in text
         assert "ERROR" in text  # 级别必须透传，不能全掉成 INFO
+
+    def test_bridge_respects_content_switch(self, tmp_path, monkeypatch):
+        """框架日志桥接也不能绕过 AGENT_LOG_CONTENT。"""
+        import loguru
+
+        monkeypatch.setenv("AGENT_LOG_CONTENT", "0")
+        handler = logging.FileHandler(tmp_path / "agent.log", encoding="utf-8")
+        handler.setFormatter(logging.Formatter(mod.FORMAT))
+        assert mod.bridge_loguru(handler) is True
+        try:
+            loguru.logger.info("机密框架正文")
+        finally:
+            loguru.logger.remove()
+            handler.close()
+        text = (tmp_path / "agent.log").read_text(encoding="utf-8")
+        assert "机密框架正文" not in text
+        assert "<len=6>" in text
 
     def test_bridge_failure_does_not_raise(self, monkeypatch, caplog):
         """桥接失败只告警——它是增益，不能影响 bot 启动。"""

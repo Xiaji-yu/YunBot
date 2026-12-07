@@ -189,7 +189,8 @@ def update_block_reason() -> str:
     update.lock 的 flock，不是 state 里的 ``restarting``——后者在脚本被杀后
     会永远留下，把 /reboot 这个恢复手段永久挡死。import 失败放行（重启是
     恢复手段）；``update_in_progress`` 自身对读盘异常全兜底，这里不会再抛。
-    另有第二道复查在 ``reboot_after_reply`` 的不可逆动作之前（M5）。
+    ``reboot_after_reply`` 在停机前非阻塞取得同一把锁并持有到不可逆动作结束，
+    避免检查与停机之间出现新的更新窗口（M9）。
     """
     try:
         from .update_cmd import update_in_progress
@@ -445,23 +446,39 @@ async def reboot_after_reply(
     started_at = time.time()
     try:
         await asyncio.sleep(reboot_delay() if delay is None else max(0.0, delay))
-        await _shutdown_everything()
     except Exception:
-        logger.exception("reboot: 停机编排失败（仍然继续重启）")
-    # M5（REVIEW-6867995..e079b8d）：互锁复查贴近不可逆动作——入口处（QQ/web
-    # handler）的检查到 execve 之间隔着宽限+停机编排（QQ 侧可达数十秒），
-    # /update 的脚本可能恰在窗口内拿到锁开始 fetch/merge；execve 同 PID 会让
-    # boot_ready 永不满足，90s 后 reset --hard 误回滚刚更新的代码。命中即放弃
-    # 本次重启，且不落 reboot-notice（不会有「重启完毕」的假回执）。
+        logger.exception("reboot: 宽限等待失败（仍然继续重启）")
+    # 互锁放弃点必须在停机之前，并在停机+不可逆动作期间持续持锁；否则
+    # /update 能在停机窗口拿到锁，让本进程进入“已半停但放弃重启”的状态。
     blocked = update_block_reason()
+    guard = None
+    if not blocked:
+        lock_error = False
+        try:
+            from .update_cmd import try_acquire_update_lock
+
+            guard = try_acquire_update_lock()
+        except Exception:
+            lock_error = True
+            logger.warning("reboot: 取得更新互锁失败，按无更新处理", exc_info=True)
+        if guard is None and not lock_error:
+            blocked = update_block_reason() or "更新互锁正被占用"
     if blocked:
         logger.error("reboot: %s，放弃本次重启（等更新完成后重试）", blocked)
         _diag_record("reboot_blocked_update_window", reason=blocked)
         return
-    if target:
-        # 紧贴 perform_reboot 之前落盘：起始时间包含宽限+停机+exec+启动全程
-        write_reboot_notice(target, started_at)
-    perform_reboot()
+    try:
+        try:
+            await _shutdown_everything()
+        except Exception:
+            logger.exception("reboot: 停机编排失败（仍然继续重启）")
+        if target:
+            # 紧贴 perform_reboot 之前落盘：起始时间包含宽限+停机+exec+启动全程
+            write_reboot_notice(target, started_at)
+        perform_reboot()
+    finally:
+        if guard is not None:
+            guard.close()
 
 
 def schedule_reboot(target: str | None = None) -> None:

@@ -35,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from pathlib import Path
 
 BRANCH = "main"
@@ -299,6 +300,52 @@ def preflight(env: dict[str, str] | None = None) -> tuple[bool, str]:
     return True, "ok"
 
 
+def _repo_slug() -> str | None:
+    proc = git("remote", "get-url", REMOTE)
+    if proc.returncode != 0:
+        return None
+    url = proc.stdout.strip()
+    if url.startswith("git@"):
+        path = url.split(":", 1)[1] if ":" in url else ""
+    else:
+        path = urllib.parse.urlsplit(url).path.lstrip("/")
+    slug = path.removesuffix(".git").strip("/")
+    return slug if slug.count("/") == 1 else None
+
+
+def ci_checks_passed(target_sha: str, repo_slug: str | None = None) -> tuple[bool, str]:
+    """目标 SHA 的 GitHub Checks 必须全部完成且成功；查询失败默认拒绝。"""
+    slug = repo_slug or _repo_slug()
+    if not slug:
+        return False, "无法解析 origin 仓库名，拒绝跳过 CI 门禁"
+    proc = _run(
+        ["gh", "api", f"repos/{slug}/commits/{target_sha}/check-runs"],
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        return False, (
+            "GitHub CI/Checks 查询失败（需要已登录 gh 与 API 权限）；"
+            f"修复后重试，或显式 --skip-ci-check：{(proc.stderr or proc.stdout)[:200]}"
+        )
+    try:
+        runs = json.loads(proc.stdout).get("check_runs") or []
+    except (ValueError, AttributeError) as exc:
+        return False, f"GitHub Checks 响应无法解析：{type(exc).__name__}"
+    if not runs:
+        return False, "目标 SHA 没有任何 GitHub Checks，拒绝更新"
+    bad = [
+        f"{r.get('name', '?')}:{r.get('status')}/{r.get('conclusion')}"
+        for r in runs
+        if r.get("status") != "completed"
+        or r.get("conclusion") not in {"success", "skipped", "neutral"}
+    ]
+    if bad:
+        return False, "目标 SHA 的 CI/Checks 尚未全部成功：" + ", ".join(bad[:10])
+    if not any(r.get("conclusion") == "success" for r in runs):
+        return False, "目标 SHA 没有任何成功完成的 GitHub Check，拒绝更新"
+    return True, ""
+
+
 def boot_ready(
     target_sha: str,
     old_pid: int,
@@ -465,6 +512,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--notify-to", default="", help="结果回执会话：private:<qq> / group:<gid>"
     )
+    parser.add_argument(
+        "--skip-ci-check",
+        action="store_true",
+        help="显式跳过目标 SHA 的 GitHub Checks 门禁（默认拒绝无 gh/API 或检查未成功的更新）",
+    )
     args = parser.parse_args(argv)
 
     started = time.time()
@@ -515,6 +567,21 @@ def main(argv: list[str] | None = None) -> int:
             }
         )
         return 0
+
+    if not args.skip_ci_check:
+        ci_ok, ci_reason = ci_checks_passed(target)
+        if not ci_ok:
+            log(f"拒绝更新：{ci_reason}")
+            write_state(
+                {
+                    **base,
+                    "status": "refused",
+                    "from": prev[:12],
+                    "to": target[:12],
+                    "reason": ci_reason,
+                }
+            )
+            return 2
 
     dirty = dirty_paths()
     if dirty:

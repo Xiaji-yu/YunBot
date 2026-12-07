@@ -7,7 +7,7 @@
 
 安全边界（这些不是建议，是硬门）：
 
-- 只认库名含 ``dev`` / ``scratch`` / ``test`` 的库；生产库名（如 ``qqagent``）直接拒绝；
+- 只认 ``dev`` / ``scratch`` / ``test`` 作为明确分隔符前缀或后缀的库；生产库名直接拒绝；
 - 必须显式 ``--yes``；
 - 不读生产目录、不写 ``data/``；事实的 ``source`` 固定为 ``dev_seed``，便于清理。
 
@@ -25,6 +25,7 @@ import asyncio
 import math
 import os
 import random
+import re
 import sys
 import time
 from datetime import UTC, datetime
@@ -71,8 +72,13 @@ _BOT_MSG = (
 
 
 def is_dev_database(dbname: str) -> bool:
-    """库名是否明确属于开发/临时用途。生产库名不带这些标记 → 拒绝。"""
-    return any(marker in str(dbname).lower() for marker in DEV_MARKERS)
+    """只允许 dev/scratch/test 作为明确分隔符下的前缀或后缀 token。
+
+    例如 ``qqagent_dev``、``dev_qqagent``、``yunbot-scratch`` 放行；
+    ``latest``、``contest``、``qqagent_production`` 不再被子串误判为开发库。
+    """
+    parts = [part for part in re.split(r"[_-]+", str(dbname).lower()) if part]
+    return bool(parts) and (parts[0] in DEV_MARKERS or parts[-1] in DEV_MARKERS)
 
 
 def database_name(url: str) -> str:
@@ -90,8 +96,8 @@ def guard_url(url: str) -> str | None:
         return "DATABASE_URL 里没有库名"
     if not is_dev_database(name):
         return (
-            f"库名 {name!r} 看起来不是开发库：只允许名字含 dev / scratch / test 的库；"
-            "生产库一律拒绝"
+            f"库名 {name!r} 看起来不是开发库：只允许 dev / scratch / test "
+            "作为分隔符前缀或后缀的库；生产库一律拒绝"
         )
     return None
 
@@ -360,13 +366,18 @@ def _resolve_url(explicit: str | None) -> str:
 
 
 def _resolve_dim(explicit: int | None) -> int:
-    if explicit:
-        return int(explicit)
+    from agentcore.embedding.client import DEFAULT_DIM
+
+    if explicit is not None:
+        value = int(explicit)
+        if value > 0:
+            return value
     raw = os.environ.get("EMBEDDING_DIM") or _read_env_file().get("EMBEDDING_DIM") or ""
     try:
-        return int(raw)
+        value = int(raw)
     except ValueError:
-        return 1024
+        return DEFAULT_DIM
+    return value if value > 0 else DEFAULT_DIM
 
 
 def main(argv: list[str] | None = None) -> int:

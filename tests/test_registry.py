@@ -102,6 +102,59 @@ class TestSkillRegistry:
         assert reg.uninstall("tmp") is False
 
 
+class TestInstalledGuestAxis:
+    @staticmethod
+    def _registry():
+        from agentcore.skills.permissions import PermissionChecker
+
+        return SkillRegistry(permission_checker=PermissionChecker(superusers={"111"}))
+
+    @staticmethod
+    def _manifest(guest: bool):
+        from agentcore.skills.manifest import SkillManifest
+
+        return SkillManifest(
+            name="installed_public",
+            description="x",
+            type="tool",
+            parameters=[{"name": "text", "type": "string"}],
+            permission="public",
+            guest=guest,
+        )
+
+    @pytest.mark.asyncio
+    async def test_public_manifest_guest_false_is_private_in_group(self):
+        reg = self._registry()
+
+        async def handler(text=""):
+            return text
+
+        reg.install(self._manifest(False), handler=handler)
+        names = [s["function"]["name"] for s in reg.get_schemas("222", "456")]
+        assert "installed_public" not in names
+        assert "unknown skill" in await reg.execute(
+            "installed_public", user_id="222", group_id="456", text="x"
+        )
+        assert await reg.execute("installed_public", user_id="222", text="x") == "x"
+
+    @pytest.mark.asyncio
+    async def test_public_manifest_guest_true_is_allowed_in_group(self):
+        reg = self._registry()
+
+        async def handler(text=""):
+            return text
+
+        reg.install(self._manifest(True), handler=handler)
+        names = [s["function"]["name"] for s in reg.get_schemas("222", "456")]
+        assert "installed_public" in names
+        assert (
+            await reg.execute(
+                "installed_public", user_id="222", group_id="456", text="x"
+            )
+            == "x"
+        )
+
+
 class TestSharedLLMClient:
     """P1-4/P1-6：prompt skill 复用共享连接池，不再每次 new 一个不释放。"""
 

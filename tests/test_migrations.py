@@ -432,6 +432,85 @@ async def test_repair_merges_legacy_sessions(schema_pool):
         )
 
 
+@pytest.mark.asyncio
+@_PG_MARK
+async def test_repair_dedupe_preserves_most_advanced_summary(schema_pool):
+    pool, _ = schema_pool
+    await migrate(pool, dim=8)
+    async with pool.acquire() as conn:
+        keep_id = await conn.fetchval(
+            "INSERT INTO sessions(user_id, group_id, scope, summary, summary_upto_id) "
+            "VALUES('u-summary', NULL, 'private', '旧摘要', 3) RETURNING id"
+        )
+        await conn.execute(
+            "INSERT INTO sessions(user_id, group_id, scope, summary, summary_upto_id) "
+            "VALUES('u-summary', NULL, 'private', '新摘要', 9)"
+        )
+        await conn.execute(
+            "INSERT INTO sessions(user_id, group_id, scope, summary, summary_upto_id) "
+            "VALUES('u-summary', NULL, 'private', '', 99)"
+        )
+        await conn.execute(
+            "INSERT INTO sessions(user_id, group_id, scope, summary, summary_upto_id) "
+            "VALUES('u-summary', NULL, 'private', '更完整的新摘要', 9)"
+        )
+    repaired = await repair_schema(pool, dim=8)
+    assert repaired["sessions_merged"] == 3
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT summary, summary_upto_id FROM sessions WHERE id=$1", keep_id
+        )
+    assert row["summary"] == "更完整的新摘要"
+    assert row["summary_upto_id"] == 9
+
+
+@pytest.mark.asyncio
+@_PG_MARK
+async def test_repair_facts_unique_index_dedupes_and_blocks_concurrent_inserts(
+    schema_pool,
+):
+    import asyncio
+
+    from agentcore.memory.store import PgMemoryStore
+
+    pool, _ = schema_pool
+    await migrate(pool, dim=8)
+    async with pool.acquire() as conn:
+        sid = await conn.fetchval(
+            "INSERT INTO sessions(user_id, group_id, scope) "
+            "VALUES('u-facts', NULL, 'private') RETURNING id"
+        )
+        for _ in range(2):
+            await conn.execute(
+                "INSERT INTO facts(user_id, session_id, content, embedding) "
+                "VALUES($1,$2,'重复事实','[0.1,0,0,0,0,0,0,0]'::vector)",
+                "u-facts",
+                sid,
+            )
+
+    repaired = await repair_schema(pool, dim=8)
+    assert repaired["facts_unique_index_ok"] is True
+    async with pool.acquire() as conn:
+        assert (
+            await conn.fetchval(
+                "SELECT count(*) FROM facts WHERE user_id='u-facts' AND content='重复事实'"
+            )
+            == 1
+        )
+        assert await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM pg_indexes "
+            "WHERE schemaname=current_schema() AND indexname='facts_user_session_content_key')"
+        )
+
+    store = PgMemoryStore("unused", dim=8)
+    store.pool = pool
+    results = await asyncio.gather(
+        store.save_fact("u-facts", "并发事实", [0.1] * 8, session_id=str(sid)),
+        store.save_fact("u-facts", "并发事实", [0.1] * 8, session_id=str(sid)),
+    )
+    assert sorted(results) == [False, True]
+
+
 # ==========================================================================
 # REVIEW-ee39c8e..e55cab5 M4 / L2 / L3
 #

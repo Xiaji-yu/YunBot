@@ -57,14 +57,54 @@ _MAX_POW_EXP = 1000  # Pow 字面指数上限
 _EVAL_TIMEOUT = 2.0  # 线程池求值超时（秒）
 
 
+def _contains_pow(node: ast.AST) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.BinOp) and isinstance(child.op, ast.Pow):
+            return True
+        if (
+            isinstance(child, ast.Call)
+            and (getattr(child.func, "id", None) or getattr(child.func, "attr", None))
+            == "pow"
+        ):
+            return True
+    return False
+
+
+def _bounded_exponent(node: ast.AST) -> int | float:
+    """只计算绝对值 ≤ 1000 的指数表达式，中间值超限即中止。"""
+    if isinstance(node, ast.Constant) and isinstance(node.value, int | float):
+        value = node.value
+    elif isinstance(node, ast.Name) and node.id in _CONSTS:
+        value = _CONSTS[node.id]
+    elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub | ast.UAdd):
+        operand = _bounded_exponent(node.operand)
+        value = -operand if isinstance(node.op, ast.USub) else operand
+    elif isinstance(node, ast.BinOp):
+        if isinstance(node.op, ast.Pow):
+            raise ValueError("不支持嵌套幂运算")
+        fn = _BIN_OPS.get(type(node.op))
+        if fn is None:
+            raise ValueError("幂指数含不支持的运算符")
+        value = fn(_bounded_exponent(node.left), _bounded_exponent(node.right))
+    else:
+        raise ValueError("幂指数必须是可静态界定的算术表达式")
+    if isinstance(value, float):
+        if not math.isfinite(value) or abs(value) > _MAX_POW_EXP:
+            raise ValueError("幂指数过大（需 ≤ 1000）")
+    elif abs(value) > _MAX_POW_EXP:
+        raise ValueError("幂指数过大（需 ≤ 1000）")
+    return value
+
+
 def _reject_pow_bomb(tree: ast.Expression) -> None:
     """M8：静态拒绝算力炸弹（纯 AST 检查，立即返回，不做任何数值计算）。
 
     - 任一数字常量绝对值 ≥ 10^9：结果位数不可控（`99999999999+1` 型）
     - Pow 出现 > 3 次：嵌套幂放大次数不可控
-    - Pow 的指数为字面常量且 > 1000：`2**99999` 型
-    - Pow 的指数表达式里再出现 Pow：`9**9**9**9` 型——字面指数规则拦不住
-      （要算出内层才知道指数多大），出现即拒绝（宁可误报）
+    - Pow 的指数字面常量绝对值 > 1000，或算术指数静态求值 > 1000：
+      `2**99999` / `2**(999*1000*1000*1000)` 型
+    - Pow 的指数或底数里再出现 Pow：`9**9**9**9` / `((9**999)**999)**999`
+      型——嵌套幂会放大位数，出现即拒绝（宁可误报）
     - ``pow(...)`` **函数调用**同样受限（H3：它是 Call 而非 BinOp，原先完全绕过
       守卫，实测 `pow(2,999999999)` 阻塞事件循环 7.19s / 473MB）
     """
@@ -75,13 +115,15 @@ def _reject_pow_bomb(tree: ast.Expression) -> None:
                 raise ValueError("数字过大（绝对值需小于 10^9）")
         elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
             pow_ops += 1
+            if _contains_pow(node.left) or _contains_pow(node.right):
+                raise ValueError("不支持嵌套幂运算")
             if isinstance(node.right, ast.Constant) and isinstance(
                 node.right.value, int | float
             ):
-                if node.right.value > _MAX_POW_EXP:
+                if abs(node.right.value) > _MAX_POW_EXP:
                     raise ValueError("幂指数过大（字面指数需 ≤ 1000）")
-            if any(isinstance(n, ast.Pow) for n in ast.walk(node.right)):
-                raise ValueError("不支持嵌套幂运算")
+            else:
+                _bounded_exponent(node.right)
         elif isinstance(node, ast.Call):
             fname = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
             if fname != "pow":
@@ -92,8 +134,10 @@ def _reject_pow_bomb(tree: ast.Expression) -> None:
                 isinstance(exp, ast.Constant) and isinstance(exp.value, int | float)
             ):
                 raise ValueError("pow() 的指数必须是 ≤ 1000 的字面常量")
-            if exp.value > _MAX_POW_EXP:
+            if abs(exp.value) > _MAX_POW_EXP:
                 raise ValueError("pow() 指数过大（字面指数需 ≤ 1000）")
+            if node.args and _contains_pow(node.args[0]):
+                raise ValueError("不支持嵌套幂运算")
             if any(
                 isinstance(n, ast.Pow)
                 or (

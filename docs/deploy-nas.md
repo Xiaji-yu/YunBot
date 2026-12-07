@@ -35,8 +35,8 @@ python3 scripts/deploy.py docker          # 或 --up 直接起服务
 | 产物 | 说明 |
 |---|---|
 | `.env`（0600） | 从 `.env.minimal.example` 复制（6 个核心键；`deploy.py env --full` 用全量模板）；你的密钥在里面，别提交进 git |
-| `data/` 下 14 个运行期子目录 | 清单与 compose 挂载点由 `tests/test_deploy.py` 锁死，漏一个就是容器里某功能静默降级 |
-| `config.yaml` | **必须预先存在**：compose 是单文件挂载，源路径不存在时 Docker 会补一个目录绑上去，bot 直接起不来 |
+| `data/` 下 15 个运行期子目录 | 清单与 compose 挂载点由 `tests/test_deploy.py` 锁死，漏一个就是容器里某功能静默降级 |
+| `config.yaml` | `deploy.py docker` 会预建带注释的空文件；手工用 Docker Web UI 时也必须先创建，否则单文件挂载会被补成目录 |
 | `docker compose config -q` | 解析期预检；缺 `.env` 连 `db` 都起不来，这步把错误提前到人话 |
 
 - 尊重 `.env` 的 `AGENT_DATA_DIR`（相对 compose 文件目录解析），NAS 上可指到存储池；
@@ -78,7 +78,7 @@ NAPCAT_HTTP_URL=http://192.168.1.200:3000   # 协议端 HTTP 地址（用 NapCat
 | `AGENT_DATA_DIR` | `./data` | 指到存储池（大目录是 archive/backups） |
 
 **存储规划**：`pgdata` 是 docker named volume，落在 Docker RootDir（你的存储池），
-**不占项目目录**；项目目录里只有 `.env`、`config.yaml` 和 `data/` 的 14 个子目录。
+**不占项目目录**；项目目录里只有 `.env`、`config.yaml` 和 `data/` 的 15 个运行期子目录。
 备份落 `data/backups`（每日 03:30、保留 7 份），异地镜像落 `data/mirror`。
 
 **镜像**：合并进 `main` 即由 CI 构建推送双架构（`linux/amd64` + `linux/arm64`）到
@@ -210,7 +210,9 @@ ws://192.168.1.200:8080/onebot/v11/ws
 ## 6. 备份与异地镜像
 
 - 每日 03:30 自动 `pg_dump` 到 `data/backups/`，保留 7 份；`data/mirror/` 是同盘镜像
-  （`.env` 里 `AGENT_BACKUP_MIRROR_DIR=data/mirror`）。
+  （`.env` 里 `AGENT_BACKUP_MIRROR_DIR=data/mirror`）。每日备份排除统计四表
+  （`group_msg_daily` / `group_word_daily` / `group_reviews` / `group_messages_raw`），
+  群统计与原文归档需另行做表级备份。
 - **跨盘真异地**（DX4600 双池）用 override 文件换宿主源、target 不变：
 
   ```yaml
@@ -251,4 +253,6 @@ ws://192.168.1.200:8080/onebot/v11/ws
   把 socket 挂进去，那等于交出宿主机 docker 控制权。
 - 容器内 `systemctl` / `journalctl` / `dmesg` 一律拒并返回自解释文案（沙箱收敛，设计如此）；
   看日志用 `data/logs` + web 日志查看面。
+- compose 已挂 `data/ssh/`，`known_hosts` 的 TOFU 记录会持久化；`AGENT_SSH_KEY_*`
+  指向的宿主私钥路径仍需额外只读挂载进容器。
 - `/reboot` 在容器内走 `os.execve` 自替换（跳过外部命令），由 compose `restart` 兜底。

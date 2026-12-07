@@ -9,9 +9,32 @@ TestFallbackNotify.test_first_notify_survives_fresh_boot 钉住。
 """
 
 import asyncio
+import logging
 
 import httpx
 import pytest
+
+
+class TestErrorLogging:
+    @pytest.mark.asyncio
+    async def test_error_body_respects_log_content_switch(self, monkeypatch, caplog):
+        from agentcore.llm.client import LLMClient
+
+        monkeypatch.setenv("AGENT_LOG_CONTENT", "0")
+        canary = "CANARY-上游错误回显了用户正文"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(400, text=canary)
+
+        client = LLMClient.__new__(LLMClient)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            with caplog.at_level(logging.ERROR, logger="agentcore.llm.client"):
+                with pytest.raises(httpx.HTTPStatusError):
+                    await client._post_raw(
+                        "https://api.test/v1/chat/completions", {}, {}, client=http
+                    )
+        assert canary not in caplog.text
+        assert "<len=" in caplog.text
 
 
 class TestLLMConfigFallback:
@@ -37,6 +60,16 @@ class TestLLMConfigFallback:
         cfg = lc._LLMCfg()
         assert cfg.temperature == 0.7
         assert cfg.max_tokens == 1024
+
+    def test_bad_pool_entry_log_never_contains_api_key(self, caplog):
+        import agentcore.llm.client as lc
+
+        secret = "CANARY-API-KEY"
+        with caplog.at_level(logging.WARNING, logger="agentcore.llm.client"):
+            parsed = lc._parse_pool(f"good,bad model|{secret}")
+        assert [entry.model for entry in parsed] == ["good"]
+        assert secret not in caplog.text
+        assert "#2" in caplog.text
 
     def test_valid_values_still_used(self, monkeypatch):
         """守卫兜底没收紧过头：合法值照常生效。"""

@@ -48,8 +48,19 @@ class TestGuard:
             url = f"postgresql://u:p@127.0.0.1:5432/{name}"
             assert seed.guard_url(url), f"{name} 必须被拒绝"
 
+    def test_rejects_marker_substrings(self):
+        for name in ("latest", "contest", "devil", "qqagent_production"):
+            url = f"postgresql://u:p@127.0.0.1:5432/{name}"
+            assert seed.guard_url(url), f"{name} 不得被子串误放行"
+
     def test_allows_dev_names(self):
-        for name in ("qqagent_dev", "yunbot_scratch", "qqagent_test"):
+        for name in (
+            "qqagent_dev",
+            "dev_qqagent",
+            "yunbot_scratch",
+            "qqagent_test",
+            "qqagent-test",
+        ):
             url = f"postgresql://u:p@127.0.0.1:5432/{name}"
             assert seed.guard_url(url) is None, f"{name} 应该放行"
 
@@ -58,6 +69,15 @@ class TestGuard:
 
     def test_empty_url_refused(self):
         assert seed.guard_url("")
+
+
+class TestDimensionDefault:
+    def test_default_dim_matches_embedding_client(self, monkeypatch):
+        from agentcore.embedding.client import DEFAULT_DIM
+
+        monkeypatch.delenv("EMBEDDING_DIM", raising=False)
+        monkeypatch.setattr(seed, "_read_env_file", lambda: {})
+        assert seed._resolve_dim(None) == DEFAULT_DIM == 2048
 
 
 class TestDataset:

@@ -23,6 +23,7 @@ import os
 import shutil
 import signal
 
+from agentcore.logging_setup import log_text
 from agentcore.skills.levels import at_least
 from agentcore.skills.registry import SkillRegistry
 from agentcore.workspace.runner import CommandRunner, _minimal_env
@@ -49,7 +50,12 @@ async def run_shell(command: str, uid: str = "-") -> str:
     # 禁换行），shell 侧因 bash -c 语义不能禁，故在审计表示上对齐：repr 会把
     # \n 转义成字面两字符，一行始终是一行。
     root = workspace_root()
-    logger.info("run_shell: uid=%s cwd=%s cmd=%r", uid, root, cmd)
+    logger.info(
+        "run_shell: uid=%s cwd=%s cmd=%s",
+        uid,
+        root,
+        log_text(repr(cmd), None),
+    )
     try:
         # 全新部署/CI 检出没有 data/workspace：cwd 不存在时 spawn 直接
         # FileNotFoundError（CI #91 实测）——工作区目录按需创建。

@@ -18,12 +18,16 @@ import hashlib
 import logging
 import re
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from agentcore.docs import config, extract, fetch, store
+from agentcore.logging_setup import log_text
+from agentcore.safety import fence_untrusted
 from agentcore.tz import fmt_ts
 
+from . import acl
 from .media import _seg_info
 
 logger = logging.getLogger(__name__)
@@ -32,9 +36,35 @@ MAX_INGEST_PER_MESSAGE = 3
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _PDF_MAGIC = b"%PDF-"
 # 同一份文件只允许一个下载/登记流程在跑（group_recorder 与 pipeline 会同时
-# 看到带 @ 的文件消息；不加锁会在判重与写入之间各下载一遍）。
-_INGEST_LOCK = asyncio.Lock()
+# 看到带 @ 的文件消息）；不同文件/会话不得被一把全局锁串行化。
+_INGEST_LOCKS: dict[str, list] = {}
 _TMP_MAX_AGE = 86400
+
+
+@asynccontextmanager
+async def _ingest_lock(key: str):
+    entry = _INGEST_LOCKS.setdefault(key, [asyncio.Lock(), 0])
+    entry[1] += 1
+    try:
+        async with entry[0]:
+            yield
+    finally:
+        entry[1] -= 1
+        # 没有持有者/等待者时才淘汰，避免孤儿锁竞态。
+        if entry[1] == 0:
+            _INGEST_LOCKS.pop(key, None)
+
+
+def ingest_allowed(user_id: str, group_id: str | None) -> bool:
+    """文档准入与主 ACL 同口径：superuser 直接允许，其余再过黑名单/群白名单。"""
+    uid = str(user_id or "")
+    if acl.is_superuser_id(uid):
+        return True
+    if uid and uid in acl.BLOCKED_USERS:
+        return False
+    if group_id:
+        return acl.group_allowed(str(group_id))
+    return False
 
 
 def _seg_name(data: dict) -> str:
@@ -157,11 +187,10 @@ def recent_documents_hint(scope: str, limit: int | None = None) -> str:
             f"{_clean(entry.uploader_name or entry.uploader or '未知', 20)}，"
             f"{fmt_ts(entry.created_at)}{state}）"
         )
+    metadata = "本会话最近上传的文档（7 天内，1 = 最新）：" + "；".join(parts)
     return (
-        "[本会话最近上传的文档（7 天内，1 = 最新）："
-        + "；".join(parts)
-        + "。用户要求总结/分析/回答其中内容时调用 doc_read；"
-        "与当前问题无关则忽略]"
+        fence_untrusted("最近文档元数据", metadata, "群成员上传的文件名与昵称")
+        + "。用户要求总结/分析/回答其中内容时调用 doc_read；与当前问题无关则忽略"
     )
 
 
@@ -274,7 +303,7 @@ async def _ingest_one(
         port = ""
     logger.info(
         "[doc] fetch start: name=%s scheme=%s host=%s port=%s size=%s",
-        _clean(name, 40),
+        log_text(_clean(name, 40), 40),
         scheme,
         host,
         port,
@@ -385,7 +414,7 @@ async def ingest_documents(
     bot=None,
 ) -> list[str]:
     """下载并登记消息里的文档，返回给用户/模型看的短结果列表。"""
-    if not config.enabled():
+    if not config.enabled() or not ingest_allowed(user_id, group_id):
         return []
     items = file_items(segs)
     if not items:
@@ -398,7 +427,8 @@ async def ingest_documents(
         size = _int_size(data)
         file_id = _file_id(data)
         kind = "pdf" if _suffix(name) == ".pdf" else "text"
-        async with _INGEST_LOCK:
+        lock_key = f"{scope}:{message_id}:{file_id}:{name}"
+        async with _ingest_lock(lock_key):
             if store.exists(scope, message_id, file_id, name):
                 continue
             line = await _ingest_one(
@@ -415,5 +445,5 @@ async def ingest_documents(
                 bot=bot,
             )
         if line:
-            results.append(line)
+            results.append(fence_untrusted("文档处理结果", line, "文件消息元数据"))
     return results

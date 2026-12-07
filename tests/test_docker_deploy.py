@@ -207,3 +207,88 @@ class TestEntrypointWritabilitySelfCheck:
             "kb_samples",
         ):
             assert d in ENTRYPOINT, d
+
+
+class TestFullReviewSupplyChain:
+    """REVIEW-full-4aa677a：L26/L29/M26 的镜像与发布链路回归。"""
+
+    def test_all_base_images_are_digest_pinned(self):
+        from_lines = [
+            line for line in DOCKERFILE.splitlines() if line.startswith("FROM ")
+        ]
+        assert from_lines
+        assert all("@sha256:" in line for line in from_lines), from_lines
+        assert "@sha256:" in COMPOSE["services"]["db"]["image"]
+
+    def test_healthcheck_uses_runtime_port(self):
+        import os
+        import re
+        import socket
+        import subprocess
+        import sys
+
+        m = re.search(r"HEALTHCHECK[^\n]*\\\n\s*CMD python -c \"([^\"]+)\"", DOCKERFILE)
+        assert m, "未找到 healthcheck 命令"
+        cmd = m.group(1)
+        assert "os.environ.get('PORT'" in cmd
+        assert "('127.0.0.1',8080)" not in cmd
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+            r = subprocess.run(
+                [sys.executable, "-c", cmd],
+                env={**os.environ, "PORT": str(port)},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        assert r.returncode == 0, r.stderr
+
+    def test_actions_are_commit_pinned_and_ci_is_read_only(self):
+        workflows = list((REPO / ".github" / "workflows").glob("*.yml"))
+        assert workflows
+        for path in workflows:
+            text = path.read_text(encoding="utf-8")
+            for uses in re.findall(r"^\s*- uses:\s*(\S+)", text, re.M):
+                assert re.search(r"@[0-9a-f]{40}$", uses), (path.name, uses)
+        ci = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        assert "permissions:\n  contents: read" in ci
+
+    def test_docker_publish_latest_is_main_only(self, tmp_path):
+        import os
+        import subprocess
+
+        path = REPO / ".github" / "workflows" / "docker-publish.yml"
+        text = path.read_text(encoding="utf-8")
+        assert 'if [[ "$GITHUB_REF" == "refs/heads/main" ]]' in text
+        assert "tags: ${{ steps.image.outputs.tags }}" in text
+        assert "env.OWNER_LC" not in text
+        workflow = yaml.safe_load(text)
+        step = next(
+            s
+            for s in workflow["jobs"]["build-and-push"]["steps"]
+            if s.get("id") == "image"
+        )
+        for ref, expect_latest in (
+            ("refs/heads/feature/x", False),
+            ("refs/heads/main", True),
+        ):
+            output = tmp_path / ("main.out" if expect_latest else "feature.out")
+            r = subprocess.run(
+                ["bash", "-c", step["run"]],
+                env={
+                    **os.environ,
+                    "GITHUB_REPOSITORY_OWNER": "Owner",
+                    "GITHUB_SHA": "abcdef1234567890",
+                    "GITHUB_REF": ref,
+                    "GITHUB_OUTPUT": str(output),
+                },
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            assert r.returncode == 0, r.stderr
+            tags = output.read_text(encoding="utf-8")
+            assert ("yunbot:latest" in tags) is expect_latest
+            assert "yunbot:sha-abcdef1" in tags

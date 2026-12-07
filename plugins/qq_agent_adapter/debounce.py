@@ -162,24 +162,52 @@ class Debouncer:
         flush 拿的是新实例（pending 为空），旧窗口的消息对停机**隐身**：
         消息其实活着，只是永远不会被处理也没有日志。
 
-        这里提供搬迁入口：调用方在换实例前先把旧窗口搬过来。per-key 锁
-        不迁移（新实例会按需新建，语义等价）。
+        这里提供搬迁入口：调用方在换实例前先把旧窗口搬过来。per-key 锁必须
+        共享/迁移，否则旧实例仍在运行的 runner 与新实例会并发；同 key 的
+        新旧 pending 必须合并，不能互相覆盖。
         """
         if source is None or source is self:
             return 0
         async with source._lock:
-            entries = [(k, source._pending.pop(k)) for k in list(source._pending)]
-        moved = 0
-        for key, entry in entries:
-            task = entry.get("task")
-            if task is not None:
-                task.cancel()
-            if not entry.get("parts"):
-                continue
-            # 用**本实例**的 delay 重排窗口：旧实例的计时已作废
-            entry["task"] = self._spawn(self._job(key, entry["runner"]))
-            self._pending[key] = entry
-            moved += 1
+            # 先共享锁注册表：已经取出的锁、等待中的锁以及将来新建的锁都指向
+            # 同一对象，覆盖“旧 runner 仍在跑时热切换”的窗口。
+            shared_locks = self._key_locks
+            for key, lock in source._key_locks.items():
+                shared_locks.setdefault(key, lock)
+            self._key_locks = shared_locks
+            source._key_locks = shared_locks
+            async with self._lock:
+                entries = [(k, source._pending.pop(k)) for k in list(source._pending)]
+                moved = 0
+                for key, old_entry in entries:
+                    old_task = old_entry.get("task")
+                    if old_task is not None:
+                        old_task.cancel()
+                    old_parts = list(old_entry.get("parts") or [])
+                    if not old_parts:
+                        continue
+                    current = self._pending.get(key)
+                    if current is None:
+                        old_entry["task"] = self._spawn(
+                            self._job(key, old_entry["runner"])
+                        )
+                        self._pending[key] = old_entry
+                        moved += 1
+                        continue
+                    # 旧窗口的消息先到，拼在新窗口前面；保留新窗口的计时与 runner。
+                    current["parts"] = old_parts + list(current.get("parts") or [])
+                    moved += 1
+                    if len(current["parts"]) >= self.max_parts:
+                        current_task = current.get("task")
+                        if current_task is not None:
+                            current_task.cancel()
+                        self._pending.pop(key, None)
+                        self._spawn(
+                            self._run_parts(
+                                key, current["runner"], list(current["parts"])
+                            ),
+                            name=f"debounce-burst:{key}",
+                        )
         if moved:
             logger.info(
                 "debounce: 配置变化，已迁移 %d 个未到期窗口到新实例（delay=%s）",
@@ -229,22 +257,35 @@ class Debouncer:
                     )
                     continue
             coro = self._run_parts(key, entry["runner"], list(entry["parts"]))
+            task = asyncio.ensure_future(
+                coro if remaining is None else asyncio.wait_for(coro, timeout=remaining)
+            )
             try:
-                if remaining is None:
-                    await asyncio.shield(coro)
-                else:
-                    # wait_for 提供真超时（超时即放弃本窗口），shield 维持 M5 的
-                    # 「外部取消不中断整批」语义——两者缺一不可
-                    await asyncio.shield(asyncio.wait_for(coro, timeout=remaining))
-                flushed += 1
+                while True:
+                    try:
+                        # 外部取消只取消 shield 的等待，不取消 inner runner；
+                        # 捕获后继续等它完成，避免停机先关 memory、runner 继续写库。
+                        await asyncio.shield(task)
+                        break
+                    except asyncio.CancelledError:
+                        if task.done():
+                            # runner 自身取消：隔离本窗口，继续后续窗口。
+                            logger.warning(
+                                "debounce flush cancelled while flushing %s", key
+                            )
+                            break
+                        logger.warning(
+                            "debounce flush externally cancelled; waiting for %s to finish",
+                            key,
+                        )
+                if not task.cancelled():
+                    flushed += 1
             except TimeoutError:
                 abandoned += 1
                 logger.warning(
                     "debounce flush window %s exceeded shutdown deadline; abandoned",
                     key,
                 )
-            except asyncio.CancelledError:
-                logger.warning("debounce flush cancelled while flushing %s", key)
             except Exception:
                 flushed += 1
                 logger.exception("debounce flush failed for %s", key)

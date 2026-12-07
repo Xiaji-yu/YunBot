@@ -7,6 +7,7 @@
 """
 
 import io
+import logging
 
 import pytest
 
@@ -60,19 +61,43 @@ class TestRankCard:
     def test_empty_rows_returns_none(self):
         assert render_rank_png("周榜", [], total=0) is None
 
-    def test_long_nickname_truncated_not_overflow(self):
-        rows = [RankRow(1, "超" * 200, 10, 100.0)]
-        png = render_rank_png("周榜", rows, total=10)
-        assert png is not None  # 截断后仍画得出（不抛异常、不越界）
+    def test_long_nickname_truncated_not_overflow(self, monkeypatch):
+        from PIL import ImageDraw
 
-    def test_delta_and_new_variants_render(self):
+        rows = [RankRow(1, "超" * 200, 10, 100.0)]
+        drawn: list[str] = []
+        real_text = ImageDraw.ImageDraw.text
+
+        def spy_text(self, xy, text, *args, **kwargs):
+            drawn.append(str(text))
+            return real_text(self, xy, text, *args, **kwargs)
+
+        monkeypatch.setattr(ImageDraw.ImageDraw, "text", spy_text)
+        assert render_rank_png("周榜", rows, total=10) is not None
+        names = [text for text in drawn if text.startswith("超")]
+        assert names and all(
+            text.endswith("…") and len(text) < 200 for text in names
+        ), "超长昵称必须实际截断后绘制，而不是只保证不抛异常"
+
+    def test_delta_and_new_variants_render(self, monkeypatch):
+        from PIL import ImageDraw
+
         rows = [
             RankRow(1, "甲", 10, 50.0, delta=0),  # 平
             RankRow(2, "乙", 8, 40.0, delta=5),  # 升
             RankRow(3, "丙", 6, 30.0, delta=-3),  # 降
             RankRow(4, "丁", 4, 20.0, is_new=True),  # 新上榜
         ]
+        drawn: list[str] = []
+        real_text = ImageDraw.ImageDraw.text
+
+        def spy_text(self, xy, text, *args, **kwargs):
+            drawn.append(str(text))
+            return real_text(self, xy, text, *args, **kwargs)
+
+        monkeypatch.setattr(ImageDraw.ImageDraw, "text", spy_text)
         assert render_rank_png("周榜", rows, total=20) is not None
+        assert {"—", "▲5", "▼3", "NEW"} <= set(drawn)
 
     def test_render_exception_swallowed_to_none(self, monkeypatch):
         def boom(*a, **kw):
@@ -104,10 +129,19 @@ class TestCloud:
     def test_empty_words_returns_none(self):
         assert render_cloud_png("群聊词云", []) is None
 
-    def test_max_words_cap(self):
+    def test_max_words_cap(self, monkeypatch):
         many = [(f"词{i}", 100 - i) for i in range(200)]
+        seen: list[str] = []
+        real_layer = cloud._text_layer
+
+        def spy_layer(word, size, angle):
+            seen.append(word)
+            return real_layer(word, size, angle)
+
+        monkeypatch.setattr(cloud, "_text_layer", spy_layer)
         png = render_cloud_png("群聊词云", many, max_words=5)
-        assert png is not None  # 只放前 5 个也画得出
+        assert png is not None
+        assert seen == [f"词{i}" for i in range(5)], "max_words 必须真正限制绘制词表"
         # 200 个词全部争放时不该把渲染拖垮（等环间距螺旋 + 半径上限早退）
         png_all = render_cloud_png("群聊词云", many)
         assert png_all is not None
@@ -181,6 +215,15 @@ class TestCloud:
         monkeypatch.setattr(fonts, "_font_ok", False)
         assert render_cloud_png("群聊词云", self.WORDS) is None
 
+    def test_drop_log_respects_content_switch(self, monkeypatch, caplog):
+        """M34：词原文 DEBUG 也必须走 AGENT_LOG_CONTENT。"""
+        monkeypatch.setenv("AGENT_LOG_CONTENT", "0")
+        monkeypatch.setattr(cloud, "_place", lambda *args: None)
+        with caplog.at_level(logging.DEBUG, logger="agentcore.render.cloud"):
+            assert render_cloud_png("群聊词云", [("机密词", 1)]) is None
+        assert "机密词" not in caplog.text
+        assert "<len=3>" in caplog.text
+
 
 class TestReviewCard:
     _FACTS = {
@@ -220,19 +263,32 @@ class TestReviewCard:
         png = render_review_png("t", {"msgs": 5}, "加油。")
         assert png is not None
 
-    def test_long_words_truncated_not_overflow(self):
+    def test_long_words_stop_at_right_edge(self, monkeypatch):
+        boxes: list[tuple[int, int, int, int]] = []
+        real_pill = review.pill
+
+        def spy_pill(draw, box, *args, **kwargs):
+            boxes.append(box)
+            return real_pill(draw, box, *args, **kwargs)
+
+        monkeypatch.setattr(review, "pill", spy_pill)
         png = render_review_png(
             "t", self._FACTS, "评语", words=[f"词{i}" * 6 for i in range(20)]
         )
-        assert png is not None  # 一行放不下就截断，不换行不溢出
+        assert png is not None
+        assert boxes and len(boxes) < 20
+        assert all(box[2] <= review.W - review.PAD for box in boxes), (
+            "一行放不下的词必须停止绘制，不能越过右边距"
+        )
 
     def test_words_label_own_vs_group(self):
-        """有本人高频词时标签为「你的高频词」，否则「群话题」——两条路都画得出。"""
+        """有本人高频词时标签为「你的高频词」，否则「群话题」——两条路必须不同。"""
         png_own = render_review_png(
             "t", self._FACTS, "评语", words=["服务器"], words_label="你的高频词"
         )
         png_group = render_review_png("t", self._FACTS, "评语", words=["服务器"])
         assert png_own is not None and png_group is not None
+        assert png_own != png_group, "words_label 被忽略时两张图会逐字节相同"
         assert png_own == render_review_png(
             "t", self._FACTS, "评语", words=["服务器"], words_label="你的高频词"
         )
@@ -323,6 +379,36 @@ class TestFontFallback:
     def test_blank_text_uses_default(self):
         assert fonts.font_for("", 18).path == fonts.font(18).path
         assert fonts.font_for("  \n", 18).path == fonts.font(18).path
+
+    def test_cover_cache_is_bounded_lru(self, monkeypatch):
+        """M37：动态文本可带入任意码点，覆盖缓存必须有界且淘汰最旧项。"""
+        from collections import OrderedDict
+
+        cache = OrderedDict()
+        monkeypatch.setattr(fonts, "_cover_cache", cache)
+        monkeypatch.setattr(fonts, "_COVER_CACHE_MAX", 4)
+
+        class Probe:
+            def getmask(self, char, mode="L"):
+                class Mask:
+                    def getbbox(self):
+                        return (0, 0, 1, 1)
+
+                return Mask()
+
+        monkeypatch.setattr(fonts, "_load", lambda path, size: Probe())
+        assert fonts._covers("fake-font", "abcd")
+        assert len(cache) == 4
+        assert fonts._covers("fake-font", "e")
+        assert len(cache) == 4
+        assert ("fake-font", ord("a")) not in cache
+        assert ("fake-font", ord("e")) in cache
+        assert fonts._covers("fake-font", "b")  # 命中也要刷新为最近使用
+        assert fonts._covers("fake-font", "f")
+        assert ("fake-font", ord("b")) in cache
+        assert ("fake-font", ord("c")) not in cache
+        assert fonts._covers("fake-font", "a")  # 被淘汰的码点重新探测后仍可用
+        assert len(cache) == 4
 
     def test_rank_delta_row_renders_more_ink_than_no_delta(self):
         def dark_pixels(png: bytes) -> int:

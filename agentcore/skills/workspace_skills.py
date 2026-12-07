@@ -223,7 +223,7 @@ def register_workspace_skills(registry: SkillRegistry) -> None:
         if fs is None:
             return "无权限：仅管理员可使用工作区。"
         try:
-            abs_path = fs.resolve(path)
+            abs_path = fs.resolve_for_delete(path)
             code = await get_gate().request(user_id, str(abs_path))
             return (
                 f"删除请求已登记：{path}\n"
@@ -237,8 +237,8 @@ def register_workspace_skills(registry: SkillRegistry) -> None:
     @registry.register(
         "send_workspace_file",
         "把服务器工作区里的文件**原样**发给用户（用户说「把 xxx 发我」「导出工作区那个文件」时用）。"
-        "内容由服务端直接读取后投递，**不经过模型**，因此没有 fs_read 的 6000 字截断；"
-        "二进制/大文件也能发。仅管理员。",
+        "内容由服务端直接读取原始字节后投递，**不经过模型**，没有 fs_read 的文本截断；"
+        "二进制按 bytes 发送，单文件上限 20MiB，超限明确拒绝。仅管理员。",
         {
             "type": "object",
             "properties": {

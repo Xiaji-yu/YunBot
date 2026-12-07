@@ -180,6 +180,22 @@ class TestMediaUtils:
         ok, why = await M.host_ips_are_safe("example.com")
         assert ok, why
 
+    @pytest.mark.asyncio
+    async def test_rejected_url_log_redacts_signed_query(self, caplog):
+        import logging
+
+        import plugins.qq_agent_adapter.media as M
+
+        with caplog.at_level(logging.WARNING, logger="plugins.qq_agent_adapter.media"):
+            assert (
+                await M.fetch_image_bytes(
+                    "https://evil.example/image.jpg?token=signed-secret"
+                )
+                is None
+            )
+        assert "evil.example" in caplog.text
+        assert "signed-secret" not in caplog.text
+
     def test_sniff_image_type(self):
         assert sniff_image_type(b"\xff\xd8\xff\xe0xxx") == "image/jpeg"
         assert sniff_image_type(b"\x89PNG\r\n\x1a\n" + b"0" * 8) == "image/png"
@@ -575,6 +591,40 @@ class TestQuoteForward:
         assert out["text"] == "嵌套"
 
     @pytest.mark.asyncio
+    async def test_quoted_message_rejects_cross_group_response(self, caplog):
+        bot = FakeBot(
+            quoted={
+                "message_type": "group",
+                "group_id": "other-group",
+                "message": [{"type": "text", "data": {"text": "跨群秘密"}}],
+            }
+        )
+        with caplog.at_level("WARNING", logger="plugins.qq_agent_adapter.media"):
+            out = await resolve_quoted_media(
+                bot,
+                "1",
+                group_id="expected-group",
+                user_id="u1",
+                message_type="group",
+            )
+        assert out["text"] == ""
+        assert "resolve quoted message rejected" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_quoted_message_rejects_cross_private_response(self):
+        bot = FakeBot(
+            quoted={
+                "message_type": "private",
+                "user_id": "other-user",
+                "message": [{"type": "text", "data": {"text": "跨私聊秘密"}}],
+            }
+        )
+        out = await resolve_quoted_media(
+            bot, "1", user_id="expected-user", message_type="private"
+        )
+        assert out["text"] == ""
+
+    @pytest.mark.asyncio
     async def test_quoted_failure_graceful(self):
         class BoomBot(FakeBot):
             async def get_msg(self, **kwargs):
@@ -653,6 +703,29 @@ class TestQuoteForward:
         assert out["shown"] == 2
         assert out["texts"] == ["第一句", "第二句"]
         assert out["images"][0].url == "https://gchat.qpic.cn/1.png"
+
+    @pytest.mark.asyncio
+    async def test_forward_rejects_cross_group_response(self, caplog):
+        bot = FakeBot(
+            forward={
+                "message_type": "group",
+                "group_id": "other-group",
+                "messages": [
+                    {"message": [{"type": "text", "data": {"text": "跨群秘密"}}]}
+                ],
+            }
+        )
+        with caplog.at_level("WARNING", logger="plugins.qq_agent_adapter.media"):
+            out = await resolve_forward_content(
+                bot,
+                "f1",
+                group_id="expected-group",
+                user_id="u1",
+                message_type="group",
+            )
+        assert out["error"] == "session mismatch"
+        assert out["texts"] == []
+        assert "resolve forward rejected" in caplog.text
 
     @pytest.mark.asyncio
     async def test_forward_list_form(self):

@@ -187,3 +187,15 @@ class TestContextConfig:
         assert context_lines() == 3
         monkeypatch.setenv("AGENT_GROUP_CONTEXT_LINES", "bad")
         assert context_lines() == 10
+
+    def test_default_buffer_reads_live_config(self, monkeypatch):
+        monkeypatch.setenv("AGENT_GROUP_CONTEXT_LINES", "2")
+        monkeypatch.setenv("AGENT_GROUP_CONTEXT_TTL", "5")
+        buf = GroupContextBuffer()
+        for i in range(3):
+            buf.record("g", "u", f"m{i}", now=100.0)
+        assert [r["text"] for r in buf.snapshot("g", now=101.0)] == ["m1", "m2"]
+        monkeypatch.setenv("AGENT_GROUP_CONTEXT_LINES", "1")
+        monkeypatch.setenv("AGENT_GROUP_CONTEXT_TTL", "0.5")
+        assert [r["text"] for r in buf.snapshot("g", now=101.0)] == ["m2"]
+        assert buf.snapshot("g", now=102.0) == []

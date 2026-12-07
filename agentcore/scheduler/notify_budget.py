@@ -97,7 +97,11 @@ def open_part_0600(part: Path) -> IO[bytes]:
     0644，``chmod`` 之前那一跳对同机其它本地用户可读；这些状态里含 target（真实
     QQ/群号）与投递计数。push / nudge / 本模块三处原各有一份私抄，P3 合并到这里。
     """
-    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(
+        part,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
     try:
         os.fchmod(fd, 0o600)
     except OSError:

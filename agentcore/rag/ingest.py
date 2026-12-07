@@ -183,7 +183,14 @@ def _write_groups(
     for index, group in enumerate(groups, start=1):
         body = "\n\n".join(group).strip() + "\n"
         part_path = out_dir / _part_name(index)
-        part_path.write_text(body, encoding="utf-8")
+        fd = os.open(
+            part_path,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o600)  # 已存在的旧块也先收权再写，避免 0644 窗口
+            f.write(body)
         part_chunks = len(chunk_text(body, max_chars=max_chars, overlap=overlap))
         if part_chunks > limit:  # pragma: no cover - 防御性
             logger.warning(
@@ -510,7 +517,7 @@ async def ingest_text(
             "truncated": truncated,
         }
     embeddings = await embedding.embed_many(chunks)
-    source_id = await store.kb_add_source(
+    source_id, written = await store.kb_add_source_with_chunks(
         name=name,
         kind=kind,
         location=location,
@@ -522,16 +529,9 @@ async def ingest_text(
             "sha256": digest,
             "truncated": truncated,
         },
+        chunks=chunks,
+        embeddings=embeddings,
     )
-    try:
-        written = await store.kb_add_chunks(source_id, chunks, embeddings)
-    except Exception:
-        # L12：写块失败时回滚来源行，避免留下 0-chunk 孤儿（对齐 distill 的模式）
-        try:
-            await store.kb_delete_source(source_id)
-        except Exception:
-            logger.exception("ingest: rollback of source %s failed", source_id)
-        raise
     logger.info(
         "ingest: source=%s kind=%s chunks=%d total=%d dropped=%d",
         source_id,

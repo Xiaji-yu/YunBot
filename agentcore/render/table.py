@@ -81,8 +81,18 @@ def split_tables(text: str) -> tuple[list[str], str]:
     lines = text.split("\n")
     tables: list[str] = []
     kept: list[str] = []
+    in_fence = False
     i = 0
     while i < len(lines):
+        if lines[i].strip().startswith("```"):
+            kept.append(lines[i])
+            in_fence = not in_fence
+            i += 1
+            continue
+        if in_fence:
+            kept.append(lines[i])
+            i += 1
+            continue
         if _TABLE_LINE.match(lines[i]):
             j = i
             while j < len(lines) and _TABLE_LINE.match(lines[j]):

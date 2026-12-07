@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 from pathlib import Path
 
@@ -71,6 +72,24 @@ class TestParse:
         jobs, errors = jobs_mod.parse_jobs({"jobs": [raw, _job_raw(id="j2")]})
         assert len(jobs) == 1 and jobs[0].id == "j2"
         assert len(errors) == 1
+
+    @pytest.mark.parametrize("raw", ["false", "0", "off", "disabled", "nope"])
+    def test_trusted_dirty_strings_fail_closed(self, raw):
+        jobs, errors = jobs_mod.parse_jobs({"jobs": [_job_raw(trusted=raw)]})
+        assert not errors and jobs[0].trusted is False
+
+    def test_direct_cron_job_construction_coerces_trusted(self):
+        """cron_skills 直接构造 CronJob，也必须在这里收口脏字符串。"""
+        job = jobs_mod.CronJob(
+            id="j1",
+            name="任务",
+            enabled=False,
+            cron="0 9 * * *",
+            message="x",
+            to="private:1",
+            trusted="false",
+        )
+        assert job.trusted is False
 
     def test_openclaw_state_field_used_as_initial(self):
         """互拷进来的文件带 state 字段：作运行态初值（next=0 即首个 tick 立即跑）。"""
@@ -152,6 +171,31 @@ class TestStateSidecar:
         jobs_mod.update_state("j1", status="ok", next_run_ms=12345, path=p)
         loaded, _ = jobs_mod.load(p)
         assert loaded[0].last_status == "ok" and loaded[0].next_run_at_ms == 12345
+
+    def test_corrupt_state_fails_closed(self, tmp_path):
+        p = tmp_path / "jobs.json"
+        jobs, _ = jobs_mod.parse_jobs({"jobs": [_job_raw()]})
+        jobs_mod.save(jobs, p)
+        (tmp_path / "state.json").write_text("{broken", encoding="utf-8")
+        with pytest.raises(jobs_mod.JobsError, match="运行态"):
+            jobs_mod.load(p)
+
+    def test_jobs_backup_copy_has_no_copy2_window(self, tmp_path, monkeypatch):
+        p = tmp_path / "jobs.json"
+        jobs, _ = jobs_mod.parse_jobs({"jobs": [_job_raw()]})
+        jobs_mod.save(jobs, p)
+
+        real_copy = jobs_mod.shutil.copy2
+
+        def checked(_src, dst):
+            assert Path(dst).stat().st_mode & 0o777 == 0o600
+            return real_copy(_src, dst)
+
+        monkeypatch.setattr(jobs_mod.shutil, "copy2", checked)
+        monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+        jobs_mod.save(jobs, p)
+        backup = next((tmp_path / "backups").glob("jobs.json.*.bak"))
+        assert backup.stat().st_mode & 0o777 == 0o600
 
     def test_save_backup_rolls(self, tmp_path):
         p = tmp_path / "jobs.json"
@@ -498,6 +542,119 @@ class TestAgentTurn:
         )
 
     @pytest.mark.asyncio
+    async def test_once_failure_retries_after_delay_not_next_year(self, tmp_path):
+        import time
+
+        p = self._write_job(
+            tmp_path,
+            deleteAfterRun=True,
+            payload={
+                "kind": "agent_turn",
+                "message": "只跑一次",
+                "channel": "onebot",
+                "to": "private:123456789",
+            },
+        )
+        runner = AgentTurnRunner(
+            _FakeEngine(), _FakeSink(outcome="failed"), jobs_path=p, retry_delay=30
+        )
+        jobs, _ = jobs_mod.load(p)
+        before = time.time()
+        assert await runner.run_job(jobs[0]) == "failed"
+        after = time.time()
+        state = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+        next_ms = state["j1"]["nextRunAtMs"]
+        assert before * 1000 + 25_000 <= next_ms <= after * 1000 + 35_000
+        loaded, _ = jobs_mod.load(p)
+        assert loaded[0].enabled is True
+
+    @pytest.mark.asyncio
+    async def test_once_empty_output_retries_after_delay(self, tmp_path):
+        import time
+
+        p = self._write_job(
+            tmp_path,
+            deleteAfterRun=True,
+            payload={
+                "kind": "agent_turn",
+                "message": "只跑一次",
+                "channel": "onebot",
+                "to": "private:123456789",
+            },
+        )
+        runner = AgentTurnRunner(
+            _FakeEngine(text=""), _FakeSink(), jobs_path=p, retry_delay=30
+        )
+        jobs, _ = jobs_mod.load(p)
+        before = time.time()
+        assert await runner.run_job(jobs[0]) == "failed"
+        state = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+        assert (
+            before * 1000 + 25_000
+            <= state["j1"]["nextRunAtMs"]
+            <= time.time() * 1000 + 35_000
+        )
+
+    @pytest.mark.asyncio
+    async def test_once_uncertain_disables_without_retry(self, tmp_path):
+        import time
+
+        p = self._write_job(
+            tmp_path,
+            deleteAfterRun=True,
+            payload={
+                "kind": "agent_turn",
+                "message": "只跑一次",
+                "channel": "onebot",
+                "to": "private:123456789",
+            },
+        )
+        runner = AgentTurnRunner(
+            _FakeEngine(), _FakeSink(outcome="uncertain"), jobs_path=p, retry_delay=30
+        )
+        jobs, _ = jobs_mod.load(p)
+        assert await runner.run_job(jobs[0]) == "uncertain"
+        loaded, _ = jobs_mod.load(p)
+        assert loaded[0].enabled is False
+        state = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+        assert state["j1"]["nextRunAtMs"] > time.time() * 1000
+
+    @pytest.mark.asyncio
+    async def test_tick_corrupt_state_never_fires_enabled_job(self, tmp_path):
+        p = self._write_job(tmp_path)
+        (tmp_path / "state.json").write_text("{broken", encoding="utf-8")
+        engine = _FakeEngine()
+        sink = _FakeSink()
+        runner = AgentTurnRunner(
+            engine, sink, group_allowed=lambda _g: True, jobs_path=p
+        )
+        await runner.tick()
+        assert engine.contexts == [] and sink.sent == []
+
+    @pytest.mark.asyncio
+    async def test_tick_skips_stale_once_job_across_year(self, tmp_path):
+        """L23：一次性任务停机跨年后不得按年度 cron 补跑。"""
+        import time
+
+        old_ms = int(time.time() * 1000) - 366 * 86400 * 1000
+        p = self._write_job(
+            tmp_path,
+            deleteAfterRun=True,
+            onceAtMs=old_ms,
+            state={"nextRunAtMs": old_ms},
+        )
+        raw = json.loads(p.read_text(encoding="utf-8"))["jobs"][0]
+        assert raw["onceAtMs"] == old_ms
+        jobs_mod.set_next_run("j1", old_ms, p)
+        engine = _FakeEngine()
+        sink = _FakeSink()
+        runner = AgentTurnRunner(engine, sink, jobs_path=p)
+        await runner.tick()
+        assert engine.contexts == [] and sink.sent == []
+        loaded, _ = jobs_mod.load(p)
+        assert loaded[0].enabled is False
+
+    @pytest.mark.asyncio
     async def test_tick_respects_future_next_run(self, tmp_path):
         """到点判断：next 在未来 → 不执行。"""
         self._write_job(
@@ -729,7 +886,7 @@ class TestWriteLock:
         jobs, _ = jobs_mod.load(p)
         assert len(jobs) < 2, "无锁时两条不可能都在——否则说明窗口没造成功，用例失效"
 
-    def test_callers_actually_hold_the_lock(self, tmp_path):
+    def test_callers_actually_hold_the_lock(self, tmp_path, monkeypatch):
         """锁必须被**调用方**包住：只提供锁而调用方不拿，等于没修。
 
         三个线程各跑一次真实写路径（``_apply_add`` 的 /cron 落盘、两条
@@ -740,6 +897,7 @@ class TestWriteLock:
         from agentcore.diagnostics import clear as _diag_clear
 
         p = tmp_path / "jobs.json"
+        monkeypatch.setenv("SUPERUSERS", "1")
         jobs_mod.save([], p)
         # 审计环是进程级共享的：本用例会写 cron_updated 事件，进出都清，
         # 否则后面按 recent()[-1] 断言的用例会读到我们的事件

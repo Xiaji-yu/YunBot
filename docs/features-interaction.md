@@ -414,20 +414,20 @@ Web 导入条目）——
   未装配时，确认框会说「立即生效」而实际要等重启。属已知取舍（preview 是纯读
   路径，不为此起一次运行态探测），不是文案错误。
 - **全部设置的单一事实源**是 `plugins/qq_agent_adapter/settings_spec.py`：
-  `.env` 的 176 个键逐个带 `kind/group/label/description/live/writable/secret/cluster`，
+  `.env` 的 177 个键逐个带 `kind/group/label/description/live/writable/secret/cluster`，
   设置页由 API 返回的 schema 动态渲染（不再前后端各手抄一份白名单）
 - `config.yaml` 另有 36 个标量项（`agent` / `archive` / `backup` / `rag` / `push`），
   同样由 `config_yaml.py` 的 `YAML_SPECS` 驱动；`push.jobs` 这类列表只展示、不可逐键编辑
-- **凭据与端点/URL 类（18 个）连键名都不进设置页响应体**：页面只显示"另有 N 个走 SSH"。
+- **凭据与端点/URL 类（19 个）连键名都不进设置页响应体**：页面只显示"另有 N 个走 SSH"。
   其中 `SEARCH_API_KEY` / `SEARCH_BASE_URL` / `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY`
   四个改在 **「模型」标签**配置（M3/M4 面板，密码框只写不回显、改后重启生效），
   与 LLM provider 同源；其余只读项（ACL、保留期、结构路径等）可见但不可写。某块取不到置
   `null` 并进 errors，不影响整页
-- **按 17 个设置簇**呈现：顶部簇导航 + 一次只显示一个簇的 `panel`（与 S1/S2 的
+- **按 19 个设置簇**呈现：顶部簇导航 + 一次只显示一个簇的 `panel`（与 S1/S2 的
   「LLM 线路 / 运行开关」同款块），不再是一张长列表；搜索时切换为跨簇结果视图。
-  簇：模型与 LLM、Embedding、消息与交互、图片与视觉、长期记忆、历史与摘要、
+  簇：模型与 LLM、Embedding、消息与交互、图片与视觉、文档读取、长期记忆、历史与摘要、
   知识库、搜索、点歌、群统计、出站与长回复、聊天记录归档、数据库备份、
-  群原文归档、定时推送、人格、高级（只读）
+  群原文归档、定时推送、主动联系、人格、高级（只读）
 - **簇开关**：有总开关的簇把开关排第一；开关关闭时同簇其余项灰置 **且后端拒写**
   （409 `cluster_disabled:<gate>`），直接 POST 绕不过去。gate 值从**文件**读，
   不用进程里的旧 `os.environ`（避免"已存盘待重启的关闭状态"被绕过）
@@ -462,7 +462,7 @@ QQ 侧同名 `/reboot`（superuser 直接执行，无二次确认；web 重启�
 
 - 开启条件**缺一不可**：`AGENT_WEB_ALLOW_CIDRS` 已配置 **且** `AGENT_WEB_WRITE=1`
   （改后重启生效）；任一缺失写路由整体不挂载
-- **可写 115 个 `.env` 键 + 30 个 `config.yaml` 标量项**，按组渲染并支持搜索；
+- **可写 113 个 `.env` 键 + 30 个 `config.yaml` 标量项**，按组渲染并支持搜索；
   每项标「即时 / 重启生效」，保存 boot 项后页面提示需重启（面板底部有重启按钮）
 - **刻意不可写的边界**（仍是 SSH）：
   - 凭据/URL：API key、token、`DATABASE_URL`、`LLM_MODELS`（条目可内联 key）、

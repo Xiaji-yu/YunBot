@@ -162,6 +162,24 @@ class TestRefresh:
         pm.refresh()
         assert pm.get("newbie") is not None
 
+    def test_scan_rejects_legacy_oversized_body(self, tmp_path, caplog):
+        import logging
+
+        from agentcore.personas import manager as mgr
+
+        (tmp_path / "legacy_big.md").write_text(
+            "---\nname: legacy_big\n---\n" + "字" * 20_001,
+            encoding="utf-8",
+        )
+        (tmp_path / "good.md").write_text(
+            "---\nname: good\n---\n正常正文", encoding="utf-8"
+        )
+        with caplog.at_level(logging.WARNING, logger="agentcore.personas.manager"):
+            pm = mgr.PersonaManager(tmp_path)
+            assert pm.get("legacy_big") is None
+        assert pm.get("good") is not None
+        assert "exceeds body/description limit" in caplog.text
+
 
 class TestScanWarningNoise:
     """L18（REVIEW-2ed7c63..1b16fa7）：坏人格文件的告警不得每 2 秒刷一次。
@@ -477,6 +495,28 @@ class TestSeedRuntimeDir:
         pm.save("mine", "重新添加", "正文")
         assert "mine.md" not in mgr._read_tombstones(runtime)
         assert pm.get("mine") is not None
+
+    def test_save_success_is_not_reported_failed_when_tombstone_cleanup_fails(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        import logging
+
+        from agentcore.personas import manager as mgr
+
+        runtime = tmp_path / "runtime"
+        runtime.mkdir()
+        mgr._write_tombstones(runtime, {"mine.md"})
+        pm = mgr.PersonaManager(runtime)
+
+        def boom(_dir, _filename):
+            raise OSError("tombstone write failed")
+
+        monkeypatch.setattr(mgr, "_discard_tombstone", boom)
+        with caplog.at_level(logging.WARNING, logger="agentcore.personas.manager"):
+            saved = pm.save("mine", "重新添加", "新正文")
+        assert saved.body == "新正文"
+        assert (runtime / "mine.md").is_file()
+        assert "已保存" in caplog.text and "tombstone" in caplog.text
 
     def test_load_manager_degrades_when_seed_fails(self, monkeypatch, caplog):
         from agentcore.personas import manager as mgr

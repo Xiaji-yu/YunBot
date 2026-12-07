@@ -1,6 +1,6 @@
 services:
   db:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
     # PG 并行查询的共享内存：docker 默认 shm 只有 64MB，复杂查询/并行 scan 会
     # "No space left on device"（不是磁盘满，是 /dev/shm 满）。256mb 是廉价保险
     # （P2-5，REVIEW-2026-10-27 NAS 方向，移植自 UGREEN 028ed19）

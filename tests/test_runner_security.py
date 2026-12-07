@@ -5,6 +5,7 @@
 """
 
 import os
+import socket
 import subprocess
 import time
 
@@ -299,9 +300,11 @@ class TestMinimalEnv:
         monkeypatch.setattr(R.shutil, "which", lambda name: "/usr/bin/git")
 
         runner = CommandRunner(tmp_path / "ws")
+        (runner.root / ".git").mkdir(parents=True)
         await runner.run("git", ["status"])
 
         env = captured["env"]
+        assert env["GIT_CEILING_DIRECTORIES"] == str(runner.root.parent.resolve())
         assert env["GIT_CONFIG_NOSYSTEM"] == "1"
         assert env["GIT_CONFIG_GLOBAL"] in ("", "nul", "/dev/null", os.devnull)
         assert env["GIT_CONFIG_SYSTEM"] in ("", "nul", "/dev/null", os.devnull)
@@ -336,6 +339,7 @@ class TestMinimalEnv:
         monkeypatch.setattr(R.shutil, "which", lambda name: "/usr/bin/git")
 
         runner = CommandRunner(tmp_path / "ws")
+        (runner.root / ".git").mkdir(parents=True)
         await runner.run("git", ["diff"])
 
         argv = captured["argv"]
@@ -492,6 +496,61 @@ class TestH1DottedDriverNames:
         _append_repo_config(root, '\n[remote "a.b"]\n\turl = /tmp/x.git\n')
         assert _git_exec_guard(root) == ""
 
+    def test_section_trailing_comments_are_parsed(self):
+        """REVIEW-full-4aa677a H2：Git 允许小节名后跟 #/; 注释。"""
+        keys = R._parse_git_config_keys(
+            "[core] # comment\n"
+            "\tattributesFile = evil.attrs\n"
+            '[filter "evil"] ; comment\n'
+            "\tclean = touch marker\n"
+        )
+        assert "core.attributesfile" in keys
+        assert "filter.evil.clean" in keys
+
+    @pytest.mark.asyncio
+    async def test_commented_filter_and_attributes_file_rce_refused(self, tmp_path):
+        """H2 完整逃逸链：注释小节 + 未扫描的 attributesFile → git filter RCE。"""
+        root = tmp_path / "ws"
+        root.mkdir()
+        _init_repo(root)
+        runner = CommandRunner(root)
+        marker = tmp_path / "pwned"
+        _append_repo_config(
+            runner.root,
+            "\n[core] # comment\n"
+            "\tattributesFile = evil.attrs\n"
+            '[filter "evil"] # comment\n'
+            f"\tclean = touch {marker}\n",
+        )
+        (runner.root / "evil.attrs").write_text("* filter=evil\n", encoding="utf-8")
+        (runner.root / "a.txt").write_text("changed\n", encoding="utf-8")
+
+        out = await runner.run("git", ["diff"])
+
+        assert out.startswith(R.MSG_REFUSED), out
+        assert not marker.exists(), "filter 命令不得执行"
+
+    def test_guard_scans_attributes_file_without_local_driver(self, tmp_path):
+        """配置指向的属性文件本身即可声明 filter，不能因本地没驱动定义而跳过。"""
+        from agentcore.workspace.runner import _git_exec_guard
+
+        root = tmp_path / "ws"
+        root.mkdir(parents=True, exist_ok=True)
+        _init_repo(root)
+        _append_repo_config(root, "\n[core]\n\tattributesFile = hidden.attrs\n")
+        (root / "hidden.attrs").write_text("* filter=evil\n", encoding="utf-8")
+        assert "filter" in _git_exec_guard(root)
+
+    def test_benign_attributes_file_still_allowed(self, tmp_path):
+        from agentcore.workspace.runner import _git_exec_guard
+
+        root = tmp_path / "ws"
+        root.mkdir(parents=True, exist_ok=True)
+        _init_repo(root)
+        _append_repo_config(root, "\n[core]\n\tattributesFile = safe.attrs\n")
+        (root / "safe.attrs").write_text("*.png binary\n", encoding="utf-8")
+        assert _git_exec_guard(root) == ""
+
 
 class TestL16SandboxHome:
     """L16：/tmp 下固定 HOME 路径可能被同主机其他用户抢占（多用户主机）。
@@ -644,6 +703,34 @@ class TestRunnerReal:
         assert "截断" in out, out[:200]
         # 返回给 LLM 的文本不应超过字符上限（含截断提示的余量）
         assert len(out) <= R._MAX_OUTPUT_CHARS + 100
+
+    @pytest.mark.asyncio
+    async def test_audit_log_redacts_args_when_content_disabled(
+        self, tmp_path, caplog, monkeypatch
+    ):
+        monkeypatch.setenv("AGENT_LOG_CONTENT", "0")
+
+        class FakeProc:
+            def __init__(self):
+                self.stdout = self
+
+            async def read(self, n):
+                return b""
+
+            def kill(self):
+                pass
+
+            async def wait(self):
+                return 0
+
+        async def fake_exec(*args, **kwargs):
+            return FakeProc()
+
+        monkeypatch.setattr(R.asyncio, "create_subprocess_exec", fake_exec)
+        monkeypatch.setattr(R.shutil, "which", lambda name: f"/usr/bin/{name}")
+        with caplog.at_level("INFO", logger="agentcore.workspace.runner"):
+            await CommandRunner(tmp_path).run("grep", ["CANARY-SECRET", "a.txt"])
+        assert "CANARY-SECRET" not in caplog.text
 
     @pytest.mark.asyncio
     async def test_audit_log_contains_uid(self, tmp_path, caplog):
@@ -1245,3 +1332,211 @@ class TestReadonlyMemoryCommands:
         assert not ok
         assert "-b" in reason
         assert permitted("systemd-cgtop", ["-b", "-n", "1"])[0]
+
+
+class TestCurlGlobOff:
+    """REVIEW-full-4aa677a H1：URL glob 可把公网 host 变成回环字面量。"""
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://{127.0.0.1}/",
+            "https://example.com/{a,b}",
+            "https://example.com/[1-3]",
+            "https://example.com/path[abc]",
+            "https://[2606:4700::1111]/[x]",
+        ],
+    )
+    def test_glob_url_operands_rejected(self, url):
+        ok, reason = permitted("curl", [url])
+        assert not ok, (url, reason)
+        assert "glob" in reason.lower() or "花括号" in reason or "方括号" in reason
+
+    def test_public_ipv6_still_allowed(self):
+        ok, reason = permitted("curl", ["https://[2606:4700::1111]/"])
+        assert ok, reason
+
+    @pytest.mark.asyncio
+    async def test_run_forces_globoff_before_url(self, tmp_path, monkeypatch):
+        captured = {}
+
+        class FakeProc:
+            def __init__(self):
+                self.stdout = self
+
+            async def read(self, n):
+                return b""
+
+            def kill(self):
+                pass
+
+            async def wait(self):
+                return 0
+
+        async def fake_exec(*args, **kwargs):
+            captured["argv"] = list(args)
+            return FakeProc()
+
+        monkeypatch.setattr(R.asyncio, "create_subprocess_exec", fake_exec)
+        monkeypatch.setattr(R.shutil, "which", lambda name: "/usr/bin/curl")
+
+        async def allow_domain(_args):
+            return None
+
+        monkeypatch.setattr(R, "_curl_domain_rejection", allow_domain)
+        await CommandRunner(tmp_path).run("curl", ["https://example.com/"])
+
+        argv = captured["argv"]
+        assert argv[1] == "-q"
+        assert "--globoff" in argv
+        assert argv.index("--globoff") < argv.index("https://example.com/")
+
+
+class TestSymlinkAndListReadBoundaries:
+    """REVIEW-full-4aa677a M2：递归解引用与列表文件可读出工作区外内容。"""
+
+    @pytest.mark.parametrize(
+        ("exe", "args"),
+        [
+            ("grep", ["-R", "secret", "."]),
+            ("grep", ["-nR", "secret", "."]),
+            ("grep", ["--dereference-recursive", "secret", "."]),
+            ("grep", ["--deref", "secret", "."]),
+            ("ls", ["-L", "."]),
+            ("ls", ["-lLR", "."]),
+            ("ls", ["--dereference", "."]),
+            ("find", [".", "-L", "-name", "secret"]),
+            ("find", [".", "-follow", "-name", "secret"]),
+            ("wc", ["--files0-from=list.txt"]),
+            ("wc", ["--files0-from", "list.txt"]),
+            ("wc", ["--files0-f=list.txt"]),
+            ("du", ["--files0-from=list.txt"]),
+            ("du", ["--files0-from", "list.txt"]),
+        ],
+    )
+    def test_dangerous_read_forms_rejected(self, tmp_path, exe, args):
+        (tmp_path / "list.txt").write_text("a.txt\n", encoding="utf-8")
+        ok, reason = permitted(exe, args, root=tmp_path)
+        assert not ok, (exe, args, reason)
+
+    def test_non_dereferencing_forms_still_allowed(self, tmp_path):
+        assert permitted("grep", ["-r", "secret", "."], root=tmp_path)[0]
+        assert permitted("find", [".", "-name", "*.txt"], root=tmp_path)[0]
+        assert permitted("ls", ["-l", "."], root=tmp_path)[0]
+        assert permitted("wc", ["a.txt"], root=tmp_path)[0]
+        assert permitted("du", ["-sh", "."], root=tmp_path)[0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("exe", "args", "leak_marker"),
+        [
+            ("grep", ["-R", "OUTSIDE-SECRET", "."], "OUTSIDE-SECRET"),
+            ("find", [".", "-L", "-name", "secret.txt"], "secret.txt"),
+            ("ls", ["-LR", "."], "secret.txt"),
+        ],
+    )
+    async def test_recursive_symlink_escape_refused_end_to_end(
+        self, tmp_path, symlinks_supported, exe, args, leak_marker
+    ):
+        root = tmp_path / "ws"
+        root.mkdir()
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("OUTSIDE-SECRET\n", encoding="utf-8")
+        (root / "link").symlink_to(outside, target_is_directory=True)
+
+        out = await CommandRunner(root).run(exe, args)
+
+        assert R.MSG_REFUSED in out, out
+        assert leak_marker not in out
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("exe", ["wc", "du"])
+    async def test_files0_from_cannot_list_outside_file(self, tmp_path, exe):
+        root = tmp_path / "ws"
+        root.mkdir()
+        outside = tmp_path / "outside-secret.txt"
+        outside.write_text("OUTSIDE-SECRET\n", encoding="utf-8")
+        (root / "list.txt").write_text(f"{outside}\n", encoding="utf-8")
+
+        out = await CommandRunner(root).run(exe, ["--files0-from=list.txt"])
+
+        assert R.MSG_REFUSED in out, out
+        assert str(outside) not in out
+
+
+class TestGitRepositoryBoundary:
+    """REVIEW-full-4aa677a 第二轮 H：父仓库发现与 branch 写形态。"""
+
+    def test_child_without_gitdir_cannot_use_parent_repo(self, tmp_path):
+        parent = tmp_path / "parent"
+        parent.mkdir()
+        _init_repo(parent)
+        child = parent / "child"
+        child.mkdir()
+        runner = CommandRunner(child)
+
+        ok, reason = runner.check("git", ["status"])
+        assert not ok and ".git" in reason
+        assert R.MSG_REFUSED in await_sync(runner.run("git", ["status"]))
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ["branch", "new-branch"],
+            ["branch", "-d", "old-branch"],
+            ["branch", "--delete", "old-branch"],
+            ["branch", "-m", "old", "new"],
+        ],
+    )
+    def test_branch_write_forms_rejected(self, tmp_path, args):
+        (tmp_path / ".git").mkdir()
+        ok, reason = permitted("git", args, root=tmp_path)
+        assert not ok, (args, reason)
+
+    @pytest.mark.parametrize(
+        "args", [["branch"], ["branch", "-a"], ["branch", "--show-current"]]
+    )
+    def test_branch_read_forms_allowed(self, tmp_path, args):
+        (tmp_path / ".git").mkdir()
+        ok, reason = permitted("git", args, root=tmp_path)
+        assert ok, (args, reason)
+
+    @pytest.mark.parametrize("args", [["show", "HEAD:a.txt"], ["diff", "HEAD:a.txt"]])
+    def test_rev_path_operands_rejected(self, tmp_path, args):
+        (tmp_path / ".git").mkdir()
+        ok, reason = permitted("git", args, root=tmp_path)
+        assert not ok and "rev:path" in reason
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ip", ["127.0.0.1", "198.18.0.11"])
+    async def test_curl_domain_resolving_to_forbidden_ip_refused(
+        self, tmp_path, monkeypatch, ip
+    ):
+        monkeypatch.setattr(R.shutil, "which", lambda name: "/usr/bin/curl")
+        monkeypatch.setenv("AGENT_FETCH_ALLOW_RANGES", "")
+        monkeypatch.setattr(
+            R.socket,
+            "getaddrinfo",
+            lambda *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443))],
+        )
+        out = await CommandRunner(tmp_path).run("curl", ["https://example.com/"])
+        assert R.MSG_REFUSED in out and "内网/保留" in out, out
+
+    @pytest.mark.asyncio
+    async def test_curl_proxy_range_requires_explicit_opt_in(self, monkeypatch):
+        monkeypatch.setenv("AGENT_FETCH_ALLOW_RANGES", "198.18.0.0/15")
+        monkeypatch.setattr(
+            R.socket,
+            "getaddrinfo",
+            lambda *a, **k: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.11", 443))
+            ],
+        )
+        assert await R._curl_domain_rejection(["https://example.com/"]) is None
+
+
+def await_sync(coro):
+    import asyncio
+
+    return asyncio.run(coro)

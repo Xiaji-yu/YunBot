@@ -152,6 +152,26 @@ async def _dedupe_sessions(conn) -> int:
         + "UPDATE facts f SET session_id = r.keep_id FROM ranked r "
         "WHERE f.session_id = r.id AND r.id <> r.keep_id"
     )
+    # 重复会话可能只有非存活行做过滚动摘要。删除前把「水位更先进」的摘要
+    # 状态合并到存活行；同水位只用它补齐存活行的空摘要，不任意覆盖文本。
+    await conn.execute(
+        _RANKED_SESSIONS_CTE
+        + "UPDATE sessions keep SET summary=src.summary, summary_upto_id=src.summary_upto_id "
+        "FROM ("
+        "  SELECT DISTINCT ON (r.keep_id) r.keep_id, s.summary, s.summary_upto_id "
+        "  FROM ranked r JOIN sessions s ON s.id=r.id "
+        "  WHERE COALESCE(s.summary, '') <> '' "
+        "  ORDER BY r.keep_id, COALESCE(s.summary_upto_id, 0) DESC, "
+        "           length(s.summary) DESC, s.id DESC"
+        ") src "
+        "WHERE keep.id=src.keep_id AND ("
+        "  COALESCE(keep.summary_upto_id, 0) < COALESCE(src.summary_upto_id, 0) OR ("
+        "    COALESCE(keep.summary_upto_id, 0) = COALESCE(src.summary_upto_id, 0) "
+        "    AND (COALESCE(keep.summary, '') = '' OR "
+        "         length(COALESCE(src.summary, '')) > length(COALESCE(keep.summary, '')))"
+        "  )"
+        ")"
+    )
     await conn.execute(
         _RANKED_SESSIONS_CTE
         + "DELETE FROM sessions s USING ranked r WHERE s.id = r.id AND r.id <> r.keep_id"
@@ -184,6 +204,33 @@ async def _ensure_session_unique_index(conn) -> bool:
         return False
 
 
+async def _dedupe_facts(conn) -> None:
+    """历史重复事实先收敛，才能建立与 save_fact 去重口径一致的唯一索引。"""
+    await conn.execute(
+        "DELETE FROM facts a USING facts b "
+        "WHERE a.user_id=b.user_id AND a.content=b.content "
+        "AND a.session_id IS NOT DISTINCT FROM b.session_id AND a.id>b.id"
+    )
+
+
+async def _ensure_facts_unique_index(conn) -> bool:
+    try:
+        async with conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout = '30s'")
+            await conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS facts_user_session_content_key "
+                "ON facts(user_id, COALESCE(session_id, 0), content)"
+            )
+        return True
+    except Exception:
+        logger.error(
+            "failed to create facts unique index: save_fact concurrency protection "
+            "is degraded",
+            exc_info=True,
+        )
+        return False
+
+
 async def repair_schema(
     pool, *, dim: int, allow_destructive: bool | None = None
 ) -> dict:
@@ -207,6 +254,7 @@ async def repair_schema(
                 return {
                     "sessions_merged": 0,
                     "unique_index_ok": False,
+                    "facts_unique_index_ok": False,
                     "vector_migrated": [],
                     "hnsw_failed": 0,
                     "skipped": True,
@@ -220,6 +268,13 @@ async def repair_schema(
                         "sessions dedupe failed; will try creating the index anyway"
                     )
                 unique_index_ok = await _ensure_session_unique_index(conn)
+                try:
+                    await _dedupe_facts(conn)
+                except Exception:
+                    logger.exception(
+                        "facts dedupe failed; will try creating the index anyway"
+                    )
+                facts_unique_index_ok = await _ensure_facts_unique_index(conn)
 
                 vector_migrated = []
                 for table in ("facts", "kb_chunks"):
@@ -250,6 +305,7 @@ async def repair_schema(
     return {
         "sessions_merged": merged,
         "unique_index_ok": unique_index_ok,
+        "facts_unique_index_ok": facts_unique_index_ok,
         "vector_migrated": vector_migrated,
         "hnsw_failed": hnsw_failed,
         "skipped": False,

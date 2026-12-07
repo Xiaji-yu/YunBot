@@ -14,7 +14,7 @@
 | `AGENT_KILL_CONFIRM_TTL` / `AGENT_BUILD_TIMEOUT` | 选配 | `120` / `300` | 两段确认 TTL / 构建脚本超时 |
 | `AGENT_DB_CONNECT_TIMEOUT` / `AGENT_DB_TIMEOUT_MS` / `AGENT_DB_MAX_ROWS` | 选配 | `10` / `10000` / `200` | `db_query` 限制 |
 | `AGENT_EXTRACT_MAX_ENTRIES` / `AGENT_EXTRACT_MAX_MB` | 选配 | `20000` / `1024` | `extract`/`pack_zip` 解压炸弹上限（条目数 / 总大小 MB） |
-| `AGENT_FETCH_ALLOW_RANGES` | 选配 | `198.18.0.0/15` | `fetch_url` SSRF 白名单 |
+| `AGENT_FETCH_ALLOW_RANGES` | 选配 | 空（严格模式） | `fetch_url` SSRF 额外放行段；仅透明代理部署按需显式填写 |
 | `AGENT_LOG_ALLOWLIST` | 选配 | `/var/log` | `log_tail` 允许目录 |
 | `AGENT_SSH_HOSTS` + `AGENT_SSH_KEY_<名>` 或 `AGENT_SSH_PASSWORD_<名>` | **必配**（启用 `ssh_run`） | 空 = 整个功能关闭 | 内网主机清单与凭据（密码不进 argv/日志） |
 | `AGENT_SSH_KNOWN_HOSTS` | 选配 | 默认路径 | 不得落在 fs 可写工作区内 |
@@ -47,7 +47,7 @@
 | 音乐 | `play_music` | **restricted** | 群内语音放歌（需 `AGENT_MUSIC_API_URL` + `NAPCAT_HTTP_URL` + pysilk/ffmpeg；**群白名单硬闸**在 handler 内，未开放群调用即拒）。见 [features-interaction.md](features-interaction.md) 的「点歌 / 放歌」一节 |
 | 阶段 | `reminder_add` / `reminder_list` / `reminder_cancel` | **superuser** | 定时提醒（AC-cron-superuser-only 收窄：仅超管，私聊/群聊均可用，群友自助提醒下线；见 [features-community.md](features-community.md) 的「定时提醒」一节） |
 | 阶段 | `cron_job_add` / `cron_job_list` / `cron_job_cancel` | **superuser** | 定时自主任务（agent_turn）：自然语言创建/查看/取消自主任务（支持「每天下午2点半」「30 14 * * *」等），到点自主调工具执行并投递 |
-| 社区 | `my_group_review` | public | 群发言周点评（人格化锐评），per-user 冷却 + 同周缓存。见 [features-community.md](features-community.md) |
+| 社区 | `my_group_review` | public | 群发言周点评（人格化锐评），per-user 冷却 + 完整周缓存（本周刷新）。见 [features-community.md](features-community.md) |
 | 运维 | `system_status` | **superuser** | 主机概览：负载/内存/**swap 归因**/磁盘/进程/GPU/Docker（含本机信息，仅管理员） |
 | 运维 | `proc_detail` / `disk_usage` / `port_check` / `service_status` / `log_tail` | **superuser** | 进程（CPU/内存/**RSS/swap**）、磁盘、端口监听、systemd 服务、日志尾部（全只读） |
 | 动作 | `service_ctrl` / `docker_ps` / `docker_logs` / `docker_stats` / `docker_ctrl` / `proc_kill` / `run_build_script` / `npm_update` | **superuser** | 管理员动作类：服务/容器控制（自保护：拒 bot 自身与 DB 容器）、两段确认杀进程、构建脚本、npm 全局包更新（登记表制）；按 `AGENT_PERMISSION_LEVEL` 分档（见「权限级别与管理员动作类能力」一节） |
@@ -104,8 +104,8 @@
 > 钉进连接层，`media.py` 的图片抓取有同样的残留——当前均以「白名单 + 代理场景放行段
 > 可配置」缓解。
 
-> 透明代理（Clash 等 fake-IP）会把外网域名解析到 `198.18.0.0/15`，该段默认放行；
-> 置空 `AGENT_FETCH_ALLOW_RANGES` 可切到严格模式。
+> 透明代理（Clash 等 fake-IP）会把外网域名解析到 `198.18.0.0/15`。默认严格模式拒绝该段；
+> 只有明确依赖代理且评估过内网转发风险时，才显式设置 `AGENT_FETCH_ALLOW_RANGES=198.18.0.0/15`。
 
 **`log_tail` 只能读 `AGENT_LOG_ALLOWLIST` 指定目录下的文件（默认 `/var/log`）**，
 端口检查读 `/proc/net/tcp`，服务查询只允许 `systemctl is-active/status` —— 全部只读。

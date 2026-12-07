@@ -43,12 +43,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import math
 import os
 import re
 import time
 from collections import deque
 
 from agentcore import identity
+from agentcore.boolenv import env_bool
 from agentcore.render.table import render_table_png, split_tables
 
 logger = logging.getLogger(__name__)
@@ -81,6 +83,8 @@ MODE_FILE = "file"
 MODE_TABLE_IMAGE = "table-image"
 MODE_TEXT_IMAGE = "text-image"
 MODE_UNCONFIRMED = "forward-unconfirmed"
+MODE_TEXT_UNCONFIRMED = "text-unconfirmed"
+MODE_CHUNKED_UNCONFIRMED = "chunked-unconfirmed"
 # 发文件的结果未知（超时/断连）：可能已送达，**刻意不重发**
 MODE_FILE_UNCONFIRMED = "file-unconfirmed"
 
@@ -119,6 +123,9 @@ def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
     except ValueError:
         logger.warning("%s=%r 不是数字，回退默认值 %s", name, raw, default)
         return default
+    if not math.isfinite(value):
+        logger.warning("%s=%r 不是有限数值，回退默认值 %s", name, raw, default)
+        return default
     if value < minimum:
         logger.warning(
             "%s=%s 小于下限 %s，回退默认值 %s", name, value, minimum, default
@@ -128,17 +135,7 @@ def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
 
 
 def _env_bool(name: str, default: bool = True) -> bool:
-    raw = (os.getenv(name) or "").strip().lower()
-    if not raw:
-        return default
-    if raw in {"0", "false", "no", "off"}:
-        return False
-    if raw in {"1", "true", "yes", "on"}:
-        return True
-    # 脏值回落默认并留痕（评审 L-7：旧实现把任意非假值当真，
-    # "AGENT_TABLE_TO_IMAGE=banana" 这类笔误静默按默认走）
-    logger.warning("%s=%r 无法识别为布尔值，回落默认 %s", name, raw, default)
-    return default
+    return env_bool(name, default)
 
 
 def single_max() -> int:
@@ -219,6 +216,16 @@ def _split_on_blank_lines(text: str) -> list[str]:
     return parts
 
 
+def _trim_chunk_edges(text: str) -> str:
+    """只裁掉首尾空白行，保留内容行原有的缩进与行尾空白。"""
+    lines = text.splitlines(keepends=True)
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "".join(lines).rstrip("\r\n")
+
+
 def split_message(text: str, max_len: int = DEFAULT_SINGLE_MAX) -> list[str]:
     """按句边界切分，避免在词/代码/URL 中间断开。
 
@@ -233,7 +240,9 @@ def split_message(text: str, max_len: int = DEFAULT_SINGLE_MAX) -> list[str]:
     """
     if not text:
         return []
-    paras = [p for p in (pp.strip() for pp in _split_on_blank_lines(text)) if p]
+    paras = [
+        p for p in (_trim_chunk_edges(pp) for pp in _split_on_blank_lines(text)) if p
+    ]
     if len(paras) <= 1 and len(text) <= max_len:
         return [text]
 
@@ -261,7 +270,7 @@ def _split_long_paragraph(text: str, max_len: int) -> list[str]:
             buf += seg
             continue
         if buf:
-            chunks.append(buf.strip())
+            chunks.append(_trim_chunk_edges(buf))
             buf = ""
         if len(seg) <= max_len:
             buf = seg
@@ -284,12 +293,12 @@ def _split_long_paragraph(text: str, max_len: int) -> list[str]:
                     cut = end
             else:
                 cut = end
-            chunks.append(seg[start:cut].strip())
+            chunks.append(_trim_chunk_edges(seg[start:cut]))
             start = cut
         buf = ""
 
     if buf:
-        chunks.append(buf.strip())
+        chunks.append(_trim_chunk_edges(buf))
     # 过滤空白块（纯空格/仅符号被剥掉后可能为空）
     return [c for c in chunks if c]
 
@@ -374,6 +383,9 @@ class OutboundThrottle:
         self._sleep = sleep
         self._locks: dict[str, asyncio.Lock] = {}
         self._targets: dict[str, _Bucket] = {}
+        # target 桶被 idle 淘汰后，最小间隔锚点仍需独立保留到过期，否则下一条
+        # 会绕过 per-target 硬间隔。锚点只在 min_interval 内存活，不随桶表无界增长。
+        self._anchors: dict[str, float] = {}
         self._global = _Bucket()
         self._last_seen = 0.0
 
@@ -402,6 +414,10 @@ class OutboundThrottle:
         if bucket is not None:
             wait_min = max(wait_min, bucket.interval_wait(now, self.min_interval))
             wait_win = bucket.window_wait(now, self.per_window, self.window)
+        else:
+            last = self._anchors.get(target)
+            if last is not None and now - last < self.min_interval:
+                wait_min = max(wait_min, self.min_interval - (now - last))
         return wait_min, wait_win
 
     def wait_for(self, target: str) -> float:
@@ -430,7 +446,7 @@ class OutboundThrottle:
                 grace = max(self.max_wait - waited, 0.0)
                 wait = max(wait_min, min(wait_win, grace))
                 if wait <= _EPS:
-                    if waited >= self.max_wait:
+                    if self.max_wait > 0 and waited >= self.max_wait:
                         # M（REVIEW-6745556..d730827）：等满软上限才走到这里——
                         # 排查「这条为什么发慢了」的可见信号；正常路径（无需等待）
                         # waited=0 不打日志。32 轮迭代耗尽的极端路径另有告警。
@@ -455,6 +471,13 @@ class OutboundThrottle:
     def _record(self, target: str, now: float) -> None:
         self._global.record(now)
         self._bucket(target).record(now)
+        if self.min_interval > 0:
+            self._anchors[target] = now
+            for key, last in list(self._anchors.items()):
+                if now - last >= self.min_interval:
+                    self._anchors.pop(key, None)
+        else:
+            self._anchors.pop(target, None)
         self._evict_idle()
 
     def _evict_idle(self) -> None:
@@ -479,6 +502,7 @@ class OutboundThrottle:
     def reset(self) -> None:
         self._locks.clear()
         self._targets.clear()
+        self._anchors.clear()
         self._global = _Bucket()
 
 
@@ -540,12 +564,24 @@ async def _send_text(
     ident: int,
     text: str,
     throttle: OutboundThrottle | None = None,
-) -> None:
+) -> str:
     await _resolve_throttle(throttle).acquire(f"{kind}:{ident}")
-    if kind == "group":
-        await bot.send_group_msg(group_id=ident, message=text)
-    else:
-        await bot.send_private_msg(user_id=ident, message=text)
+    try:
+        if kind == "group":
+            await bot.send_group_msg(group_id=ident, message=text)
+        else:
+            await bot.send_private_msg(user_id=ident, message=text)
+    except Exception as e:
+        if _is_uncertain_failure(e):
+            logger.error(
+                "文本发送结果未确认：%s:%s err=%s —— 不再重发或回通用错误提示",
+                kind,
+                ident,
+                type(e).__name__,
+            )
+            return FORWARD_UNCERTAIN
+        raise
+    return FORWARD_OK
 
 
 async def _send_image(
@@ -807,19 +843,27 @@ async def deliver_reply(
                     # 评审 H-1：render 是同步 CPU（Pillow），必须卸载到线程——
                     # 否则最坏表格（30×50 全中文实测 7.3s）冻结整个事件循环
                     png = await asyncio.to_thread(render_table_png, tbl)
-                except Exception:
+                except Exception as e:
                     # 评审 M-1/L-1：渲染异常等同降级（拼回文本），不冒泡——
-                    # 否则整条回复被"出错啦"替换、剩余文本与后续表格全丢
-                    logger.exception("表格渲染异常，降级为纯文本：%r", tbl[:40])
+                    # 否则整条回复被"出错啦"替换、剩余文本与后续表格全丢。
+                    # 日志只记异常类型，表格正文可能含 LLM 输出，受 AGENT_LOG_CONTENT 约束。
+                    logger.warning("表格渲染异常，降级为纯文本：%s", type(e).__name__)
                     png = None
                 if png is None:
                     text = f"{text}\n\n{tbl}".strip() if text else tbl
                     continue
                 try:
                     await _send_image(bot, kind, ident, png, throttle)
-                except Exception:
-                    # 发送失败不拼回（可能已送达），记日志继续剩余投递
-                    logger.exception("表格图片发送失败，继续剩余投递")
+                except Exception as e:
+                    # 只有确定失败才拼回正文；超时/断连可能已送达，绝不重发。
+                    uncertain = _is_uncertain_failure(e)
+                    if not uncertain:
+                        text = f"{text}\n\n{tbl}".strip() if text else tbl
+                    logger.warning(
+                        "表格图片发送失败，继续剩余投递：%s%s",
+                        type(e).__name__,
+                        "（结果未确认，不重发）" if uncertain else "",
+                    )
             # 超出每回复表数上限的表格降级纯文本（评审 M-1：N 张表渲染耗时 N 倍）
             for tbl in tables[DEFAULT_MAX_TABLES_PER_REPLY:]:
                 text = f"{text}\n\n{tbl}".strip() if text else tbl
@@ -862,10 +906,10 @@ async def deliver_reply(
             single_max() * max_nodes(),
         )
     if len(chunks) <= 1:
-        await _send_text(
+        status = await _send_text(
             bot, kind, ident, chunks[0] if chunks else "（回复内容为空）", throttle
         )
-        return MODE_SINGLE
+        return MODE_TEXT_UNCONFIRMED if status == FORWARD_UNCERTAIN else MODE_SINGLE
 
     mode = ""
     # 2) 段数超过阈值才合并；否则逐条（≤3 条，阅读上更像真人连续发言）。
@@ -887,9 +931,12 @@ async def deliver_reply(
     if not mode:
         logger.info("逐条发送：%s chunks=%d", f"{kind}:{ident}", len(chunks))
         failed = 0
+        uncertain = 0
         for index, chunk in enumerate(chunks, 1):
             try:
-                await _send_text(bot, kind, ident, chunk, throttle)
+                status = await _send_text(bot, kind, ident, chunk, throttle)
+                if status == FORWARD_UNCERTAIN:
+                    uncertain += 1
             except Exception:
                 # 单块失败不中断：否则后面所有分块都被丢掉，用户只看到一条报错
                 failed += 1
@@ -910,5 +957,5 @@ async def deliver_reply(
                 len(chunks),
                 f"{kind}:{ident}",
             )
-        mode = MODE_CHUNKED
+        mode = MODE_CHUNKED_UNCONFIRMED if uncertain else MODE_CHUNKED
     return mode

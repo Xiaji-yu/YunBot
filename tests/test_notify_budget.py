@@ -30,6 +30,8 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 from agentcore.scheduler import notify_budget as nb
 
 
@@ -276,6 +278,16 @@ class TestSingleton:
         a = mod.get_notify_budget()
         assert a is mod.get_notify_budget()
         assert a.path == tmp_path / "s.json"
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics")
+    def test_open_part_0600_rejects_symlink(self, tmp_path):
+        target = tmp_path / "target"
+        target.write_bytes(b"keep")
+        part = tmp_path / "budget.json.part"
+        part.symlink_to(target)
+        with pytest.raises(OSError):
+            nb.open_part_0600(part)
+        assert target.read_bytes() == b"keep"
 
     def test_open_part_0600_truncates_stale_part(self, tmp_path):
         """C1 根因修正：上次崩溃留下的陈旧 .part 必须被截断，不能接着 append。"""

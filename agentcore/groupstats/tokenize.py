@@ -1,7 +1,8 @@
 """群聊文本分词：jieba 优先，缺失时降级内置 bigram。
 
 只服务「群聊词云」：把一条群消息切成候选词，由采集器累加成**词频计数**落库
-（``group_word_daily``）——**消息原文不进任何存储**（隐私口径见包 docstring）。
+（``group_word_daily``）。聚合管线本身不存原文；独立开启的 ``AGENT_GROUP_ARCHIVE``
+会把原文与长消息的完整词频写入 ``group_messages_raw``（隐私口径见包 docstring）。
 
 为什么不用 wordcloud 库的分词：它对中文按空白切（英文思维），必须外挂分词；
 jieba 是纯 Python、无编译依赖，与仓库「依赖可降级」惯例一致（silk-python /

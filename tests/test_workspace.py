@@ -70,6 +70,45 @@ class TestWorkspaceFS:
         assert not list((tmp_path / "ws" / "notes").glob("*.part"))
 
     @pytest.mark.asyncio
+    async def test_write_uses_random_temp_and_preserves_user_part_file(self, fs):
+        await fs.mkdir("notes")
+        fixed = fs.root / "notes" / "a.txt.part"
+        fixed.write_text("user-owned", encoding="utf-8")
+
+        await fs.write("notes/a.txt", "new")
+
+        assert fixed.read_text(encoding="utf-8") == "user-owned"
+        assert (fs.root / "notes" / "a.txt").read_text(encoding="utf-8") == "new"
+        assert not list((fs.root / "notes").glob(".a.txt.*.part"))
+
+    @pytest.mark.asyncio
+    async def test_delete_symlink_unlinks_link_not_target(self, fs, symlinks_supported):
+        await fs.write("target.txt", "safe")
+        link = fs.root / "link"
+        link.symlink_to(fs.root / "target.txt")
+
+        await fs.delete("link")
+
+        assert not link.is_symlink()
+        assert (fs.root / "target.txt").read_text(encoding="utf-8") == "safe"
+
+    @pytest.mark.asyncio
+    async def test_list_limits_entries_and_chars(self, fs, monkeypatch):
+        import agentcore.workspace.fs as fs_mod
+
+        await fs.mkdir(".")
+        for i in range(4):
+            (fs.root / f"file-{i}.txt").write_text("x", encoding="utf-8")
+        monkeypatch.setattr(fs_mod, "_MAX_LIST_ENTRIES", 2)
+        monkeypatch.setattr(fs_mod, "_MAX_LIST_CHARS", 20)
+
+        out = await fs.list(".")
+
+        assert "仅显示前 2 项" in out
+        assert "目录列表过长" in out
+        assert len(out) < 200
+
+    @pytest.mark.asyncio
     async def test_delete_file_and_empty_dir(self, fs):
         await fs.write("f.txt", "x")
         assert "已删除文件" in await fs.delete("f.txt")
@@ -133,6 +172,12 @@ class TestFsGitInternalProtection:
     async def test_write_inside_git_rejected(self, fs):
         with pytest.raises(ValueError, match="git 内部"):
             await fs.write(".git/hooks/pre-commit", "#!/bin/sh\nid\n")
+
+    @pytest.mark.asyncio
+    async def test_write_git_case_and_trailing_space_variants_rejected(self, fs):
+        for path in (".GIT/config", ".git /config", "sub/.gitattributes./x"):
+            with pytest.raises(ValueError, match="git 内部"):
+                await fs.write(path, "x")
 
     @pytest.mark.asyncio
     async def test_write_nested_repo_git_rejected(self, fs):
@@ -302,6 +347,27 @@ class TestFsReadSafety:
         await fs.write("a.txt", "hello")
         out = await fs.read("a.txt")
         assert out == "hello"
+
+    @pytest.mark.asyncio
+    async def test_byte_cap_truncation_is_not_silent(self, fs):
+        """REVIEW-full-4aa677a H3：2MiB 字节上限必须显式留痕。"""
+        from agentcore.workspace.fs import _MAX_READ_BYTES
+
+        await fs.mkdir(".")
+        (fs.root / "big.txt").write_bytes(b"x" * (_MAX_READ_BYTES + 1))
+        out = await fs.read("big.txt", max_chars=10 * 1024 * 1024)
+        assert "截断" in out or "仅显示" in out
+        assert len(out) < _MAX_READ_BYTES + 200
+
+    @pytest.mark.asyncio
+    async def test_read_bytes_is_raw_and_bounded(self, fs):
+        """文件发送需要独立原始字节通道，不能走文本清洗/截断。"""
+        await fs.mkdir("media")
+        data = b"\x00\xff\xfeRAW\r\n"
+        (fs.root / "media" / "blob.bin").write_bytes(data)
+        assert await fs.read_bytes("media/blob.bin", max_bytes=len(data)) == data
+        with pytest.raises(ValueError, match="上限"):
+            await fs.read_bytes("media/blob.bin", max_bytes=len(data) - 1)
 
 
 class TestPermitted:

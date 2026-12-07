@@ -1,11 +1,10 @@
-"""文件发送能力：本地缓存 + 协议端 HTTP API 上传，或降级为 OneBot base64://。"""
+"""文件发送能力：协议端 HTTP API 上传，或降级为 OneBot base64://。"""
 
 from __future__ import annotations
 
 import base64
 import logging
 import os
-from pathlib import Path
 
 import httpx
 
@@ -22,7 +21,6 @@ except Exception:  # pragma: no cover - NoneBot 未初始化时的降级
     get_driver = None
     MessageSegment = None
 
-DEFAULT_CACHE_DIR = Path("data/cache")
 NAPCAT_HTTP_URL = (os.getenv("NAPCAT_HTTP_URL") or "").strip().rstrip("/")
 NAPCAT_HTTP_TOKEN = (os.getenv("NAPCAT_HTTP_TOKEN") or "").strip()
 
@@ -73,17 +71,23 @@ def is_uncertain_send_error(err: BaseException) -> bool:
     return "timeout" in text or "timed out" in text
 
 
-def _ensure_cache_dir() -> Path:
-    path = DEFAULT_CACHE_DIR
-    path.mkdir(parents=True, exist_ok=True)
-    return path
-
-
 def _safe_filename(name: str) -> str:
-    base = Path(name or "report.md").name
-    if not base:
-        base = "report.md"
-    return base
+    if not isinstance(name, str):
+        raise ValueError("invalid filename")
+    text = name
+    if not text or not text.strip():
+        raise ValueError("filename must not be empty")
+    if text in {".", ".."}:
+        raise ValueError("invalid filename")
+    if text != text.strip():
+        raise ValueError("filename must not have leading or trailing whitespace")
+    if any(ch.isspace() and ch != " " for ch in text):
+        raise ValueError("filename only allows ordinary spaces internally")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("filename must not contain control characters")
+    if "/" in text or "\\" in text:
+        raise ValueError("filename must not contain path separators")
+    return text
 
 
 def _safe_user_id(user_id: str) -> int:
@@ -103,41 +107,31 @@ def _safe_group_id(group_id: str) -> int:
     return int(text)
 
 
-def _reconstruct_content_from_memory() -> str:
-    """尝试从 driver 的 memory 中获取最近的 assistant/tool 文本作为回退。"""
-    if get_driver is None:
-        return ""
-    try:
-        driver = get_driver()
-        memory = getattr(driver, "_agent_memory", None)
-        if memory is None:
-            return ""
-        return ""
-    except Exception:
-        return ""
+def _content_bytes(content: str | bytes) -> bytes:
+    return content if isinstance(content, bytes) else content.encode("utf-8")
 
 
-# 按路径发文件的内容上限：内容不进 prompt，20MB 足够任何文档，
-# 同时避免把整个磁盘读进内存
-_SEND_MAX_CHARS = 20 * 1024 * 1024
-# WorkspaceFS.read 的两种"读不到"提示串（它返回串，不抛异常）
-_BINARY_HINT = "(二进制文件"
-_READ_FAIL_HINT = "(读取失败"
+def _content_preview(content: str | bytes) -> str:
+    if isinstance(content, bytes):
+        return f"（二进制文件，{len(content)} 字节，未返回文本内容）"
+    suffix = "\n... (内容过长，已截断)" if len(content) > 2000 else ""
+    return content[:2000] + suffix
+
+
+# 按路径发文件的原始字节上限：超限明确拒绝，绝不静默截断。
+_SEND_MAX_BYTES = 20 * 1024 * 1024
 
 
 async def read_workspace_file(
     path: str, *, reject_prefix: str = "拒绝"
-) -> tuple[str, str, str | None]:
-    """读取工作区文件，返回 ``(内容, 文件名, 错误原因)``；成功时错误为 None。
+) -> tuple[str | bytes, str, str | None]:
+    """读取工作区原始字节，返回 ``(内容, 文件名, 错误原因)``；成功时错误为 None。
 
     两个技能（``send_workspace_file`` / ``send_markdown_file`` 的 path 分支）
-    共用这一份实现，避免"穿越判定只在一个入口生效"这类分叉。
-
-    ``WorkspaceFS.read`` 对不存在的文件是**返回提示串**而不是抛异常，
-    所以这里先 ``resolve`` + ``is_file`` 自己判——否则会把提示当内容发出去
-    （2026-10-23 线上实测）。
+    共用这一份实现，避免"穿越判定只在一个入口生效"这类分叉。文本保留为 str，
+    二进制保留为 bytes，后续 base64 不做 UTF-8 重编码。
     """
-    from agentcore.workspace.fs import WorkspaceFS
+    from agentcore.workspace.fs import WorkspaceFS, _looks_binary
     from agentcore.workspace.utils import workspace_root
 
     fs = WorkspaceFS(workspace_root())
@@ -145,24 +139,31 @@ async def read_workspace_file(
         target = fs.resolve(path)
         if not target.is_file():
             return "", "", f"文件不存在：{path}"
-        content = await fs.read(path, max_chars=_SEND_MAX_CHARS)
+        data = await fs.read_bytes(path, max_bytes=_SEND_MAX_BYTES)
     except ValueError as e:
         return "", "", f"{reject_prefix}：{e}"
+    except FileNotFoundError:
+        return "", "", f"文件不存在：{path}"
     except Exception:
         logger.exception("workspace file read failed: %s", path)
         return "", "", "读取失败，请稍后再试"
-    if content.startswith(_BINARY_HINT) or content.startswith(_READ_FAIL_HINT):
-        # 二进制/读取失败：原样发出去会是损坏文件，如实拒绝
-        return "", "", f"无法发送：{content}"
-    return content, (target.name or "file.txt"), None
+    if _looks_binary(data):
+        return data, (target.name or "file.bin"), None
+    try:
+        return data.decode("utf-8"), (target.name or "file.txt"), None
+    except UnicodeDecodeError:
+        return data, (target.name or "file.bin"), None
 
 
-async def _napcat_upload_private_file(user_id: str, content: str, filename: str) -> str:
+async def _napcat_upload_private_file(
+    user_id: str, content: str | bytes, filename: str
+) -> str:
     """通过协议端 HTTP API 上传私聊文件。"""
     if not NAPCAT_HTTP_URL:
         raise RuntimeError("NAPCAT_HTTP_URL not configured")
 
-    encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+    raw = _content_bytes(content)
+    encoded = base64.b64encode(raw).decode("ascii")
     payload = {
         "user_id": _safe_user_id(user_id),
         "file": f"base64://{encoded}",
@@ -179,16 +180,29 @@ async def _napcat_upload_private_file(user_id: str, content: str, filename: str)
             headers=headers,
         )
         resp.raise_for_status()
-        data = resp.json()
+        try:
+            data = resp.json()
+        except Exception:
+            return (
+                f"{FILE_SEND_UNCERTAIN_PREFIX} 协议端上传结果未确认："
+                "HTTP 成功但响应不是有效 JSON，不重发"
+            )
+        if not isinstance(data, dict):
+            return (
+                f"{FILE_SEND_UNCERTAIN_PREFIX} 协议端上传结果未确认："
+                "HTTP 成功但响应结构异常，不重发"
+            )
         if str(data.get("status")) == "ok" or data.get("message_id"):
             # 协议端会把这条文件消息作为「收到」事件回传（见 outbound_files），
             # 登记 file_id（精确）/ 文件名+大小（兜底）让适配层认得它的回声
-            inner = data.get("data") if isinstance(data.get("data"), dict) else {}
+            inner = data.get("data")
+            if not isinstance(inner, dict):
+                inner = {}
             note_sent_file(
                 user_id,
                 file_id=str(inner.get("file_id") or data.get("file_id") or ""),
                 name=_safe_filename(filename),
-                size=len(content.encode("utf-8")),
+                size=len(raw),
             )
             return f"{FILE_SEND_OK_PREFIX} 文件 {_safe_filename(filename)} 已通过协议端 HTTP 发送"
         return f"协议端 返回异常：{data}"
@@ -196,7 +210,7 @@ async def _napcat_upload_private_file(user_id: str, content: str, filename: str)
 
 async def _send_group_file(
     group_id: str,
-    content: str,
+    content: str | bytes,
     filename: str,
     *,
     bot=None,
@@ -221,7 +235,7 @@ async def _send_group_file(
             if not driver.bots:
                 return "Error: no bot connected"
             bot = list(driver.bots.values())[0]
-        encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+        encoded = base64.b64encode(_content_bytes(content)).decode("ascii")
         await bot.upload_group_file(
             group_id=gid, file=f"base64://{encoded}", name=_safe_filename(filename)
         )
@@ -249,7 +263,7 @@ async def _send_group_file(
 
 async def send_markdown_file(
     user_id: str,
-    content: str,
+    content: str | bytes,
     filename: str = "report.md",
     *,
     group_id: str | None = None,
@@ -263,12 +277,6 @@ async def send_markdown_file(
     ``bot`` 可选：多账号部署时由调用方指定**触发本次回复的 bot**。缺省（技能调用）
     才回落到 ``driver.bots`` 里的第一个账号——否则用户会从 A 号收到文件、B 号收到正文。
     """
-    cache_path = _ensure_cache_dir() / _safe_filename(filename)
-    try:
-        cache_path.write_text(content, encoding="utf-8")
-    except Exception:
-        logger.warning("write cache file failed: %s", cache_path, exc_info=True)
-
     if group_id:
         return await _send_group_file(group_id, content, filename, bot=bot)
 
@@ -288,9 +296,7 @@ async def send_markdown_file(
             logger.warning("协议端 HTTP upload failed: %s", e, exc_info=True)
 
     if get_driver is None or MessageSegment is None:
-        preview = content[:2000]
-        suffix = "\n... (内容过长，已截断)" if len(content) > 2000 else ""
-        return f"[文件发送失败，返回文本内容]\n{preview}{suffix}"
+        return f"[文件发送失败，返回文本内容]\n{_content_preview(content)}"
 
     try:
         if bot is None:
@@ -299,7 +305,7 @@ async def send_markdown_file(
                 return "Error: no bot connected"
             bot = list(driver.bots.values())[0]
 
-        encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+        encoded = base64.b64encode(_content_bytes(content)).decode("ascii")
         file_segment = MessageSegment(
             type="file",
             data={"file": f"base64://{encoded}", "name": _safe_filename(filename)},
@@ -309,7 +315,7 @@ async def send_markdown_file(
         note_sent_file(
             user_id,
             name=_safe_filename(filename),
-            size=len(content.encode("utf-8")),
+            size=len(_content_bytes(content)),
         )
         return f"{FILE_SEND_OK_PREFIX} 文件 {_safe_filename(filename)} 已发送"
     except Exception as e:
@@ -320,9 +326,7 @@ async def send_markdown_file(
             )
             return f"{FILE_SEND_UNCERTAIN_PREFIX} 私聊文件发送结果未确认：{e}"
         logger.warning("send file failed: %s", e, exc_info=True)
-        preview = content[:2000]
-        suffix = "\n... (内容过长，已截断)" if len(content) > 2000 else ""
-        return f"[文件发送失败，返回文本内容]\n{preview}{suffix}"
+        return f"[文件发送失败，返回文本内容]\n{_content_preview(content)}"
 
 
 def register_file_skills(registry: SkillRegistry) -> None:
@@ -331,7 +335,8 @@ def register_file_skills(registry: SkillRegistry) -> None:
     @registry.register(
         "send_markdown_file",
         "发送文件。两种用法二选一：给 `path` = 把**服务器工作区里的那个文件**原样发出去"
-        "（服务端直读、不经过你、没有字数截断；用户说「把 xxx 发我」就用这个）；"
+        "（服务端直读原始字节、不经过你；文本/二进制均可，单文件上限 20MiB，超限拒绝；"
+        "用户说「把 xxx 发我」就用这个）；"
         "给 `content` = 把你写好的文本存成文件发出去（用户说「整理成 md 发我」用这个）。"
         "群聊中自动上传群文件（无上传权限时会失败并如实告知，不会改成私发）。",
         {
@@ -354,7 +359,7 @@ def register_file_skills(registry: SkillRegistry) -> None:
         permission="public",
     )
     async def send_markdown_file_skill(
-        content: str = "",
+        content: str | bytes = "",
         path: str = "",
         filename: str = "",
         user_id: str = "",
@@ -376,14 +381,12 @@ def register_file_skills(registry: SkillRegistry) -> None:
             # 否则 send_workspace_file 的双重判断会重复。
             if not is_superuser(user_id):
                 return "无权限：仅管理员可发送服务器工作区里的文件。"
-            # 服务端直读：不经过模型，因此没有 fs_read 的 6000 字截断
+            # 服务端直读原始字节：不走 fs_read 的文本清洗/截断，空文件也可发送。
             content, name, err = await read_workspace_file(path)
             if err is not None:
                 return f"Error: {err}"
             filename = filename or name
         elif not content:
-            content = _reconstruct_content_from_memory()
-        if not content:
             return (
                 "Error: 既没有 content 也没有 path。发服务器上的文件请给 path，"
                 "发文本请给 content。"
