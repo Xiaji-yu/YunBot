@@ -36,11 +36,13 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import hmac
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -131,6 +133,8 @@ def _session_ttl_s() -> float:
         try:
             minutes = float(raw)
         except ValueError:
+            minutes = math.nan
+        if not math.isfinite(minutes):
             if not _ttl_warned:
                 logger.warning(
                     "AGENT_WEB_SESSION_TTL_MIN 非法值 %r，取默认 %d 分钟",
@@ -138,6 +142,7 @@ def _session_ttl_s() -> float:
                     _SESSION_TTL_DEFAULT_MIN,
                 )
                 _ttl_warned = True
+            minutes = _SESSION_TTL_DEFAULT_MIN
     return max(minutes, _SESSION_TTL_MIN_MIN) * 60
 
 
@@ -171,6 +176,49 @@ def _write_enabled() -> bool:
 
 def _client_ip(request) -> str:
     return request.client.host if request.client else ""
+
+
+def _trusted_proxies() -> list[str]:
+    raw = (os.getenv("AGENT_WEB_TRUSTED_PROXIES") or "").strip()
+    return [c.strip() for c in raw.split(",") if c.strip()]
+
+
+def _login_client_ip(request) -> str:
+    """登录限速取真实客户端 IP，但只信任回环或显式代理清单的转发头。"""
+    peer = _client_ip(request)
+    try:
+        addr = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer
+    trusted = addr.is_loopback
+    if not trusted:
+        for cidr in _trusted_proxies():
+            try:
+                if addr in ipaddress.ip_network(cidr, strict=False):
+                    trusted = True
+                    break
+            except ValueError:
+                continue
+    if not trusted:
+        return peer
+    forwarded = (request.headers.get("x-forwarded-for") or "").split(",", 1)[0].strip()
+    if not forwarded:
+        forwarded = (request.headers.get("x-real-ip") or "").strip()
+    try:
+        return str(ipaddress.ip_address(forwarded))
+    except ValueError:
+        return peer
+
+
+def _write_os_error(exc: OSError) -> HTTPException:
+    if exc.errno in {errno.EROFS, errno.EACCES, errno.EPERM}:
+        detail = (
+            "write_failed_read_only_or_permission；检查 systemd ProtectSystem=strict 的"
+            " ReadWritePaths 是否包含 .env/config.yaml，以及运行用户/文件属主"
+        )
+    else:
+        detail = f"write_failed: {type(exc).__name__}: {exc}"
+    return HTTPException(status_code=500, detail=detail)
 
 
 def _env_value_or_none(key: str) -> str | None:
@@ -579,12 +627,7 @@ def _backup_settings() -> dict:
         except (TypeError, ValueError):
             return default
 
-    enabled = (os.getenv("AGENT_BACKUP_ENABLED", "1") or "").strip().lower() not in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }
+    enabled = env_bool("AGENT_BACKUP_ENABLED", True)
     return {
         "enabled": enabled,
         "dir": os.getenv("AGENT_BACKUP_DIR") or cfg.get("dir") or "data/backups",
@@ -633,6 +676,19 @@ def _find_backup(directory: Path, name: str) -> Path | None:
         if it["name"] == name:
             return Path(it["path"])
     return None
+
+
+def _nudge_config_path(default: str | Path) -> Path:
+    """Web 只写 CWD/data 内的 nudge 配置，拒绝借环境变量覆盖任意文件。"""
+    raw = (os.getenv("AGENT_NUDGE_CONFIG") or "").strip() or str(default)
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    root = (Path.cwd() / "data").resolve()
+    resolved = path.resolve()
+    if path.is_symlink() or resolved == root or root not in resolved.parents:
+        raise HTTPException(status_code=422, detail="nudge_config_outside_data")
+    return path
 
 
 def _nudge_service():
@@ -2395,12 +2451,22 @@ async function save(ev) {
   }
   return false;
 }
-function logout() {
-  // 服务端会话即时作废（fire-and-forget）：只清本地的话，标签页还开着时
-  // 旧凭证被偷仍可用到 TTL。
+async function logout() {
+  // 必须等服务端撤销成功再清本地；失败时保留会话并提示重试，避免用户
+  // 以为已退出而旧凭证仍可用到 TTL。
   const s = tok();
-  if (s) fetch("api/logout", { method: "POST", headers: { "Authorization": "Bearer " + s } }).catch(() => {});
+  const btn = document.getElementById("logoutBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch("api/logout", { method: "POST", headers: { "Authorization": "Bearer " + s } });
+    if (!r.ok) throw new Error("http " + r.status);
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    toast("服务端退出失败，请重试（本地会话仍保留）", "err");
+    return;
+  }
   sessionStorage.removeItem(KEY);
+  if (btn) btn.disabled = false;
   setView("overview"); // 从任意标签退出都回到总览，避免再登录时 load 停在日志视图的「不取数」分支
   document.getElementById("login").hidden = false;
   document.getElementById("app").hidden = true;
@@ -2430,7 +2496,7 @@ function logout() {
 })();
 
 function esc(s) {
-  return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 function num(n) { return (n === null || n === undefined) ? "—" : Number(n).toLocaleString(); }
 function pct(a, b) { return (b > 0) ? Math.min(100, Math.round(a / b * 100)) : 0; }
@@ -4927,10 +4993,10 @@ function renderBackup(d) {
         (it.has_sha256 ? " · sha256 ✓" : " · 无 sha256") +
       "</span></span>" +
       '<span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">' +
-        '<button class="btn" onclick="backupVerify(\'' + nameArg + '\')"><span>校验</span></button>' +
-        '<button class="btn" onclick="backupDownload(\'' + nameArg + '\')"><span>下载</span></button>' +
+        '<button type="button" class="btn" data-backup-action="verify" data-name="' + nameArg + '"><span>校验</span></button>' +
+        '<button type="button" class="btn" data-backup-action="download" data-name="' + nameArg + '"><span>下载</span></button>' +
         (d.write_enabled && !isLatest
-          ? '<button class="btn" onclick="backupDelete(\'' + nameArg + '\')"><span>删除</span></button>'
+          ? '<button type="button" class="btn" data-backup-action="delete" data-name="' + nameArg + '"><span>删除</span></button>'
           : "") +
       "</span></div>";
   }).join("");
@@ -4968,6 +5034,18 @@ function renderBackup(d) {
         rows || '<div class="row row__v--muted">暂无备份</div>') +
       "</div></section>";
 }
+(function () {
+  const view = document.getElementById("backupView");
+  if (!view) return;
+  view.addEventListener("click", (event) => {
+    const btn = event.target.closest("button[data-backup-action]");
+    if (!btn || !view.contains(btn)) return;
+    const name = btn.getAttribute("data-name") || "";
+    const actions = { verify: backupVerify, download: backupDownload, delete: backupDelete };
+    const run = actions[btn.getAttribute("data-backup-action")];
+    if (run) run(name);
+  });
+})();
 async function backupRun() {
   const r1 = await doPost("api/backup/run", {});
   if (r1.status !== 200) {
@@ -5280,7 +5358,10 @@ def _mount_core_routes(app, _auth) -> None:
     async def _login(request: Request) -> JSONResponse:
         from agentcore.diagnostics import record as _record
 
-        ip = _client_ip(request)
+        peer_ip = _client_ip(request)
+        ip = _login_client_ip(request)
+        if not (_ip_allowed(peer_ip) or _ip_allowed(ip)):
+            raise HTTPException(status_code=403, detail="source ip not allowed")
         now = int(time.time())
         # 线3-L3（REVIEW-63f9444..858afcc）：失败 IP 键的过期清理（对照
         # _used_confirms 的 stale 清理），防 IPv6 轮换/伪造源下键无界增长
@@ -5292,8 +5373,6 @@ def _mount_core_routes(app, _auth) -> None:
         for k in stale:
             _login_fails.pop(k, None)
             _login_lock_notified.discard(k)
-        if not _ip_allowed(ip):
-            raise HTTPException(status_code=403, detail="source ip not allowed")
 
         def _fail_list() -> list:
             fails = [
@@ -6219,6 +6298,8 @@ def _mount_settings_write_routes(app, _auth) -> None:
                 raise HTTPException(status_code=409, detail=str(e)) from e
             except cw.EnvWriteError as e:
                 raise HTTPException(status_code=500, detail=str(e)) from e
+            except OSError as e:
+                raise _write_os_error(e) from e
         old_value = result.old
         backup = result.backup
         if scope == "yaml":
@@ -6674,10 +6755,7 @@ def _mount_nudge_write_routes(app, _auth) -> None:
 
         # 配置路径不依赖服务实例：targets 还是空时服务根本没注册，
         # 而"写下第一个目标"恰恰是启用它的前提
-        path = Path(
-            (os.getenv("AGENT_NUDGE_CONFIG") or "").strip()
-            or nudge_mod.DEFAULT_CONFIG_FILE
-        )
+        path = _nudge_config_path(nudge_mod.DEFAULT_CONFIG_FILE)
         # 前端只提交 UI 渲染的字段：缺的键必须沿用当前配置，不能掉回
         # 内置默认（否则改一次 max_chars 就把 max_failures /
         # retry_delay_seconds 这类没上 UI 的参数静默重置）
@@ -6741,7 +6819,7 @@ def _mount_nudge_write_routes(app, _auth) -> None:
                         old.unlink(missing_ok=True)
                 ok = nudge_mod.save_nudge_config(path, cfg)
             except OSError as e:
-                raise HTTPException(status_code=500, detail=f"write_failed: {e}") from e
+                raise _write_os_error(e) from e
         if not ok:
             raise HTTPException(status_code=500, detail="write_failed")
         svc = _nudge_service()
@@ -6887,7 +6965,7 @@ def _mount_persona_write_routes(app, _auth) -> None:
             except ValueError as e:
                 raise HTTPException(status_code=422, detail=str(e)) from e
             except OSError as e:
-                raise HTTPException(status_code=500, detail=str(e)) from e
+                raise _write_os_error(e) from e
         from agentcore.diagnostics import record as _record
 
         _record(
@@ -6958,7 +7036,7 @@ def _mount_persona_write_routes(app, _auth) -> None:
             except ValueError as e:
                 raise HTTPException(status_code=422, detail=str(e)) from e
             except OSError as e:
-                raise HTTPException(status_code=500, detail=str(e)) from e
+                raise _write_os_error(e) from e
         if not ok:
             raise HTTPException(status_code=404, detail="persona_not_found")
         from agentcore.diagnostics import record as _record

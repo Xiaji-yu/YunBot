@@ -41,9 +41,10 @@ import os
 import re
 import secrets
 import shlex
-import signal
 import time
+from pathlib import Path
 
+from agentcore.logging_setup import log_text
 from agentcore.runtime_env import (
     cgroup_text,
     container_id,
@@ -51,15 +52,21 @@ from agentcore.runtime_env import (
     in_container,
 )
 from agentcore.safety import fence_untrusted
-from agentcore.skills.command_util import run_action, run_readonly, which
+from agentcore.skills.command_util import (
+    _kill_process_group,
+    read_limited_output,
+    run_action,
+    run_readonly,
+    which,
+)
 from agentcore.skills.levels import at_least
 from agentcore.workspace.utils import is_superuser, workspace_root
 
 logger = logging.getLogger(__name__)
 
 # 服务名/容器名/脚本名形状（与 ops_skills._UNIT_RE 同口径）
-_UNIT_RE = re.compile(r"^[A-Za-z0-9@._:-]{1,64}$")
-_CONTAINER_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._:-]{0,63}$")
+_CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 _SERVICE_ACTIONS = {"restart", "start", "stop"}
@@ -369,6 +376,24 @@ def _scan_pids(pattern: str) -> list[int]:
 _SELF_PID = os.getpid()
 
 
+def _proc_starttime(pid: int) -> str | None:
+    """Linux /proc field 22；用于确认同一 PID 没有被复用。"""
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        return text.rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def _pid_matches(pid: int, pattern: str) -> bool:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmd = f.read().replace(b"\x00", b" ").decode("utf-8", "replace")
+    except OSError:
+        return False
+    return pattern in cmd
+
+
 def _kill_targets(pattern: str) -> list[int]:
     """过滤后的可杀 pid：排除 pid 1 与 bot 自身（不可回退动作的硬边界）。"""
     return [p for p in _scan_pids(pattern) if p > 1 and p != _SELF_PID]
@@ -391,18 +416,20 @@ async def proc_kill(
     ttl = _env_int("AGENT_KILL_CONFIRM_TTL", 120, 5, 3600)
     _prune_pending(now, ttl)
     key = (user_id or "-", pattern, signal)
-    pids = await asyncio.to_thread(_kill_targets, pattern)
-    if len(pids) > _MAX_KILL_PIDS:
-        return (
-            f"拒绝：pattern {pattern!r} 匹配到 {len(pids)} 个进程"
-            f"（上限 {_MAX_KILL_PIDS}）——请把 pattern 配得更具体"
-        )
-    if not pids:
-        return f"没有匹配 {pattern!r} 的进程（pid 1 与 bot 自身被刻意排除）"
-
     if not token:
+        pids = await asyncio.to_thread(_kill_targets, pattern)
+        if len(pids) > _MAX_KILL_PIDS:
+            return (
+                f"拒绝：pattern {pattern!r} 匹配到 {len(pids)} 个进程"
+                f"（上限 {_MAX_KILL_PIDS}）——请把 pattern 配得更具体"
+            )
+        if not pids:
+            return f"没有匹配 {pattern!r} 的进程（pid 1 与 bot 自身被刻意排除）"
+        targets = {pid: _proc_starttime(pid) for pid in pids}
+        if any(start is None for start in targets.values()):
+            return "拒绝：无法读取目标进程启动时间，不能安全确认 PID 集合"
         new_token = secrets.token_hex(4)
-        _PENDING[key] = {"token": new_token, "ts": now}
+        _PENDING[key] = {"token": new_token, "ts": now, "targets": targets}
         return (
             f"确认：将向 {len(pids)} 个进程发送 SIG{signal}：{pids}\n"
             f"确认码 {new_token}（{ttl} 秒内有效）。"
@@ -414,11 +441,19 @@ async def proc_kill(
         _PENDING.pop(key, None)
         return "错误：确认码不正确或已过期——请重新发起（不带 token 调用一次）"
 
-    # 二次调用时**重新解析** pid：进程可能已退出/新生，按当前状态执行
-    pids = await asyncio.to_thread(_kill_targets, pattern)
+    # 只处决首轮已确认的 PID；启动时间或 cmdline 变化即跳过，绝不处决新匹配进程。
+    pids: list[int] = []
+    for pid, start in pending["targets"].items():
+        if pid <= 1 or pid == _SELF_PID:
+            continue
+        if _proc_starttime(pid) != start:
+            continue
+        if not _pid_matches(pid, pattern):
+            continue
+        pids.append(pid)
     _PENDING.pop(key, None)
     if not pids:
-        return "目标进程已不存在，未执行任何操作"
+        return "已确认进程均已退出、被复用或不再匹配，未执行任何操作"
     sig = _KILL_SIGNALS[signal]
     results = []
     for pid in pids:
@@ -442,6 +477,9 @@ async def proc_kill(
 
 
 # ---------- 构建脚本 ----------
+_MAX_BUILD_OUTPUT_BYTES = 64 * 1024
+
+
 def _args_ok(args: str, root) -> tuple[list[str] | None, str]:
     """构建脚本参数：shlex 拆分 + shell 元字符拒绝 + 路径参数遏制在工作区内。"""
     if not args or not args.strip():
@@ -493,7 +531,12 @@ async def run_build_script(name: str, args: str = "") -> str:
     # REVIEW-de09478..workdir M1）——防守叠加：medium 档起步 + superuser 双层
     # 闸 + fs.write 的 0600 原子写剥执行位 + tar/unzip 解压后条目执行位清除 +
     # 输出过围栏（防构建日志夹带注入文本）。
-    logger.info("build script: %s %s (timeout=%ss)", script, parts, timeout)
+    logger.info(
+        "build script: %s %s (timeout=%ss)",
+        script,
+        log_text(repr(parts), None),
+        timeout,
+    )
     try:
         proc = await asyncio.create_subprocess_exec(
             str(script),
@@ -508,19 +551,20 @@ async def run_build_script(name: str, args: str = "") -> str:
     except Exception as e:
         return f"(启动失败：{e})"
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        out, truncated = await asyncio.wait_for(
+            read_limited_output(proc, _MAX_BUILD_OUTPUT_BYTES), timeout=timeout
+        )
     except TimeoutError:
-        # D1（REVIEW 2026-11-02）：杀整个进程组，孙进程不成孤儿
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            proc.kill()
-        await proc.wait()
+        await _kill_process_group(proc)
         return f"(构建超时 {timeout}s，已终止)"
     except Exception as e:
         logger.exception("build script failed")
         return f"(执行失败：{e})"
+    if truncated:
+        await _kill_process_group(proc)
     text = (out or b"").decode("utf-8", errors="replace").strip()
+    if truncated:
+        text += "\n…（输出超过字节上限，已截断并终止进程）"
     lines = text.splitlines()
     if len(lines) > 60:
         text = "\n".join(lines[:60]) + f"\n…（仅显示前 60 行，共 {len(lines)} 行）"
@@ -545,6 +589,7 @@ async def run_build_script(name: str, args: str = "") -> str:
 # **不强制 --ignore-scripts**：登记动作即信任该包及其上游账号；全局 CLI
 # 常靠 postinstall 装平台二进制，强制忽略会把它搞坏。
 _NPM_UPDATE_TIMEOUT = 90
+_MAX_NPM_OUTPUT_BYTES = 64 * 1024
 
 
 def _npm_global_packages() -> set[str]:
@@ -604,7 +649,13 @@ async def npm_update(package: str, dry_run: bool = False, uid: str = "-") -> str
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
     }
-    logger.info("npm update: uid=%s cwd=%s cmd=%r dry_run=%s", uid, root, cmd, dry_run)
+    logger.info(
+        "npm update: uid=%s cwd=%s cmd=%s dry_run=%s",
+        uid,
+        root,
+        log_text(repr(cmd), None),
+        dry_run,
+    )
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -619,20 +670,23 @@ async def npm_update(package: str, dry_run: bool = False, uid: str = "-") -> str
         logger.exception("npm update spawn failed")
         return "(执行失败，请稍后再试)"
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=_NPM_UPDATE_TIMEOUT)
+        out, truncated = await asyncio.wait_for(
+            read_limited_output(proc, _MAX_NPM_OUTPUT_BYTES),
+            timeout=_NPM_UPDATE_TIMEOUT,
+        )
     except TimeoutError:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            proc.kill()
-        await proc.wait()
+        await _kill_process_group(proc)
         return f"(npm update 超时 {_NPM_UPDATE_TIMEOUT}s，已终止整个进程组)"
     except Exception:
         logger.exception("npm update failed")
         proc.kill()
         await proc.wait()
         return "(执行失败，请稍后再试)"
+    if truncated:
+        await _kill_process_group(proc)
     text = (out or b"").decode("utf-8", errors="replace").strip()
+    if truncated:
+        text += "\n…（输出超过字节上限，已截断并终止进程）"
     if len(text) > 4000:
         text = text[:4000] + "\n…（输出过长，已截断至 4000 字符）"
     text = text or "(无输出)"
@@ -852,4 +906,6 @@ def register_action_skills(registry) -> None:
         ) -> str:
             if not is_superuser(user_id):
                 return "无权限：仅管理员可更新 npm 全局包。"
+            if not at_least("medium"):
+                return _LOW_DENIED.format("npm 全局包更新")
             return await npm_update(package, dry_run, uid=user_id)

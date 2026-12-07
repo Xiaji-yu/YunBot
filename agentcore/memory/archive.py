@@ -25,7 +25,7 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 DEFAULT_KEEP_DAYS = 7
-# L6：单次扫描最多**读取**的行数（在 iter_records 内按读取行数封顶，
+# L6：单次扫描最多**读取**的行数（iter_records/read_since 都按读取行数封顶，
 # 防水位线落后时仍全量 json.loads 拖慢调用方；归档是 7 天滚动的小文件，量级可控）
 _MAX_SCAN_LINES = 200_000
 # M11：身份缓存上限，防未知 session 刷爆内存（超限后不再新增，查询仍照常进行）
@@ -163,26 +163,72 @@ class MessageArchive:
                 )
                 break
 
+    @staticmethod
+    def _iter_lines_reverse(path: Path):
+        """按字节块倒序读文件行，避免为了找最新记录把整文件载入内存。"""
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            position = f.tell()
+            remainder = b""
+            while position > 0:
+                size = min(64 * 1024, position)
+                position -= size
+                f.seek(position)
+                lines = (f.read(size) + remainder).split(b"\n")
+                remainder = lines[0]
+                yield from reversed(lines[1:])
+            if remainder:
+                yield remainder
+
     def read_since(self, after_id: int, limit: int = 200) -> list[dict]:
         """返回与 store.messages_after 同形状的记录，供蒸馏使用。
 
-        不带 user_id（用户身份不进蒸馏）；group_id 保留——蒸馏侧靠它做
-        私聊过滤（M1：无 group_id 的归档记录无法证明是群消息，宁可漏蒸）。
-        读取行数由 iter_records 的扫描上限保护（L6）。
+        不带 user_id；group_id 保留供私聊过滤。读取从最新文件、最新行开始，
+        水位靠后时不会再被最旧文件的扫描上限挡住；结果仍按 id 升序返回。
         """
+        if limit <= 0:
+            return []
         out: list[dict] = []
-        for rec in self.iter_records(after_id, limit=_MAX_SCAN_LINES):
-            out.append(
-                {
-                    "id": int(rec.get("id") or 0),
-                    "session_id": str(rec.get("session_id") or ""),
-                    "group_id": rec.get("group_id"),
-                    "role": rec.get("role") or "",
-                    "content": rec.get("content") or "",
-                }
-            )
-            if len(out) >= limit:
+        scanned = 0
+        cap_hit = False
+        for path in reversed(self._files()):
+            try:
+                for raw_line in self._iter_lines_reverse(path):
+                    scanned += 1
+                    if scanned > _MAX_SCAN_LINES:
+                        cap_hit = True
+                        break
+                    try:
+                        line = raw_line.decode("utf-8").strip()
+                        if not line:
+                            continue
+                        rec = json.loads(line)
+                        record_id = int(rec.get("id") or 0)
+                    except (AttributeError, UnicodeError, ValueError, TypeError):
+                        logger.warning(
+                            "archive: skipping corrupt line in %s", path.name
+                        )
+                        continue
+                    if record_id > after_id:
+                        out.append(
+                            {
+                                "id": record_id,
+                                "session_id": str(rec.get("session_id") or ""),
+                                "group_id": rec.get("group_id"),
+                                "role": rec.get("role") or "",
+                                "content": rec.get("content") or "",
+                            }
+                        )
+                        if len(out) >= limit:
+                            break
+            except OSError:
+                logger.exception("archive read failed: %s", path)
+            if len(out) >= limit or cap_hit:
                 break
+        if cap_hit:
+            logger.warning(
+                "archive: scan hit read cap (%d lines), stopping early", _MAX_SCAN_LINES
+            )
         out.sort(key=lambda r: r["id"])
         return out
 

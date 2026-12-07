@@ -10,6 +10,7 @@ import io
 
 from PIL import Image
 
+from agentcore.render import table as table_mod
 from agentcore.render.branding import BRAND_HEIGHT
 from agentcore.render.style import INK, PAPER, PAPER_2
 from agentcore.render.table import (
@@ -70,6 +71,19 @@ class TestSplitTables:
         assert len(tables) == 2
         assert "前言" in rest and "中场" in rest and "结语" in rest
         assert "|" not in rest
+
+    def test_table_inside_code_fence_is_not_extracted(self):
+        fenced = f"```python\n{TABLE}\n```"
+        tables, rest = split_tables(fenced)
+        assert tables == []
+        assert rest == fenced
+
+    def test_only_table_outside_code_fence_is_extracted(self):
+        fenced = f"```md\n{TABLE}\n```"
+        tables, rest = split_tables(f"前言\n\n{TABLE}\n\n{fenced}\n\n结语")
+        assert len(tables) == 1
+        assert fenced in rest
+        assert "前言" in rest and "结语" in rest
 
     def test_empty_text(self):
         assert split_tables("") == ([], "")
@@ -184,13 +198,24 @@ class TestRenderGuards:
         assert render_table_png("\n".join(rows)) is not None
         assert any("仅显示前" in t for t in drawn), f"未绘制截断注释：{drawn[-5:]}"
 
-    def test_overlong_cell_truncated(self):
+    def test_overlong_cell_truncated(self, monkeypatch):
         from agentcore.render.table import _MAX_CELL_CHARS
 
         long_cell = "长" * (_MAX_CELL_CHARS + 500)
         tbl = f"| 表头 |\n|---|\n| {long_cell} |"
+        captured: list[str] = []
+        real_fit = table_mod._fit_text
+
+        def spy_fit(font, text, max_w):
+            captured.append(text)
+            return real_fit(font, text, max_w)
+
+        monkeypatch.setattr(table_mod, "_fit_text", spy_fit)
         png = render_table_png(tbl)
-        assert png is not None  # 渲染成功（截断加省略号），不再 O(n²) 挂住
+        assert png is not None
+        assert any(
+            len(text) == _MAX_CELL_CHARS + 1 and text.endswith("…") for text in captured
+        ), "超长单元格必须在测量/绘制前真实截断"
 
     def test_fit_text_binary_search(self):
         from agentcore.render.table import _fit_text, _load_font

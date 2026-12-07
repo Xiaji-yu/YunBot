@@ -566,11 +566,13 @@ def _draw_spark(
 
 
 def _draw_header(draw: ImageDraw.ImageDraw, ov: Mapping[str, Any], ts: float) -> None:
-    f_host = _font(HOST_SIZE, bold=True)
+    host = str(ov.get("host") or "总控台")
+    f_host = font_for(host, HOST_SIZE, bold=True)
+    host = _fit(f_host, host, W - 2 * PAD)
     header_top = BRAND_HEIGHT + PAD
     draw.text(
         (PAD, _baseline(header_top, HOST_LINE_H, f_host)),
-        str(ov.get("host") or "总控台"),
+        host,
         font=f_host,
         fill=INK,
         anchor="ls",

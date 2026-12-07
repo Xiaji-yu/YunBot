@@ -25,14 +25,15 @@ import urllib.parse as up
 
 import httpx
 
+from agentcore.logging_setup import log_text
 from agentcore.safety import fence_untrusted, ip_in_forbidden_range
 
 logger = logging.getLogger(__name__)
 
 _ALLOWED_SCHEMES = {"http", "https"}
 # 透明代理 / fake-IP 模式（Clash 等）会把外网域名解析到 198.18.0.0/15 保留段。
-# 这类地址只在本机代理内可路由，不构成对内网的访问，因此默认放行；置空则严格模式。
-_DEFAULT_ALLOW_RANGES = "198.18.0.0/15"
+# 默认严格拒绝；只有部署者显式配置 AGENT_FETCH_ALLOW_RANGES 才放行代理段。
+_DEFAULT_ALLOW_RANGES = ""
 _TIMEOUT = httpx.Timeout(15.0, connect=8.0)
 _MAX_BYTES = 2 * 1024 * 1024
 _MAX_REDIRECTS = 3
@@ -99,7 +100,7 @@ async def fetch_page_raw(url: str) -> tuple[str | None, str]:
     """抓取并抽取正文，返回 (正文, 最终URL)；失败返回 (None, 原因说明)。"""
     reason = await url_rejection_reason(url)
     if reason:
-        logger.warning("fetch_url rejected: %s (%s)", url[:120], reason)
+        logger.warning("fetch_url rejected: %s (%s)", log_text(url, 120), reason)
         return None, f"拒绝抓取：{reason}"
 
     import trafilatura
@@ -135,6 +136,7 @@ async def fetch_page_raw(url: str) -> tuple[str | None, str]:
             else:
                 return None, "抓取失败：重定向次数过多"
     except httpx.HTTPError as e:
+        logger.warning("fetch_url failed: %s", log_text(str(e), 300))
         return None, f"抓取失败：{type(e).__name__} {e}"
 
     try:

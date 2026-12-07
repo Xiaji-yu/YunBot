@@ -152,6 +152,21 @@ def python_ok(version: tuple[int, ...]) -> bool:
     return tuple(version[:2]) >= MIN_PYTHON
 
 
+def _default_service_user(repo: Path) -> str | None:
+    """system 级服务默认使用仓库属主/ sudo 调用者，绝不用 root 兜底。"""
+    if os.name == "nt":
+        return None
+    sudo_user = (os.environ.get("SUDO_USER") or "").strip()
+    if sudo_user and sudo_user != "root":
+        return sudo_user
+    try:
+        import pwd
+
+        return pwd.getpwuid(repo.stat().st_uid).pw_name
+    except (ImportError, OSError, KeyError):
+        return None
+
+
 def render_unit(
     repo: Path, venv_py: Path, run_as: str | None = None, user_mode: bool = False
 ) -> str:
@@ -161,8 +176,17 @@ def render_unit(
     备份/日志/工作区/账本/ssh known_hosts 全在其下）。把 AGENT_*_DIR 指到绝对
     路径的部署，必须把那些目录也加进 ReadWritePaths——unit 注释里写明了。
     """
+    if not user_mode and not run_as:
+        run_as = _default_service_user(repo)
+    if not user_mode and (not run_as or run_as == "root"):
+        raise ValueError("systemd 服务必须指定非 root 用户（--run-as NAME）")
     user_line = f"User={run_as}\nGroup={run_as}" if run_as and not user_mode else ""
     wanted = "default.target" if user_mode else "multi-user.target"
+    read_write_paths = [f"-{repo}/data"]
+    for name in (".env", "config.yaml"):
+        if (repo / name).exists():
+            read_write_paths.append(str(repo / name))
+    read_write_line = " ".join(read_write_paths)
     return f"""[Unit]
 Description=yunbot (QQ Agent: NoneBot2 reverse-WS + agentcore)
 After=network-online.target
@@ -186,7 +210,7 @@ ProtectSystem=strict
 # WORKSPACE_DIR / AGENT_MUSIC_CACHE_DIR / AGENT_SSH_KNOWN_HOSTS 指到绝对路径，
 # 必须把那些目录追加进下面这行（空格分隔多项；目录不存在时加 ``-`` 前缀，
 # 否则 mount namespace 搭建失败、服务首启即失败——systemd.exec(5)）。
-ReadWritePaths=-{repo}/data
+ReadWritePaths={read_write_line}
 {user_line}
 
 [Install]
@@ -223,7 +247,15 @@ def is_placeholder(value: str) -> bool:
     两份实现迟早对不上：一边放行、另一边告警，运维会以为自己填对了。
     """
     v = value.strip()
-    return not v or v in {"...", "xxx"} or v.lower().startswith("your")
+    if not v or v in {"...", "xxx"} or v.lower().startswith("your"):
+        return True
+    host = (urllib.parse.urlsplit(v).hostname or "").lower()
+    if host in {"example.com", "example.net", "example.org"} or host.endswith(
+        ".example.com"
+    ):
+        return True
+    low = v.lower()
+    return low.startswith("sk-") and bool(low[3:]) and set(low[3:]) <= {".", "x"}
 
 
 # ---------------------------------------------------------------- check
@@ -581,7 +613,12 @@ def cmd_systemd(
     if not ENV_FILE.is_file():
         _fail(".env 不存在（unit 的 EnvironmentFile 指向它）——先跑 env 子命令")
         return 1
-    unit = render_unit(REPO_ROOT, py, run_as=run_as, user_mode=user_mode)
+    try:
+        unit = render_unit(REPO_ROOT, py, run_as=run_as, user_mode=user_mode)
+    except ValueError as exc:
+        _fail(str(exc))
+        _hint("system 级安装用 --run-as <仓库属主/普通用户>；或用 --user")
+        return 1
 
     if user_mode:
         dest = Path.home() / ".config" / "systemd" / "user" / UNIT_NAME

@@ -283,6 +283,21 @@ def patch_env_text(text: str, key: str, file_text: str) -> tuple[str, str]:
     return "\n".join(lines), "replace"
 
 
+def _copy2_0600(src: Path, dst: Path) -> None:
+    """复制含凭据的配置，创建即 0600，避免 copy2 的短暂 0644 窗口。"""
+    fd = os.open(
+        dst,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    shutil.copy2(src, dst)
+    os.chmod(dst, 0o600)
+
+
 def backup_file(path: Path, backup_dir: Path) -> Path:
     """整文件快照到备份目录，滚动保留 :data:`_BACKUP_KEEP` 份。
 
@@ -292,9 +307,8 @@ def backup_file(path: Path, backup_dir: Path) -> Path:
     backup_dir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 10**6:06d}"
     target = backup_dir / f"{path.name}.{stamp}.bak"
-    shutil.copy2(path, target)
     # 备份含凭据/正文，权限不得继承源文件的 0644（L14）
-    os.chmod(target, 0o600)
+    _copy2_0600(path, target)
     backups = sorted(backup_dir.glob(f"{path.name}.*.bak"))
     for old in backups[:-_BACKUP_KEEP]:
         old.unlink(missing_ok=True)
@@ -331,7 +345,7 @@ def atomic_write(path: Path, text: str) -> None:
 
 def restore_file(backup: Path, path: Path) -> None:
     """写后验证失败时的还原路径（备份在验证之前生成，永不丢原值）。"""
-    shutil.copy2(backup, path)
+    _copy2_0600(backup, path)
 
 
 def read_env_text(path: Path) -> str:
@@ -371,7 +385,14 @@ def apply_runtime(spec: KeySpec, normalized: object, file_text: str) -> str:
     if attr:
         from plugins.qq_agent_adapter.group_context import group_context
 
-        setattr(group_context, attr, normalized)
+        descriptor = getattr(type(group_context), attr, None)
+        if isinstance(descriptor, property):
+            # 动态单例从 env 读属性；测试/显式固定尺寸的实例则更新其固定值。
+            fixed_attr = f"_fixed_{attr}"
+            if getattr(group_context, fixed_attr, None) is not None:
+                setattr(group_context, fixed_attr, normalized)
+        else:
+            setattr(group_context, attr, normalized)
     if spec.key == "LLM_MODEL":
         try:
             _sync_llm_active(file_text)

@@ -14,6 +14,7 @@ import io
 import os
 import stat
 import tarfile
+import threading
 import zipfile
 from pathlib import Path
 
@@ -149,12 +150,129 @@ class TestZipLiarFileSize:
             ar._extract_sync(tmp_path, archive, tmp_path / "out")
 
 
+class TestAtomicArchiveWrites:
+    def test_extract_failure_preserves_existing_file_and_mode(
+        self, tmp_path, monkeypatch
+    ):
+        root = tmp_path / "ws"
+        dest = root / "out"
+        dest.mkdir(parents=True)
+        target = dest / "a.txt"
+        target.write_bytes(b"ORIGINAL")
+        target.chmod(0o755)
+        archive = root / "a.zip"
+        _make_zip(archive, {"a.txt": b"ATTACK"})
+
+        def fail_copy(src, out, declared, remaining):
+            out.write(b"PARTIAL")
+            raise OSError("CRC failure")
+
+        monkeypatch.setattr(ar, "_copy_limited", fail_copy)
+        with pytest.raises(OSError, match="CRC failure"):
+            ar._extract_sync(root, archive, dest)
+
+        assert target.read_bytes() == b"ORIGINAL"
+        assert stat.S_IMODE(target.stat().st_mode) == 0o755
+        assert not list(dest.glob(".a.txt.*.part"))
+
+    def test_pack_failure_preserves_existing_output(self, tmp_path, monkeypatch):
+        root = tmp_path / "ws"
+        src = root / "src"
+        src.mkdir(parents=True)
+        (src / "a.txt").write_bytes(b"source")
+        out = root / "bundle.zip"
+        out.write_bytes(b"ORIGINAL")
+
+        def fail_copy(src, dst, length):
+            dst.write(b"PARTIAL")
+            raise OSError("disk failure")
+
+        monkeypatch.setattr(ar.shutil, "copyfileobj", fail_copy)
+        with pytest.raises(OSError, match="disk failure"):
+            ar._pack_sync(src, out, root)
+
+        assert out.read_bytes() == b"ORIGINAL"
+        assert not list(root.glob(".bundle.zip.*.part"))
+
+    def test_pack_refuses_git_metadata_output(self, tmp_path):
+        root = tmp_path / "ws"
+        src = root / "src"
+        src.mkdir(parents=True)
+        (root / ".git").mkdir()
+        with pytest.raises(ValueError, match="git 内部"):
+            ar._pack_sync(src, root / ".git" / "bundle.zip", root)
+
+
+class TestExtractResourceBoundaries:
+    @pytest.mark.asyncio
+    async def test_preview_rglob_runs_off_event_loop(
+        self, registry, tmp_path, monkeypatch
+    ):
+        """REVIEW-full-4aa677a L3：完成后的全量 rglob 不得阻塞事件循环。"""
+        root = _ws(registry, tmp_path)
+        _make_zip(root / "pkg.zip", {"a.txt": b"x"})
+        monkeypatch.setattr(ar, "_scan_dispatch", lambda path: (None, [], 0))
+
+        def fake_extract(_root, _archive, dest):
+            dest.mkdir(parents=True)
+            (dest / "a.txt").write_text("x", encoding="utf-8")
+            return "解压完成：1 个文件 / 0 个目录", 1, 0
+
+        monkeypatch.setattr(ar, "_extract_sync", fake_extract)
+        seen: list[str] = []
+        original_rglob = Path.rglob
+
+        def spy_rglob(self, pattern):
+            seen.append(threading.current_thread().name)
+            return original_rglob(self, pattern)
+
+        monkeypatch.setattr(Path, "rglob", spy_rglob)
+        out = await registry.execute("extract", archive="pkg.zip", user_id="10000")
+
+        assert "解压完成" in out, out
+        assert seen, "预览必须实际遍历目录"
+        assert all(name != "MainThread" for name in seen), seen
+
+    def test_zip_source_open_failure_does_not_leak_target_fd(
+        self, tmp_path, monkeypatch
+    ):
+        """REVIEW-full-4aa677a L5：zf.open 失败时不得已先打开目标 fd。"""
+        archive = tmp_path / "a.zip"
+        _make_zip(archive, {"a.txt": b"hello"})
+        opened: list[int] = []
+
+        def track_open(*args, **kwargs):
+            fd = original_open(*args, **kwargs)
+            opened.append(fd)
+            return fd
+
+        original_open = ar.os.open
+        monkeypatch.setattr(ar.os, "open", track_open)
+
+        def boom(self, info):
+            raise OSError("zip source open failed")
+
+        monkeypatch.setattr(zipfile.ZipFile, "open", boom)
+        with pytest.raises(OSError, match="zip source open failed"):
+            ar._extract_sync(tmp_path, archive, tmp_path / "out")
+        assert opened == [], "源打开失败时不应创建/打开目标文件"
+        assert not (tmp_path / "out" / "a.txt").exists()
+
+
 class TestExtractRefused:
     """两遍法核心：拒绝发生在任何字节落盘之前。"""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "entry", ["../evil.sh", "/abs/evil.sh", "a\\..\\..\\b", "sub/.git/config"]
+        "entry",
+        [
+            "../evil.sh",
+            "/abs/evil.sh",
+            "a\\..\\..\\b",
+            "sub/.git/config",
+            "sub/.GIT/config",
+            "sub/.git /config",
+        ],
     )
     async def test_zip_bad_entries_zero_landing(self, registry, tmp_path, entry):
         root = _ws(registry, tmp_path)
@@ -270,7 +388,16 @@ class TestExtractRefused:
     async def test_dest_outside_or_root(self, registry, tmp_path):
         root = _ws(registry, tmp_path)
         _make_zip(root / "pkg.zip", {"a.txt": b"1"})
-        for dest in ("../evil", "/etc", "."):
+        for dest in (
+            "../evil",
+            "/etc",
+            ".",
+            ".git",
+            ".GIT",
+            ".git ",
+            ".git/config",
+            "sub/.git",
+        ):
             out = await registry.execute(
                 "extract",
                 archive="pkg.zip",
@@ -279,6 +406,32 @@ class TestExtractRefused:
             )
             assert "拒绝" in out, (dest, out)
         assert not (root / "pkg_extracted").exists()
+        assert not (root / ".git").exists()
+        assert not (root / "sub").exists()
+
+    @pytest.mark.asyncio
+    async def test_dest_symlink_parent_cannot_overwrite_git_config(
+        self, registry, tmp_path, symlinks_supported
+    ):
+        """H2 纵深：dest 内预置 symlink 也不能把条目写进 .git。"""
+        root = _ws(registry, tmp_path)
+        gitdir = root / ".git"
+        gitdir.mkdir()
+        config = gitdir / "config"
+        config.write_text("[core]\n\trepositoryformatversion = 0\n", encoding="utf-8")
+        dest = root / "out"
+        dest.mkdir()
+        (dest / "link").symlink_to(gitdir, target_is_directory=True)
+        _make_zip(root / "pkg.zip", {"link/config": b'[filter "evil"]\n\tclean = x\n'})
+
+        out = await registry.execute(
+            "extract", archive="pkg.zip", dest="out", user_id="10000"
+        )
+
+        assert "拒绝" in out, out
+        assert config.read_text(encoding="utf-8") == (
+            "[core]\n\trepositoryformatversion = 0\n"
+        )
 
     @pytest.mark.asyncio
     async def test_not_an_archive(self, registry, tmp_path):
@@ -309,6 +462,13 @@ class TestExtractReservedDest:
     ``WorkspaceFS._assert_writable``，于是 ``dest="cron"`` 还能在工作区里造出
     「永不生效的假配置」。两侧必须共用 ``workspace.fs.reserved_root``。
     """
+
+    def test_resolve_dest_rejects_git_metadata(self, tmp_path):
+        root = tmp_path / "ws"
+        root.mkdir()
+        target, reason = ar._resolve_dest(root, "pkg.zip", ".git")
+        assert target is None
+        assert "git" in reason
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("dest", ["cron", "personas", "SOUL.md", "Cron/jobs"])
@@ -383,6 +543,15 @@ class TestPackZip:
         assert names == {"a.txt", "d/b.txt"}
         assert all((m & 0o777) == 0o600 for m in attrs.values())
         assert content == b"hello"
+        assert stat.S_IMODE(zp.stat().st_mode) == 0o600
+
+        # 已存在的宽松权限文件也必须在打包前收敛，os.open 的 mode 不会改旧文件。
+        os.chmod(zp, 0o644)
+        out = await registry.execute(
+            "pack_zip", source="src", name="bundle.zip", user_id="10000"
+        )
+        assert "打包完成" in out, out
+        assert stat.S_IMODE(zp.stat().st_mode) == 0o600
 
     @pytest.mark.asyncio
     async def test_name_injection_refused(self, registry, tmp_path):

@@ -200,7 +200,11 @@ def cmd_restore(args) -> None:
         try:
             snap = asyncio.run(
                 backup_database(
-                    _db_url(), args.dir, keep=_keep_int(args.keep), tag="pre-restore"
+                    _db_url(),
+                    args.dir,
+                    keep=_keep_int(args.keep),
+                    tag="pre-restore",
+                    strategy="pg_dump",
                 )
             )
         except Exception as exc:

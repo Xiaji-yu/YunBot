@@ -283,6 +283,20 @@ class TestInMemoryFacts:
         assert (await store.kb_stats())["chunks"] == 2
 
     @pytest.mark.asyncio
+    async def test_atomic_kb_source_rolls_back_if_chunk_write_fails(
+        self, store, monkeypatch
+    ):
+        async def boom(*args, **kwargs):
+            raise RuntimeError("chunk write failed")
+
+        monkeypatch.setattr(store, "kb_add_chunks", boom)
+        with pytest.raises(RuntimeError, match="chunk write failed"):
+            await store.kb_add_source_with_chunks(
+                "原子来源", "manual", "", {"last_message_id": 9}, ["块"], [[0.1]]
+            )
+        assert await store.kb_stats() == {"sources": 0, "chunks": 0}
+
+    @pytest.mark.asyncio
     async def test_recall_per_user(self, store):
         await store.save_fact("u1", "住在北京", [1.0, 0.0])
         await store.save_fact("u2", "住在上海", [1.0, 0.0])

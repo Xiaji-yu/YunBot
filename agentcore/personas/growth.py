@@ -24,7 +24,7 @@ import secrets
 import time
 from collections.abc import Awaitable, Callable
 
-from agentcore.budget import route_context
+from agentcore.budget import get_budget, route_context
 from agentcore.safety import neutralize_fence_lookalikes
 
 logger = logging.getLogger(__name__)
@@ -139,6 +139,12 @@ class GrowthManager:
             history = await self.memory.get_history(session_id, limit=self.review_limit)
             if not history:
                 return
+            blocked, reason = get_budget().chat_blocked()
+            if blocked:
+                logger.info(
+                    "persona growth propose skipped by budget gate (%s)", reason
+                )
+                return
             with route_context("admin:growth-propose"):
                 resp = await self.llm.chat(
                     [
@@ -206,21 +212,29 @@ class GrowthManager:
         async with self._user_lock(user_id):
             old = await self.memory.get_persona_growth(user_id) or ""
             if old:
-                try:
-                    with route_context("admin:growth-confirm"):
-                        resp = await self.llm.chat(
-                            [
-                                {"role": "system", "content": _MERGE_SYSTEM},
-                                {
-                                    "role": "user",
-                                    "content": f"旧记录：\n{old}\n\n新进展：\n{proposal}",
-                                },
-                            ]
-                        )
-                    merged = _content_of(resp).strip()
-                except Exception:
-                    logger.warning("成长合并失败，回退直接拼接", exc_info=True)
+                blocked, reason = get_budget().chat_blocked()
+                if blocked:
+                    logger.info(
+                        "persona growth merge skipped by budget gate (%s); appending without LLM",
+                        reason,
+                    )
                     merged = ""
+                else:
+                    try:
+                        with route_context("admin:growth-confirm"):
+                            resp = await self.llm.chat(
+                                [
+                                    {"role": "system", "content": _MERGE_SYSTEM},
+                                    {
+                                        "role": "user",
+                                        "content": f"旧记录：\n{old}\n\n新进展：\n{proposal}",
+                                    },
+                                ]
+                            )
+                        merged = _content_of(resp).strip()
+                    except Exception:
+                        logger.warning("成长合并失败，回退直接拼接", exc_info=True)
+                        merged = ""
                 if not merged:
                     # 合并失败兜底：直接拼接（确认绝不被 LLM 故障卡死）
                     merged = f"{old}\n{proposal}"

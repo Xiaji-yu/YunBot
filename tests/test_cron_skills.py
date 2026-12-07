@@ -15,6 +15,11 @@ from agentcore.skills.registry import SkillRegistry
 _SU = "2224513919"
 
 
+@pytest.fixture(autouse=True)
+def _superuser_env(monkeypatch):
+    monkeypatch.setenv("SUPERUSERS", _SU)
+
+
 def _make_reg(jobs_path: Path, superusers=None):
     su = set(superusers) if superusers is not None else {_SU}
     reg = SkillRegistry(permission_checker=PermissionChecker(superusers=su))
@@ -142,6 +147,25 @@ class TestCronSkills:
             assert "unknown skill" in res
 
     @pytest.mark.asyncio
+    async def test_handler_rechecks_superuser_when_registry_bypassed(self, tmp_path):
+        p = tmp_path / "jobs.json"
+        reg = _make_reg(p)
+
+        class _AllowAll:
+            def is_allowed(self, *a, **k):
+                return True
+
+        reg.permission_checker = _AllowAll()
+        cases = [
+            ("cron_job_add", {"when": "每天9点", "task": "x"}),
+            ("cron_job_list", {}),
+            ("cron_job_cancel", {"job_id": "x"}),
+        ]
+        for skill, kwargs in cases:
+            out = await reg.execute(skill, user_id="999999", **kwargs)
+            assert "无权限" in out, (skill, out)
+
+    @pytest.mark.asyncio
     async def test_superuser_visible_in_group_and_private(self, tmp_path):
         """超管：私聊和群聊均可见（sessions='all'）。"""
         p = tmp_path / "jobs.json"
@@ -171,6 +195,25 @@ class TestCronSkills:
         assert "reminder_add" in res, "应指路真正的一次性语义（reminder）"
         jobs, _ = jobs_mod.load(p)
         assert jobs == [], "被拒绝的单次任务不得落盘"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw", ["false", "disabled", "nope"])
+    async def test_trusted_dirty_string_fails_closed(self, tmp_path, raw):
+        """REVIEW-full-4aa677a M4：LLM 参数类型未强校验，handler 直构 CronJob。"""
+        p = tmp_path / "jobs.json"
+        reg = _make_reg(p)
+        res = await reg.execute(
+            "cron_job_add",
+            user_id=_SU,
+            when="每天9点",
+            task="任务",
+            name="脏布尔",
+            trusted=raw,
+        )
+        jobs, _ = jobs_mod.load(p)
+        assert jobs[0].trusted is False
+        assert "已开启超管权限" not in res
+        assert "普通沙箱权限" in res
 
     @pytest.mark.asyncio
     async def test_trusted_can_be_requested_explicitly(self, tmp_path):

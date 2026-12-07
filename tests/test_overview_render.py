@@ -254,6 +254,34 @@ class TestRender:
         png = ov.render_overview_png({"overview": {}, "series": {}})
         assert png is not None and png[:8] == b"\x89PNG\r\n\x1a\n"
 
+    def test_header_hostname_uses_font_for_for_measure_and_draw(self, monkeypatch):
+        """主机名是动态文本：选字体、测宽、绘制必须使用同一份回落字体。"""
+        from agentcore.render import fonts
+
+        host = "月見にゃん" * 30
+        selected = fonts.font_for(host, ov.HOST_SIZE, bold=True)
+        calls: list[tuple[str, int, bool]] = []
+        drawn: list[tuple[str, object]] = []
+
+        def spy_font_for(text, size, bold=False):
+            calls.append((text, size, bold))
+            return selected
+
+        class FakeDraw:
+            def text(self, xy, text, *, font, **kwargs):
+                drawn.append((str(text), font))
+
+            def ellipse(self, *args, **kwargs):
+                return None
+
+        monkeypatch.setattr(ov, "font_for", spy_font_for)
+        ov._draw_header(FakeDraw(), {"host": host}, 1790026700.0)
+        assert calls and calls[0] == (host, ov.HOST_SIZE, True)
+        host_draws = [(text, font) for text, font in drawn if text != "实时更新中"]
+        assert host_draws and host_draws[0][0].endswith("…")
+        assert host_draws[0][1] is selected
+        assert ov._text_w(selected, host_draws[0][0]) <= ov.W - 2 * ov.PAD
+
     def test_unavailable_metrics_do_not_crash(self):
         if not ov.ensure_font_probed():
             pytest.skip("环境无 CJK 字体")
@@ -264,12 +292,27 @@ class TestRender:
         assert ov.render_overview_png(snap) is not None
 
     def test_explicit_now_overrides_ts(self):
-        """now 显式传入时按它定位曲线窗口（否则测试/离线渲染会画出空图）。"""
+        """now 显式传入时按它定位曲线窗口，而不是把点全夹到一侧。"""
         if not ov.ensure_font_probed():
             pytest.skip("环境无 CJK 字体")
+        import io
+
+        from PIL import Image
+
         snap = _snapshot()
-        snap["ts"] = 1.0  # 陈旧时间戳：曲线会全部落在窗口外
-        assert ov.render_overview_png(snap, now=1790026700.0) is not None
+        now = 1790026700.0
+        snap["ts"] = 1.0  # 陈旧时间戳：忽略 now 时所有点都会夹到右边缘
+        snap["series"]["cpu"] = [[now - 120, 40.0], [now - 60, 60.0], [now, 55.0]]
+        with Image.open(io.BytesIO(ov.render_overview_png(snap, now=now))) as raw:
+            img = raw.convert("RGB")
+        x0, y0, x1, y1 = ov.spark_box(0)
+        mid = (x0 + x1) // 2
+        assert _has_color_near(img, (x0, y0, mid, y1), SERIES), (
+            "显式 now 未覆盖 ts：曲线没有跨过窗口左半区"
+        )
+        assert _has_color_near(img, (mid, y0, x1, y1), SERIES), (
+            "显式 now 未覆盖 ts：曲线没有落在窗口右半区"
+        )
 
     def test_no_font_returns_none(self, monkeypatch):
         from agentcore.render import fonts

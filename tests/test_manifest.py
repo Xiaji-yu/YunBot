@@ -58,6 +58,28 @@ permission: public
         with pytest.raises(ValueError):
             SkillManifest.from_yaml("name: INVALID")
 
+    @pytest.mark.parametrize(
+        "parameters",
+        [
+            {"name": "text"},
+            ["not-a-mapping"],
+            [{}],
+            [{"name": "bad-name"}],
+            [{"name": "text"}, {"name": "text"}],
+            [{"name": "text", "required": "false"}],
+            [{"name": "text", "type": "python"}],
+        ],
+    )
+    def test_bad_parameters_are_rejected(self, parameters):
+        with pytest.raises(ValueError):
+            SkillManifest(
+                name="x",
+                description="x",
+                type="prompt",
+                prompt="p",
+                parameters=parameters,
+            )
+
     def test_round_trip_yaml(self):
         m = SkillManifest(
             name="polisher",
@@ -86,3 +108,15 @@ permission: public
             SkillManifest.from_yaml(m.to_yaml().replace("guest: true", "")).guest
             is False
         )
+
+    def test_guest_string_false_is_not_truthy(self):
+        m = SkillManifest.from_yaml(
+            "name: x\ndescription: x\ntype: prompt\nprompt: p\nguest: 'false'\n"
+        )
+        assert m.guest is False
+
+    def test_guest_dirty_string_rejected(self):
+        with pytest.raises(ValueError):
+            SkillManifest.from_yaml(
+                "name: x\ndescription: x\ntype: prompt\nprompt: p\nguest: disabled\n"
+            )

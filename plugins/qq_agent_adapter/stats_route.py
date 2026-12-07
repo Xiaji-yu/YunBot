@@ -35,6 +35,7 @@ from nonebot.adapters.onebot.v11 import MessageEvent, MessageSegment
 from agentcore import groupstats
 from agentcore.groupstats import ranking, review
 from agentcore.groupstats import tokenize as gs_tokenize
+from agentcore.groupstats.raw import row_word_counts
 from agentcore.groupstats.tokenize import cut
 from agentcore.render.cloud import render_cloud_png
 from agentcore.render.rank import RankRow, render_rank_png
@@ -278,7 +279,7 @@ async def weekly_report() -> None:
         if gid not in weekly:
             continue
         # 纵深防御：store 只应有白名单群的数据，这里再按 ACL 白名单过一次
-        if ALLOWED_GROUPS and gid not in ALLOWED_GROUPS:
+        if gid not in ALLOWED_GROUPS:
             logger.warning(
                 "group stats weekly: %s 在周报白名单但不在 ALLOWED_GROUPS，跳过", gid
             )
@@ -384,7 +385,8 @@ async def _handle_review(
         for k in [k for k, v in _review_cooldowns.items() if v < now]:
             del _review_cooldowns[k]
 
-    if str(window or "").startswith(("本周", "这周", "current")):
+    current_week = str(window or "").startswith(("本周", "这周", "current"))
+    if current_week:
         start, end = ranking.current_week()
     else:
         start, end = ranking.previous_week()
@@ -395,7 +397,8 @@ async def _handle_review(
         if int(st.get("msgs") or 0) < min_msgs:
             return f"上周你在群里发言较少（{st.get('msgs') or 0} 条），咱不评价。"
 
-        cached = await store.get_review(gid, start, uid)
+        # 进行中的本周数据会随消息增长：不复用周初快照，每次生成并覆盖同周缓存。
+        cached = None if current_week else await store.get_review(gid, start, uid)
         if cached is not None:
             return await _send_review_card(
                 gid, start, end, cached.get("stats") or st, cached.get("text") or ""
@@ -409,7 +412,7 @@ async def _handle_review(
             groupstats.extra_stopwords(),
             limit=10,
         )
-        hist = await store.hour_histogram(gid, start, end)
+        hist = await store.user_hour_histogram(gid, uid, start, end)
         facts = {
             "nickname": names.get(uid) or "",
             "msgs": st.get("msgs") or 0,
@@ -438,12 +441,35 @@ async def _handle_review(
         return "点评生成失败了，稍后再试。"
 
 
+def _summarize_archive_texts(
+    texts: list[dict], extra_stopwords: frozenset[str] | set[str]
+) -> tuple[dict[str, int], str]:
+    """在线程内统计归档文本；长消息优先用写入时保存的完整原文词频。"""
+    counter: dict[str, int] = {}
+    best = ""
+    for row in texts:
+        text = (row.get("text") or "").strip()
+        if not text:
+            continue
+        counts = row_word_counts(row)
+        candidates = (
+            gs_tokenize.filter_words(counts, extra_stopwords)
+            if counts
+            else cut(text, extra_stopwords)
+        )
+        for word in candidates:
+            counter[word] = counter.get(word, 0) + (counts[word] if counts else 1)
+        if len(text) >= len(best):  # ts 降序遍历：>= 留下最早的最长句
+            best = text
+    return counter, best
+
+
 async def _enrich_from_archive(
     archive_store, gid: str, uid: str, start, end, facts: dict
 ) -> None:
     """从原文归档取 5 项增强事实，就地写进 facts。
 
-    - ``own_words``：本人窗口内 text 重切（``cut()`` + 停用词，与词云同口径）
+    - ``own_words``：本人窗口内完整词频（长消息用 ``words``，旧行按 text 重切）
     - ``forwards``/``images``：按 kind 计数（只计次数，不碰转发内容）
     - ``reply_count``：本人 message_id 在窗口内被引次数
     - ``quote``：窗口内最长的一条自己的文字（tie-break 最早 ts——确定性）
@@ -460,16 +486,9 @@ async def _enrich_from_archive(
         facts["archive_texts_capped"] = len(texts) > _ARCHIVE_TEXTS_LIMIT
         texts = texts[:_ARCHIVE_TEXTS_LIMIT]
         if texts:
-            counter: dict[str, int] = {}
-            best = ""
-            for row in texts:
-                text = (row.get("text") or "").strip()
-                if not text:
-                    continue
-                for w in cut(text, groupstats.extra_stopwords()):
-                    counter[w] = counter.get(w, 0) + 1
-                if len(text) >= len(best):  # ts 降序遍历：>= 留下最早的最长句
-                    best = text
+            counter, best = await asyncio.to_thread(
+                _summarize_archive_texts, texts, groupstats.extra_stopwords()
+            )
             if counter:
                 facts["own_words"] = [
                     w

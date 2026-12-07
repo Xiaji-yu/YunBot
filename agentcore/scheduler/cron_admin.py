@@ -13,6 +13,8 @@ import secrets
 import time
 from typing import Any
 
+from agentcore.boolenv import env_flag
+
 logger = logging.getLogger(__name__)
 
 # L3（REVIEW-e079b8d..3a3ce4a）：cron 试跑后台任务引用集合。asyncio 事件
@@ -24,6 +26,7 @@ _BG_TASKS: set = set()
 # 两段确认的内存暂存：token → (时间戳, 数据)；5 分钟过期
 _pending: dict[str, tuple[float, dict]] = {}
 _PENDING_TTL = 300
+_PENDING_MAX = 32
 # 试跑器引用：接线处（plugins）把 AgentTurnRunner 挂进来，/cron run 复用真实
 # engine/sink——命令逻辑不直接持有 engine 引用。
 _RUNNER_REF: list = [None]
@@ -38,8 +41,18 @@ def _confirm_token() -> str:
     return secrets.token_hex(8)
 
 
-def _pop_pending(token: str) -> dict | None:
+def _prune_pending(now: float) -> None:
+    for token, (at, _payload) in list(_pending.items()):
+        if now - at > _PENDING_TTL:
+            _pending.pop(token, None)
+    for token in sorted(_pending, key=lambda key: _pending[key][0])[
+        : max(0, len(_pending) - _PENDING_MAX)
+    ]:
+        _pending.pop(token, None)
 
+
+def _pop_pending(token: str) -> dict | None:
+    _prune_pending(time.time())
     ent = _pending.pop(token, None)
     if ent is None:
         return None
@@ -168,7 +181,7 @@ def _apply_add(job_payload: Any, jobs_path=None, owner: str = "") -> tuple[bool,
                 # owner：/cron add 的操作者（superuser）——trusted 轮次的权限身份来源
                 **({"owner": owner} if owner else {}),
                 # trusted：轮次放权声明（默认 False；见 CronJob 字段注释）
-                "trusted": bool(new.get("trusted", False)),
+                "trusted": env_flag("cron.trusted", new.get("trusted", False), False),
                 "schedule": {
                     "kind": "cron",
                     "expr": new["cron"],
@@ -215,8 +228,10 @@ def run_cron_action(action: str, rest: str, jobs_path=None, owner: str = "") -> 
         if job is None:
             return f"解析失败：{err}"
         token = _confirm_token()
+        now = time.time()
+        _prune_pending(now)
         _pending[token] = (
-            __import__("time").time(),
+            now,
             {
                 "action": "add",
                 "job": job,
@@ -226,6 +241,7 @@ def run_cron_action(action: str, rest: str, jobs_path=None, owner: str = "") -> 
                 "jobs_path": jobs_path,
             },
         )
+        _prune_pending(now)
         trust_note = (
             "· ⚠ trusted：到点轮次将以你的权限执行（可调 superuser 技能）\n"
             if getattr(job, "trusted", False)

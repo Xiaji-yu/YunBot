@@ -20,6 +20,7 @@ import math
 
 from PIL import Image, ImageDraw
 
+from agentcore.logging_setup import log_text
 from agentcore.render.branding import BRAND_HEIGHT, add_brand_bar
 from agentcore.render.fonts import ensure_font_probed, font_for
 from agentcore.render.style import INK, INK_SOFT, MUTED, PAPER, hatch
@@ -169,7 +170,9 @@ def _render(title: str, words: list[tuple[str, int]]) -> bytes | None:
         pos = _place(boxes, w, h, idx)
         if pos is None:
             dropped += 1
-            logger.debug("cloud: 词 %r 放置失败（画布已满），丢弃", word)
+            logger.debug(
+                "cloud: 词 %r 放置失败（画布已满），丢弃", log_text(word, max_len=80)
+            )
             continue
         x, y = pos
         # 墨阶上色：按词序在三档间循环（高频词先放=更大更靠中心）

@@ -102,6 +102,21 @@ async def test_history_contract(store):
 
 
 @pytest.mark.asyncio
+async def test_reset_session_clears_messages_and_summary_contract(store):
+    sid = await store.resolve_session("u1", "g1")
+    await store.append_message(sid, "user", "旧消息")
+    await store.save_session_summary(sid, "旧摘要", 1)
+    await store.save_fact("u1", "长期事实", onehot(0), session_id=sid)
+
+    await store.reset_session(sid)
+
+    assert await store.get_history(sid) == []
+    assert await store.get_session_summary(sid) == ("", 0)
+    assert await store.resolve_session("u1", "g1") == sid
+    assert await store.list_facts("u1", session_id=sid) == ["长期事实"]
+
+
+@pytest.mark.asyncio
 async def test_tool_calls_roundtrip_contract(store):
     """JSONB/内存两边的 tool_calls 必须都能还原成结构化列表（历史事故：PG 返回字符串）。"""
     sid = await store.resolve_session("u1", None)
@@ -373,6 +388,37 @@ async def test_kb_chunks_dedupe_search_and_delete_contract(store):
     assert await store.kb_stats() == {"sources": 1, "chunks": 0}
     assert await store.kb_search(onehot(2), top_k=2) == []
     assert await store.kb_delete_source(source) == 0, "重复删除返回 0 而不是报错"
+
+
+@pytest.mark.asyncio
+async def test_kb_atomic_source_and_chunks_contract(store):
+    sid, written = await store.kb_add_source_with_chunks(
+        "原子来源",
+        "manual",
+        "data/atomic.md",
+        {"last_message_id": 12},
+        ["A", "A", "B"],
+        [onehot(0), onehot(0), onehot(1)],
+    )
+    assert written == 2
+    source = (await store.kb_list_sources(limit=1))[0]
+    assert source["id"] == sid and source["chunks"] == 2
+    assert source["meta"] == {"last_message_id": 12}
+    assert await store.kb_delete_source(sid) == 2
+
+
+@pytest.mark.asyncio
+async def test_kb_embedding_count_mismatch_is_atomic_contract(store):
+    with pytest.raises(ValueError, match="embedding count mismatch"):
+        await store.kb_add_source_with_chunks(
+            "缺向量", "manual", "", None, ["A", "B"], [onehot(0)]
+        )
+    assert await store.kb_stats() == {"sources": 0, "chunks": 0}
+
+    source = await store.kb_add_source("已有来源", "manual")
+    with pytest.raises(ValueError, match="embedding count mismatch"):
+        await store.kb_add_chunks(source, ["A", "B"], [onehot(0)])
+    assert await store.kb_stats() == {"sources": 1, "chunks": 0}
 
 
 @pytest.mark.asyncio
@@ -820,6 +866,14 @@ async def test_schedule_due_action_filter(store):
     assert due_push[0]["action"] == "push"
     # 无过滤兼容路径仍返回全部 3 条
     assert len(await store.schedule_due(now, limit=10)) == 3
+
+
+@pytest.mark.asyncio
+async def test_nebula_excludes_empty_sessions_contract(store):
+    await store.resolve_session("empty-user", None)
+    inv = await store.nebula_inventory()
+    assert inv["sessions"] == {"total": 0, "by_session": []}
+    assert inv["messages"]["total"] == 0
 
 
 @pytest.mark.asyncio

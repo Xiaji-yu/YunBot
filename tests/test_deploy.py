@@ -13,6 +13,7 @@ import stat
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -121,7 +122,9 @@ class TestUnitRendering:
 
     def test_absolute_paths_and_no_secrets(self):
         unit = deploy.render_unit(
-            Path("/srv/yunbot"), Path("/srv/yunbot/.venv/bin/python")
+            Path("/srv/yunbot"),
+            Path("/srv/yunbot/.venv/bin/python"),
+            run_as="qqbot",
         )
         assert "WorkingDirectory=/srv/yunbot\n" in unit
         assert "EnvironmentFile=/srv/yunbot/.env\n" in unit
@@ -134,6 +137,27 @@ class TestUnitRendering:
             assert secret not in unit, (
                 f"unit 不得出现 {secret}——密钥只走 EnvironmentFile"
             )
+
+    def test_read_write_paths_include_existing_web_config_files(self, tmp_path):
+        (tmp_path / ".env").write_text("AGENT_WEB_TOKEN=x\n", encoding="utf-8")
+        (tmp_path / "config.yaml").write_text("agent: {}\n", encoding="utf-8")
+        unit = deploy.render_unit(
+            tmp_path, tmp_path / ".venv" / "bin" / "python", run_as="qqbot"
+        )
+        assert (
+            f"ReadWritePaths=-{tmp_path}/data {tmp_path}/.env {tmp_path}/config.yaml"
+            in unit
+        )
+
+    def test_system_unit_defaults_to_non_root_user(self, monkeypatch):
+        monkeypatch.setattr(deploy, "_default_service_user", lambda _repo: "qqbot")
+        unit = deploy.render_unit(Path("/srv/a"), Path("/srv/a/.venv/bin/python"))
+        assert "User=qqbot\nGroup=qqbot" in unit
+
+    def test_system_unit_refuses_root_default(self, monkeypatch):
+        monkeypatch.setattr(deploy, "_default_service_user", lambda _repo: "root")
+        with pytest.raises(ValueError, match="非 root"):
+            deploy.render_unit(Path("/srv/a"), Path("/srv/a/.venv/bin/python"))
 
     def test_run_as_and_user_mode(self):
         unit = deploy.render_unit(
@@ -152,6 +176,19 @@ class TestUnitRendering:
 
 class TestEnvCommand:
     """env 子命令：不覆盖已存在的 .env（可能含已填好的密钥）。"""
+
+    def test_env_backups_are_gitignored(self):
+        import subprocess
+
+        proc = subprocess.run(
+            ["git", "check-ignore", "-q", ".env.bak-20261207-010203"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, (
+            "deploy --force 的 .env 备份绝不能进 git/阻断自更新"
+        )
 
     def _patch_paths(self, monkeypatch, tmp_path: Path):
         monkeypatch.setattr(deploy, "ENV_EXAMPLE", tmp_path / ".env.example")
@@ -308,10 +345,38 @@ class TestCheckSoftMode:
         self._patch_env(
             monkeypatch,
             tmp_path,
-            "LLM_BASE_URL=https://api.example.com/v1\nLLM_API_KEY=sk-real\n"
+            "LLM_BASE_URL=https://api.openai.com/v1\nLLM_API_KEY=sk-real\n"
             "LLM_MODEL=step-3\nSUPERUSERS=12345\n",
         )
         assert deploy.cmd_check() == 0
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "",
+            "...",
+            "xxx",
+            "your-model",
+            "https://api.example.com/v1",
+            "sk-...",
+            "sk-xxx",
+        ],
+    )
+    def test_minimal_template_placeholders_are_rejected(self, value):
+        assert deploy.is_placeholder(value) is True
+
+    def test_strict_rejects_unfilled_minimal_template(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        self._patch_env(
+            monkeypatch,
+            tmp_path,
+            "LLM_BASE_URL=https://api.example.com/v1\nLLM_API_KEY=sk-...\nLLM_MODEL=your-model\n",
+        )
+        assert deploy.cmd_check() == 1
+        out = capsys.readouterr().out
+        assert "[FAIL] LLM_BASE_URL 未填" in out
+        assert "[FAIL] LLM_API_KEY 未填" in out
 
     def test_missing_env_file_fails_both_modes(self, monkeypatch, tmp_path: Path):
         monkeypatch.setattr(deploy, "ENV_FILE", tmp_path / ".env.nope")

@@ -137,6 +137,20 @@ class TestCronActions:
         ok2, msg2 = _apply_add(job, jobs_path=p)
         assert ok2 is False and "id 已存在" in msg2
 
+    def test_apply_add_dict_trusted_string_fails_closed(self, tmp_path):
+        from agentcore.scheduler import jobs as jobs_mod
+
+        p = self._seed(tmp_path)
+        raw = json.loads(_JOB_JSON)
+        raw["id"] = "dirty-trusted"
+        job = jobs_mod.parse_jobs({"jobs": [raw]})[0][0]
+        payload = vars(job)
+        payload["trusted"] = "false"
+        ok, msg = _apply_add(payload, jobs_path=p)
+        assert ok, msg
+        loaded, _ = jobs_mod.load(p)
+        assert next(j for j in loaded if j.id == "dirty-trusted").trusted is False
+
     def test_add_bad_json_message(self, tmp_path):
         self._seed(tmp_path)
         reply = run_cron_action("add", "{不是json", jobs_path=tmp_path / "jobs.json")
@@ -358,6 +372,50 @@ class _StubPM:
         (self.dir_path / f"{name}.md").write_text(
             f"---\nname: {name}\n---\n{body}", encoding="utf-8"
         )
+
+
+class TestPendingBounds:
+    """REVIEW-full-4aa677a M29：预览暂存必须有 TTL 与容量上限。"""
+
+    @pytest.fixture(autouse=True)
+    def _clear_pending(self):
+        from agentcore.scheduler import cron_admin
+
+        cron_admin._pending.clear()
+        yield
+        cron_admin._pending.clear()
+
+    @staticmethod
+    def _add(tmp_path, n):
+        import re
+
+        payload = json.loads(_JOB_JSON)
+        payload["id"] = f"job-{n}"
+        payload["name"] = f"任务{n}"
+        reply = run_cron_action(
+            "add",
+            json.dumps(payload, ensure_ascii=False),
+            jobs_path=tmp_path / "jobs.json",
+        )
+        return re.search(r"/cron confirm ([0-9a-f]+)", reply).group(1)
+
+    def test_capacity_evicts_oldest(self, tmp_path):
+        from agentcore.scheduler import cron_admin
+
+        first = self._add(tmp_path, 0)
+        for n in range(1, 40):
+            self._add(tmp_path, n)
+        assert len(cron_admin._pending) == cron_admin._PENDING_MAX
+        assert first not in cron_admin._pending
+
+    def test_expired_entries_pruned_on_insert(self, tmp_path):
+        from agentcore.scheduler import cron_admin
+
+        old = self._add(tmp_path, 0)
+        token, (at, payload) = next(iter(cron_admin._pending.items()))
+        cron_admin._pending[token] = (at - cron_admin._PENDING_TTL - 1, payload)
+        self._add(tmp_path, 1)
+        assert old not in cron_admin._pending
 
 
 class TestCronJobsWiring:

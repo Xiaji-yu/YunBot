@@ -20,13 +20,24 @@ import json
 import logging
 import math
 import os
+import threading
 from datetime import date
 from pathlib import Path
 
 from agentcore import tz
 from agentcore.boolenv import env_flag
 
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows 无 fcntl，走进程内锁兜底
+    _fcntl = None
+
 logger = logging.getLogger(__name__)
+
+# fcntl 不可用（Windows）时至少保证同进程功能可用；跨进程并发不再受保护，
+# 启动后的首次写入会明亮告警，避免运维误以为账本仍具备多进程互斥。
+_PROCESS_LOCK = threading.RLock()
+_NO_FCNTL_WARNED = False
 
 
 # 当前对话路由（engine.run 设置，LLMClient/EmbeddingClient 经 record_* 读取，
@@ -179,15 +190,44 @@ class CostBudget:
     def _month_file(self, month: str) -> Path:
         return self.root / f"usage-{month}.json"
 
+    @contextlib.contextmanager
+    def _month_lock(self, month: str):
+        """串行化账本的 read-modify-write，避免各自持旧快照整份覆盖。
+
+        POSIX 用文件锁跨进程互斥；Windows 无 ``fcntl`` 时降级为进程内锁，
+        功能可用但不再承诺多进程账本安全。
+        """
+        self.root.mkdir(parents=True, exist_ok=True)
+        with _PROCESS_LOCK:
+            if _fcntl is None:
+                global _NO_FCNTL_WARNED
+                if not _NO_FCNTL_WARNED:
+                    logger.warning(
+                        "budget: fcntl unavailable; using process-local lock only "
+                        "(multi-process ledger writes are not mutually excluded)"
+                    )
+                    _NO_FCNTL_WARNED = True
+                yield
+                return
+            path = self._month_file(month).with_name(
+                f"{self._month_file(month).name}.lock"
+            )
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "a+", encoding="utf-8") as lock_file:
+                _fcntl.flock(lock_file.fileno(), _fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    _fcntl.flock(lock_file.fileno(), _fcntl.LOCK_UN)
+
     def _ensure_loaded(self, month: str) -> None:
         """加载月份账本；对结构异常做**显式校验**而不是抛给下游（评审 M4）。
 
         此前 `json.loads(...).get("days", {})` 只挡 JSON 语法错：`{"days": null}` 会让
         `chat_blocked()` 抛 AttributeError（engine.run 顶部未捕获 → 对话静默降级为 echo，
         且闸门失效）；日条目缺键则 KeyError。现在只接受形状正确的日条目。
+        每次读取都重载：同目录可能同时有多个 bot 进程，缓存快照会丢用量。
         """
-        if self._loaded_month == month:
-            return
         path = self._month_file(month)
         days: dict = {}
         if path.is_file():
@@ -277,33 +317,36 @@ class CostBudget:
         # 统一「今天」口径（agentcore.tz）：服务器本地 date.today() 在 TZ=UTC
         # 上比推送日键晚 8 小时翻日，硬闸门「明日恢复」与推送上限会对不上
         now = tz.today_date()  # 单次取时贯穿月与日键，避免跨月午夜竞态（评审 M4）
-        day = self._day(now)
-        if kind == "embedding":
-            day["embedding_requests"] += 1
-            day["embedding_tokens"] += int(prompt_tokens) + int(completion_tokens)
-        else:
-            day["chat_requests"] += 1
-            day["prompt"] += int(prompt_tokens)
-            day["completion"] += int(completion_tokens)
-            p, c = int(prompt_tokens), int(completion_tokens)
-            if model:
-                self._bump(day["by_model"], model, p, c)
-            if route:
-                self._bump(day["by_route"], route, p, c)
-        used = day["prompt"] + day["completion"]
-        if (
-            self.daily_tokens > 0
-            and used >= self.daily_tokens
-            and not day.get("warned")
-        ):
-            day["warned"] = True
-            logger.warning(
-                "budget: daily LLM token budget reached (%d/%d)%s",
-                used,
-                self.daily_tokens,
-                "，硬闸门已开启" if self.enforce else "",
-            )
-        self._save(now.strftime("%Y-%m"))
+        month = now.strftime("%Y-%m")
+        with self._month_lock(month):
+            # 锁内重载最新账本，再合并本次用量；缓存只用于同一次锁内操作。
+            day = self._day(now)
+            if kind == "embedding":
+                day["embedding_requests"] += 1
+                day["embedding_tokens"] += int(prompt_tokens) + int(completion_tokens)
+            else:
+                day["chat_requests"] += 1
+                day["prompt"] += int(prompt_tokens)
+                day["completion"] += int(completion_tokens)
+                p, c = int(prompt_tokens), int(completion_tokens)
+                if model:
+                    self._bump(day["by_model"], model, p, c)
+                if route:
+                    self._bump(day["by_route"], route, p, c)
+            used = day["prompt"] + day["completion"]
+            if (
+                self.daily_tokens > 0
+                and used >= self.daily_tokens
+                and not day.get("warned")
+            ):
+                day["warned"] = True
+                logger.warning(
+                    "budget: daily LLM token budget reached (%d/%d)%s",
+                    used,
+                    self.daily_tokens,
+                    "，硬闸门已开启" if self.enforce else "",
+                )
+            self._save(month)
 
     def today(self) -> dict:
         now = tz.today_date()

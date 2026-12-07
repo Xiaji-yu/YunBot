@@ -58,7 +58,9 @@ async def summarize_url_text(url: str, focus: str = "") -> str:
         return "摘要失败：模型调用出错"
     if not summary:
         return "摘要失败：模型返回空内容"
-    return f"来源：{info}\n\n{summary}"
+    return fence_untrusted(
+        "网页摘要", f"来源：{info}\n\n{summary}", "模型摘要/外部网页"
+    )
 
 
 def register_info_skills(registry) -> None:

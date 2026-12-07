@@ -61,7 +61,8 @@ AGENT_GROUP_STATS_STOPWORDS=      # 词云黑名单词汇（逗号分隔，叠�
   用户剔除（运营底账口径，见下文）
 - **词云黑名单词汇**（`AGENT_GROUP_STATS_STOPWORDS`，逗号分隔）：叠加内置
   停用词表；采集切词与读取已落库词频两层都过滤，补配后历史词云立即生效
-- **聚合统计只落数值**：每用户每日条数/字数/小时直方图 + 分词词频
+- **聚合表只存统计字段**：`group_msg_daily` 保存每用户每日 `msg_count`/`char_count`/
+  `hours`/`nickname`，`group_word_daily` 保存每群每日 `word`/`count`（含名片快照，不存消息正文）
   （jieba 中文分词 + **内容词过滤**：只保留名词/动词/英文技术词/形容词/
   拟声词，副词、连词、代词、数词、介词与英文虚词不入库）；**消息原文仅在
   显式开启 `AGENT_GROUP_ARCHIVE=1` 时**经原文归档落库（见下文）——这是对
@@ -90,8 +91,10 @@ AGENT_GROUP_STATS_REVIEW_COOLDOWN=30    # per-user 冷却（每次触发可能�
 
 - **只评自己**：skill 的 schema 没有 user_id 参数，评价对象只由当前会话注入——
   模型无法查看他人评价；卡片只含本人数据 + 群话题词背景
-- **同周缓存**：首次生成后评语落库（`group_reviews`），重复查看**零 LLM 成本**；
-  LLM 失败/预算熔断时不缓存（下次可重试），但**事实卡照发**（条数/排名/时段）
+- **完整周缓存 + 本周刷新**：上一个完整周首次生成后评语落库（`group_reviews`），
+  重复查看**零 LLM 成本**；进行中的「本周」每次触发都重新生成并覆盖同周缓存，
+  避免展示周初快照。LLM 失败/预算熔断时不缓存（下次可重试），但**事实卡照发**
+  （条数/排名/本人最热时段）
 - 安全口径：昵称与话题词进 prompt 前过 `safety.py` 围栏（含围栏伪装打散），
   预算硬闸门熔断时放弃生成（不打 WARNING，是设计）；usage 记
   `group_stats_review` 路由
@@ -123,22 +126,26 @@ AGENT_GROUP_ARCHIVE_BUFFER_MAX=50000     # 内存缓冲行数上限（超了丢�
 ```
 
 - **与“只存聚合”的统计是两个独立开关**：归档存的是**消息原文**（text/
-  reply_to/forward_id），隐私口径更重——仅 `ALLOWED_GROUPS` 白名单群、
-  **空集 = 不归档**（fail-closed，与统计采集同语义）、
+  reply_to/forward_id；长消息另存完整原文的词频 `words`），隐私口径更重——仅
+  `ALLOWED_GROUPS` 白名单群、**空集 = 不归档**（fail-closed，与统计采集同语义）、
   opt-in、bot 自己的消息不存、原文不进日志与 web 响应体
 - **合并转发照常归档一行但不展开内容**（只存 forward_id）：展开要调协议端
   API 且是他人历史发言；点评用「转发次数」数字维度表达习惯，不碰内容。
   被引内容同理只记 `reply_to`——被引/被转发内容从不进词云与 prompt
 - **仅 PG**：无 `DATABASE_URL` 或 PG init 失败 = 功能不可用（不降级内存，
-  降级等于没有底账还给人“存了”的错觉）；pg_dump 每日备份自动含该表
-  （整库 dump）。⚠️ **JSONL 兜底策略只导 7 张核心表**（`db_backup.py` 的
-  `_PGDATA_TABLES`），**不含** `group_messages_raw` / `group_msg_daily` /
-  `group_word_daily` / `group_reviews`——宿主机无 pg 客户端又无 docker 的部署
-  走 JSONL 时，群统计与原文归档实际不在备份内，恢复顺序同限
-- 持久性语义：停机 flush 不丢（lifecycle 顺序内）；`kill -9` 丢 ≤ flush 周期
+  降级等于没有底账还给人“存了”的错觉）。⚠️ **四张统计表不在每日备份范围**：
+  `group_messages_raw` / `group_msg_daily` / `group_word_daily` / `group_reviews`
+  不在备份范围，pg_dump 与 JSONL 两条路径都会排除。需要保留原文归档/统计时，必须另行
+  做表级备份或开启独立采集备份；每日核心业务备份不能用于恢复这四张表
+- 持久性语义：停机 flush 不丢（lifecycle 顺序内，scheduler 取消在途 flush 时批次会
+  合并回内存后重抛）；`kill -9` 丢 ≤ flush 周期
+- message_id 复用：缓冲内与最近 5 分钟/最多 10000 个已落库 id 都会参与判重，复用加
+  后缀并告警，避免被 PG 主键静默吞掉
 - 索引按查询模式建：PK `(group_id, message_id)`（幂等去重）+ `(group_id,
   user_id, ts DESC)` / `(group_id, ts DESC)` / `(day)` / `(group_id, reply_to)`
-- 对账：可用归档原文重算任意窗口的条数/词频，与实时聚合互相校验
+- 对账：可用归档重算任意窗口的条数/词频，与实时聚合互相校验；长消息使用写入时
+  保存的完整原文词频，短消息与升级前旧行按保留的 text 回退。完整正文词频缓冲单条
+  上限 1 MiB、总上限 8 MiB；超限告警并退化为截断 text 词频，避免大批长消息撑爆内存
 
 
 ## 定时提醒

@@ -87,14 +87,26 @@ class GroupContextBuffer:
 
     def __init__(
         self,
-        max_lines: int = MAX_LINES_DEFAULT,
-        ttl: float = TTL_DEFAULT,
+        max_lines: int | None = None,
+        ttl: float | None = None,
         max_chars: int = MAX_CHARS_DEFAULT,
     ):
-        self.max_lines = max(1, int(max_lines))
-        self.ttl = float(ttl)
+        # 缺省值动态读取，避免模块级单例在 import 时固化配置。
+        self._fixed_max_lines = max_lines
+        self._fixed_ttl = ttl
         self.max_chars = max(64, int(max_chars))
         self._data: dict[str, list[dict]] = {}
+
+    @property
+    def max_lines(self) -> int:
+        value = (
+            context_lines() if self._fixed_max_lines is None else self._fixed_max_lines
+        )
+        return max(1, int(value))
+
+    @property
+    def ttl(self) -> float:
+        return float(_ttl() if self._fixed_ttl is None else self._fixed_ttl)
 
     def record(
         self,
@@ -161,6 +173,7 @@ class GroupContextBuffer:
             return []
         exclude = str(exclude_message_id) if exclude_message_id is not None else ""
         picked = [r for r in alive if not (exclude and r["mid"] == exclude)]
+        picked = picked[-self.max_lines :]
         if limit is not None:
             picked = picked[-max(1, int(limit)) :]
         # 从最新往回累计字数，超预算就丢更旧的消息。成本按**渲染后**的行算：
@@ -224,7 +237,4 @@ class GroupContextBuffer:
         return len(self._data)
 
 
-group_context = GroupContextBuffer(
-    max_lines=context_lines(),
-    ttl=_ttl(),
-)
+group_context = GroupContextBuffer()

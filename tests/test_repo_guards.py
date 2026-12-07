@@ -30,6 +30,9 @@ ENV_DOC_EXEMPTIONS = {
     # .env**——写进去就等于给了一个人工关闭更新闸门的开关，而这层闸门的作用正是
     # 阻止「在 dev 目录 / 手工前台启动的实例里执行生产更新」。见 docs/operations.md。
     "AGENT_UPDATE_OK",
+    # sudo 注入的标准调用者环境变量，仅用于 systemd unit 选择非 root 运行用户；
+    # 不是应用配置，也不应写进 .env.example / settings_spec。
+    "SUDO_USER",
 }
 
 # AGENTS.md §4 路由不变量：越界拒绝统一走 acl.deny，不允许各命令自行 finish 掉
@@ -598,3 +601,90 @@ class TestDocJsonFences:
         docs = [p for p, _ in self._fences()]
         broken = _broken_json_fences(docs)
         assert not broken, f"这些文档的 ```json 块不是合法 JSON：{broken}"
+
+
+def _counts_before(text: str, phrase: str) -> set[int]:
+    """提取「N 个<phrase>」里的数字，供文档计数守卫复用。"""
+    return {int(value) for value in re.findall(rf"(\d+) 个{re.escape(phrase)}", text)}
+
+
+class TestDocumentationDriftGuards:
+    """M37（REVIEW-full-4aa677a）：文档数字/口径必须跟代码与部署清单一致。"""
+
+    def test_count_detector_finds_every_declared_value(self):
+        assert _counts_before(
+            "10 个运行期子目录；14 个运行期子目录", "运行期子目录"
+        ) == {
+            10,
+            14,
+        }
+
+    def test_settings_counts_match_schema(self):
+        from plugins.qq_agent_adapter.settings_spec import CLUSTERS, ENV_SPECS
+
+        agents = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        interaction = (REPO_ROOT / "docs" / "features-interaction.md").read_text(
+            encoding="utf-8"
+        )
+        secret_count = sum(spec.secret for spec in ENV_SPECS)
+        visible_count = len(ENV_SPECS) - secret_count
+        writable_count = sum(spec.writable for spec in ENV_SPECS)
+        assert (
+            f"`ENV_SPECS`（`.env`，{len(ENV_SPECS)} 键，{len(CLUSTERS)} 个设置簇）"
+            in agents
+        )
+        assert f"可写 {writable_count} env + 30 yaml" in agents
+        assert f"`.env` 的 {visible_count} 个键" in interaction
+        assert f"（{secret_count} 个）" in interaction
+        assert f"按 {len(CLUSTERS)} 个设置簇" in interaction
+        assert (
+            f"可写 {writable_count} 个 `.env` 键 + 30 个 `config.yaml` 标量项"
+            in interaction
+        )
+
+    def test_docker_runtime_dir_count_matches_manifest(self):
+        from scripts.deploy import DOCKER_DATA_DIRS
+
+        expected = len(set(DOCKER_DATA_DIRS))
+        for rel in ("docs/operations.md", "docs/deploy-nas.md"):
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            assert _counts_before(text, "运行期子目录") == {expected}, (
+                f"{rel} 的运行期目录数已漂移，应为 {expected}"
+            )
+
+    def test_container_ssh_mount_description_matches_compose(self):
+        compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        operations = (REPO_ROOT / "docs" / "operations.md").read_text(encoding="utf-8")
+        deploy = (REPO_ROOT / "docs" / "deploy-nas.md").read_text(encoding="utf-8")
+        assert "/app/data/ssh" in compose
+        assert "默认挂载 `data/ssh/`" in operations
+        assert "目录也没有挂载" not in operations
+        assert "compose 已挂 `data/ssh/`" in deploy
+
+    def test_stats_tables_backup_exclusion_is_documented(self):
+        from agentcore.backup.db_backup import BACKUP_EXCLUDED_TABLES
+
+        stats_tables = {
+            "group_msg_daily",
+            "group_word_daily",
+            "group_reviews",
+            "group_messages_raw",
+        }
+        assert stats_tables <= set(BACKUP_EXCLUDED_TABLES)
+        community = (REPO_ROOT / "docs" / "features-community.md").read_text(
+            encoding="utf-8"
+        )
+        operations = (REPO_ROOT / "docs" / "operations.md").read_text(encoding="utf-8")
+        for table in stats_tables:
+            assert table in community
+        assert "不在备份范围" in community
+        assert "排除统计四表" in operations
+        assert "group_messages_raw" in operations
+
+    def test_font_and_doc_quota_descriptions_match_current_behavior(self):
+        messaging = (REPO_ROOT / "docs" / "features-messaging.md").read_text(
+            encoding="utf-8"
+        )
+        assert "默认屏显臻宋" in messaging
+        assert "（文泉驿中文字体）" not in messaging
+        assert "即时下载与文本抽取**不计入该配额**" in messaging

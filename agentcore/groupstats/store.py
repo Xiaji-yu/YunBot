@@ -152,6 +152,12 @@ class StatsStore(ABC):
         """窗口内 24 小时直方图合并值。"""
 
     @abstractmethod
+    async def user_hour_histogram(
+        self, group_id: str, user_id: str, start: date, end: date
+    ) -> dict[int, int]:
+        """窗口内指定用户的 24 小时直方图合并值。"""
+
+    @abstractmethod
     async def word_freq(
         self, group_id: str, start: date, end: date, limit: int
     ) -> list[tuple[str, int]]:
@@ -274,6 +280,17 @@ class InMemoryStatsStore(StatsStore):
         out: dict[int, int] = {}
         for (gid, _uid, day), row in self._daily.items():
             if gid != group_id or not (start <= day <= end):
+                continue
+            for h, n in row["hours"].items():
+                out[h] = out.get(h, 0) + n
+        return out
+
+    async def user_hour_histogram(
+        self, group_id: str, user_id: str, start: date, end: date
+    ) -> dict[int, int]:
+        out: dict[int, int] = {}
+        for (gid, uid, day), row in self._daily.items():
+            if gid != group_id or uid != user_id or not (start <= day <= end):
                 continue
             for h, n in row["hours"].items():
                 out[h] = out.get(h, 0) + n
@@ -511,6 +528,26 @@ class PgStatsStore(StatsStore):
                 "SELECT hours FROM group_msg_daily "
                 "WHERE group_id=$1 AND day BETWEEN $2 AND $3",
                 group_id,
+                start,
+                end,
+            )
+        out: dict[int, int] = {}
+        for r in rows:
+            for h, n in _parse_hours(r["hours"]).items():
+                out[h] = out.get(h, 0) + n
+        return out
+
+    async def user_hour_histogram(
+        self, group_id: str, user_id: str, start: date, end: date
+    ) -> dict[int, int]:
+        if self.pool is None:
+            return {}
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT hours FROM group_msg_daily "
+                "WHERE group_id=$1 AND user_id=$2 AND day BETWEEN $3 AND $4",
+                group_id,
+                user_id,
                 start,
                 end,
             )

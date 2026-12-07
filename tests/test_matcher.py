@@ -50,6 +50,16 @@ def _group_event(
     )
 
 
+@pytest.mark.parametrize("raw", ["nan", "inf", "-inf", "1e400"])
+def test_numeric_env_rejects_non_finite(monkeypatch, raw):
+    from plugins.qq_agent_adapter import matcher
+
+    monkeypatch.setenv("AGENT_DEBOUNCE", raw)
+    monkeypatch.setenv("AGENT_TURN_TIMEOUT", raw)
+    assert matcher._debounce_seconds() == 3.0
+    assert matcher._turn_timeout_seconds() == 180.0
+
+
 class TestQQPlain:
     def test_bold_stripped(self):
         assert _qq_plain("**年柱**：辛巳") == "年柱：辛巳"
@@ -237,6 +247,30 @@ class TestRawDump:
         with caplog.at_level(logging.INFO, logger="plugins.qq_agent_adapter.matcher"):
             await matcher.handle_group_record(self._ev())
         assert "[raw-dump]" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_group_record_does_not_ingest_outside_allowlist(self, monkeypatch):
+        from agentcore import groupstats
+        from plugins.qq_agent_adapter import acl, doc_ingest, group_context, matcher
+
+        event = _group_event(
+            "file",
+            segments=[{"type": "file", "data": {"name": "a.pdf", "file_id": "f"}}],
+        )
+        called = False
+
+        async def fake_ingest(**_kwargs):
+            nonlocal called
+            called = True
+            return []
+
+        monkeypatch.setattr(acl, "ALLOWED_GROUPS", set())
+        monkeypatch.setattr(doc_ingest, "ingest_documents", fake_ingest)
+        monkeypatch.setattr(group_context, "context_enabled", lambda: False)
+        monkeypatch.setattr(groupstats, "enabled", lambda: False)
+        monkeypatch.setattr(groupstats, "archive_enabled", lambda: False)
+        await matcher.handle_group_record(event)
+        assert called is False
 
 
 class TestTriggerMissDiagnostics:
@@ -626,6 +660,47 @@ class TestAnswerWiring:
         )
         assert captured and captured[0]["kind"] == "private"
         assert captured[0]["ident"] == 123
+
+    @pytest.mark.asyncio
+    async def test_uncertain_text_send_does_not_send_generic_error(self, monkeypatch):
+        from plugins.qq_agent_adapter import matcher, outbound
+
+        class TimeoutBot:
+            self_id = "10001"
+
+            async def send_private_msg(self, **kwargs):
+                raise TimeoutError("response lost after send")
+
+        async def fake_format(payload, text, images, extraction_text=None):
+            return "好的"
+
+        sent = []
+
+        async def fake_send_reply(payload, chunk):
+            sent.append(chunk)
+
+        monkeypatch.setattr(matcher, "_run_and_format", fake_format)
+        monkeypatch.setattr(matcher, "merge_parts", lambda parts: ("hi", []))
+        monkeypatch.setattr(matcher, "get_bot", lambda sid=None: TimeoutBot())
+        monkeypatch.setattr(matcher, "_send_reply", fake_send_reply)
+        monkeypatch.setattr(
+            matcher,
+            "default_throttle",
+            lambda: outbound.OutboundThrottle(
+                min_interval=0, global_min_interval=0, per_window=0
+            ),
+        )
+        await matcher._answer(
+            [
+                {
+                    "user_id": "123",
+                    "group_id": None,
+                    "self_id": "10001",
+                    "chat_target": "private:123",
+                }
+            ]
+        )
+        assert sent == [], "文本结果不确定时不得再回通用错误提示"
 
     @pytest.mark.asyncio
     async def test_no_bot_raises_and_falls_back_to_error_reply(self, monkeypatch):

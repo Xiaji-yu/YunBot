@@ -1,6 +1,8 @@
 """TOTP 双因素认证：secret 管理 / 滚动码生成 / 验证 / 窗口容忍。"""
 
+import os
 import stat
+import time
 
 import pytest
 
@@ -25,6 +27,18 @@ class TestSecret:
         assert secret_file.exists()
         assert stat.S_IMODE(secret_file.stat().st_mode) == 0o600
         assert totp.load_or_create_secret() == s1  # 幂等
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits")
+    def test_existing_secret_is_tightened_to_0600(self, secret_file):
+        import json
+
+        secret_file.write_text(
+            json.dumps({"secret": totp.generate_secret()}), encoding="utf-8"
+        )
+        secret_file.chmod(0o644)
+        secret = totp.load_or_create_secret()
+        assert totp.verify(secret, totp.current_code(secret), time.time())
+        assert stat.S_IMODE(secret_file.stat().st_mode) == 0o600
 
     def test_corrupt_file_regenerates(self, secret_file):
         secret_file.write_text("{bad json", encoding="utf-8")

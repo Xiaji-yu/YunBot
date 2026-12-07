@@ -7,6 +7,7 @@ stats_route._get_driver，不启动 NoneBot。
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 
 import pytest
@@ -420,6 +421,25 @@ class TestWeeklyReport:
         assert sink.sent == []
 
     @pytest.mark.asyncio
+    async def test_empty_acl_rejects_every_weekly_group(
+        self, monkeypatch, store, caplog
+    ):
+        """M36（REVIEW-full-4aa677a）：空 ALLOWED_GROUPS = 没有群可推送。"""
+        sink = _RecordingSink()
+        monkeypatch.setattr(stats_route, "ALLOWED_GROUPS", set())
+        monkeypatch.setattr(
+            stats_route, "_get_driver", lambda: _FakeDriver(store, sink)
+        )
+        monkeypatch.setattr(groupstats, "enabled", lambda: True)
+        monkeypatch.setattr(groupstats, "min_msgs", lambda: 1)
+        monkeypatch.setattr(groupstats, "weekly_groups", lambda: frozenset({"456"}))
+        await _seed_week(store, "456", users=4, msgs=30)
+        with caplog.at_level("WARNING"):
+            await stats_route.weekly_report()
+        assert sink.sent == []
+        assert "ALLOWED_GROUPS" in caplog.text
+
+    @pytest.mark.asyncio
     async def test_disabled_noop(self, monkeypatch, store):
         sink = _RecordingSink()
         monkeypatch.setattr(
@@ -731,6 +751,73 @@ class TestReviewSkill:
         assert "看图" in out2
 
     @pytest.mark.asyncio
+    async def test_peak_hour_comes_from_user_not_group(self, registry, wired, store):
+        """M32：个人周报的最热时段必须只统计本人，不能取群级峰值。"""
+        llm, _ = wired
+        start, _ = ranking.previous_week()
+        await store.upsert_daily(
+            [
+                {
+                    "group_id": "456",
+                    "user_id": "u1",
+                    "day": start,
+                    "nickname": "群友甲",
+                    "msgs": 15,
+                    "chars": 120,
+                    "hours": {9: 15},
+                },
+                {
+                    "group_id": "456",
+                    "user_id": "u2",
+                    "day": start,
+                    "nickname": "群友乙",
+                    "msgs": 40,
+                    "chars": 320,
+                    "hours": {23: 40},
+                },
+            ]
+        )
+        stats_route.register_group_review_skill(registry, store, llm)
+        await registry.execute("my_group_review", user_id="u1", group_id="456")
+        prompt = llm.calls[0][1]["content"]
+        assert "最活跃时段：09:00 前后（15 条）" in prompt
+        assert "23:00 前后" not in prompt
+        row = await store.get_review("456", start, "u1")
+        assert row["stats"]["peak_text"] == "09:00 前后（15 条）"
+
+    @pytest.mark.asyncio
+    async def test_current_week_review_refreshes_and_overwrites_cache(
+        self, registry, wired, store
+    ):
+        """M32：进行中的本周每次重新生成，不能一直显示周初快照。"""
+        llm, sink = wired
+        start, _ = ranking.current_week()
+        row = {
+            "group_id": "456",
+            "user_id": "u1",
+            "day": start,
+            "nickname": "群友甲",
+            "msgs": 15,
+            "chars": 120,
+            "hours": {9: 15},
+        }
+        await store.upsert_daily([row])
+        stats_route.register_group_review_skill(registry, store, llm)
+        await registry.execute(
+            "my_group_review", user_id="u1", group_id="456", window="本周"
+        )
+        assert len(llm.calls) == 1
+        assert (await store.get_review("456", start, "u1"))["stats"]["msgs"] == 15
+
+        await store.upsert_daily([{**row, "msgs": 4, "chars": 32, "hours": {10: 4}}])
+        await registry.execute(
+            "my_group_review", user_id="u1", group_id="456", window="本周"
+        )
+        assert len(llm.calls) == 2
+        assert len(sink.sent) == 2
+        assert (await store.get_review("456", start, "u1"))["stats"]["msgs"] == 19
+
+    @pytest.mark.asyncio
     async def test_private_chat_rejected(self, registry, wired, store):
         llm, sink = wired
         stats_route.register_group_review_skill(registry, store, llm)
@@ -1022,6 +1109,63 @@ class TestReviewArchiveEnrichment(TestReviewSkill):
         assert len(llm.calls) == 1  # 基础事实仍然生成了
         prompt = llm.calls[0][1]["content"]
         assert "高频词" not in prompt and "转发次数" not in prompt
+
+    @pytest.mark.asyncio
+    async def test_archive_tokenization_runs_off_event_loop(self, monkeypatch):
+        """M33：归档增强的 jieba 切词不能冻结事件循环。"""
+        import threading
+        import time
+
+        loop_ident = threading.get_ident()
+        cut_idents: list[int] = []
+
+        def slow_cut(text, extra_stopwords=frozenset()):
+            cut_idents.append(threading.get_ident())
+            time.sleep(0.2)
+            return ["服务器"]
+
+        monkeypatch.setattr(stats_route, "cut", slow_cut)
+        archive = _FakeArchive(texts=[{"message_id": "m1", "text": "服务器又炸了"}])
+        facts: dict = {}
+        ticks = 0
+
+        async def heartbeat():
+            nonlocal ticks
+            while True:
+                await asyncio.sleep(0.02)
+                ticks += 1
+
+        hb = asyncio.create_task(heartbeat())
+        try:
+            await stats_route._enrich_from_archive(
+                archive, "456", "u1", None, None, facts
+            )
+        finally:
+            hb.cancel()
+        assert cut_idents and cut_idents[0] != loop_ident
+        assert ticks >= 3, f"切词期间事件循环停跳（ticks={ticks}）"
+        assert facts["own_words"] == ["服务器"]
+
+    @pytest.mark.asyncio
+    async def test_archive_enhancement_uses_full_message_word_counts(self, monkeypatch):
+        """L32：长消息增强同样优先用完整原文词频，而不是截断 text。"""
+        archive = _FakeArchive(
+            texts=[
+                {
+                    "message_id": "m1",
+                    "text": "服务器" * 2000,
+                    "words": {"服务器": 1000, "显卡": 1},
+                }
+            ]
+        )
+
+        def unexpected_cut(*args, **kwargs):
+            raise AssertionError("有完整词频时不应重切截断文本")
+
+        monkeypatch.setattr(stats_route, "cut", unexpected_cut)
+        facts: dict = {}
+        await stats_route._enrich_from_archive(archive, "456", "u1", None, None, facts)
+        assert facts["own_words"] == ["服务器", "显卡"]
 
     @pytest.mark.asyncio
     async def test_capped_archive_texts_marks_two_denominators(

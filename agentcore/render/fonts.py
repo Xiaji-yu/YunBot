@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+from collections import OrderedDict
 from pathlib import Path
 
 from PIL import ImageFont
@@ -50,8 +51,10 @@ _BOLD_CANDIDATES = _REGULAR_CANDIDATES + (
 _font_cache: dict[tuple[int, bool], ImageFont.FreeTypeFont] = {}
 _path_font_cache: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
 # 每个 font path 的逐码点字形探测结果（墨迹有无），进程内复用——昵称/词云
-# 词是逐条调 font_for 的热点路径，不能每次重新 getmask。
-_cover_cache: dict[str, dict[int, bool]] = {}
+# 词是逐条调 font_for 的热点路径，不能每次重新 getmask。动态文本可带来任意
+# 码点，用全局 LRU 封顶，避免长生命周期进程被用户输入撑大。
+_COVER_CACHE_MAX = 32768
+_cover_cache: OrderedDict[tuple[str, int], bool] = OrderedDict()
 _font_probe_done = False
 _font_ok = False
 
@@ -112,19 +115,31 @@ def _covers(path: str, text: str) -> bool:
     codepoints = {ord(c) for c in text if not c.isspace()}
     if not codepoints:
         return True
-    cache = _cover_cache.setdefault(path, {})
-    todo = [cp for cp in codepoints if cp not in cache]
+    results = {
+        cp: _cover_cache[(path, cp)] for cp in codepoints if (path, cp) in _cover_cache
+    }
+    todo = sorted(cp for cp in codepoints if cp not in results)
     if todo:
         try:
-            probe = ImageFont.truetype(path, 16)
+            probe = _load(path, 16)
         except Exception:
             return False
         for cp in todo:
             try:
-                cache[cp] = probe.getmask(chr(cp), mode="L").getbbox() is not None
+                results[cp] = probe.getmask(chr(cp), mode="L").getbbox() is not None
             except Exception:
-                cache[cp] = False
-    return all(cache[cp] for cp in codepoints)
+                results[cp] = False
+        for cp in todo:
+            key = (path, cp)
+            _cover_cache[key] = results[cp]
+            _cover_cache.move_to_end(key)
+        while len(_cover_cache) > _COVER_CACHE_MAX:
+            _cover_cache.popitem(last=False)
+    for cp in codepoints:
+        key = (path, cp)
+        if key in _cover_cache:
+            _cover_cache.move_to_end(key)
+    return all(results[cp] for cp in codepoints)
 
 
 def font_for(text: str, size: int, bold: bool = False) -> ImageFont.FreeTypeFont:

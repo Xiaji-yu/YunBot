@@ -268,11 +268,15 @@ async def reset_active_model(*, by_uid: str) -> SwitchResult:
             detail = await provider_probe_detail(target_provider)
             if detail:
                 return SwitchResult(False, f"默认 provider 探测失败，未改动：{detail}")
-        pid = client.reset_active_provider()
+        # 先在副本上改 active 并落盘；保存失败时运行态完全不动。
+        pending = store.ProviderConfig(
+            active=target_id, providers=list(cfg.providers), version=cfg.version
+        )
         try:
-            store.save(client.provider_config())
+            store.save(pending)
         except Exception as e:
             return SwitchResult(False, f"写入 provider 配置失败：{e}（未改动）")
+        pid = client.reset_active_provider()
         from agentcore.diagnostics import record as _record
 
         _record("model_switch", old=old, new=pid, by=by_uid, probe="ok", reset="true")
@@ -325,7 +329,11 @@ def describe_status() -> str:
     if client.has_providers():
         cfg = client.provider_config()
         active_id = client.provider_status().get("active_id")
-        lines = [f"当前 provider：{active_id}（{cfg.by_id(active_id).model}）"]
+        active = cfg.by_id(active_id or "")
+        if active is None:
+            lines = ["当前 provider：active 失效，请 reset"]
+        else:
+            lines = [f"当前 provider：{active_id}（{active.model}）"]
         for p in cfg.providers:
             mark = "  ← 当前" if p.id == active_id else ""
             state = "" if p.enabled else "（已停用）"

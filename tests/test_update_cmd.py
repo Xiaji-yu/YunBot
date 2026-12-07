@@ -279,6 +279,16 @@ class TestUpdateInterlock:
             assert update_mod.update_in_progress() == ""
         assert "更新锁已释放" in caplog.text
 
+    def test_reboot_guard_holds_lock_until_close(self, tmp_path, monkeypatch):
+        self._patch_state(monkeypatch, tmp_path)
+        guard = update_mod.try_acquire_update_lock()
+        assert guard is not None
+        try:
+            assert update_mod.update_in_progress() != ""
+        finally:
+            guard.close()
+        assert update_mod.update_in_progress() == ""
+
     def test_early_phase_also_blocks(self, tmp_path, monkeypatch):
         """脚本已起来但还没写 state（preflight/fetch 阶段）同样在窗口内。
 
@@ -441,3 +451,64 @@ class TestSpawner:
         assert argv[-2:] == ["--notify-to", "private:1"]
         assert str(update_mod.ROOT / "scripts" / "self_update.py") in argv
         assert captured["env"]["XDG_RUNTIME_DIR"].startswith("/run/user/")
+
+
+class TestWatcherLifetimeAndNoticeAtomicity:
+    @pytest.mark.asyncio
+    async def test_notice_guard_works_without_os_nofollow(self, monkeypatch, tmp_path):
+        import os
+
+        monkeypatch.setattr(update_mod, "UPDATE_STATE", tmp_path / "update.json")
+        monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+        async with update_mod._notice_guard():
+            pass
+
+    @pytest.mark.asyncio
+    async def test_watcher_task_is_strongly_referenced(self, monkeypatch):
+        import asyncio
+
+        gate = asyncio.Event()
+
+        async def parked(_target):
+            await gate.wait()
+
+        monkeypatch.setattr(update_mod, "_watch_result", parked)
+        update_mod._start_watcher("private:1")
+        assert len(update_mod._WATCHER_TASKS) == 1
+        gate.set()
+        await asyncio.gather(*list(update_mod._WATCHER_TASKS))
+        assert update_mod._WATCHER_TASKS == set()
+
+    @pytest.mark.asyncio
+    async def test_concurrent_watchers_send_terminal_notice_once(
+        self, monkeypatch, tmp_path
+    ):
+        import asyncio
+
+        state = tmp_path / "update.json"
+        state.write_text(
+            json.dumps(
+                {"status": "failed", "reason": "boom", "notify_to": "private:1"}
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(update_mod, "UPDATE_STATE", state)
+        monkeypatch.setattr(
+            update_mod,
+            "asyncio",
+            types.SimpleNamespace(sleep=lambda _seconds: asyncio.sleep(0)),
+        )
+        sent = []
+
+        async def fake_send(_target, _text):
+            sent.append(1)
+            await asyncio.sleep(0.05)
+            return True
+
+        monkeypatch.setattr(update_mod, "_send", fake_send)
+        await asyncio.gather(
+            update_mod._watch_result("private:1"),
+            update_mod._watch_result("private:1"),
+        )
+        assert len(sent) == 1
+        assert json.loads(state.read_text(encoding="utf-8"))["notified"] is True

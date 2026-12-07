@@ -536,6 +536,8 @@ class PushService:
             )
             return "disabled"
 
+        # 先推进/停用再发送：发送后崩溃或状态写入失败时，下一 tick 不得重复投递。
+        await self._reschedule(row, now)
         outcome = await self.sink.send_once(target, text, ref=str(name))
         if outcome == "uncertain":
             # 结果不确定绝不重发（与 reminder 同口径）：照常推进调度，
@@ -546,7 +548,6 @@ class PushService:
             self._failures.pop(sid, None)
             if reserve is not None:
                 reserve.rollback()  # 没送达就不占额度（与旧「只记确认送达」一致）
-            await self._reschedule(row, now)
             _diag_record("push_uncertain", job=name)
             return "uncertain"
         if outcome == "failed":
@@ -557,7 +558,6 @@ class PushService:
         self._failures.pop(sid, None)
         if reserve is not None:
             reserve.commit()  # 预占的计数正好是这次投递
-        await self._reschedule(row, now)
         _diag_record("push_sent", job=name)
         return "sent"
 
@@ -723,6 +723,8 @@ class PushService:
         self, row: dict, name: str, target: str, now: float
     ) -> str:
         sid = str(row["id"])
+        # 一次性任务在发送前已停用；确定失败要恢复并安排重试。
+        await self.store.schedule_set_enabled(sid, True)
         fails = self._failures.get(sid, 0) + 1
         self._failures[sid] = fails
         if fails >= max(1, self.cfg.max_failures):

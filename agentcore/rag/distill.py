@@ -207,11 +207,14 @@ async def distill_from_memory(
     include_private: bool | None = None,
     per_message_cap: int = 1000,
     total_cap: int = 20000,
+    max_batches: int = 20,
 ) -> dict:
-    """增量蒸馏一次。返回统计 dict（status/messages/entries/chunks/dropped/watermark）。
+    """增量蒸馏一次。返回统计 dict（status/messages/entries/chunks/dropped/watermark)。
 
     include_private：是否把私聊消息纳入蒸馏（M1）。缺省读环境变量
     ``AGENT_KB_DISTILL_PRIVATE``（默认关闭——私聊内容不进所有会话可见的公共库）。
+    单批不足 ``min_chars`` 时同轮继续取后续批次，最多扫描 ``batch * max_batches``
+    条；达到上限仍有正文则显式按短文本蒸馏，避免永久停更或静默丢弃。
     """
     if embedding is None:
         return {"status": "skipped", "reason": "embedding unavailable"}
@@ -223,22 +226,89 @@ async def distill_from_memory(
     kb_watermark = int(await store.kb_last_digest_watermark() or 0)
     first_run = kb_watermark <= 0
     watermark = kb_watermark
+    latest_message_id: int | None = None
+    try:
+        latest_message_id = int(await store.latest_message_id() or 0)
+    except Exception:
+        logger.exception("distill: latest_message_id failed; keeping stored watermark")
     if first_run:
         # 首跑：从「现在」开始，存量历史（可能含私聊）不回灌
-        try:
-            watermark = int(await store.latest_message_id() or 0)
-        except Exception:
-            logger.exception(
-                "distill: latest_message_id failed; first-run watermark stays 0"
-            )
-            watermark = 0
+        watermark = latest_message_id or 0
         logger.info(
             "distill: first run, watermark starts at %s (存量历史不回灌)", watermark
         )
+    elif latest_message_id is not None and watermark > latest_message_id:
+        # 消息库重建/恢复后 id 可能重新从 1 开始；旧水位大于最新 id 会让
+        # messages_after 永远返回空。此时旧游标已失效，从 0 重扫当前消息。
+        logger.warning(
+            "distill: stored watermark %s exceeds latest message id %s; resetting cursor",
+            watermark,
+            latest_message_id,
+        )
+        watermark = 0
 
-    messages, source_note, read_failed = await _collect_messages(
-        store, watermark, batch, include_private
-    )
+    batch = max(1, int(batch))
+    max_batches = max(1, int(max_batches))
+    messages: list[dict] = []
+    source_notes: list[str] = []
+    read_failed = False
+    scan_watermark = watermark
+    usable_ids: list[int] = []
+    transcript = ""
+    last_included_id: int | None = None
+    batches = 0
+    last_batch_count = 0
+
+    while batches < max_batches:
+        batch_rows, note, failed = await _collect_messages(
+            store, scan_watermark, batch, include_private
+        )
+        read_failed = read_failed or failed
+        if note not in source_notes:
+            source_notes.append(note)
+        if not batch_rows:
+            break
+        messages.extend(batch_rows)
+        batches += 1
+        last_batch_count = len(batch_rows)
+        for message in batch_rows:
+            try:
+                message_id = int(message["id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            scan_watermark = max(scan_watermark, message_id)
+            if (
+                message.get("role") in ("user", "assistant")
+                and str(message.get("content") or "").strip()
+            ):
+                usable_ids.append(message_id)
+
+        transcript, last_included_id = render_transcript(
+            messages,
+            extra_terms=extra_terms,
+            per_message_cap=per_message_cap,
+            total_cap=total_cap,
+        )
+        # H4：total_cap 截断时只处理已装入的前缀，剩余消息下一轮继续。
+        if (
+            usable_ids
+            and last_included_id is not None
+            and last_included_id < max(usable_ids)
+        ):
+            break
+        if transcript and len(transcript) >= min_chars:
+            break
+        if not transcript and usable_ids:
+            # total_cap 连一行都装不下，继续取批只会重复同一个空结果。
+            break
+        if not transcript and not usable_ids:
+            # 空/tool 批不含可蒸馏正文：继续向后扫描，最终一次性推进游标。
+            continue
+        if last_batch_count < batch:
+            # 当前库暂无更多消息；保留短正文等未来内容一起累积。
+            break
+
+    source_note = "+".join(source_notes) or "db"
     if not messages:
         # 读失败时绝不落痕：瞬时故障被当成「真空」会把水位线钉死，该批内容
         # 从此绕过蒸馏（读失败 → 下轮重试的代价只是再查一次，安全得多）
@@ -252,24 +322,51 @@ async def distill_from_memory(
             "watermark": watermark,
         }
 
-    transcript, last_included_id = render_transcript(
-        messages,
-        extra_terms=extra_terms,
-        per_message_cap=per_message_cap,
-        total_cap=total_cap,
-    )
-    # H4：水位线只推进到 transcript 实际包含的最后一条（截断时 < max(id)）
+    # H4：水位线只推进到 transcript 实际包含的最后一条（截断时 < max(id)）。
     new_watermark = last_included_id if last_included_id is not None else watermark
-    if len(transcript) < min_chars:
-        # 内容太少：既不落库也不推进水位线——等新内容积累够了下次一起蒸馏，
-        # 避免每天只沉淀一句半句（这里返回的 new_watermark 仅作展示）
-        logger.info("distill: only %d chars since watermark, skipped", len(transcript))
+    if not transcript:
+        if not usable_ids:
+            return await _skip_distill_batch(
+                store,
+                watermark,
+                scan_watermark,
+                len(messages),
+                "no distillable content",
+            )
+        # 有正文但 total_cap 连一行都装不下：这是截断，不能越过未处理内容。
+        logger.error(
+            "distill: transcript empty despite usable messages; cursor unchanged"
+        )
         return {
             "status": "skipped",
             "reason": "not enough content",
             "watermark": watermark,
             "new_watermark": new_watermark,
         }
+    if len(transcript) < min_chars:
+        scan_limit_reached = (
+            batches >= max_batches and last_batch_count >= batch and not read_failed
+        )
+        if scan_limit_reached:
+            # min_chars 是软阈值；硬扫描上限内仍不足时显式蒸馏这批短正文，
+            # 不能推进水位丢弃，也不能每轮从头重扫导致永久停更。
+            logger.warning(
+                "distill: scan limit reached (%d batches/%d messages) with only %d chars; "
+                "distilling short batch instead of dropping it",
+                batches,
+                len(messages),
+                len(transcript),
+            )
+        else:
+            logger.info(
+                "distill: only %d chars since watermark, skipped", len(transcript)
+            )
+            return {
+                "status": "skipped",
+                "reason": "not enough content",
+                "watermark": watermark,
+                "new_watermark": new_watermark,
+            }
 
     prompt = DISTILL_PROMPT.format(max_entries=max_entries, transcript=transcript)
     raw = await _ask_llm(llm, prompt, max_tokens=max_tokens)
@@ -283,7 +380,7 @@ async def distill_from_memory(
             new_watermark,
             len(messages),
         )
-        source_id = await store.kb_add_source(
+        source_id, _ = await store.kb_add_source_with_chunks(
             name=f"记忆蒸馏 {_today()}",
             kind="distill",
             location="memory",
@@ -294,6 +391,8 @@ async def distill_from_memory(
                 "dropped": 0,
                 "failed": "empty LLM output",
             },
+            chunks=[],
+            embeddings=[],
         )
         return {
             "status": "skipped",
@@ -323,7 +422,7 @@ async def distill_from_memory(
     chunks = [c for c in chunks if c.strip()]
     embeddings = await embedding.embed_many(chunks) if chunks else []
 
-    source_id = await store.kb_add_source(
+    source_id, written = await store.kb_add_source_with_chunks(
         name=f"记忆蒸馏 {_today()}",
         kind="distill",
         location="memory",
@@ -334,19 +433,9 @@ async def distill_from_memory(
             "dropped": len(dropped),
             "source": source_note,
         },
+        chunks=chunks,
+        embeddings=embeddings,
     )
-    try:
-        written = (
-            await store.kb_add_chunks(source_id, chunks, embeddings) if chunks else 0
-        )
-    except Exception:
-        # 回滚：来源行里已经写了新水位线，若不清掉，下一轮会认为「无新消息」
-        # 而把这批内容永久跳过（内容既没入库、也不会再被处理）
-        try:
-            await store.kb_delete_source(source_id)
-        except Exception:
-            logger.exception("distill: rollback of source %s failed", source_id)
-        raise
     logger.info(
         "distill[%s]: watermark %s→%s, %d messages, kept %d/%d entries, wrote %d chunks (dropped %d)",
         source_note,
@@ -372,10 +461,10 @@ async def distill_from_memory(
     }
 
 
-async def _mark_first_run_watermark(store, watermark: int) -> None:
-    """首跑把初始化水位线写进一条空来源留痕（与空输出路径同一模式）。"""
-    try:
-        await store.kb_add_source(
+async def _persist_watermark(store, watermark: int, note: str) -> str:
+    """写一条无 chunk 的蒸馏来源，只用于持久化游标。"""
+    return (
+        await store.kb_add_source_with_chunks(
             name=f"记忆蒸馏 {_today()}",
             kind="distill",
             location="memory",
@@ -384,8 +473,45 @@ async def _mark_first_run_watermark(store, watermark: int) -> None:
                 "messages": 0,
                 "entries": 0,
                 "dropped": 0,
-                "note": "first-run watermark init (skip history)",
+                "note": note,
             },
+            chunks=[],
+            embeddings=[],
+        )
+    )[0]
+
+
+async def _skip_distill_batch(
+    store,
+    watermark: int,
+    new_watermark: int,
+    messages: int,
+    reason: str,
+) -> dict:
+    source_id = await _persist_watermark(store, new_watermark, reason)
+    logger.info(
+        "distill: skipped batch %s→%s (%d messages): %s",
+        watermark,
+        new_watermark,
+        messages,
+        reason,
+    )
+    return {
+        "status": "skipped",
+        "reason": reason,
+        "watermark": watermark,
+        "new_watermark": new_watermark,
+        "messages": messages,
+        "chunks": 0,
+        "source_id": source_id,
+    }
+
+
+async def _mark_first_run_watermark(store, watermark: int) -> None:
+    """首跑把初始化水位线写进一条空来源留痕（与空输出路径同一模式）。"""
+    try:
+        await _persist_watermark(
+            store, watermark, "first-run watermark init (skip history)"
         )
     except Exception:
         logger.exception("distill: persisting first-run watermark %s failed", watermark)

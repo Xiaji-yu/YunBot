@@ -13,12 +13,15 @@ import asyncio
 import logging
 import os
 import re
+import tempfile
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 _SNIFF_BYTES = 8000
 _MAX_READ_BYTES = 2 * 1024 * 1024  # 文本最多读 2MB 参与截断，避免全量读大文件
+_MAX_LIST_ENTRIES = 1000
+_MAX_LIST_CHARS = 20000
 # 仅剔除真正的控制字符（保留 \t \n \r）
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0e-\x1f\x7f]")
 
@@ -79,7 +82,7 @@ def _assert_writable(p: Path, root: Path) -> None:
         return
     if reserved_root(rel):
         raise ValueError(MSG_RESERVED_NAME)
-    if any(part in _GIT_PROTECTED_PARTS for part in rel.parts):
+    if any(part.rstrip(" .").casefold() in _GIT_PROTECTED_PARTS for part in rel.parts):
         raise ValueError(MSG_GIT_PROTECTED)
 
 
@@ -105,21 +108,47 @@ class WorkspaceFS:
             raise ValueError(MSG_OUT_OF_ROOT)
         return p
 
+    def _delete_candidate(self, value: str | Path) -> Path:
+        p = Path(os.path.abspath(value))
+        if p == self.root or (self.root != p and self.root not in p.parents):
+            raise ValueError(MSG_OUT_OF_ROOT)
+        parent = p.parent
+        while parent != self.root:
+            if parent.is_symlink():
+                raise ValueError("拒绝通过符号链接删除文件")
+            parent = parent.parent
+        return p
+
+    def resolve_for_delete(self, rel: str) -> Path:
+        """删除专用解析：保留最终 symlink 本身，拒绝经父目录 symlink 绕行。"""
+        return self._delete_candidate(self.root / (rel or ".").strip())
+
     async def list(self, rel: str = ".") -> str:
         p = self.resolve(rel)
         if not p.exists():
             return f"路径不存在：{rel}"
         if p.is_file():
             return rel
-        entries = sorted(p.iterdir(), key=lambda x: x.name)
+        entries: list[Path] = []
+        for entry in p.iterdir():
+            entries.append(entry)
+            if len(entries) > _MAX_LIST_ENTRIES:
+                break
+        truncated = len(entries) > _MAX_LIST_ENTRIES
+        entries = entries[:_MAX_LIST_ENTRIES]
         if not entries:
             return "(空目录)"
         lines = []
-        for e in entries:
+        for e in sorted(entries, key=lambda x: x.name):
             kind = "DIR " if e.is_dir() else "FILE"
             size = e.stat().st_size if e.is_file() else 0
             lines.append(f"{kind} {size:>9}  {e.name}")
-        return "\n".join(lines)
+        text = "\n".join(lines)
+        if len(text) > _MAX_LIST_CHARS:
+            text = text[:_MAX_LIST_CHARS] + "\n…（目录列表过长，已截断）"
+        if truncated:
+            text += f"\n…（仅显示前 {_MAX_LIST_ENTRIES} 项）"
+        return text
 
     async def read(self, rel: str, max_chars: int = 6000) -> str:
         p = self.resolve(rel)
@@ -127,6 +156,23 @@ class WorkspaceFS:
             return f"文件不存在或不是文件：{rel}"
         # 同步 IO 放线程池，避免大文件读阻塞事件循环（所有会话共用一个 loop）
         return await asyncio.to_thread(self._read_sync, p, max_chars)
+
+    async def read_bytes(self, rel: str, *, max_bytes: int) -> bytes:
+        """原始字节读取通道（文件发送用）；超限抛 ValueError，绝不静默截断。"""
+        p = self.resolve(rel)
+        if not p.is_file():
+            raise FileNotFoundError(rel)
+        return await asyncio.to_thread(self._read_bytes_sync, p, max_bytes)
+
+    @staticmethod
+    def _read_bytes_sync(p: Path, max_bytes: int) -> bytes:
+        if p.stat().st_size > max_bytes:
+            raise ValueError(f"文件超过 {max_bytes} 字节上限")
+        with open(p, "rb") as f:
+            data = f.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"文件超过 {max_bytes} 字节上限")
+        return data
 
     def _read_sync(self, p: Path, max_chars: int) -> str:
         try:
@@ -141,6 +187,8 @@ class WorkspaceFS:
         text = _CONTROL_RE.sub("", data.decode("utf-8", errors="replace"))
         if len(text) > max_chars:
             text = text[:max_chars] + f"\n…（文件过大，仅显示前 {max_chars} 字符）"
+        elif size > len(data):
+            text += f"\n…（文件超过 {_MAX_READ_BYTES} 字节，仅显示前 {_MAX_READ_BYTES} 字节）"
         return text
 
     async def write(self, rel: str, content: str) -> str:
@@ -160,9 +208,11 @@ class WorkspaceFS:
         # M2（REVIEW-de09478..workdir）：**创建即 0600**（os.open 显式 mode）：
         # 旧实现 write_text 后 chmod，umask 022 下 chmod 之前 .part 是 0o644，
         # 崩溃/被杀即留下全局可读的中间产物（对照 config_write.atomic_write）。
-        tmp = p.with_name(p.name + ".part")
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{p.name}.", suffix=".part", dir=p.parent
+        )
+        tmp = Path(tmp_name)
         try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(content)
             os.replace(tmp, p)
@@ -178,21 +228,22 @@ class WorkspaceFS:
 
     async def delete(self, rel: str) -> str:
         """删除单文件或空目录；非空目录拒绝（防误删）。"""
-        p = self.resolve(rel)
+        p = self.resolve_for_delete(rel)
         _assert_writable(p, self.root)
         return await self._delete_path(p, rel)
 
     async def delete_abs(self, abs_path: str | Path) -> str:
         """按绝对路径删除（二次确认用）；再次校验必须在工作区内。"""
-        p = Path(abs_path).resolve()
-        if p != self.root and self.root not in p.parents:
-            raise ValueError(MSG_OUT_OF_ROOT)
+        p = self._delete_candidate(abs_path)
         return await self._delete_path(p, str(p))
 
     async def _delete_path(self, p: Path, label: str) -> str:
         _assert_writable(p, self.root)  # delete_abs 等旁路入口同样受限（纵深）
-        if not p.exists():
+        if not p.exists() and not p.is_symlink():
             return f"路径不存在：{label}"
+        if p.is_symlink():
+            p.unlink()
+            return f"{MSG_DELETED_FILE} {label}"
         if p.is_dir():
             if any(p.iterdir()):
                 return f"目录非空，请先删除其中内容（安全限制）：{label}"

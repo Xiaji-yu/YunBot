@@ -259,6 +259,8 @@ class SkillRegistry:
         skill——真搜索技能被同名空 prompt 桩覆盖后，模型只能对着 JSON 编造
         结果，且落盘后每次重启重新覆盖（持久损坏）。这里改为 fail-closed 拒装。
         """
+        if hasattr(manifest, "validate"):
+            manifest.validate()
         if manifest.type == "tool" and handler is None:
             raise ValueError(
                 f"tool 型技能 {manifest.name} 缺少 handler：工具必须由代码注册，"
@@ -303,9 +305,7 @@ class SkillRegistry:
             handler=handler,
             permission=manifest.permission,
             manifest=manifest,
-            sessions="all"
-            if guest_open
-            else ("private" if manifest.permission == "superuser" else "all"),
+            sessions="all" if guest_open else "private",
         )
         logger.info("Installed skill: %s", manifest.name)
 

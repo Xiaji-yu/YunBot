@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 
 from agentcore import tz
+from agentcore.boolenv import env_flag
 from agentcore.scheduler.jobs import (
     CronJob,
     JobsError,
@@ -20,6 +21,7 @@ from agentcore.scheduler.jobs import (
     write_lock,
 )
 from agentcore.scheduler.reminder import parse_when
+from agentcore.workspace.utils import is_superuser
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +128,9 @@ def register_cron_skills(
     ) -> str:
         if not user_id:
             return "错误：缺失当前提问者身份，无法验证权限"
+        if not is_superuser(user_id):
+            return "无权限：仅管理员可创建定时任务。"
+        trusted = env_flag("cron.trusted", trusted, False)
 
         task = (task or "").strip()
         if not task:
@@ -223,6 +228,8 @@ def register_cron_skills(
     async def cron_job_list_skill(user_id: str = "") -> str:
         if not user_id:
             return "错误：缺失当前会话身份"
+        if not is_superuser(user_id):
+            return "无权限：仅管理员可查看定时任务。"
 
         try:
             jobs, _ = load(jobs_path)
@@ -260,6 +267,8 @@ def register_cron_skills(
     async def cron_job_cancel_skill(job_id: str, user_id: str = "") -> str:
         if not user_id:
             return "错误：缺失当前会话身份"
+        if not is_superuser(user_id):
+            return "无权限：仅管理员可删除定时任务。"
 
         jid = (job_id or "").strip()
         if not jid:

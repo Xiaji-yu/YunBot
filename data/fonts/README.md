@@ -2,7 +2,7 @@
 
 本目录是**本机渲染**（rank / cloud / review / overview / table / text_card /
 help_render）的字体落点，加载链见 `agentcore/render/fonts.py`（`font()` 固定
-文案 / `font_for()` 动态文本逐字形回落）。
+文案 / `font_for()` 动态文本逐字形回落，覆盖缓存为有界 LRU）。
 
 | 文件 | 用途 | 许可状态 |
 |---|---|---|

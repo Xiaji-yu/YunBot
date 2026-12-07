@@ -36,6 +36,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import zlib
 from datetime import datetime
 from pathlib import Path
 from typing import IO, BinaryIO
@@ -225,7 +226,18 @@ def _with_container_env(prefix: list[str], password: str) -> list[str]:
 
 # ---------- 备份 ----------
 def _backup_path(out_dir: Path, tag: str, suffix: str) -> Path:
-    return out_dir / f"{tag}-{time.strftime('%Y-%m-%d')}{suffix}"
+    """按天命名；同日第二次起加唯一后缀，绝不覆盖已有备份。"""
+    day = time.strftime("%Y-%m-%d")
+    path = out_dir / f"{tag}-{day}{suffix}"
+    if not path.exists():
+        return path
+    stamp = time.strftime("%Y-%m-%d-%H%M%S")
+    n = 1
+    while True:
+        candidate = out_dir / f"{tag}-{stamp}-{n}{suffix}"
+        if not candidate.exists():
+            return candidate
+        n += 1
 
 
 def _open_part_0600(part: Path) -> IO[bytes]:
@@ -241,7 +253,11 @@ def _open_part_0600(part: Path) -> IO[bytes]:
     用 os.open(..., 0o600) + os.fchmod 把模式写死：新文件创建即 0600，
     陈旧文件在这一步就修好，不依赖「文件恰好不存在」这个前提。
     """
-    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(
+        part,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
     try:
         os.fchmod(fd, 0o600)
     except OSError:
@@ -259,6 +275,29 @@ def _harden(path: Path) -> None:
         os.chmod(path, 0o600)
     except OSError:
         logger.debug("backup: chmod 0600 skipped for %s", path, exc_info=True)
+
+
+def _copy2_0600(src: Path, dst: Path) -> None:
+    """同目录唯一临时文件复制，失败时保留旧副本。"""
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{dst.name}.", suffix=".tmp", dir=dst.parent
+    )
+    tmp = Path(tmp_name)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            logger.debug("backup: fchmod 0600 skipped for %s", tmp, exc_info=True)
+        finally:
+            os.close(fd)
+        shutil.copy2(src, tmp)
+        with open(tmp, "rb") as fh:
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _sha256_file(path: Path) -> str:
@@ -466,17 +505,17 @@ def _mirror_backup(
     try:
         mirror_dir.mkdir(parents=True, exist_ok=True)
         dst = mirror_dir / src.name
-        shutil.copy2(src, dst)
+        _copy2_0600(src, dst)
         # M（REVIEW-a604023..679c9b3）：sidecar 校验和必须同镜像——
         # 否则异地副本永久 checksum="missing"，无法识别"gzip 合法但内容被改"
         sidecar = src.with_name(src.name + ".sha256")
         if sidecar.is_file():
-            shutil.copy2(sidecar, mirror_dir / sidecar.name)
+            _copy2_0600(sidecar, mirror_dir / sidecar.name)
         else:
             logger.warning("源备份缺少 .sha256 sidecar，镜像副本将无法校验：%s", src)
         schema_sidecar = _schema_sidecar_path(src)
         if schema_sidecar.is_file():
-            shutil.copy2(schema_sidecar, mirror_dir / schema_sidecar.name)
+            _copy2_0600(schema_sidecar, mirror_dir / schema_sidecar.name)
         prune_backups(mirror_dir, keep, tag=tag)
         logger.info("backup mirrored: %s", dst)
         return True, str(dst)
@@ -834,13 +873,10 @@ def list_backups(out_dir: str | Path = DEFAULT_DIR, tag: str = "yunbot") -> list
 
 
 def verify_backup(path: str | Path) -> dict:
-    """全量校验一份备份（M6），返回 {"ok", "kind", "checksum", "tables"?, "error"?}。
+    """全量校验一份备份，返回 ``ok/kind/status/checksum/tables/error``。
 
-    - .sql.gz：gzip 完整解压读完（截断/坏流判坏）；
-    - .sql.gz.age：只能校验 age 魔数与 sha256（没有身份私钥无法验内部数据）；
-    - .jsonl.gz：gzip 完整解压 + 全行 JSON 解析；
-    - 存在 `<file>.sha256` sidecar 时校验摘要一致（mismatch 判坏）；
-    - 无 sidecar 的旧备份只做全量可读性检查（checksum="missing"）。
+    ``status`` 区分 ``ok``、``corrupt``（已证明损坏）与 ``unreadable``
+    （瞬时 I/O/权限/介质错误）。prune 只能删除前者，后者必须保留并告警。
     """
     p = Path(path)
     if p.name.endswith(".sql.gz.age"):
@@ -851,6 +887,7 @@ def verify_backup(path: str | Path) -> dict:
         kind = "jsonl"
     tables: dict[str, int] = {}
     error = None
+    status = "ok"
     try:
         if kind == "jsonl":
             with gzip.open(p, "rt", encoding="utf-8") as fh:
@@ -868,34 +905,73 @@ def verify_backup(path: str | Path) -> dict:
                 head = fh.read(len(_AGE_MAGIC))
             if head != _AGE_MAGIC:
                 error = "不是有效的 age 密文（缺少 age-encryption.org/v1 头）"
+                status = "corrupt"
         else:
             with gzip.open(p, "rb") as fh:
                 while fh.read(1 << 20):
                     pass
-    except (OSError, EOFError, ValueError) as exc:
-        # BadGzipFile ⊂ OSError；截断 ⊂ EOFError；坏 JSON/解码 ⊂ ValueError
+    except (
+        gzip.BadGzipFile,
+        EOFError,
+        zlib.error,
+        json.JSONDecodeError,
+        UnicodeError,
+    ) as exc:
         error = f"{type(exc).__name__}: {exc}"[:300]
+        status = "corrupt"
+    except OSError as exc:
+        error = f"{type(exc).__name__}: {exc}"[:300]
+        status = "unreadable"
+    except ValueError as exc:
+        error = f"{type(exc).__name__}: {exc}"[:300]
+        status = "corrupt"
 
     checksum = "missing"
     if error is None:
         sidecar = Path(f"{p}.sha256")
-        if sidecar.is_file():
+        try:
+            expected = sidecar.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            expected = None
+        except (OSError, UnicodeError) as exc:
+            return {
+                "ok": False,
+                "kind": kind,
+                "status": "unreadable",
+                "checksum": "unreadable",
+                "error": f"sha256 sidecar 不可读：{type(exc).__name__}: {exc}"[:300],
+            }
+        if expected is not None:
             checksum = "mismatch"
             try:
-                if sidecar.read_text(encoding="utf-8").strip() == _sha256_file(p):
-                    checksum = "verified"
-            except OSError:
-                checksum = "missing"
-            if checksum == "mismatch":
+                actual = _sha256_file(p)
+            except OSError as exc:
                 return {
                     "ok": False,
                     "kind": kind,
+                    "status": "unreadable",
+                    "checksum": "unreadable",
+                    "error": f"备份文件不可读：{type(exc).__name__}: {exc}"[:300],
+                }
+            if expected == actual:
+                checksum = "verified"
+            else:
+                return {
+                    "ok": False,
+                    "kind": kind,
+                    "status": "corrupt",
                     "checksum": checksum,
                     "error": "sha256 校验和不符（文件被篡改或写入中断）",
                 }
     if error is not None:
-        return {"ok": False, "kind": kind, "checksum": checksum, "error": error}
-    result = {"ok": True, "kind": kind, "checksum": checksum}
+        return {
+            "ok": False,
+            "kind": kind,
+            "status": status,
+            "checksum": checksum,
+            "error": error,
+        }
+    result = {"ok": True, "kind": kind, "status": "ok", "checksum": checksum}
     if kind == "jsonl":
         result["tables"] = tables
     return result
@@ -956,11 +1032,20 @@ def prune_backups(
         p = Path(item["path"])
         check = verify_backup(p)
         if not check["ok"]:
-            logger.warning(
-                "prune: 删除校验失败的备份 %s（%s）", p.name, check.get("error", "")
-            )
-            if _remove_backup(p):
-                removed.append(p.name)
+            if check.get("status") == "corrupt":
+                logger.warning(
+                    "prune: 删除已证明损坏的备份 %s（%s）",
+                    p.name,
+                    check.get("error", ""),
+                )
+                if _remove_backup(p):
+                    removed.append(p.name)
+            else:
+                logger.error(
+                    "prune: 备份暂时不可读，保留不删 %s（%s）",
+                    p.name,
+                    check.get("error", ""),
+                )
         else:
             valid.append(item)
     for item in valid[keep:]:

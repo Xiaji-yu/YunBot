@@ -191,6 +191,124 @@ class TestPreflight:
         assert update._pid_runs_this_checkout(7) is False
 
 
+class TestChecksGate:
+    @staticmethod
+    def _checks(runs):
+        return json.dumps({"check_runs": runs})
+
+    def test_all_checks_must_complete_successfully(self, monkeypatch):
+        monkeypatch.setattr(
+            update,
+            "_run",
+            lambda *_a, **_k: _proc(
+                stdout=self._checks(
+                    [
+                        {"name": "CI", "status": "completed", "conclusion": "success"},
+                        {
+                            "name": "lint",
+                            "status": "completed",
+                            "conclusion": "skipped",
+                        },
+                    ]
+                )
+            ),
+        )
+        assert update.ci_checks_passed("a" * 40, "owner/repo")[0] is True
+
+        monkeypatch.setattr(
+            update,
+            "_run",
+            lambda *_a, **_k: _proc(
+                stdout=self._checks(
+                    [{"name": "CI", "status": "completed", "conclusion": "failure"}]
+                )
+            ),
+        )
+        ok, reason = update.ci_checks_passed("a" * 40, "owner/repo")
+        assert ok is False and "failure" in reason
+
+    def test_pending_or_missing_checks_fail_closed(self, monkeypatch):
+        monkeypatch.setattr(
+            update,
+            "_run",
+            lambda *_a, **_k: _proc(
+                stdout=self._checks(
+                    [{"name": "CI", "status": "in_progress", "conclusion": None}]
+                )
+            ),
+        )
+        assert update.ci_checks_passed("a" * 40, "owner/repo")[0] is False
+        monkeypatch.setattr(
+            update, "_run", lambda *_a, **_k: _proc(stdout=self._checks([]))
+        )
+        ok, reason = update.ci_checks_passed("a" * 40, "owner/repo")
+        assert ok is False and "没有任何" in reason
+        monkeypatch.setattr(
+            update,
+            "_run",
+            lambda *_a, **_k: _proc(
+                stdout=self._checks(
+                    [{"name": "CI", "status": "completed", "conclusion": "skipped"}]
+                )
+            ),
+        )
+        assert update.ci_checks_passed("a" * 40, "owner/repo")[0] is False
+
+    def test_gh_or_api_failure_fails_closed(self, monkeypatch):
+        monkeypatch.setattr(
+            update, "_run", lambda *_a, **_k: _proc(127, stderr="gh not found")
+        )
+        ok, reason = update.ci_checks_passed("a" * 40, "owner/repo")
+        assert ok is False and "--skip-ci-check" in reason
+
+    @staticmethod
+    def _patch_main(monkeypatch, tmp_path, *, ci_ok):
+        monkeypatch.setattr(update, "STATE_DIR", tmp_path)
+        monkeypatch.setattr(update, "LOCK_FILE", tmp_path / "update.lock")
+        monkeypatch.setattr(update, "UPDATE_STATE", tmp_path / "update.json")
+        monkeypatch.setattr(update, "LOG_FILE", tmp_path / "update.log")
+        monkeypatch.setattr(update, "acquire_lock", lambda: object())
+        monkeypatch.setattr(update, "preflight", lambda: (True, "ok"))
+        monkeypatch.setattr(update, "dirty_paths", lambda: [])
+        prev, target = "1" * 40, "2" * 40
+        calls = []
+
+        def fake_git(*args, **_kwargs):
+            calls.append(args)
+            if args[:2] == ("rev-parse", "HEAD"):
+                return _proc(stdout=prev + "\n")
+            if args[:2] == ("rev-parse", "origin/main"):
+                return _proc(stdout=target + "\n")
+            if args[:2] == ("merge", "--ff-only"):
+                return _proc(1, stderr="merge stopped")
+            return _proc()
+
+        monkeypatch.setattr(update, "git", fake_git)
+        monkeypatch.setattr(
+            update,
+            "ci_checks_passed",
+            lambda *_a, **_k: (ci_ok, "CI red" if not ci_ok else ""),
+        )
+        return calls
+
+    def test_main_refuses_before_merge_when_ci_not_green(self, monkeypatch, tmp_path):
+        calls = self._patch_main(monkeypatch, tmp_path, ci_ok=False)
+        assert update.main([]) == 2
+        assert not any(args[:2] == ("merge", "--ff-only") for args in calls)
+        state = json.loads((tmp_path / "update.json").read_text(encoding="utf-8"))
+        assert state["status"] == "refused" and "CI red" in state["reason"]
+
+    def test_skip_flag_is_explicit_and_bypasses_gate(self, monkeypatch, tmp_path):
+        calls = self._patch_main(monkeypatch, tmp_path, ci_ok=False)
+
+        def forbidden(*_a, **_k):
+            raise AssertionError("--skip-ci-check 不应查询 CI")
+
+        monkeypatch.setattr(update, "ci_checks_passed", forbidden)
+        assert update.main(["--skip-ci-check"]) == 1  # 后续 fake merge 按预期失败
+        assert any(args[:2] == ("merge", "--ff-only") for args in calls)
+
+
 class TestBootReady:
     @staticmethod
     def _wait(boot: Path, target: str, old_pid: int, *, rounds: int = 3) -> bool:
