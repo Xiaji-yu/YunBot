@@ -16,6 +16,11 @@
   TTL + 500MB 总大小最旧淘汰），模型按需调用 `doc_list` / `doc_read` 读取；支持私聊、
   群聊「先发文件、再 @ 总结」、引用/转发里的文件段尽力解析；长文档本地压缩后一次
   汇总，可按页码读原文；扫描件/加密/超页数明确回执。新增 `AGENT_DOC_*` 配置。
+- **配置与命令**：新增 `AGENT_DOC_ENABLED`、`AGENT_DOC_MAX_MB`、`AGENT_DOC_MAX_PAGES`、
+  `AGENT_DOC_KEEP_DAYS`、`AGENT_DOC_QUOTA_MB`、`AGENT_DOC_GROUP_DAILY`、`AGENT_DOC_RECENT`、
+  `AGENT_DOC_MAX_CHARS`、`AGENT_DOC_DIR`、`AGENT_DOC_QUOTA`、`AGENT_FETCH_ALLOW_RANGES`、
+  `AGENT_WEB_TRUSTED_PROXIES`；最小模板明确 `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`、
+  `SUPERUSERS`、`ALLOWED_GROUPS`、`ONEBOT_ONEV11_ACCESS_TOKEN`；新增 `/update` 自更新命令。
 
 ### 变更
 
