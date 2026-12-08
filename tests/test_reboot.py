@@ -471,6 +471,39 @@ class TestRebootAfterReply:
         await rb.reboot_after_reply(delay=0.0)
         assert observed == [True], "停机到 reboot 之间必须一直占着更新互锁"
 
+    @pytest.mark.asyncio
+    async def test_non_contention_lock_error_keeps_recovery_path(
+        self, rb, monkeypatch, caplog
+    ):
+        """锁文件打不开/磁盘满不是更新占用：告警后仍走重启恢复通道。"""
+        import errno
+        import logging
+
+        from plugins.qq_agent_adapter import update_cmd
+
+        order = []
+
+        def failed_lock():
+            raise OSError(errno.ENOSPC, "disk full")
+
+        async def fake_shutdown():
+            order.append("shutdown")
+
+        monkeypatch.setattr(rb, "update_block_reason", lambda: "")
+        monkeypatch.setattr(update_cmd, "try_acquire_update_lock", failed_lock)
+        monkeypatch.setattr(rb, "_shutdown_everything", fake_shutdown)
+        monkeypatch.setattr(rb, "perform_reboot", lambda **kw: order.append("reboot"))
+        with caplog.at_level(logging.WARNING, logger=rb.__name__):
+            await rb.reboot_after_reply(delay=0.0)
+
+        assert order == ["shutdown", "reboot"]
+        assert any(
+            "更新互锁" in record.getMessage()
+            and "无互锁保护" in record.getMessage()
+            and record.levelno == logging.WARNING
+            for record in caplog.records
+        ), caplog.text
+
     def test_schedule_reboot_keeps_strong_ref(self, rb, monkeypatch):
         """挂起的重启任务必须被强引用持有，完成后自动移除。
 

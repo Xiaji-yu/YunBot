@@ -1591,6 +1591,44 @@ class TestFullReviewBackupSafety:
         assert db_backup.prune_backups(tmp_path, keep=1) == [p.name]
         assert not p.exists()
 
+    def test_unreadable_backups_are_observable_and_outside_rotation(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """不可读备份仍 fail-closed 保留，但必须明确告警其不参与轮转的涨盘风险。"""
+        import logging
+
+        old = tmp_path / "yunbot-2026-12-01.sql.gz"
+        new = tmp_path / "yunbot-2026-12-02.sql.gz"
+        unreadable = tmp_path / "yunbot-2026-12-03.sql.gz"
+        for path, payload in (
+            (old, b"old backup"),
+            (new, b"new backup"),
+            (unreadable, b"unreadable backup"),
+        ):
+            with gzip.open(path, "wb") as fh:
+                fh.write(payload)
+        os.utime(old, (1000, 1000))
+        os.utime(new, (2000, 2000))
+        os.utime(unreadable, (3000, 3000))
+        real_open = db_backup.gzip.open
+
+        def deny_one(path, *args, **kwargs):
+            if Path(path) == unreadable:
+                raise PermissionError("transient NFS read error")
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(db_backup.gzip, "open", deny_one)
+        with caplog.at_level(logging.ERROR, logger=db_backup.__name__):
+            removed = db_backup.prune_backups(tmp_path, keep=1)
+
+        assert removed == [old.name], "不可读文件不得挤占可读备份的 keep 名额"
+        assert new.exists() and unreadable.exists()
+        assert "1 份备份不可读" in caplog.text
+        assert f"共 {unreadable.stat().st_size} 字节" in caplog.text
+        assert "不参与 keep=1 轮转" in caplog.text
+        assert "只增不减" in caplog.text
+        assert "修复权限/存储 I/O" in caplog.text
+
     def test_unreadable_checksum_sidecar_fails_restore(self, tmp_path, monkeypatch):
         p = tmp_path / "yunbot-2026-12-07.sql.gz"
         with gzip.open(p, "wb") as fh:

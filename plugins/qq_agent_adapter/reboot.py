@@ -458,9 +458,14 @@ async def reboot_after_reply(
             from .update_cmd import try_acquire_update_lock
 
             guard = try_acquire_update_lock()
-        except Exception:
+        except Exception as exc:
             lock_error = True
-            logger.warning("reboot: 取得更新互锁失败，按无更新处理", exc_info=True)
+            logger.warning(
+                "reboot: 取得更新互锁失败（%s），无法确认更新锁状态；"
+                "为保留重启恢复通道，按无更新处理，但本次停机窗口无互锁保护",
+                type(exc).__name__,
+                exc_info=True,
+            )
         if guard is None and not lock_error:
             blocked = update_block_reason() or "更新互锁正被占用"
     if blocked:

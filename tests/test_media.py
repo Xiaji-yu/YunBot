@@ -728,6 +728,90 @@ class TestQuoteForward:
         assert "resolve forward rejected" in caplog.text
 
     @pytest.mark.asyncio
+    async def test_forward_rejects_cross_group_child_node(self, caplog):
+        """M-3（REVIEW-4aa677a..7553fa1）：标准 OneBot 响应顶层只有 messages。
+
+        旧实现只看顶层归属字段 → 转发通道对标准响应恒过（CHANGELOG「引用转发
+        会话归属校验」在主流协议端不生效）。子消息带发源群号时必须拒绝。
+        """
+        bot = FakeBot(
+            forward={
+                "messages": [
+                    {
+                        "message_type": "group",
+                        "group_id": "other-group",
+                        "user_id": "u9",
+                        "message": [{"type": "text", "data": {"text": "跨群秘密"}}],
+                    }
+                ]
+            }
+        )
+        with caplog.at_level("WARNING", logger="plugins.qq_agent_adapter.media"):
+            out = await resolve_forward_content(
+                bot,
+                "f1",
+                group_id="expected-group",
+                user_id="u1",
+                message_type="group",
+            )
+        assert out["error"] == "session mismatch"
+        assert out["texts"] == []
+        assert "resolve forward rejected" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_forward_accepts_same_group_child_node(self):
+        bot = FakeBot(
+            forward={
+                "messages": [
+                    {
+                        "group_id": "expected-group",
+                        "message": [{"type": "text", "data": {"text": "本群内容"}}],
+                    }
+                ]
+            }
+        )
+        out = await resolve_forward_content(
+            bot, "f1", group_id="expected-group", user_id="u1", message_type="group"
+        )
+        assert out["error"] == ""
+        assert out["texts"] == ["本群内容"]
+
+    @pytest.mark.asyncio
+    async def test_forward_without_any_group_field_stays_compatible(self):
+        """子消息也不带归属字段时保持兼容（缺失即放行，不猜）。"""
+        bot = FakeBot(
+            forward={
+                "messages": [
+                    {"message": [{"type": "text", "data": {"text": "无归属"}}]}
+                ]
+            }
+        )
+        out = await resolve_forward_content(
+            bot, "f1", group_id="expected-group", user_id="u1", message_type="group"
+        )
+        assert out["error"] == ""
+        assert out["texts"] == ["无归属"]
+
+    @pytest.mark.asyncio
+    async def test_forward_private_does_not_compare_child_sender_to_peer(self):
+        """子消息 user_id 是**发送者**语义，不得拿来比对私聊会话对方（避免误拒）。"""
+        bot = FakeBot(
+            forward={
+                "messages": [
+                    {
+                        "user_id": "someone-else",
+                        "message": [{"type": "text", "data": {"text": "私聊转发"}}],
+                    }
+                ]
+            }
+        )
+        out = await resolve_forward_content(
+            bot, "f1", user_id="u1", message_type="private"
+        )
+        assert out["error"] == ""
+        assert out["texts"] == ["私聊转发"]
+
+    @pytest.mark.asyncio
     async def test_forward_list_form(self):
         bot = FakeBot(
             forward=[{"message": [{"type": "text", "data": {"text": "单条"}}]}]

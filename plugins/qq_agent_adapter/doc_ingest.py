@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 MAX_INGEST_PER_MESSAGE = 3
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_RUN_RE = re.compile(r"[-=*_]{2,}")
 _PDF_MAGIC = b"%PDF-"
 # 同一份文件只允许一个下载/登记流程在跑（group_recorder 与 pipeline 会同时
 # 看到带 @ 的文件消息）；不同文件/会话不得被一把全局锁串行化。
@@ -76,7 +77,10 @@ def _seg_name(data: dict) -> str:
 
 
 def _clean(text: str, limit: int = 80) -> str:
-    return _CONTROL_RE.sub(" ", text or "").strip()[:limit]
+    # M-2（REVIEW-4aa677a..7553fa1）：这些短字段（文件名/上传者）进的是 hint
+    # 围栏，行中 ``----- … -----`` 不被 safety 的整行锚定打散——与
+    # _quoted_sender_desc / _current_sender_card 同口径折叠连串。
+    return _RUN_RE.sub("_", _CONTROL_RE.sub(" ", text or "")).strip()[:limit]
 
 
 def _suffix(name: str) -> str:

@@ -170,6 +170,8 @@ AGENT_GROUP_ARCHIVE_BUFFER_MAX=50000     # 内存缓冲行数上限（超了丢�
   周末 / **日期单双号** / 每月指定日期，详见 `features-interaction.md` 的「定时 tab」。
   自主任务（agent_turn）与提醒在同一页，但两者的存储与执行路径不同：前者写 `data/cron/jobs.json`，
   后者写 `schedules` 表。
+  自主任务的运行态另写 `data/cron/state.json`（与 `jobs.json` 分离）。**该文件损坏时修 JSON，不要直接
+  删除或清空**：state 缺失会让 enabled（含 `trusted`）任务在下一 tick 被视为首次运行并全量立即执行。
 
 ## 定时内容推送（M7）
 

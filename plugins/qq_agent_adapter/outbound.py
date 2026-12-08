@@ -51,6 +51,7 @@ from collections import deque
 
 from agentcore import identity
 from agentcore.boolenv import env_bool
+from agentcore.logging_setup import log_content_enabled, log_text
 from agentcore.render.table import render_table_png, split_tables
 
 logger = logging.getLogger(__name__)
@@ -244,7 +245,7 @@ def split_message(text: str, max_len: int = DEFAULT_SINGLE_MAX) -> list[str]:
         p for p in (_trim_chunk_edges(pp) for pp in _split_on_blank_lines(text)) if p
     ]
     if len(paras) <= 1 and len(text) <= max_len:
-        return [text]
+        return paras
 
     chunks: list[str] = []
     for para in paras:
@@ -574,7 +575,7 @@ async def _send_text(
     except Exception as e:
         if _is_uncertain_failure(e):
             logger.error(
-                "文本发送结果未确认：%s:%s err=%s —— 不再重发或回通用错误提示",
+                "文本发送结果未确认：%s:%s err_type=%s —— 不再重发或回通用错误提示",
                 kind,
                 ident,
                 type(e).__name__,
@@ -673,17 +674,17 @@ async def _try_forward(
         except Exception as e:
             if _is_uncertain_failure(e):
                 logger.error(
-                    "合并转发结果未确认：%s api=%s err=%s —— 可能已送达，不再重发（避免重复）",
+                    "合并转发结果未确认：%s api=%s err_type=%s —— 可能已送达，不再重发（避免重复）",
                     f"{kind}:{ident}",
                     api,
-                    e,
+                    type(e).__name__,
                 )
                 return FORWARD_UNCERTAIN
             logger.warning(
-                "合并转发失败：%s api=%s err=%s，尝试下一方案",
+                "合并转发失败：%s api=%s err_type=%s，尝试下一方案",
                 f"{kind}:{ident}",
                 api,
-                e,
+                type(e).__name__,
             )
     return FORWARD_FAILED
 
@@ -722,13 +723,16 @@ async def _send_file(
         except Exception as e:
             if _is_uncertain_failure(e):
                 logger.error(
-                    "群文件结果未确认：group=%s err=%s —— 可能已上传，不再降级重发（避免重复）",
+                    "群文件结果未确认：group=%s err_type=%s —— 可能已上传，不再降级重发（避免重复）",
                     ident,
-                    e,
+                    type(e).__name__,
                 )
                 return FORWARD_UNCERTAIN
             logger.warning(
-                "群文件发送失败，降级为文本投递：group=%s", ident, exc_info=True
+                "群文件发送失败，降级为文本投递：group=%s err_type=%s",
+                ident,
+                type(e).__name__,
+                exc_info=log_content_enabled(),
             )
             return FORWARD_FAILED
     try:
@@ -746,19 +750,24 @@ async def _send_file(
             logger.error(
                 "私聊文件结果未确认：user=%s result=%s —— 不再降级重发（避免重复）",
                 ident,
-                result,
+                log_text(str(result), max_len=200),
             )
             return FORWARD_UNCERTAIN
-        logger.warning("长回复发文件未成功：%s", result)
+        logger.warning("长回复发文件未成功：%s", log_text(str(result), max_len=200))
     except Exception as e:
         if _is_uncertain_failure(e):
             logger.error(
-                "长回复发文件结果未确认：user=%s err=%s —— 不再重发（避免重复）",
+                "长回复发文件结果未确认：user=%s err_type=%s —— 不再重发（避免重复）",
                 ident,
-                e,
+                type(e).__name__,
             )
             return FORWARD_UNCERTAIN
-        logger.exception("长回复发文件异常")
+        logger.error(
+            "长回复发文件异常：user=%s err_type=%s",
+            ident,
+            type(e).__name__,
+            exc_info=log_content_enabled(),
+        )
     return FORWARD_FAILED
 
 
@@ -937,14 +946,16 @@ async def deliver_reply(
                 status = await _send_text(bot, kind, ident, chunk, throttle)
                 if status == FORWARD_UNCERTAIN:
                     uncertain += 1
-            except Exception:
+            except Exception as e:
                 # 单块失败不中断：否则后面所有分块都被丢掉，用户只看到一条报错
                 failed += 1
-                logger.exception(
-                    "逐条发送失败：%s 第 %d/%d 块",
+                logger.error(
+                    "逐条发送失败：%s 第 %d/%d 块 err_type=%s",
                     f"{kind}:{ident}",
                     index,
                     len(chunks),
+                    type(e).__name__,
+                    exc_info=log_content_enabled(),
                 )
         if failed == len(chunks):
             raise RuntimeError(f"逐条发送全部失败（{failed} 块）")

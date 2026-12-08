@@ -76,6 +76,19 @@ async def host_ips_are_safe(host: str) -> tuple[bool, str]:
     return True, ""
 
 
+def _pin_key(host: str) -> str:
+    """pin 与 connect_tcp 共用的 host 归一。
+
+    httpcore 交给 ``connect_tcp`` 的 host 已是 IDNA（punycode）形态，而 ``pin``
+    收到的是 URL 里的原始 host；两者不归一会让 IDN 域名必然撞「未固定 DNS」。
+    """
+    key = str(host).lower().rstrip(".")
+    try:
+        return key.encode("idna").decode("ascii")
+    except (UnicodeError, ValueError):
+        return key
+
+
 class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
     """把每个 host 的实际 TCP 连接固定到本轮校验过的 IP。
 
@@ -88,13 +101,12 @@ class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
         self._pins: dict[str, str] = {}
 
     def pin(self, host: str, ip: str) -> None:
-        key = host.lower().rstrip(".")
-        self._pins[key] = ip
+        self._pins[_pin_key(host)] = ip
 
     async def connect_tcp(
         self, host, port, timeout=None, local_address=None, socket_options=None
     ):
-        key = str(host).lower().rstrip(".")
+        key = _pin_key(host)
         ip = self._pins.get(key)
         if ip is None:
             raise DocFetchError(f"连接 host 未固定 DNS：{key}")
@@ -222,7 +234,16 @@ async def download_document(
                     if resp.status_code >= 400:
                         raise DocFetchError(f"HTTP {resp.status_code}")
                     total = 0
-                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    # O_NOFOLLOW：``.part`` 若被预先放成符号链接，裸 O_TRUNC 会
+                    # 顺着链接把目标文件写穿（与 store._atomic_write 同口径）。
+                    fd = os.open(
+                        tmp,
+                        os.O_WRONLY
+                        | os.O_CREAT
+                        | os.O_TRUNC
+                        | getattr(os, "O_NOFOLLOW", 0),
+                        0o600,
+                    )
                     try:
                         os.fchmod(fd, 0o600)
                         with os.fdopen(fd, "wb") as f:

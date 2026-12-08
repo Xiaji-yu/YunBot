@@ -1635,6 +1635,32 @@ class TestSchedulerDrain:
         assert task.cancelled()
         assert sched._inflight == set()
 
+    @pytest.mark.asyncio
+    async def test_drain_zero_timeout_waits_without_cancelling(self):
+        """L（线4）：`timeout=0` = 不限时（无 deadline），docstring 声明后行为必须吻合。
+
+        在飞任务自然结束后 drain 才返回：不取消、不打 ERROR。
+        """
+        from agentcore.scheduler import AgentScheduler, _guard
+
+        sched = AgentScheduler()
+        started = asyncio.Event()
+        finished = []
+
+        async def slow():
+            started.set()
+            await asyncio.sleep(0.05)
+            finished.append("done")
+
+        task = asyncio.create_task(
+            _guard(slow, "x", sched._inflight, lambda: sched._draining)()
+        )
+        await started.wait()
+        await asyncio.wait_for(sched.drain(timeout=0), timeout=2)
+        assert finished == ["done"]
+        assert not task.cancelled()
+        assert sched._inflight == set()
+
 
 class TestFullReviewSchedulerSafety:
     """REVIEW-full-4aa677a：L22 午夜语义与 M28 先占用后投递。"""
@@ -1664,6 +1690,26 @@ class TestFullReviewSchedulerSafety:
                 "3天后晚上12点",
                 dt.datetime(
                     2026, 12, 11, 0, 0, tzinfo=dt.timezone(dt.timedelta(hours=8))
+                ),
+            ),
+            # 「半夜 12 点」= 当天 24:00；旧实现不认「半夜」→ 中午 12:00
+            (
+                "今天半夜12点",
+                dt.datetime(
+                    2026, 12, 8, 0, 0, tzinfo=dt.timezone(dt.timedelta(hours=8))
+                ),
+            ),
+            (
+                "明天半夜12点",
+                dt.datetime(
+                    2026, 12, 9, 0, 0, tzinfo=dt.timezone(dt.timedelta(hours=8))
+                ),
+            ),
+            # 「半夜 3 点」保持 03:00（半夜不进 _PERIOD_HINT，否则被加成 15:00）
+            (
+                "明天半夜3点",
+                dt.datetime(
+                    2026, 12, 8, 3, 0, tzinfo=dt.timezone(dt.timedelta(hours=8))
                 ),
             ),
         ],

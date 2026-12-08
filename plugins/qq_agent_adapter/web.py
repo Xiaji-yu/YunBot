@@ -113,6 +113,11 @@ _ttl_warned = False
 # 3 个有效码/10⁶。15 分钟内 5 次失败即锁）。
 _LOGIN_FAIL_LIMIT = 5
 _LOGIN_FAIL_WINDOW_S = 900
+# M-5（REVIEW-4aa677a..7553fa1）：伪造/轮换源 IP 可让失败桶无界增长。窗口
+# 过期清理之外再加硬上限，超限按「最久未失败」淘汰——被淘汰的桶等于重新拿
+# 到 5 次额度，但只在键数已顶到上限（需先撑满 4096 个活跃桶）时才发生，
+# 内存有界优先于完美限速。
+_LOGIN_FAIL_MAX_KEYS = 4096
 _login_fails: dict[str, list[int]] = {}
 # 已记过「locked」取证事件的 IP（首次进入锁定态记一次；成功登录/键过期时清除
 # ——线3-L2：锁定态的后续尝试静默 429，不逐笔刷 recent 面板）
@@ -183,31 +188,55 @@ def _trusted_proxies() -> list[str]:
     return [c.strip() for c in raw.split(",") if c.strip()]
 
 
+def _is_trusted_peer(addr) -> bool:
+    if addr.is_loopback:
+        return True
+    for cidr in _trusted_proxies():
+        try:
+            if addr in ipaddress.ip_network(cidr, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def _login_client_ip(request) -> str:
-    """登录限速取真实客户端 IP，但只信任回环或显式代理清单的转发头。"""
+    """登录限速取真实客户端 IP，但只信任回环或显式代理清单的转发头。
+
+    **从右往左逐跳剥离可信代理**取第一个不可信跳；整条链都可信时取最左。
+    旧实现取 XFF 第一跳，而 nginx 的 ``proxy_add_x_forwarded_for`` 是追加不
+    清洗——客户端预置的 ``X-Forwarded-For: 1.2.3.4`` 会留在最左边，等于让
+    客户端自己决定限速桶（M-5，REVIEW-4aa677a..7553fa1）。
+    """
     peer = _client_ip(request)
     try:
         addr = ipaddress.ip_address(peer)
     except ValueError:
         return peer
-    trusted = addr.is_loopback
-    if not trusted:
-        for cidr in _trusted_proxies():
-            try:
-                if addr in ipaddress.ip_network(cidr, strict=False):
-                    trusted = True
-                    break
-            except ValueError:
-                continue
-    if not trusted:
+    if not _is_trusted_peer(addr):
         return peer
-    forwarded = (request.headers.get("x-forwarded-for") or "").split(",", 1)[0].strip()
-    if not forwarded:
-        forwarded = (request.headers.get("x-real-ip") or "").strip()
-    try:
-        return str(ipaddress.ip_address(forwarded))
-    except ValueError:
+    hops = [
+        hop.strip()
+        for hop in (request.headers.get("x-forwarded-for") or "").split(",")
+        if hop.strip()
+    ]
+    if not hops:
+        # X-Real-IP 只有单值、无法逐跳剥离：仍只在 peer 可信时采信，反代必须
+        # 覆盖写（proxy_set_header）而非透传客户端提供的同名头
+        single = (request.headers.get("x-real-ip") or "").strip()
+        hops = [single] if single else []
+    if not hops:
         return peer
+    parsed = []
+    for hop in hops:
+        try:
+            parsed.append(ipaddress.ip_address(hop))
+        except ValueError:
+            return peer  # 链上有非法值：fail-closed，不猜
+    for candidate in reversed(parsed):
+        if not _is_trusted_peer(candidate):
+            return str(candidate)
+    return str(parsed[0])
 
 
 def _write_os_error(exc: OSError) -> HTTPException:
@@ -2815,7 +2844,7 @@ function settingRow(it, cluster) {
     : it.legacy
       ? '<span class="row__v--muted" style="font-size:11px">已迁移 → Providers</span>'
       : it.writable
-        ? '<button class="btn" onclick="editKey(\'' + it.key + '\')"><span>编辑</span></button>'
+        ? '<button type="button" class="btn" data-setting-key="' + esc(it.key) + '"><span>编辑</span></button>'
         : '<span class="row__v--muted" style="font-size:11px">SSH</span>';
   const hay = (it.key + " " + (it.label || "") + " " + (it.description || "")).toLowerCase();
   const rowOpen = locked
@@ -2828,6 +2857,16 @@ function settingRow(it, cluster) {
     '<span style="display:flex;gap:6px;align-items:center;flex-shrink:0">' + eff + ro +
     '<span class="mono" style="max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(fmtSetting(it)) + '</span>' +
     btn + '</span></div>';
+}
+// 动态键只进转义后的 data 属性，点击统一委托，避免 inline handler 拼接注入。
+function bindSettingRowActions() {
+  const box = document.getElementById("clusterPanel");
+  if (!box) return;
+  box.addEventListener("click", (event) => {
+    const btn = event.target.closest("button[data-setting-key]");
+    if (!btn || !box.contains(btn)) return;
+    editKey(btn.getAttribute("data-setting-key") || "");
+  });
 }
 function toast(msg, kind) {
   let wrap = document.getElementById("toasts");
@@ -2874,28 +2913,52 @@ function providerPanel(d) {
   const activeId = l.active_id || "";
   const rows = ps.map((p, i) => {
     const cur = p.id === activeId;
+    const pid = esc(p.id);
     const meta = esc(p.protocol) + " · " + esc(p.endpoint || "") + " · " + esc(p.model) +
       (p.key_set ? " · key 已设置" : " · 无 key") + (p.enabled ? "" : " · 已停用");
-    return '<div class="wrow" data-pid="' + esc(p.id) + '"><span class="wk"><b>' + esc(p.name) + '</b> ' +
-      '<span style="color:var(--muted)">' + esc(p.id) + '</span>' +
+    return '<div class="wrow" data-pid="' + pid + '"><span class="wk"><b>' + esc(p.name) + '</b> ' +
+      '<span style="color:var(--muted)">' + pid + '</span>' +
       '<span style="color:var(--muted);font-size:11px">' + meta + '</span></span>' +
       '<span style="display:flex;gap:6px;align-items:center">' +
       (cur ? chip("当前", "chip--ink")
         : (p.enabled
-          ? '<button class="btn" onclick="providerAct(event,\'set_active\',\'' + p.id + '\')"><span>设为主</span></button>'
+          ? '<button type="button" class="btn" data-provider-action="set_active" data-pid="' + pid + '"><span>设为主</span></button>'
           : chip("已停用", "chip--muted"))) +
-      '<button class="btn" onclick="providerTest(event,\'' + p.id + '\')"><span>测试</span></button>' +
-      '<button class="btn" onclick="providerEdit(\'' + p.id + '\')"><span>编辑</span></button>' +
-      (i > 0 ? '<button class="btn" onclick="providerMove(\'' + p.id + '\',-1)"><span>↑</span></button>' : '') +
-      (i < ps.length - 1 ? '<button class="btn" onclick="providerMove(\'' + p.id + '\',1)"><span>↓</span></button>' : '') +
-      '<button class="btn" onclick="providerAct(event,\'delete\',\'' + p.id + '\')"><span>删除</span></button>' +
+      '<button type="button" class="btn" data-provider-action="test" data-pid="' + pid + '"><span>测试</span></button>' +
+      '<button type="button" class="btn" data-provider-action="edit" data-pid="' + pid + '"><span>编辑</span></button>' +
+      (i > 0 ? '<button type="button" class="btn" data-provider-action="move" data-pid="' + pid + '" data-dir="-1"><span>↑</span></button>' : '') +
+      (i < ps.length - 1 ? '<button type="button" class="btn" data-provider-action="move" data-pid="' + pid + '" data-dir="1"><span>↓</span></button>' : '') +
+      '<button type="button" class="btn" data-provider-action="delete" data-pid="' + pid + '"><span>删除</span></button>' +
       "</span></div>";
   }).join("");
   return '<div class="sgrp-h">LLM Providers（' + ps.length + '）</div>' +
     (rows || '<div class="row row__v--muted">尚未配置 provider</div>') +
     '<div class="wrow"><span class="wk">新增 provider' +
     '<span style="color:var(--muted);font-size:11px">OpenAI / Anthropic；key 只写不回显</span></span>' +
-    '<button class="btn btn--solid" onclick="providerEdit()"><span>新增</span></button></div>';
+    '<button type="button" class="btn btn--solid" data-provider-action="edit"><span>新增</span></button></div>';
+}
+// LLM/搜索源共用 modelView 委托；data-pid 已转义，浏览器读回原始 id。
+function bindProviderPanelActions() {
+  const view = document.getElementById("modelView");
+  if (!view) return;
+  view.addEventListener("click", (event) => {
+    const btn = event.target.closest("button[data-provider-action],button[data-search-action]");
+    if (!btn || !view.contains(btn)) return;
+    const id = btn.getAttribute("data-pid") || "";
+    const providerAction = btn.getAttribute("data-provider-action");
+    if (providerAction) {
+      if (providerAction === "test") providerTest(event, id);
+      else if (providerAction === "edit") providerEdit(id);
+      else if (providerAction === "move") providerMove(id, Number(btn.getAttribute("data-dir")));
+      else if (providerAction === "set_active" || providerAction === "delete") providerAct(event, providerAction, id);
+      return;
+    }
+    const searchAction = btn.getAttribute("data-search-action");
+    if (searchAction === "test") searchProviderTest(event, id);
+    else if (searchAction === "edit") searchProviderEdit(id);
+    else if (searchAction === "move") searchProviderMove(id, Number(btn.getAttribute("data-dir")));
+    else if (searchAction === "delete") searchProviderAct(event, searchAction, id);
+  });
 }
 async function providerPost(body) {
   let res = await doPost("api/settings/llm/providers", body);
@@ -3173,18 +3236,19 @@ function searchProviderPanel(d) {
       'env 单源（SEARCH_API_KEY）。请修复或删除该文件后重载。</div>'
     : "";
   const rows = ps.map((p, i) => {
+    const pid = esc(p.id);
     const meta = esc(p.format) + " · " + (p.endpoint ? esc(p.endpoint) : "默认端点") +
       (p.key_set ? " · key 已设置" : " · 无 key") + (p.enabled ? "" : " · 已停用");
-    return '<div class="wrow" data-pid="' + esc(p.id) + '"><span class="wk"><b>' + esc(p.name) + '</b> ' +
-      '<span style="color:var(--muted)">' + esc(p.id) + '</span>' +
+    return '<div class="wrow" data-pid="' + pid + '"><span class="wk"><b>' + esc(p.name) + '</b> ' +
+      '<span style="color:var(--muted)">' + pid + '</span>' +
       '<span style="color:var(--muted);font-size:11px">' + meta + '</span></span>' +
       '<span style="display:flex;gap:6px;align-items:center">' +
       (p.enabled ? "" : chip("已停用", "chip--muted")) +
-      '<button class="btn" onclick="searchProviderTest(event,\'' + p.id + '\')"><span>测试</span></button>' +
-      '<button class="btn" onclick="searchProviderEdit(\'' + p.id + '\')"><span>编辑</span></button>' +
-      (i > 0 ? '<button class="btn" onclick="searchProviderMove(\'' + p.id + '\',-1)"><span>↑</span></button>' : '') +
-      (i < ps.length - 1 ? '<button class="btn" onclick="searchProviderMove(\'' + p.id + '\',1)"><span>↓</span></button>' : '') +
-      '<button class="btn" onclick="searchProviderAct(event,\'delete\',\'' + p.id + '\')"><span>删除</span></button>' +
+      '<button type="button" class="btn" data-search-action="test" data-pid="' + pid + '"><span>测试</span></button>' +
+      '<button type="button" class="btn" data-search-action="edit" data-pid="' + pid + '"><span>编辑</span></button>' +
+      (i > 0 ? '<button type="button" class="btn" data-search-action="move" data-pid="' + pid + '" data-dir="-1"><span>↑</span></button>' : '') +
+      (i < ps.length - 1 ? '<button type="button" class="btn" data-search-action="move" data-pid="' + pid + '" data-dir="1"><span>↓</span></button>' : '') +
+      '<button type="button" class="btn" data-search-action="delete" data-pid="' + pid + '"><span>删除</span></button>' +
       "</span></div>";
   }).join("");
   return '<div class="sgrp-h">搜索源（' + ps.length + '，按顺序 fallback）</div>' +
@@ -3192,7 +3256,7 @@ function searchProviderPanel(d) {
     (rows || '<div class="row row__v--muted">尚未配置搜索源</div>') +
     '<div class="wrow"><span class="wk">新增搜索源' +
     '<span style="color:var(--muted);font-size:11px">' + esc(fmtNames) + '；key 只写不回显</span></span>' +
-    '<button class="btn btn--solid" onclick="searchProviderEdit()"><span>新增</span></button></div>';
+    '<button type="button" class="btn btn--solid" data-search-action="edit"><span>新增</span></button></div>';
 }
 async function searchProviderPost(body) {
   let res = await doPost("api/settings/search/providers", body);
@@ -5196,6 +5260,8 @@ document.addEventListener("keydown", (e) => {
   }
 });
 gateInput(); // 浏览器自动填充不保证触发 input 事件：启动时对齐一次提交按钮的可用态
+bindSettingRowActions();
+bindProviderPanelActions();
 load();
 setInterval(load, 5000);
 </script>
@@ -5373,6 +5439,14 @@ def _mount_core_routes(app, _auth) -> None:
         for k in stale:
             _login_fails.pop(k, None)
             _login_lock_notified.discard(k)
+        if len(_login_fails) > _LOGIN_FAIL_MAX_KEYS:
+            overflow = len(_login_fails) - _LOGIN_FAIL_MAX_KEYS
+            oldest = sorted(
+                _login_fails.items(), key=lambda kv: max(kv[1]) if kv[1] else 0
+            )[:overflow]
+            for k, _v in oldest:
+                _login_fails.pop(k, None)
+                _login_lock_notified.discard(k)
 
         def _fail_list() -> list:
             fails = [

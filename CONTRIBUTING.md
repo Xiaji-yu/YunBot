@@ -74,8 +74,15 @@ data/          # 示例语料/测试数据
 - **发版流程**：
   1. 在 `release/<version>` 分支上确认 `pyproject.toml`、README 徽章与文档齐平——**改 `pyproject.toml` 的 version 后必须跑 `uv lock` 并提交 `uv.lock`**（lock 记录项目自身版本，`uv sync --locked` 在 CI 上会直接拒绝：`lockfile needs to be updated`，2026-11-01 发 1.0.4 实测）；
   2. 跑交付前检查清单（默认套件 + `ruff check` / `ruff format --check`；动过存储/备份再跑带 `TEST_DATABASE_URL` 的套件；`scripts/check_review_docs.py`）；
-  3. 打标签并推送：`git tag -a v<version> -m "<version>"` → `git push origin release/<version> --follow-tags`；
-  4. 在 GitHub 以该 tag 建 Release（写变更摘要）。
+  3. 将 `release/<version>` 经 PR 合入 `main`，不要在 release 分支上直接打发布 tag；
+  4. 在本地 `main` 快进到合并提交后打标签并显式推送：
+     ```bash
+     git switch main
+     git pull --ff-only origin main
+     git tag -a v<version> -m "<version>"
+     git push origin v<version>
+     ```
+  5. 在 GitHub 以该 tag 建 Release（写变更摘要）。
 
 ## Issue / PR
 

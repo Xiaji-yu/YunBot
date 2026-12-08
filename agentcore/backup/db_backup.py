@@ -1005,6 +1005,7 @@ def prune_backups(
     items = list_backups(out_dir, tag)
     removed = []
     valid = []
+    unreadable: list[dict] = []
     # 硬 kill 的 .part 残留不在 list_backups 结果里（只收 .gz），会永久滞留
     try:
         stale_parts = sorted(
@@ -1041,6 +1042,7 @@ def prune_backups(
                 if _remove_backup(p):
                     removed.append(p.name)
             else:
+                unreadable.append(item)
                 logger.error(
                     "prune: 备份暂时不可读，保留不删 %s（%s）",
                     p.name,
@@ -1048,6 +1050,14 @@ def prune_backups(
                 )
         else:
             valid.append(item)
+    if unreadable:
+        logger.error(
+            "prune: %d 份备份不可读，共 %d 字节，已保留且不参与 keep=%d 轮转；"
+            "持续不可读会使备份目录只增不减，请尽快修复权限/存储 I/O 或迁移到可读介质",
+            len(unreadable),
+            sum(item["bytes"] for item in unreadable),
+            keep,
+        )
     for item in valid[keep:]:
         p = Path(item["path"])
         if _remove_backup(p):

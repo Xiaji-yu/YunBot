@@ -58,3 +58,78 @@ def test_changelog_missing_file_is_empty(tmp_path, monkeypatch):
     mod = _load()
     monkeypatch.setattr(mod, "CHANGELOG", tmp_path / "nope.md")
     assert mod._changelog_sections() == {}
+
+
+def _prepare_changelog_gate(tmp_path, monkeypatch, plugin_diff: str):
+    """把 check_changelog 的 git / CHANGELOG 依赖换成固定输入。
+
+    返回 mod；调用方直接 ``mod.check_changelog()``。env 判据刻意喂一份不含
+    ``+KEY=`` 新增行的整仓 diff，把变量收窄到命令判据上。
+    """
+    mod = _load()
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text(
+        "# Changelog\n\n## [1.1.0] - 2026-01-02\n本段正文不含任何命令名\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(mod, "CHANGELOG", changelog)
+    monkeypatch.setattr(mod, "_settings_env_keys", lambda: {"AGENT_OTHER_KEY"})
+
+    def fake_git(*args: str) -> str:
+        if args[:1] == ("tag",):
+            return "v1.1.0\nv1.0.0\n"
+        if args[:1] == ("diff",):
+            if args[-1] == "plugins/":
+                return plugin_diff
+            return "diff --git a/README.md b/README.md\n@@ -1 +1 @@\n-old\n+new\n"
+        return ""
+
+    monkeypatch.setattr(mod, "_git", fake_git)
+    return mod
+
+
+def test_changelog_ignores_on_command_in_diff_context_line(tmp_path, monkeypatch):
+    """上下文行里的 on_command 不算「新增命令」（M-7 门禁误报）。
+
+    1.2.0 区间只在 update_cmd.py 的别处加了一行，`on_command("update")` 以
+    **上下文行**（前导空格）形态出现在 diff 里——整段扫描会把早已发布的
+    /update 判成新增，逼着 CHANGELOG 写假话。
+    """
+    plugin_diff = (
+        "diff --git a/plugins/qq_agent_adapter/update_cmd.py "
+        "b/plugins/qq_agent_adapter/update_cmd.py\n"
+        "@@ -53,6 +55,7 @@\n"
+        "+_WATCHER_TASKS: set[asyncio.Task] = set()\n"
+        " \n"
+        ' update_cmd = on_command("update", priority=5, block=True, rule=_f)\n'
+    )
+    mod = _prepare_changelog_gate(tmp_path, monkeypatch, plugin_diff)
+    assert mod.check_changelog() == [], (
+        "上下文行里的 on_command 不得算新增命令——否则 CHANGELOG 被迫记假的新增面"
+    )
+
+
+def test_changelog_still_catches_on_command_in_added_line(tmp_path, monkeypatch):
+    """新增行里的 on_command 必须仍被判为漏记（防「改成什么都不扫」的过度修复）。"""
+    plugin_diff = (
+        "diff --git a/plugins/qq_agent_adapter/new_cmd.py "
+        "b/plugins/qq_agent_adapter/new_cmd.py\n"
+        "@@ -0,0 +1 @@\n"
+        '+new_cmd = on_command("brandnew", priority=5)\n'
+    )
+    mod = _prepare_changelog_gate(tmp_path, monkeypatch, plugin_diff)
+    problems = mod.check_changelog()
+    assert any("/brandnew" in p for p in problems), (
+        f"新增行里的 on_command 必须报漏记，实际 problems={problems}"
+    )
+
+
+def test_agents_stats_line_references_guarded_backlog_counts():
+    """AGENTS 不得再手抄一份会漂移的测试计数（REVIEW-4aa677a..7553fa1 L）。"""
+    root = Path(__file__).resolve().parent.parent
+    text = (root / "AGENTS.md").read_text(encoding="utf-8")
+    lines = text.splitlines()
+    idx = next(i for i, ln in enumerate(lines) if ln.startswith("# 全量默认套件"))
+    block = "\n".join(lines[idx : idx + 3])
+    assert "BACKLOG" in block and "DOCS-STATS" in block
+    assert "check_review_docs.py --check-stats" in block

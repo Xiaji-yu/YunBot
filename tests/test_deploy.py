@@ -358,12 +358,32 @@ class TestCheckSoftMode:
             "xxx",
             "your-model",
             "https://api.example.com/v1",
+            "example.com",
+            "api.example.com",
+            "api.example.com:8443/v1",
+            "CHANGE_ME",
+            " change_me ",
+            "<your-api-key>",
+            "<...>",
             "sk-...",
             "sk-xxx",
         ],
     )
     def test_minimal_template_placeholders_are_rejected(self, value):
         assert deploy.is_placeholder(value) is True
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "api.openai.com/v1",
+            "example.com.evil.test",
+            "my-example.com",
+            "change_manager",
+            "<unclosed",
+        ],
+    )
+    def test_real_domains_and_similar_values_are_not_placeholders(self, value):
+        assert deploy.is_placeholder(value) is False
 
     def test_strict_rejects_unfilled_minimal_template(
         self, monkeypatch, tmp_path, capsys

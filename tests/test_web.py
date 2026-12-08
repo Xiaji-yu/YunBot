@@ -671,6 +671,64 @@ class TestLoginSession:
         )
         assert web._login_client_ip(request) == "198.51.100.1"
 
+    def test_trusted_proxy_ignores_client_supplied_xff(self, monkeypatch):
+        """M-5（REVIEW-4aa677a..7553fa1）：反代不清洗 XFF 时预置的最左跳必须被忽略。
+
+        nginx 的 proxy_add_x_forwarded_for 是**追加**——客户端自己发的
+        ``X-Forwarded-For: 1.2.3.4`` 会留在最左边。旧实现取第一跳，等于让
+        客户端决定 2FA 锁定桶（每伪造一个 IP 得 5 次尝试）。
+        """
+        from types import SimpleNamespace
+
+        monkeypatch.setenv("AGENT_WEB_TRUSTED_PROXIES", "10.0.0.0/8")
+        request = SimpleNamespace(
+            client=SimpleNamespace(host="10.0.0.2"),
+            headers={"x-forwarded-for": "1.2.3.4, 203.0.113.9"},
+        )
+        assert web._login_client_ip(request) == "203.0.113.9"
+
+    def test_all_trusted_chain_falls_back_to_leftmost(self, monkeypatch):
+        """整条链都是可信代理时无从分辨客户端，取最左跳（不回落到 peer）。"""
+        from types import SimpleNamespace
+
+        monkeypatch.setenv("AGENT_WEB_TRUSTED_PROXIES", "10.0.0.0/8")
+        request = SimpleNamespace(
+            client=SimpleNamespace(host="10.0.0.2"),
+            headers={"x-forwarded-for": "10.0.0.5, 10.0.0.9"},
+        )
+        assert web._login_client_ip(request) == "10.0.0.5"
+
+    def test_malformed_hop_fails_closed_to_peer(self, monkeypatch):
+        """链上有非法值时不猜（fail-closed），按真实 peer 计桶。"""
+        from types import SimpleNamespace
+
+        monkeypatch.setenv("AGENT_WEB_TRUSTED_PROXIES", "10.0.0.0/8")
+        request = SimpleNamespace(
+            client=SimpleNamespace(host="10.0.0.2"),
+            headers={"x-forwarded-for": "1.2.3.4, not-an-ip"},
+        )
+        assert web._login_client_ip(request) == "10.0.0.2"
+
+    def test_login_fail_keys_capped(self, monkeypatch):
+        """M-5：失败桶键空间有上限，超限按「最久未失败」淘汰。
+
+        过期清理（test_login_fail_keys_pruned）挡不住窗口内的伪造源洪泛——
+        每伪造一个 IP 打一次就留下一个键，内存随攻击线性增长。
+        """
+        app = self._write_app(monkeypatch)
+        cap = web._LOGIN_FAIL_MAX_KEYS
+        now = int(time.time())
+        for i in range(cap + 50):
+            web._login_fails[f"10.9.{i // 256}.{i % 256}"] = [now - 1]
+        web._login_fails["10.9.255.255"] = [now - 30]  # 最久未失败
+        web._login_fails["10.1.2.3"] = [now - 1]  # 本次登录的桶，插入最晚
+        self._c(app, "nope").post(
+            f"{web.PREFIX}/api/login", json={"totp_code": _totp()}
+        )
+        assert len(web._login_fails) <= cap
+        assert "10.9.255.255" not in web._login_fails, "最久未失败的键应先被淘汰"
+        assert "10.1.2.3" in web._login_fails, "当前登录的桶不得被淘汰"
+
     def test_login_ip_whitelist_enforced(self, monkeypatch):
         """白名单同样约束登录口，否则白名单形同虚设。"""
         app = self._write_app(monkeypatch)
@@ -3786,6 +3844,106 @@ if (!el.innerHTML.includes("data-backup-action=")) throw new Error("missing dele
 """
         r = subprocess.run(
             [node, "-e", script], input=esc + render, capture_output=True, text=True
+        )
+        assert r.returncode == 0, r.stderr
+
+    def test_setting_and_provider_actions_use_escaped_data_attributes(self):
+        """G5：动态 ID 只进转义后的 data 属性，点击由容器委托分发。"""
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node 不可用")
+        js = re.findall(r"<script>(.*?)</script>", web._PAGE, re.DOTALL)[-1]
+
+        def fn(name):
+            start = js.index(f"function {name}(")
+            following = re.search(r"\n(?:async )?function ", js[start + 1 :])
+            end = start + 1 + following.start() if following else len(js)
+            return js[start:end]
+
+        code = "\n".join(
+            fn(name)
+            for name in (
+                "esc",
+                "chip",
+                "row",
+                "fmtSetting",
+                "settingRow",
+                "bindSettingRowActions",
+                "providerPanel",
+                "bindProviderPanelActions",
+                "searchProviderPanel",
+            )
+        )
+        script = r"""
+const vm = require("vm");
+const code = require("fs").readFileSync(0, "utf8");
+const views = {};
+for (const id of ["clusterPanel", "modelView"]) {
+  views[id] = {
+    listeners: {},
+    addEventListener(type, cb) { this.listeners[type] = cb; },
+    contains() { return true; },
+  };
+}
+const ctx = { document: { getElementById: id => views[id] || null } };
+vm.createContext(ctx);
+vm.runInContext(code, ctx);
+ctx.bindSettingRowActions();
+ctx.bindProviderPanelActions();
+const payload = "p'" + String.fromCharCode(34) + "><img src=x onerror=globalThis.__xss=1>&";
+const settingHtml = ctx.settingRow({ key: payload, label: "L", description: "", value: "v", default: "", writable: true, live: true }, null);
+const providerHtml = ctx.providerPanel({ llm: { active_id: "", providers: [{ id: payload, name: "N", protocol: "openai", endpoint: "", model: "m", key_set: false, enabled: true }] } });
+const searchHtml = ctx.searchProviderPanel({ model_config: { search: { providers: [{ id: payload, name: "S", format: "bocha", endpoint: "", key_set: false, enabled: true }] } } });
+for (const [name, html] of [["setting", settingHtml], ["provider", providerHtml], ["search", searchHtml]]) {
+  if (html.includes(payload)) throw new Error(name + " raw id entered HTML");
+  if (html.includes("onclick=")) throw new Error(name + " still uses inline handler");
+  if (html.includes("<img")) throw new Error(name + " escaped id became an attribute");
+}
+if (!settingHtml.includes("data-setting-key=")) throw new Error("missing setting data attribute");
+if (!providerHtml.includes("data-provider-action=") || !providerHtml.includes("data-pid=")) throw new Error("missing provider data attributes");
+if (!searchHtml.includes("data-search-action=") || !searchHtml.includes("data-pid=")) throw new Error("missing search data attributes");
+const calls = [];
+ctx.editKey = id => calls.push(["setting", id]);
+ctx.providerTest = (_ev, id) => calls.push(["provider-test", id]);
+ctx.providerEdit = id => calls.push(["provider-edit", id]);
+ctx.providerAct = (_ev, action, id) => calls.push(["provider-act", action, id]);
+ctx.providerMove = (id, dir) => calls.push(["provider-move", id, dir]);
+ctx.searchProviderTest = (_ev, id) => calls.push(["search-test", id]);
+ctx.searchProviderEdit = id => calls.push(["search-edit", id]);
+ctx.searchProviderAct = (_ev, action, id) => calls.push(["search-act", action, id]);
+ctx.searchProviderMove = (id, dir) => calls.push(["search-move", id, dir]);
+function click(view, attrs) {
+  const btn = { getAttribute: name => Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null };
+  views[view].listeners.click({ target: { closest: () => btn } });
+}
+click("clusterPanel", { "data-setting-key": payload });
+click("modelView", { "data-provider-action": "test", "data-pid": payload });
+click("modelView", { "data-provider-action": "edit", "data-pid": payload });
+click("modelView", { "data-provider-action": "move", "data-pid": payload, "data-dir": "-1" });
+click("modelView", { "data-provider-action": "set_active", "data-pid": payload });
+click("modelView", { "data-provider-action": "delete", "data-pid": payload });
+click("modelView", { "data-provider-action": "edit" });
+click("modelView", { "data-search-action": "test", "data-pid": payload });
+click("modelView", { "data-search-action": "edit", "data-pid": payload });
+click("modelView", { "data-search-action": "move", "data-pid": payload, "data-dir": "1" });
+click("modelView", { "data-search-action": "delete", "data-pid": payload });
+click("modelView", { "data-search-action": "edit" });
+const expected = [
+  ["setting", payload],
+  ["provider-test", payload], ["provider-edit", payload],
+  ["provider-move", payload, -1], ["provider-act", "set_active", payload],
+  ["provider-act", "delete", payload], ["provider-edit", ""],
+  ["search-test", payload], ["search-edit", payload],
+  ["search-move", payload, 1], ["search-act", "delete", payload],
+  ["search-edit", ""],
+];
+if (JSON.stringify(calls) !== JSON.stringify(expected)) throw new Error("delegated actions mismatch: " + JSON.stringify(calls));
+"""
+        r = subprocess.run(
+            [node, "-e", script], input=code, capture_output=True, text=True
         )
         assert r.returncode == 0, r.stderr
 

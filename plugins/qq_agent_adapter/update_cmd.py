@@ -17,6 +17,7 @@ crash loop，而脚本会在 90 秒内等到 boot marker 或把代码回滚。
 from __future__ import annotations
 
 import asyncio
+import errno
 import fcntl
 import json
 import logging
@@ -32,6 +33,7 @@ from nonebot import get_bot, get_driver, on_command
 from nonebot.adapters.onebot.v11 import MessageEvent
 
 from agentcore import tz
+from agentcore.boolenv import env_bool
 from agentcore.diagnostics import record as _diag_record
 from agentcore.workspace.utils import is_superuser
 
@@ -195,15 +197,27 @@ def _update_lock_held() -> bool:
     lock_path = STATE_DIR / "update.lock"
     try:
         handle = lock_path.open("a+")
-    except OSError:
+    except OSError as exc:
         # 连锁文件都打不开：证明不了脚本活着。放行——重启是恢复手段，
-        # 不能被「测不出」的状态挡住。
+        # 不能被「测不出」的状态挡住，但必须留痕供运维处理。
+        logger.warning(
+            "update: 无法打开更新锁文件（%s），按锁空闲处理，放行重启",
+            type(exc).__name__,
+            exc_info=True,
+        )
         return False
     try:
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return True
+            logger.warning(
+                "update: 探测更新锁失败（%s），按锁空闲处理，放行重启",
+                type(exc).__name__,
+                exc_info=True,
+            )
+            return False
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         except OSError:
@@ -214,17 +228,28 @@ def _update_lock_held() -> bool:
 
 
 def try_acquire_update_lock():
-    """非阻塞取得更新锁并持有到调用方关闭；供 reboot 跨停机编排互锁。"""
+    """非阻塞取得更新锁并持有到调用方关闭；供 reboot 跨停机编排互锁。
+
+    只有 ``flock`` 的 ``EAGAIN/EWOULDBLOCK`` 表示更新正占用并返回 ``None``；
+    建目录、开文件、磁盘满、权限或 I/O 错误必须原样抛出，供调用方告警并
+    选择明确退路，不能被误报成「更新正在进行中」而关死重启恢复通道。
+    """
     lock_path = STATE_DIR / "update.lock"
     handle = None
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         handle = lock_path.open("a+")
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         if handle is not None:
             handle.close()
-        return None
+        raise
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            return None
+        raise
     return handle
 
 
@@ -281,9 +306,17 @@ def _spawn_update(notify_to: str) -> tuple[bool, str]:
         f"--working-directory={ROOT}",
         sys.executable,
         str(ROOT / "scripts" / "self_update.py"),
-        "--notify-to",
-        notify_to,
     ]
+    # CI 门禁逃生门（M6）：`/update` 原本无法传 `--skip-ci-check`——它只是脚本的
+    # CLI 参数，而命令面拼 argv 时根本不传，于是 gh 未登录或 api.github.com 不可达
+    # （国内服务器常见）的存量部署一律被 fail-closed 拒绝，等于 1.2.0 起更新不可用。
+    # 开关沿用 AGENT_UPDATE_OK 的口径：由生产 systemd unit 以 Environment= 注入，
+    # **不写进 .env**（写进 .env 就成了随手可关的门禁开关）。
+    # 必须走 argv 而不是 --setenv：systemd-run --user 的 unit 不继承 bot unit 的
+    # Environment=，与上面 AGENT_UPDATE_OK 同一个坑。
+    if env_bool("AGENT_UPDATE_SKIP_CI_CHECK", False):
+        argv.append("--skip-ci-check")
+    argv += ["--notify-to", notify_to]
     env = dict(os.environ)
     env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     try:

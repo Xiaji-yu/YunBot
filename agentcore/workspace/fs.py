@@ -13,6 +13,7 @@ import asyncio
 import logging
 import os
 import re
+import stat
 import tempfile
 from pathlib import Path
 
@@ -140,8 +141,15 @@ class WorkspaceFS:
             return "(空目录)"
         lines = []
         for e in sorted(entries, key=lambda x: x.name):
-            kind = "DIR " if e.is_dir() else "FILE"
-            size = e.stat().st_size if e.is_file() else 0
+            info = e.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                kind, size = "LINK", 0
+            elif stat.S_ISDIR(info.st_mode):
+                kind, size = "DIR ", 0
+            elif stat.S_ISREG(info.st_mode):
+                kind, size = "FILE", info.st_size
+            else:
+                kind, size = "OTHER", 0
             lines.append(f"{kind} {size:>9}  {e.name}")
         text = "\n".join(lines)
         if len(text) > _MAX_LIST_CHARS:

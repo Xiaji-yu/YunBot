@@ -2,7 +2,7 @@
 
 > **基线**：`main @ ba0b33f`（A2 已提交）+ DDL 笔误修复；M0–M5 已落地；M6 仍为空壳；
 > **M7 已全部落地**（调度面五个 job + 成本预算 + 日志归档 + 定时内容推送）
-> **规模**：<!-- DOCS-STATS:BEGIN（机器生成勿手改：scripts/check_review_docs.py --write-stats 维护 / --check-stats 核对） -->测试 111 个文件（**4612 收集：4522 通过 + 90 跳过**——`pytest -q` 实测 2026-12-07）<!-- DOCS-STATS:END -->；上一基线 2026-10-07 REVIEW-de09478..workdir 全量修复
+> **规模**：<!-- DOCS-STATS:BEGIN（机器生成勿手改：scripts/check_review_docs.py --write-stats 维护 / --check-stats 核对） -->测试 111 个文件（**4762 收集：4672 通过 + 90 跳过**——`pytest -q` 实测 2026-12-08）<!-- DOCS-STATS:END -->；上一基线 2026-10-07 REVIEW-de09478..workdir 全量修复
 > （本机 Windows 同套件实测收集 3896 条：3700 通过 + 105 跳过 + 91 条 Windows 存量环境失败〔须 `PYTHONUTF8=1`
 > + O_NOFOLLOW/fcntl shim 才测得：`os.O_NOFOLLOW` 缺失、GBK locale 读 UTF-8、缺 docker/systemctl/cat/ps/df、
 > WinError1314、st_mode 无 POSIX 权限位、负时间戳 OSError〕；本机 105 条跳过里 28 条是 Windows 专属（POSIX
@@ -695,3 +695,19 @@ CHANGELOG/日期 flake/QQ 打码守卫及文档漂移。
 | 回归 | `tests/test_llm.py::TestProviderFallbackNotify` 4 条（切换事件报链首 + 实际服务模型且不含 env 值 / 恢复事件报刚停用的备用 / 直接调用按链推断 / 链上第二位也挂时恢复报真正服务的第三位）。**变异复核 3/3**：主模型改回 `active_entry()` → 4 红；备用改回 `to_model or _CFG.fallback_model` → 3 红；去掉 degraded 快照 → 1 红（第四例专为此设）；均反向编辑还原后复绿 |
 | 验收 | `pytest -q`：**4522 通过 + 90 跳过**（4612 收集，较上轮 +4）；`ruff check` + `ruff format --check` 全绿；`pyright agentcore` 0 错误。按生产配置同构复现（临时脚本，不碰生产）：修复前 `主模型：step-3.7-flash`、恢复 `已停用备用模型 deepseek-flash`；修复后 `主模型：deepseek-flash` / `备用模型：step-5-preview`、恢复 `已停用备用模型 step-5-preview` |
 | 教训 | ①「配置权威值」从 env 迁到独立文件后，**所有读 env 的旁路都要跟着迁**——`model_status()` 迁了、推送事件没迁，同一个问题在 skill 里是对的、在私聊里是错的；② 通知文案的字段必须与实际路由同源，宁可多传一个"实际服务 / 刚停用的模型"，也不要靠默认值兜（多候选链上默认值必然报错人）；③ 链上第二位（step5）由 provider 文件的数组序决定、不是 bug——想让备用换人，调 web「模型」标签里的顺序 |
+
+### 6.25 REVIEW-4aa677a..7553fa1 全量修复（2026-12-08）
+
+来源：[`review/REVIEW-4aa677a..7553fa1.md`](review/REVIEW-4aa677a..7553fa1.md)，修复见
+[`review/FIX-4aa677a..7553fa1.md`](review/FIX-4aa677a..7553fa1.md)。本轮 **1H / 7M / 34L** 全部处置：
+H1 围栏横线族按 Unicode `Pd` 全类别归一并覆盖非 Pd 同形字符；M-1 群聊搜索恢复；M-2 元数据行中围栏折叠；
+M-3 标准 OneBot 转发改校验子消息群号；M-4 蒸馏末批不满继续处理；M-5 登录 XFF 从右向左剥可信代理并限制失败桶；
+M-6 `/update` 增加显式 CI 门禁逃生门与自解释文案；M-7 CHANGELOG 勘误。L 批 11 条必修、6 条独立修与 17 条显式遗留
+均逐条修复或写明取舍入档；另修 `check_review_docs` 把 diff 上下文行误报为新增命令、测试 loguru sink 清理与
+`AGENTS.md` 手抄测试计数漂移。
+
+行为变更与残余边界：`install()` 对未声明 guest 的技能继续收窄为 private（搜索技能已显式放开）；
+`nan` 群上下文 TTL 改回退默认；`半夜12点` 改次日 00:00；CI Checks 改分页且超页 fail-closed；
+`state.json` 损坏应修 JSON 而非删除；蒸馏水位重置仍选择重扫（无法区分库重建与旧消息保留，重复 source 可用
+`kb_delete_source` 清理）；`reminder.py` 既有 `夜里3点 → 15:00` 偏差未纳入本轮范围，留待专项。
+真机 OneBot/NapCat、真实 gh 不可达、真实 LLM 围栏服从与生产规模 PG/备份恢复仍未验证。

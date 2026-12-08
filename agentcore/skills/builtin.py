@@ -94,6 +94,9 @@ def register_builtin_skills(registry: SkillRegistry) -> None:
                         },
                     ],
                     permission="public",
+                    # 同 search_web：显式 guest 才不被 install() 收窄成仅私聊
+                    # （M-1，REVIEW-4aa677a..7553fa1）。
+                    guest=True,
                 ),
                 handler=search_multi,
             )

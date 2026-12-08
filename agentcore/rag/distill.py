@@ -16,6 +16,9 @@
 - 水位线只在整批处理成功后推进（LLM 失败不推进，下次重试），
   即使本批全部条目被过滤掉也要推进——否则同一批内容会被反复蒸馏；
   且只推进到 transcript 实际包含的最后一条消息，截断不产生静默丢失（H4）
+- 旧水位大于最新消息 id 时无法区分「消息库重建」与「旧消息仍保留」。选择
+  告警后从 0 重扫，避免重建库永久停更；若旧历史仍在，可能重复写入新 source，
+  运维确认重复后可用 ``kb_delete_source`` 清理新增来源
 """
 
 from __future__ import annotations
@@ -240,6 +243,9 @@ async def distill_from_memory(
     elif latest_message_id is not None and watermark > latest_message_id:
         # 消息库重建/恢复后 id 可能重新从 1 开始；旧水位大于最新 id 会让
         # messages_after 永远返回空。此时旧游标已失效，从 0 重扫当前消息。
+        # 这是明确的取舍：仅凭 id 关系无法证明旧历史已消失，直接停更会让重建库
+        # 永久不再蒸馏；重扫则可能在「旧消息仍保留」时重复写入新 source。确认
+        # 重复后由运维用 kb_delete_source 清理新增来源，不能静默跳过全部历史。
         logger.warning(
             "distill: stored watermark %s exceeds latest message id %s; resetting cursor",
             watermark,
@@ -344,8 +350,13 @@ async def distill_from_memory(
             "new_watermark": new_watermark,
         }
     if len(transcript) < min_chars:
-        scan_limit_reached = (
-            batches >= max_batches and last_batch_count >= batch and not read_failed
+        # M-4（REVIEW-4aa677a..7553fa1）：末批不满只说明「库见底」，不等于
+        # 「短正文值得等未来内容一起累积」——活跃库里 tool 噪声多、正文稀疏时，
+        # 旧条件（要求末批满批）在库见底形态下恒假：每轮重扫同一批、水位不动、
+        # LLM 0 次调用，永久停更。判据改为「本轮扫描已尽力」：扫满批数上限，或
+        # 累计扫描量已达单批容量；累计不足一整批才保留「等未来累积」的旧语义。
+        scan_limit_reached = not read_failed and (
+            batches >= max_batches or len(messages) >= batch
         )
         if scan_limit_reached:
             # min_chars 是软阈值；硬扫描上限内仍不足时显式蒸馏这批短正文，

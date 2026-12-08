@@ -150,40 +150,87 @@ class TestLoguruBridge:
     模块，root 上的文件 handler 天生收不到。故障因此隐形两个多小时。
     """
 
-    def test_loguru_records_reach_the_file(self, tmp_path):
+    def test_loguru_records_reach_the_file(self, tmp_path, monkeypatch):
+        import io
+
         import loguru
 
         lg = _logger("t.bridge")
         handler = logging.FileHandler(tmp_path / "agent.log", encoding="utf-8")
         handler.setFormatter(logging.Formatter(mod.FORMAT))
         lg.addHandler(handler)
+
+        # 旁路 sink：证明本用例只摘自己加的 sink。裸 `logger.remove()` 无参会
+        # 清掉**全部** sink（包括别的用例/框架装的）。注意断言必须落在「清理之后
+        # 再发的探针」上——清理前写入 StringIO 的记录不会因 sink 被摘而消失，
+        # 事后断言「旁路收到过」是恒真断言（变异实测抓不住）。
+        bystander = io.StringIO()
+        bystander_id = loguru.logger.add(bystander, level="INFO")
+        added: list[int] = []
+        real_add = loguru.logger.add
+
+        def _tracking_add(*args, **kwargs):
+            sink_id = real_add(*args, **kwargs)
+            added.append(sink_id)
+            return sink_id
+
+        monkeypatch.setattr(loguru.logger, "add", _tracking_add)
         assert mod.bridge_loguru(handler) is True
 
         try:
             loguru.logger.error("TESTMARKER framework failure")
         finally:
-            loguru.logger.remove()
+            for sink_id in added:
+                loguru.logger.remove(sink_id)
+            # 清理**之后**、摘旁路 sink **之前**发探针：清理前写入 StringIO 的记录
+            # 不会因 sink 被摘而消失，事后断言「旁路收到过」是恒真断言（变异实测
+            # 抓不住）；只有这条探针能证明本用例的清理没有误摘别人的 sink。
+            loguru.logger.info("PROBE after cleanup")
+            loguru.logger.remove(bystander_id)
 
         text = (tmp_path / "agent.log").read_text(encoding="utf-8")
         assert "TESTMARKER framework failure" in text
         assert "ERROR" in text  # 级别必须透传，不能全掉成 INFO
+        assert "PROBE after cleanup" in bystander.getvalue()
 
     def test_bridge_respects_content_switch(self, tmp_path, monkeypatch):
         """框架日志桥接也不能绕过 AGENT_LOG_CONTENT。"""
+        import io
+
         import loguru
 
         monkeypatch.setenv("AGENT_LOG_CONTENT", "0")
         handler = logging.FileHandler(tmp_path / "agent.log", encoding="utf-8")
         handler.setFormatter(logging.Formatter(mod.FORMAT))
+
+        # 旁路 sink：证明本用例只摘自己加的 sink（裸 `logger.remove()` 会清全部）。
+        bystander = io.StringIO()
+        bystander_id = loguru.logger.add(bystander, level="INFO")
+        added: list[int] = []
+        real_add = loguru.logger.add
+
+        def _tracking_add(*args, **kwargs):
+            sink_id = real_add(*args, **kwargs)
+            added.append(sink_id)
+            return sink_id
+
+        monkeypatch.setattr(loguru.logger, "add", _tracking_add)
         assert mod.bridge_loguru(handler) is True
         try:
             loguru.logger.info("机密框架正文")
         finally:
-            loguru.logger.remove()
+            for sink_id in added:
+                loguru.logger.remove(sink_id)
+            # 清理**之后**、摘旁路 sink **之前**发探针：证明本用例的清理没有误摘
+            # 旁路 sink，且旁路拿到的是未脱敏原文（脱敏只作用于桥接到文件的那条
+            # sink）。清理前的记录事后断言恒真，探针才是真判据。
+            loguru.logger.info("机密框架正文 PROBE")
+            loguru.logger.remove(bystander_id)
             handler.close()
         text = (tmp_path / "agent.log").read_text(encoding="utf-8")
         assert "机密框架正文" not in text
         assert "<len=6>" in text
+        assert "机密框架正文 PROBE" in bystander.getvalue()
 
     def test_bridge_failure_does_not_raise(self, monkeypatch, caplog):
         """桥接失败只告警——它是增益，不能影响 bot 启动。"""

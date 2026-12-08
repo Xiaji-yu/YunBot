@@ -178,7 +178,7 @@ def check_changelog() -> list[str]:
       里的——那是 web 设置面的单一 schema，也就是「用户能指名的配置」；
       compose/deploy 脚本类的 env（NAPCAT_HTTP_URL、FILES、MOUNTS…）不算，
       它们不是 bot 的功能面；
-    * 命令只算 ``plugins/`` 下新增的 ``on_command("<名字>"`` 注册。
+    * 命令只算 ``plugins/`` 下 diff **新增行**里的 ``on_command("<名字>"`` 注册。
 
     取不到 tag（浅克隆 / 无 tag）或取不到 ENV_SPECS 时**跳过**并返回空——
     门禁不能因为环境不全而误伤 CI。
@@ -207,12 +207,22 @@ def check_changelog() -> list[str]:
     env_added = sorted(set(re.findall(r"^\+\s*([A-Z][A-Z0-9_]{3,})=", diff, re.M)))
     user_env = [k for k in env_added if k in spec_keys and k not in body]
     plugin_diff = _git("diff", f"{tags[1]}..{tag}", "--", "plugins/")
+    # 只看**新增行**：diff 的上下文行是未改动的既有注册，不算「新增命令」。
+    # 实测踩过（REVIEW-4aa677a..7553fa1 M-7）：1.2.0 区间只改了 update_cmd.py 的
+    # 别处，`on_command("update")` 作为上下文行进了 diff，整段扫描把 1.0.5 就已
+    # 发布的 /update 误判为新增，逼着 CHANGELOG 写假话。
+    added_lines = [
+        ln
+        for ln in plugin_diff.splitlines()
+        if ln.startswith("+") and not ln.startswith("+++")
+    ]
     # 命令名必须是「小写字母开头的标识符」：注释/文档字符串里的 on_command("<名字>")
     # 这类占位示例天然被滤掉（实测踩过：本函数自己的 docstring 就误报过一次）
     cmds_added = sorted(
         {
             name
-            for name in re.findall(r'on_command\(\s*"([^"]+)"', plugin_diff)
+            for ln in added_lines
+            for name in re.findall(r'on_command\(\s*"([^"]+)"', ln)
             if re.match(r"^[a-z][a-z0-9_]{0,20}$", name)
         }
     )

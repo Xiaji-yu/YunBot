@@ -271,6 +271,21 @@ docker compose -p yunbot-test up -d
 boot marker」会触发 `git reset --hard <更新前提交>` + 重建依赖 + 再重启，并把结果写进
 `data/state/update.json`（0600），由新进程在 `on_bot_connect` 时回执。
 
+**CI 门禁与它的逃生门**（1.2.0 新增前置）：merge 之前脚本会用 `gh api
+repos/<slug>/commits/<sha>/check-runs` 校验目标提交——全部 completed 且至少一条
+success 才继续；查询失败（gh 没装、没登录、`api.github.com` 不可达——国内服务器
+常见）一律 fail-closed 拒绝。两条处置：
+
+1. 装好并登录 `gh`（`gh auth login`），让门禁能真的查；
+2. 明确接受「更新的是未经 CI 验证的提交」后跳过——脚本侧加 `--skip-ci-check`；
+   `/update` 命令面读 `AGENT_UPDATE_SKIP_CI_CHECK`（与 `AGENT_UPDATE_OK` 同口径，
+   **由 systemd unit 以 `Environment=` 注入，不要写进 `.env`**），为真时把该 flag
+   放进 `systemd-run` 的 argv（用户管理器的 unit 不继承 bot unit 的 `Environment=`）。
+   跳过会在 `data/logs/update.log` 留一行「已按 --skip-ci-check 跳过 GitHub
+   CI/Checks 门禁」，事后可查这次到底验没验。
+
+容器部署不受影响：镜像里没有 `gh`，`/update` 本就只在源码 + systemd 部署下可用。
+
 **回执的两条时间边界**（2026-11 评审 M2/M3 修订）：
 
 - 新进程判「这条结果是不是旧账」读的是终态落盘时刻 `finished_at`（不是更新开始

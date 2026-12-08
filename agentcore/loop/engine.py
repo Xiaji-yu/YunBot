@@ -245,9 +245,34 @@ def _sanitize_tool_calls(value) -> list[dict]:
     return out
 
 
-def _history_tool_result(func_name: str, content, *, trusted_channel: bool) -> str:
-    """历史重放时补围栏；已围栏内容先拆壳再规范化，避免双重围栏。"""
-    text = str(content or "")
+def _history_tool_result(
+    func_name: str, content, *, trusted_channel: bool
+) -> str | None:
+    """历史重放时补围栏；已围栏内容先拆壳再规范化，避免双重围栏。
+
+    OpenAI 消息契约允许字符串或 content-block 数组。合法文本块统一拼接成
+    字符串：既是合法 tool content，也不会让数组绕过历史 token 预算；需要
+    围栏时使用同一文本，不能把数组 str() 成带 Python 引号的失真文本。其它
+    形状返回 None，由调用方丢弃整条工具响应，避免留下无响应的 tool_calls。
+    """
+    if content is None:
+        text = ""
+    elif isinstance(content, str):
+        text = content
+    elif isinstance(content, list) and all(
+        isinstance(part, dict)
+        and part.get("type") == "text"
+        and isinstance(part.get("text"), str)
+        for part in content
+    ):
+        text = "\n".join(part["text"] for part in content)
+    else:
+        logger.warning(
+            "history: malformed tool content for %s; dropping response "
+            "(expected string or text blocks)",
+            func_name,
+        )
+        return None
     if not _result_needs_fence(func_name) or (
         trusted_channel and func_name in _TRUSTED_LOCAL_TOOLS
     ):
@@ -283,6 +308,7 @@ def _sanitize_history(
       退化成普通文本消息（无内容则整条丢弃）
     - 没有 ``tool_call_id`` 的 tool 消息 → 丢弃（旧数据可能是 NULL）
     - 形状非法的 ``tool_calls``（坏 JSONB，如被写坏成 object）→ 按缺失处理（L5）
+    - 工具结果 content 不是字符串/合法文本块数组 → 丢弃该响应，不 str() 变形
     - 工具结果按前置 ``assistant.tool_calls`` 的名字补围栏：修复前的 raw 历史
       也能在读路径得到同样保护；已围栏内容会重新规范化而不是套两层
     """
@@ -316,24 +342,26 @@ def _sanitize_history(
                 if tcid:
                     responses[tcid] = history[j]
                 j += 1
-            kept = [
-                tc for tc in msg["tool_calls"] if str(tc.get("id") or "") in responses
-            ]
+            kept = []
+            paired: list[tuple[dict, str]] = []
+            for tc in msg["tool_calls"]:
+                response = responses.get(str(tc.get("id") or ""))
+                if response is None:
+                    continue
+                func_name = str(_tool_call_function(tc).get("name") or "")
+                content = _history_tool_result(
+                    func_name,
+                    response.get("content"),
+                    trusted_channel=trusted_channel,
+                )
+                if content is None:
+                    continue
+                kept.append(tc)
+                paired.append((response, content))
             if kept:
                 out.append({**msg, "tool_calls": kept})
-                for tc in kept:
-                    response = responses[str(tc.get("id"))]
-                    func_name = str(_tool_call_function(tc).get("name") or "")
-                    out.append(
-                        {
-                            **response,
-                            "content": _history_tool_result(
-                                func_name,
-                                response.get("content"),
-                                trusted_channel=trusted_channel,
-                            ),
-                        }
-                    )
+                for response, content in paired:
+                    out.append({**response, "content": content})
             elif (msg.get("content") or "").strip():
                 out.append({k: v for k, v in msg.items() if k != "tool_calls"})
             i = j
