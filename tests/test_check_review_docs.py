@@ -60,10 +60,19 @@ def test_changelog_missing_file_is_empty(tmp_path, monkeypatch):
     assert mod._changelog_sections() == {}
 
 
-def _prepare_changelog_gate(tmp_path, monkeypatch, plugin_diff: str):
+def _prepare_changelog_gate(
+    tmp_path,
+    monkeypatch,
+    plugin_diff: str,
+    *,
+    full_diff: str | None = None,
+    prev_env: str = "",
+    curr_env: str = "",
+    spec_keys: set[str] | None = None,
+):
     """把 check_changelog 的 git / CHANGELOG 依赖换成固定输入。
 
-    返回 mod；调用方直接 ``mod.check_changelog()``。env 判据刻意喂一份不含
+    返回 mod；调用方直接 ``mod.check_changelog()``。默认 env 判据刻意喂一份不含
     ``+KEY=`` 新增行的整仓 diff，把变量收窄到命令判据上。
     """
     mod = _load()
@@ -73,14 +82,22 @@ def _prepare_changelog_gate(tmp_path, monkeypatch, plugin_diff: str):
         encoding="utf-8",
     )
     monkeypatch.setattr(mod, "CHANGELOG", changelog)
-    monkeypatch.setattr(mod, "_settings_env_keys", lambda: {"AGENT_OTHER_KEY"})
+    keys = {"AGENT_OTHER_KEY"} if spec_keys is None else spec_keys
+    monkeypatch.setattr(mod, "_settings_env_keys", lambda: keys)
 
     def fake_git(*args: str) -> str:
         if args[:1] == ("tag",):
             return "v1.1.0\nv1.0.0\n"
+        if args[:1] == ("show",):
+            ref = args[1]
+            if ref.endswith(":.env.example"):
+                return prev_env if ref.startswith("v1.0.0:") else curr_env
+            return ""
         if args[:1] == ("diff",):
             if args[-1] == "plugins/":
                 return plugin_diff
+            if full_diff is not None:
+                return full_diff
             return "diff --git a/README.md b/README.md\n@@ -1 +1 @@\n-old\n+new\n"
         return ""
 
@@ -121,6 +138,46 @@ def test_changelog_still_catches_on_command_in_added_line(tmp_path, monkeypatch)
     problems = mod.check_changelog()
     assert any("/brandnew" in p for p in problems), (
         f"新增行里的 on_command 必须报漏记，实际 problems={problems}"
+    )
+
+
+def test_changelog_ignores_env_key_moved_within_example(tmp_path, monkeypatch):
+    """键在 .env.example 内移动不算新增（v1.2.1 tag CI 实测误报）。"""
+    full_diff = (
+        "diff --git a/.env.example b/.env.example\n"
+        "@@ -88,7 +88,7 @@\n"
+        "-AGENT_WEB_TRUSTED_PROXIES=\n"
+        "+AGENT_WEB_TRUSTED_PROXIES=\n"
+    )
+    mod = _prepare_changelog_gate(
+        tmp_path,
+        monkeypatch,
+        "",
+        full_diff=full_diff,
+        prev_env="AGENT_WEB_TRUSTED_PROXIES=\n",
+        curr_env="AGENT_WEB_TRUSTED_PROXIES=\n",
+        spec_keys={"AGENT_WEB_TRUSTED_PROXIES"},
+    )
+    assert mod.check_changelog() == [], "键只是挪了位置，不能按 diff 新增行误报成新开关"
+
+
+def test_changelog_still_catches_truly_new_env_key(tmp_path, monkeypatch):
+    """真正新增的 env 键仍必须被漏记门禁捕获（防过度修复）。"""
+    full_diff = (
+        "diff --git a/.env.example b/.env.example\n@@ -0,0 +1 @@\n+AGENT_NEW_KEY=\n"
+    )
+    mod = _prepare_changelog_gate(
+        tmp_path,
+        monkeypatch,
+        "",
+        full_diff=full_diff,
+        prev_env="AGENT_OTHER_KEY=\n",
+        curr_env="AGENT_OTHER_KEY=\nAGENT_NEW_KEY=\n",
+        spec_keys={"AGENT_NEW_KEY"},
+    )
+    problems = mod.check_changelog()
+    assert any("AGENT_NEW_KEY" in p for p in problems), (
+        f"真正新增的 env 键必须报漏记，实际 problems={problems}"
     )
 
 
