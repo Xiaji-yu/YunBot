@@ -4,7 +4,7 @@
 用法::
 
     python scripts/deploy.py check                # 预检（只读，不动任何东西）
-    python scripts/deploy.py env                  # .env.example → .env（已存在则拒绝）
+    python scripts/deploy.py env [--full]        # 最小模板 → .env（--full 用全量；已存在则拒绝）
     python scripts/deploy.py install [--dev]      # .venv + uv sync --locked（按 uv.lock）
     python scripts/deploy.py db [--down]          # docker compose 起本地 PG（等 healthy）
     python scripts/deploy.py docker [--up]        # 容器部署自举：.env + data 目录 + compose 预检
@@ -39,6 +39,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VENV_DIR = REPO_ROOT / ".venv"
+ENV_MINIMAL = REPO_ROOT / ".env.minimal.example"
 ENV_EXAMPLE = REPO_ROOT / ".env.example"
 ENV_FILE = REPO_ROOT / ".env"
 COMPOSE_FILE = REPO_ROOT / "docker-compose.yml"
@@ -151,6 +152,21 @@ def python_ok(version: tuple[int, ...]) -> bool:
     return tuple(version[:2]) >= MIN_PYTHON
 
 
+def _default_service_user(repo: Path) -> str | None:
+    """system 级服务默认使用仓库属主/ sudo 调用者，绝不用 root 兜底。"""
+    if os.name == "nt":
+        return None
+    sudo_user = (os.environ.get("SUDO_USER") or "").strip()
+    if sudo_user and sudo_user != "root":
+        return sudo_user
+    try:
+        import pwd
+
+        return pwd.getpwuid(repo.stat().st_uid).pw_name
+    except (ImportError, OSError, KeyError):
+        return None
+
+
 def render_unit(
     repo: Path, venv_py: Path, run_as: str | None = None, user_mode: bool = False
 ) -> str:
@@ -160,8 +176,17 @@ def render_unit(
     备份/日志/工作区/账本/ssh known_hosts 全在其下）。把 AGENT_*_DIR 指到绝对
     路径的部署，必须把那些目录也加进 ReadWritePaths——unit 注释里写明了。
     """
+    if not user_mode and not run_as:
+        run_as = _default_service_user(repo)
+    if not user_mode and (not run_as or run_as == "root"):
+        raise ValueError("systemd 服务必须指定非 root 用户（--run-as NAME）")
     user_line = f"User={run_as}\nGroup={run_as}" if run_as and not user_mode else ""
     wanted = "default.target" if user_mode else "multi-user.target"
+    read_write_paths = [f"-{repo}/data"]
+    for name in (".env", "config.yaml"):
+        if (repo / name).exists():
+            read_write_paths.append(str(repo / name))
+    read_write_line = " ".join(read_write_paths)
     return f"""[Unit]
 Description=yunbot (QQ Agent: NoneBot2 reverse-WS + agentcore)
 After=network-online.target
@@ -185,7 +210,7 @@ ProtectSystem=strict
 # WORKSPACE_DIR / AGENT_MUSIC_CACHE_DIR / AGENT_SSH_KNOWN_HOSTS 指到绝对路径，
 # 必须把那些目录追加进下面这行（空格分隔多项；目录不存在时加 ``-`` 前缀，
 # 否则 mount namespace 搭建失败、服务首启即失败——systemd.exec(5)）。
-ReadWritePaths=-{repo}/data
+ReadWritePaths={read_write_line}
 {user_line}
 
 [Install]
@@ -216,13 +241,34 @@ def _have(exe: str) -> bool:
 
 
 def is_placeholder(value: str) -> bool:
-    """模板占位值判定：空、``...``、``xxx``、``your…`` 都算没填。
+    """模板占位值判定：空、``...``、``xxx``、``your…``、``CHANGE_ME``、``<…>`` 都算没填。
 
-    单独提出来是为了让 ``check``（放行门）与 ``docker``（自举提醒）共用同一口径——
-    两份实现迟早对不上：一边放行、另一边告警，运维会以为自己填对了。
+    裸域名也按 host 判定（``example.com`` 与带 scheme 的 URL 同口径），但真实
+    域名不因缺少 scheme 就被误判为占位。单独提出来是为了让 ``check``（放行门）
+    与 ``docker``（自举提醒）共用同一口径——两份实现迟早对不上：一边放行、
+    另一边告警，运维会以为自己填对了。
     """
     v = value.strip()
-    return not v or v in {"...", "xxx"} or v.lower().startswith("your")
+    low = v.lower()
+    if (
+        not v
+        or v in {"...", "xxx"}
+        or low.startswith("your")
+        or low == "change_me"
+        or (v.startswith("<") and v.endswith(">"))
+    ):
+        return True
+    # urlsplit 对裸域名会当成 path；补 network-path 前缀后才能取到 hostname。
+    candidate = v if "://" in v or v.startswith("//") else f"//{v}"
+    try:
+        host = (urllib.parse.urlsplit(candidate).hostname or "").lower()
+    except ValueError:
+        host = ""
+    if host in {"example.com", "example.net", "example.org"} or host.endswith(
+        ".example.com"
+    ):
+        return True
+    return low.startswith("sk-") and bool(low[3:]) and set(low[3:]) <= {".", "x"}
 
 
 # ---------------------------------------------------------------- check
@@ -333,10 +379,14 @@ def cmd_check(soft: bool = False) -> int:
 # ---------------------------------------------------------------- env
 
 
-def cmd_env(force: bool = False) -> int:
-    """.env.example → .env。已存在则拒绝覆盖——.env 可能含已填好的密钥。"""
-    if not ENV_EXAMPLE.is_file():
-        _fail(f"缺少模板 {ENV_EXAMPLE}")
+def cmd_env(force: bool = False, full: bool = False) -> int:
+    """最小模板（默认）或 .env.example（``--full``）→ .env。已存在则拒绝覆盖。"""
+    template = ENV_EXAMPLE if full else ENV_MINIMAL
+    if not template.is_file():
+        # 自定义/裁剪部署可能只有全量模板：回退而不是拒绝
+        template = ENV_EXAMPLE
+    if not template.is_file():
+        _fail(f"缺少模板 {template}")
         return 1
     if ENV_FILE.is_file() and not force:
         _fail(".env 已存在，拒绝覆盖（里面可能有你填好的密钥）")
@@ -364,11 +414,12 @@ def cmd_env(force: bool = False) -> int:
         # Windows 无 POSIX 权限语义（只读位除外）
         _warn(".env 收紧 0600 失败（Windows 无 POSIX 权限语义？）")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(ENV_EXAMPLE.read_text(encoding="utf-8"))
-    _ok(f"已生成 {ENV_FILE.name}（0600）")
-    _hint(
-        "下一步：编辑 .env 填 LLM_BASE_URL/API_KEY/MODEL、SUPERUSERS（你自己的号）、DATABASE_URL"
-    )
+        fh.write(template.read_text(encoding="utf-8"))
+    _ok(f"已生成 {ENV_FILE.name}（0600，来自 {template.name}）")
+    if full:
+        _hint("全量模板：只需改 LLM_* / SUPERUSERS / ALLOWED_GROUPS 即可启动")
+    else:
+        _hint("最小模板只含 6 个核心键；其余默认值见 .env.example，改后重启生效")
     return 0
 
 
@@ -575,7 +626,12 @@ def cmd_systemd(
     if not ENV_FILE.is_file():
         _fail(".env 不存在（unit 的 EnvironmentFile 指向它）——先跑 env 子命令")
         return 1
-    unit = render_unit(REPO_ROOT, py, run_as=run_as, user_mode=user_mode)
+    try:
+        unit = render_unit(REPO_ROOT, py, run_as=run_as, user_mode=user_mode)
+    except ValueError as exc:
+        _fail(str(exc))
+        _hint("system 级安装用 --run-as <仓库属主/普通用户>；或用 --user")
+        return 1
 
     if user_mode:
         dest = Path.home() / ".config" / "systemd" / "user" / UNIT_NAME
@@ -759,9 +815,12 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("check", help="只读预检")
 
-    p_env = sub.add_parser("env", help=".env.example → .env")
+    p_env = sub.add_parser("env", help="最小模板 → .env（--full 用全量）")
     p_env.add_argument(
         "--force", action="store_true", help="覆盖已存在的 .env（先备份）"
+    )
+    p_env.add_argument(
+        "--full", action="store_true", help="用全量 .env.example（默认只用最小模板）"
     )
 
     p_install = sub.add_parser("install", help="建 venv 并安装项目")
@@ -805,7 +864,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "check":
         return cmd_check()
     if args.cmd == "env":
-        return cmd_env(force=args.force)
+        return cmd_env(force=args.force, full=args.full)
     if args.cmd == "install":
         return cmd_install(dev=args.dev, force=args.force)
     if args.cmd == "db":

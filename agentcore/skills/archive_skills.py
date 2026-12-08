@@ -30,23 +30,21 @@ import logging
 import os
 import shutil
 import tarfile
+import tempfile
 import time
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
 from agentcore.safety import fence_untrusted
 from agentcore.skills.action_skills import _env_int
 from agentcore.skills.levels import at_least
-from agentcore.workspace.fs import reserved_root
+from agentcore.workspace.fs import _assert_writable
 from agentcore.workspace.utils import is_superuser, workspace_root
 
 logger = logging.getLogger(__name__)
 
 MSG_REJECTED = "拒绝"
-
-# 平台差异：Windows 没有 O_NOFOLLOW（POSIX 语义），取 0 让同一份代码能跑测试；
-# 那里本就是 0600 新文件 + 逐条目名校验，符号链接条目在预扫描阶段已拒绝。
-_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 _LOW_WRITE_DENIED = (
     "当前权限级别为 low：{}需要 medium 及以上（AGENT_PERMISSION_LEVEL，改后重启生效）。"
@@ -86,7 +84,7 @@ def _entry_problem(name: str) -> str | None:
     for part in parts:
         if part == "..":
             return f"压缩包含 .. 穿越条目：{name[:60]!r}"
-        if part in _ENTRY_FORBIDDEN_PARTS:
+        if part.rstrip(" .").casefold() in _ENTRY_FORBIDDEN_PARTS:
             return f"压缩包含 git 配置条目（写入面禁止触及）：{name[:60]!r}"
     return None
 
@@ -94,6 +92,16 @@ def _entry_problem(name: str) -> str | None:
 def _relative_target(name: str) -> PurePosixPath:
     """归一化条目名为包内相对路径（预扫描已保证无穿越/绝对形态）。"""
     return PurePosixPath(name.replace("\\", "/"))
+
+
+def _target_for_write(root: Path, dest: Path, name: str) -> Path:
+    """每个最终落点都复用 fs 的 git/保留名保护，并防父目录 symlink 绕行。"""
+    target = dest / _relative_target(name)
+    resolved = target.resolve()
+    if resolved == root or root not in resolved.parents:
+        raise ValueError("解压目标超出工作区")
+    _assert_writable(resolved, root)
+    return target
 
 
 def _resolve_dest(root: Path, archive_rel: str, dest: str) -> tuple[Path | None, str]:
@@ -105,8 +113,10 @@ def _resolve_dest(root: Path, archive_rel: str, dest: str) -> tuple[Path | None,
     p = (root / rel).resolve()
     if p == root or root not in p.parents:
         return None, "解压目标必须落在工作区子目录内（不能是工作区根）"
-    if reserved_root(p.relative_to(root)):
-        return None, "解压目标不能是保留名目录（人格/定时任务配置不在工作区）"
+    try:
+        _assert_writable(p, root)
+    except ValueError as e:
+        return None, str(e)
     return p, ""
 
 
@@ -200,6 +210,30 @@ def _copy_limited(src, out, declared: int, remaining: int) -> int:
     return copied
 
 
+@contextmanager
+def _atomic_binary_writer(target: Path):
+    """同目录随机临时文件完整写入并收敛 0600，成功后原子替换目标。"""
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".part", dir=target.parent
+    )
+    tmp = Path(tmp_name)
+    try:
+        out = os.fdopen(fd, "wb")
+    except Exception:
+        os.close(fd)
+        tmp.unlink(missing_ok=True)
+        raise
+    try:
+        with out:
+            if hasattr(os, "fchmod"):
+                os.fchmod(out.fileno(), 0o600)
+            yield out, tmp
+        os.replace(tmp, target)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def _extract_sync(root: Path, archive_path: Path, dest: Path) -> tuple[str, int, int]:
     """第二遍写盘：文件 0600、目录 0700。返回（摘要, 文件数, 目录数）。
 
@@ -212,28 +246,23 @@ def _extract_sync(root: Path, archive_path: Path, dest: Path) -> tuple[str, int,
             infos = zf.infolist()
             remaining = _max_total_bytes()
             for info in infos:
-                target = dest / _relative_target(info.filename)
+                target = _target_for_write(root, dest, info.filename)
                 if info.is_dir():
                     target.mkdir(parents=True, exist_ok=True)
                     dirs += 1
                     continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if not target.parent.is_dir():
-                    raise OSError(f"父目录创建失败：{target.parent}")
-                fd = os.open(
-                    target,
-                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW,
-                    0o600,
-                )
-                with zf.open(info) as src, os.fdopen(fd, "wb") as out:
-                    copied = _copy_limited(src, out, info.file_size, remaining)
-                    remaining -= copied
-                os.chmod(target, 0o600)
+                with zf.open(info) as src:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if not target.parent.is_dir():
+                        raise OSError(f"父目录创建失败：{target.parent}")
+                    with _atomic_binary_writer(target) as (out, _tmp):
+                        copied = _copy_limited(src, out, info.file_size, remaining)
+                        remaining -= copied
                 files += 1
     else:
         with tarfile.open(archive_path, "r:*") as tf:
             for m in tf:  # 惰性迭代：边解压边写，避免先 getmembers 全量解压
-                target = dest / _relative_target(m.name)
+                target = _target_for_write(root, dest, m.name)
                 if m.isdir():
                     target.mkdir(parents=True, exist_ok=True)
                     dirs += 1
@@ -242,14 +271,8 @@ def _extract_sync(root: Path, archive_path: Path, dest: Path) -> tuple[str, int,
                 src = tf.extractfile(m)
                 if src is None:  # 预扫描已排除，防御性兜底
                     raise OSError(f"条目无法读取：{m.name[:60]!r}")
-                fd = os.open(
-                    target,
-                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW,
-                    0o600,
-                )
-                with os.fdopen(fd, "wb") as out:
+                with src, _atomic_binary_writer(target) as (out, _tmp):
                     shutil.copyfileobj(src, out, 1 << 20)
-                os.chmod(target, 0o600)
                 files += 1
     # 目录权限统一收敛（含隐式创建的中间父目录）：0700——写盘期间目录 0755
     # 不构成威胁（内容全为 0600），收敛放在写完之后一次完成
@@ -258,6 +281,10 @@ def _extract_sync(root: Path, archive_path: Path, dest: Path) -> tuple[str, int,
         if p.is_dir():
             os.chmod(p, 0o700)
     return f"解压完成：{files} 个文件 / {dirs} 个目录", files, dirs
+
+
+def _preview_listing(target: Path) -> list[str]:
+    return sorted(p.name for p in target.rglob("*"))[:_MAX_LIST_PREVIEW]
 
 
 def register_archive_skills(registry) -> None:
@@ -322,11 +349,14 @@ def register_archive_skills(registry) -> None:
             summary, files, dirs = await asyncio.to_thread(
                 _extract_sync, root, src, target
             )
+        except ValueError as e:
+            logger.warning("extract refused: uid=%s %s", user_id, e)
+            return f"{MSG_REJECTED}：{e}"
         except Exception as e:
             logger.exception("extract failed: uid=%s", user_id)
             return f"(解压失败：{type(e).__name__}，已落盘部分为 0600 无害内容)"
         elapsed = time.monotonic() - started
-        listing = sorted(p.name for p in target.rglob("*"))[:_MAX_LIST_PREVIEW]
+        listing = await asyncio.to_thread(_preview_listing, target)
         more = "" if files + dirs <= _MAX_LIST_PREVIEW else "\n…（仅显示前 20 项）"
         body = "\n".join(listing) if listing else "(空包)"
         text = (
@@ -381,6 +411,10 @@ def register_archive_skills(registry) -> None:
             return f"{MSG_REJECTED}：输出路径必须落在工作区内"
         if out == src:
             return f"{MSG_REJECTED}：输出不能与打包目录相同"
+        try:
+            _assert_writable(out, root)
+        except ValueError as e:
+            return f"{MSG_REJECTED}：{e}"
         if not src.is_dir():
             return f"找不到目录：{source}"
         logger.info(
@@ -391,6 +425,9 @@ def register_archive_skills(registry) -> None:
         )
         try:
             summary, count = await asyncio.to_thread(_pack_sync, src, out, root)
+        except ValueError as e:
+            logger.warning("pack_zip refused: uid=%s %s", user_id, e)
+            return f"{MSG_REJECTED}：{e}"
         except Exception as e:
             logger.exception("pack_zip failed: uid=%s", user_id)
             return f"(打包失败：{type(e).__name__})"
@@ -407,33 +444,37 @@ def _scan_dispatch(src: Path) -> tuple[str | None, list, int]:
 
 def _pack_sync(src: Path, out: Path, root: Path) -> tuple[str, int]:
     """打包 source 目录为 zip：拒 symlink、条目权限位固定 0600、总量受限。"""
+    _assert_writable(out, root)
     limit = _max_total_bytes()
     total = 0
     count = 0
     skipped_links = 0
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
-        for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
-            dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
-            for fn in filenames:
-                fp = Path(dirpath) / fn
-                if fp == out:
-                    # source="." 时输出 zip 就在被遍历目录里：不把自己卷进去
-                    continue
-                if fp.is_symlink():
-                    skipped_links += 1
-                    continue
-                size = fp.stat().st_size
-                if total + size > limit:
-                    raise OSError("打包总大小超过上限（防解压炸弹）")
-                total += size
-                arc = PurePosixPath(fp.relative_to(src).as_posix())
-                # 条目时间戳用 UTC（ZipInfo 只是归档元数据，不是显示层时间；
-                # 显示层时钟纪律见 tests/test_repo_guards.py 的 localtime 守卫）
-                zi = zipfile.ZipInfo(str(arc), date_time=time.gmtime()[:6])
-                zi.compress_type = zipfile.ZIP_DEFLATED
-                zi.external_attr = (0o100600) << 16
-                with zf.open(zi, "w") as dst, open(fp, "rb") as f:
-                    shutil.copyfileobj(f, dst, 1 << 20)
-                count += 1
+    with _atomic_binary_writer(out) as (raw, tmp):
+        with zipfile.ZipFile(raw, "w", zipfile.ZIP_DEFLATED) as zf:
+            for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+                dirnames[:] = [
+                    d for d in dirnames if not (Path(dirpath) / d).is_symlink()
+                ]
+                for fn in filenames:
+                    fp = Path(dirpath) / fn
+                    if fp in {out, tmp}:
+                        # source="." 时不把输出 zip 或同目录临时文件卷进去
+                        continue
+                    if fp.is_symlink():
+                        skipped_links += 1
+                        continue
+                    size = fp.stat().st_size
+                    if total + size > limit:
+                        raise OSError("打包总大小超过上限（防解压炸弹）")
+                    total += size
+                    arc = PurePosixPath(fp.relative_to(src).as_posix())
+                    # 条目时间戳用 UTC（ZipInfo 只是归档元数据，不是显示层时间；
+                    # 显示层时钟纪律见 tests/test_repo_guards.py 的 localtime 守卫）
+                    zi = zipfile.ZipInfo(str(arc), date_time=time.gmtime()[:6])
+                    zi.compress_type = zipfile.ZIP_DEFLATED
+                    zi.external_attr = (0o100600) << 16
+                    with zf.open(zi, "w") as dst, open(fp, "rb") as f:
+                        shutil.copyfileobj(f, dst, 1 << 20)
+                    count += 1
     note = f"（跳过 {skipped_links} 个符号链接）" if skipped_links else ""
     return f"打包完成：{count} 个文件 -> {out.name}{note}", count

@@ -82,6 +82,9 @@ class TestUrlAndTimeout:
         # 0 / 负数在 httpx 里是"立即超时"，不是"不限时"——必须回退默认
         assert dashboard._parse_timeout("0") == dashboard.DEFAULT_TIMEOUT
         assert dashboard._parse_timeout("-1") == dashboard.DEFAULT_TIMEOUT
+        assert dashboard._parse_timeout("nan") == dashboard.DEFAULT_TIMEOUT
+        assert dashboard._parse_timeout("inf") == dashboard.DEFAULT_TIMEOUT
+        assert dashboard._parse_timeout("1e309") == dashboard.DEFAULT_TIMEOUT
         assert dashboard._parse_timeout("2.5") == 2.5
 
 

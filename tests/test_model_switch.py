@@ -529,6 +529,29 @@ class TestProviderSwitch:
         assert client.provider_status()["active_id"] == "a"
         assert "已恢复默认 provider：a" in result.message
 
+    @pytest.mark.asyncio
+    async def test_reset_save_failure_rolls_back_runtime(self, monkeypatch):
+        client = self._client(monkeypatch)
+        self._probe(monkeypatch)
+        await model_switch.switch_active_model("b", by_uid="9001")
+        before = client.provider_status()["active_id"]
+
+        def boom(_cfg):
+            raise OSError("disk full")
+
+        monkeypatch.setattr("agentcore.llm.providers.save", boom)
+        result = await model_switch.reset_active_model(by_uid="9001")
+        assert result.ok is False
+        assert "未改动" in result.message
+        assert client.provider_status()["active_id"] == before == "b"
+
+    def test_describe_status_handles_missing_active_provider(self, monkeypatch):
+        client = self._client(monkeypatch)
+        client._provider_active = "missing"
+        text = model_switch.describe_status()
+        assert "active 失效，请 reset" in text
+        assert "m-a" in text and "m-b" in text
+
     def test_describe_status_lists_providers(self, monkeypatch):
         self._client(monkeypatch)
         text = model_switch.describe_status()

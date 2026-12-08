@@ -99,6 +99,32 @@ class TestExecutionACL:
         assert ws_skills.MSG_REJECTED in out
 
     @pytest.mark.asyncio
+    async def test_fs_list_symlink_does_not_leak_target_size(
+        self, registry, tmp_path, symlinks_supported
+    ):
+        """L（线1）：子目录 symlink 只显示链接本身，不 stat 目标文件。"""
+        ws = tmp_path / "ws"
+        sub = ws / "sub"
+        sub.mkdir(parents=True)
+        (sub / "normal.txt").write_bytes(b"abc")
+        (sub / "folder").mkdir()
+        outside = tmp_path / "outside-secret.bin"
+        outside.write_bytes(b"x" * 4321)
+        (sub / "leak").symlink_to(outside)
+        (sub / "dir-link").symlink_to(ws, target_is_directory=True)
+
+        out = await registry.execute("fs_list", user_id="10000", path="sub")
+
+        rows = {
+            parts[-1]: parts for line in out.splitlines() if (parts := line.split())
+        }
+        assert rows["normal.txt"][:2] == ["FILE", "3"]
+        assert rows["folder"][:2] == ["DIR", "0"]
+        assert rows["leak"][:2] == ["LINK", "0"]
+        assert rows["dir-link"][:2] == ["LINK", "0"]
+        assert "4321" not in out
+
+    @pytest.mark.asyncio
     async def test_admin_run_command_rejects_escape(self, registry):
         out = await registry.execute(
             "run_command", user_id="10000", executable="find", args=[".", "-delete"]
@@ -191,6 +217,30 @@ class TestDeletionGateIntegration:
 
         result = await WorkspaceFS(workspace_root()).delete_abs(path)
         assert fs_mod.MSG_DELETED_FILE in result
+
+    @pytest.mark.asyncio
+    async def test_fs_delete_symlink_does_not_delete_target(
+        self, registry, tmp_path, symlinks_supported
+    ):
+        ws = tmp_path / "ws"
+        await registry.execute(
+            "fs_write", user_id="10000", path="target.txt", content="safe"
+        )
+        link = ws / "link"
+        link.symlink_to(ws / "target.txt")
+        out = await registry.execute("fs_delete", user_id="10000", path="link")
+        assert "确认删除" in out
+
+        from agentcore.workspace.confirm import get_gate
+        from agentcore.workspace.fs import WorkspaceFS
+
+        gate = get_gate()
+        code = next(iter(gate._pending["10000"]))
+        path = await gate.confirm("10000", code)
+        assert path is not None and path.endswith("/link")
+        await WorkspaceFS(ws).delete_abs(path)
+        assert not link.is_symlink()
+        assert (ws / "target.txt").read_text(encoding="utf-8") == "safe"
 
     @pytest.mark.asyncio
     async def test_wrong_user_cannot_confirm(self, registry):
@@ -390,21 +440,39 @@ class TestSendWorkspaceFile:
         assert called == [], "绝不能把读不到的提示当成文件内容发出去"
 
     @pytest.mark.asyncio
-    async def test_binary_file_refused(self, reg, ws, monkeypatch):
-        """二进制原样发出去会是损坏文件，如实拒绝。"""
-        (ws / "blob.bin").write_bytes(b"\x00\x01\x02\xff\xfe")
-        called = []
+    async def test_binary_file_sent_as_raw_bytes(self, reg, ws, monkeypatch):
+        """REVIEW-full-4aa677a H3：二进制按原始 bytes 发送，不再谎称无法发送。"""
+        data = b"\x00\x01\x02\xff\xfe"
+        (ws / "blob.bin").write_bytes(data)
+        sent = {}
 
-        async def fake_send(*a, **kw):
-            called.append(kw)
+        async def fake_send(user_id, content, filename, *, group_id=None, bot=None):
+            sent.update(content=content, filename=filename)
             return "文件已发送"
 
         import agentcore.skills.file_sender as fs_sender
 
         monkeypatch.setattr(fs_sender, "send_markdown_file", fake_send)
         out = await self._send(reg, "blob.bin")
-        assert "无法发送" in out and "二进制" in out
-        assert called == []
+        assert "文件已发送" in out, out
+        assert sent == {"content": data, "filename": "blob.bin"}
+
+    @pytest.mark.asyncio
+    async def test_text_over_2mib_is_sent_in_full(self, reg, ws, monkeypatch):
+        data = "x" * (2 * 1024 * 1024 + 17) + "TAIL"
+        (ws / "huge.txt").write_text(data, encoding="utf-8")
+        sent = {}
+
+        async def fake_send(user_id, content, filename, *, group_id=None, bot=None):
+            sent["content"] = content
+            return "文件已发送"
+
+        import agentcore.skills.file_sender as fs_sender
+
+        monkeypatch.setattr(fs_sender, "send_markdown_file", fake_send)
+        out = await self._send(reg, "huge.txt")
+        assert "文件已发送" in out, out
+        assert sent["content"] == data
 
 
 class TestTrustedCronHandlerPermission:

@@ -67,9 +67,22 @@ LLM_FALLBACK_NOTIFY_COOLDOWN=1800
 # Web 总览与全部设置（默认只读；写面需 AGENT_WEB_WRITE=1 + CIDR）。留空 = 整个 web 面不挂载
 AGENT_WEB_TOKEN=
 AGENT_WEB_ALLOW_CIDRS=
+# 可选：可信反向代理 CIDR/IP（逗号分隔）。仅这些代理的 X-Forwarded-For/X-Real-IP
+# 会用于登录限速；loopback 始终可信。不要把所有客户端 CIDR 填这里。
+AGENT_WEB_TRUSTED_PROXIES=
 # 登录（token + 2FA）签发的会话有效期（分钟，下限 5）；会话内编辑不再逐个收 2FA
 AGENT_WEB_SESSION_TTL_MIN=720
 ```
+
+**`AGENT_WEB_TRUSTED_PROXIES`（反代部署才需要）**：它管的是「**登录限速按哪个 IP 分桶**」，
+与 `AGENT_WEB_ALLOW_CIDRS`（**谁被允许访问**）是两件独立的事，不要混填。
+
+- 留空 = 只信回环（`127.0.0.1` / `::1`）与直连 peer；直连部署下 XFF 一律不采信
+- 配了之后，**只有来自可信代理的请求**才会读 `X-Forwarded-For`（无 XFF 时退 `X-Real-IP`），
+  且**从右往左**剥可信跳，取第一个不可信跳作客户端 IP——客户端自己预置的左侧 XFF 跳被丢弃
+  （否则任何人加一个 `X-Forwarded-For: <别人的 IP>` 就能把 2FA 失败锁定桶打到别人头上）
+- 链上出现**非法 IP**（解析不出）时 fail-closed 回落 peer；整链全可信时取最左跳
+- 登录失败桶键空间有上限（超限按最久未失败淘汰），伪造 XFF 也无法把内存撑爆
 
 **多 provider**：聊天模型配置在 `data/llm-providers.json`（见
 [features-interaction.md](features-interaction.md#运行期切换模型多-provider)），
@@ -100,6 +113,11 @@ AGENT_WEB_SESSION_TTL_MIN=720
   周期提醒"还在降级"（调到 86400 就近似每次故障只提醒一次）
 - **主模型已恢复**：降级窗口内进入的请求在主路径重新成功时发一次
   （恢复通知只由亲历降级窗口的请求发出，并发下不误报）
+
+文案里的两个模型名一律取自**权威配置**：走 provider 链时"主模型"是链首、"备用模型"
+是实际服务（恢复通知则是刚停用）的那个候选，`.env` 的 `LLM_MODEL` /
+`LLM_FALLBACK_MODEL` 不参与（2026-12-07 线上事故：主模型已切 deepseek，推送仍报
+`.env` 旧模型，见 [BACKLOG §6.24](../BACKLOG.md)）。
 
 两类通知**各自记冷却**——恢复通知不会被切换的冷却压掉；抖动时同一类型最多每
 冷却期一条。推送失败（QQ 不可达）只记日志，不影响对话。`LLM_FALLBACK_NOTIFY=0`

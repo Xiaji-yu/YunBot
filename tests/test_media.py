@@ -180,6 +180,22 @@ class TestMediaUtils:
         ok, why = await M.host_ips_are_safe("example.com")
         assert ok, why
 
+    @pytest.mark.asyncio
+    async def test_rejected_url_log_redacts_signed_query(self, caplog):
+        import logging
+
+        import plugins.qq_agent_adapter.media as M
+
+        with caplog.at_level(logging.WARNING, logger="plugins.qq_agent_adapter.media"):
+            assert (
+                await M.fetch_image_bytes(
+                    "https://evil.example/image.jpg?token=signed-secret"
+                )
+                is None
+            )
+        assert "evil.example" in caplog.text
+        assert "signed-secret" not in caplog.text
+
     def test_sniff_image_type(self):
         assert sniff_image_type(b"\xff\xd8\xff\xe0xxx") == "image/jpeg"
         assert sniff_image_type(b"\x89PNG\r\n\x1a\n" + b"0" * 8) == "image/png"
@@ -575,13 +591,47 @@ class TestQuoteForward:
         assert out["text"] == "嵌套"
 
     @pytest.mark.asyncio
+    async def test_quoted_message_rejects_cross_group_response(self, caplog):
+        bot = FakeBot(
+            quoted={
+                "message_type": "group",
+                "group_id": "other-group",
+                "message": [{"type": "text", "data": {"text": "跨群秘密"}}],
+            }
+        )
+        with caplog.at_level("WARNING", logger="plugins.qq_agent_adapter.media"):
+            out = await resolve_quoted_media(
+                bot,
+                "1",
+                group_id="expected-group",
+                user_id="u1",
+                message_type="group",
+            )
+        assert out["text"] == ""
+        assert "resolve quoted message rejected" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_quoted_message_rejects_cross_private_response(self):
+        bot = FakeBot(
+            quoted={
+                "message_type": "private",
+                "user_id": "other-user",
+                "message": [{"type": "text", "data": {"text": "跨私聊秘密"}}],
+            }
+        )
+        out = await resolve_quoted_media(
+            bot, "1", user_id="expected-user", message_type="private"
+        )
+        assert out["text"] == ""
+
+    @pytest.mark.asyncio
     async def test_quoted_failure_graceful(self):
         class BoomBot(FakeBot):
             async def get_msg(self, **kwargs):
                 raise RuntimeError("api down")
 
         out = await resolve_quoted_media(BoomBot(), "1")
-        assert out == {"text": "", "images": [], "forward_id": ""}
+        assert out == {"text": "", "images": [], "forward_id": "", "files": []}
 
     @pytest.mark.asyncio
     async def test_quoted_forward_id_extracted(self):
@@ -653,6 +703,113 @@ class TestQuoteForward:
         assert out["shown"] == 2
         assert out["texts"] == ["第一句", "第二句"]
         assert out["images"][0].url == "https://gchat.qpic.cn/1.png"
+
+    @pytest.mark.asyncio
+    async def test_forward_rejects_cross_group_response(self, caplog):
+        bot = FakeBot(
+            forward={
+                "message_type": "group",
+                "group_id": "other-group",
+                "messages": [
+                    {"message": [{"type": "text", "data": {"text": "跨群秘密"}}]}
+                ],
+            }
+        )
+        with caplog.at_level("WARNING", logger="plugins.qq_agent_adapter.media"):
+            out = await resolve_forward_content(
+                bot,
+                "f1",
+                group_id="expected-group",
+                user_id="u1",
+                message_type="group",
+            )
+        assert out["error"] == "session mismatch"
+        assert out["texts"] == []
+        assert "resolve forward rejected" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_forward_rejects_cross_group_child_node(self, caplog):
+        """M-3（REVIEW-4aa677a..7553fa1）：标准 OneBot 响应顶层只有 messages。
+
+        旧实现只看顶层归属字段 → 转发通道对标准响应恒过（CHANGELOG「引用转发
+        会话归属校验」在主流协议端不生效）。子消息带发源群号时必须拒绝。
+        """
+        bot = FakeBot(
+            forward={
+                "messages": [
+                    {
+                        "message_type": "group",
+                        "group_id": "other-group",
+                        "user_id": "u9",
+                        "message": [{"type": "text", "data": {"text": "跨群秘密"}}],
+                    }
+                ]
+            }
+        )
+        with caplog.at_level("WARNING", logger="plugins.qq_agent_adapter.media"):
+            out = await resolve_forward_content(
+                bot,
+                "f1",
+                group_id="expected-group",
+                user_id="u1",
+                message_type="group",
+            )
+        assert out["error"] == "session mismatch"
+        assert out["texts"] == []
+        assert "resolve forward rejected" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_forward_accepts_same_group_child_node(self):
+        bot = FakeBot(
+            forward={
+                "messages": [
+                    {
+                        "group_id": "expected-group",
+                        "message": [{"type": "text", "data": {"text": "本群内容"}}],
+                    }
+                ]
+            }
+        )
+        out = await resolve_forward_content(
+            bot, "f1", group_id="expected-group", user_id="u1", message_type="group"
+        )
+        assert out["error"] == ""
+        assert out["texts"] == ["本群内容"]
+
+    @pytest.mark.asyncio
+    async def test_forward_without_any_group_field_stays_compatible(self):
+        """子消息也不带归属字段时保持兼容（缺失即放行，不猜）。"""
+        bot = FakeBot(
+            forward={
+                "messages": [
+                    {"message": [{"type": "text", "data": {"text": "无归属"}}]}
+                ]
+            }
+        )
+        out = await resolve_forward_content(
+            bot, "f1", group_id="expected-group", user_id="u1", message_type="group"
+        )
+        assert out["error"] == ""
+        assert out["texts"] == ["无归属"]
+
+    @pytest.mark.asyncio
+    async def test_forward_private_does_not_compare_child_sender_to_peer(self):
+        """子消息 user_id 是**发送者**语义，不得拿来比对私聊会话对方（避免误拒）。"""
+        bot = FakeBot(
+            forward={
+                "messages": [
+                    {
+                        "user_id": "someone-else",
+                        "message": [{"type": "text", "data": {"text": "私聊转发"}}],
+                    }
+                ]
+            }
+        )
+        out = await resolve_forward_content(
+            bot, "f1", user_id="u1", message_type="private"
+        )
+        assert out["error"] == ""
+        assert out["texts"] == ["私聊转发"]
 
     @pytest.mark.asyncio
     async def test_forward_list_form(self):

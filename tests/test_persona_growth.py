@@ -133,6 +133,49 @@ class TestPropose:
         assert len(item["proposal"]) == 300
 
 
+class TestBudgetGate:
+    @pytest.mark.asyncio
+    async def test_propose_does_not_call_llm_when_budget_blocked(
+        self, store, monkeypatch
+    ):
+        import agentcore.personas.growth as growth_mod
+
+        class _Blocked:
+            def chat_blocked(self):
+                return True, "预算已用完"
+
+        llm = FakeLLM([_resp("不应生成")])
+        g = GrowthManager(store, llm, interval=3)
+        _seed_history(store)
+        monkeypatch.setattr(growth_mod, "get_budget", lambda: _Blocked())
+        await g._propose("u1", "s1")
+        assert llm.calls == []
+        assert g._pending == {}
+
+    @pytest.mark.asyncio
+    async def test_confirm_appends_without_merge_llm_when_budget_blocked(
+        self, store, monkeypatch
+    ):
+        import agentcore.personas.growth as growth_mod
+
+        llm = FakeLLM([_resp("新提议")])
+        g = GrowthManager(store, llm, interval=3)
+        _seed_history(store)
+        await store.set_persona_growth("u1", "旧成长")
+        await g._propose("u1", "s1")
+        (code,) = g._pending
+
+        class _Blocked:
+            def chat_blocked(self):
+                return True, "预算已用完"
+
+        monkeypatch.setattr(growth_mod, "get_budget", lambda: _Blocked())
+        result = await g.confirm(code, SUPERUSER)
+        assert result == "旧成长\n新提议"
+        assert len(llm.calls) == 1, "预算闸开启后确认合并不得再发 LLM 请求"
+        assert code not in g._pending
+
+
 class TestConfirm:
     @pytest.mark.asyncio
     async def test_confirm_writes_growth(self, growth):

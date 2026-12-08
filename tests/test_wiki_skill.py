@@ -79,6 +79,27 @@ class TestRenderWikitext:
         md = wl.render_wikitext("x" * 5000, "T")
         assert len(md) <= 100
 
+    def test_zero_time_budget_skips_template_parser(self, monkeypatch):
+        def boom(_src):
+            raise AssertionError("预算耗尽后不应再调用 parser")
+
+        monkeypatch.setattr(wl.wtp, "parse", boom)
+        md = wl.render_wikitext("前{{x}}后", "T", time_budget=0)
+        assert md == "前x后"
+
+    def test_template_expansion_budget_is_bounded(self, monkeypatch):
+        calls = []
+        original = wl._render_one
+
+        def spy(template, title):
+            calls.append(template.name)
+            return original(template, title)
+
+        monkeypatch.setattr(wl, "_render_one", spy)
+        monkeypatch.setattr(wl, "_MAX_TEMPLATE_EXPANSIONS", 1)
+        wl.render_wikitext("{{a}}{{b}}", "T")
+        assert len(calls) <= 1
+
 
 class TestExtractKeywords:
     def test_question_to_keywords(self):

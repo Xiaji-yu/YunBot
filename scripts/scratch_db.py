@@ -6,6 +6,7 @@
 
     python scripts/scratch_db.py create --yes      # 建库并打印连接串
     python scripts/scratch_db.py drop --yes        # 删库
+    python scripts/scratch_db.py drop --legacy --yes  # 清理改名前的旧临时库
     TEST_DATABASE_URL=<打印出来的串> pytest tests/test_pg_store.py
 
 临时库名固定为 yunbot_scratch（不再支持 --name：动态标识符拼 DDL 无法通过
@@ -25,6 +26,7 @@ import sys
 import urllib.parse as up
 
 SCRATCH_DB = "yunbot_scratch"  # 固定常量：DDL 一律写字面量，不做任何拼接/格式化
+LEGACY_SCRATCH_DB = "agent_demo_scratch"  # 1.1.0 改名前的失败演练现场，仅显式清理
 
 
 def _admin_url() -> str:
@@ -86,6 +88,22 @@ async def drop(yes: bool) -> None:
     print(f"已删除 {SCRATCH_DB}")
 
 
+async def drop_legacy(yes: bool) -> None:
+    """显式清理改名前的旧 scratch；不自动删除，避免误伤未知现场。"""
+    if not yes:
+        print(
+            f"将删除旧临时库 {LEGACY_SCRATCH_DB}（DROP 带 FORCE）；确认请加 --yes",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    admin = await _connect(_admin_url())
+    try:
+        await admin.execute("DROP DATABASE IF EXISTS agent_demo_scratch WITH (FORCE)")
+    finally:
+        await admin.close()
+    print(f"已删除旧临时库 {LEGACY_SCRATCH_DB}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["create", "drop"])
@@ -94,8 +112,18 @@ def main() -> None:
         action="store_true",
         help="确认执行（共用 PG 实例时 FORCE DROP 会影响他人）",
     )
+    parser.add_argument(
+        "--legacy",
+        action="store_true",
+        help="drop 时清理改名前的 agent_demo_scratch（仅显式确认）",
+    )
     args = parser.parse_args()
-    asyncio.run(create(args.yes) if args.action == "create" else drop(args.yes))
+    if args.action == "create":
+        asyncio.run(create(args.yes))
+    elif args.legacy:
+        asyncio.run(drop_legacy(args.yes))
+    else:
+        asyncio.run(drop(args.yes))
 
 
 if __name__ == "__main__":

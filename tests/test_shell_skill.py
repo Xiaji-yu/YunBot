@@ -152,6 +152,15 @@ class TestExecution:
         assert "命令为空" in await run_shell("  ", uid="t")
 
     @pytest.mark.asyncio
+    async def test_audit_log_redacts_command_when_content_disabled(
+        self, high_env, caplog, monkeypatch
+    ):
+        monkeypatch.setenv("AGENT_LOG_CONTENT", "0")
+        with caplog.at_level(logging.INFO, logger=S.__name__):
+            await run_shell("echo CANARY-SECRET", uid="u-42")
+        assert "CANARY-SECRET" not in caplog.text
+
+    @pytest.mark.asyncio
     async def test_audit_log_contains_uid_and_command(self, high_env, caplog):
         with caplog.at_level(logging.INFO, logger=S.__name__):
             await run_shell("echo audit-me", uid="u-42")

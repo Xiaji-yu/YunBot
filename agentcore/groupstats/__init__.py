@@ -121,6 +121,7 @@ def configure_archive(store: RawArchiveStore) -> RawArchiveBuffer | None:
         max_rows=archive_buffer_max(),
         retention_days=archive_retention_days(),
         allowed_groups=allowed_groups(),
+        extra_stopwords=extra_stopwords(),
     )
     if not allowed_groups():
         # M1：与 configure() 同款提醒——空集 = 不归档（fail-closed）

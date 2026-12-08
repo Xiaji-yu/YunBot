@@ -53,7 +53,9 @@ def _is_uncertain(err: BaseException) -> bool:
     return is_uncertain_send_error(err)
 
 
-async def send_group_voice(group_id: int, silk: bytes, *, label: str = "") -> str:
+async def send_group_voice(
+    group_id: int, silk: bytes, *, label: str = "", throttle=None
+) -> str:
     """把 silk 字节作为群语音发送，返回 ``SEND_OK`` / ``SEND_FAILED`` / ``SEND_UNCERTAIN``。
 
     ``file`` 必须是 ``base64://`` 前缀，**不能用** ``data:audio/...;base64,``：
@@ -86,6 +88,9 @@ async def send_group_voice(group_id: int, silk: bytes, *, label: str = "") -> st
     token = onebot_http_token()
     if token:
         headers["Authorization"] = f"Bearer {token}"
+
+    if throttle is not None:
+        await throttle.acquire(f"group:{group_id}")
 
     try:
         async with httpx.AsyncClient(timeout=_TIMEOUT) as client:

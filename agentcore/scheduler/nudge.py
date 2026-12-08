@@ -1728,7 +1728,12 @@ class NudgeService:
             await self._save(sid, state, self._retry_at(cfg, now, hours=1))
             return "empty"
 
-        # 8) 投递
+        # 8) 先占用本轮再投递。最终状态仍在发送后写回；即使那次写回失败，
+        # 下一 tick 也只会看到临时排期，不会立刻重发同一条。
+        claim_next = earliest_allowed(
+            cfg, now + self._first_delay(cfg), last_user=last_user
+        )
+        await self._save(sid, state, claim_next)
         outcome = await self.sink.send_once(target, text)
         if outcome == "uncertain":
             # 结果不确定：不写历史（可能没送达）、不重发、不计未回复，

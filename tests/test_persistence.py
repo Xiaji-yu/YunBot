@@ -49,6 +49,47 @@ class TestMessageArchive:
         assert [r["content"] for r in rows] == ["m3", "m4", "m5"]
         assert rows[0]["id"] == 3
 
+    def test_read_since_scans_newest_file_first(self, archive, monkeypatch):
+        import agentcore.memory.archive as archive_mod
+
+        monkeypatch.setattr(archive_mod, "_MAX_SCAN_LINES", 3)
+        old = archive.path_for_day("2026-01-01")
+        new = archive.path_for_day("2026-01-02")
+        old.parent.mkdir(parents=True, exist_ok=True)
+        old.write_text(
+            "\n".join(
+                json.dumps({"id": i, "role": "user", "content": f"old{i}"})
+                for i in range(1, 6)
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        new.write_text(
+            "\n".join(
+                json.dumps({"id": i, "role": "user", "content": f"new{i}"})
+                for i in range(100, 103)
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        assert [r["id"] for r in archive.read_since(101, limit=1)] == [102]
+
+    def test_read_since_reverse_scans_latest_lines(self, archive, monkeypatch):
+        import agentcore.memory.archive as archive_mod
+
+        monkeypatch.setattr(archive_mod, "_MAX_SCAN_LINES", 3)
+        path = archive.path_for_day("2026-01-01")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "\n".join(
+                json.dumps({"id": i, "role": "user", "content": f"m{i}"})
+                for i in range(1, 11)
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        assert [r["id"] for r in archive.read_since(8, limit=2)] == [9, 10]
+
     @pytest.mark.asyncio
     async def test_read_since_omits_identity_fields(self, archive):
         await archive.append(
@@ -1489,6 +1530,27 @@ class TestScratchDbGuards:
             asyncio.run(mod.create(False))
         with pytest.raises(SystemExit):
             asyncio.run(mod.drop(False))
+        with pytest.raises(SystemExit):
+            asyncio.run(mod.drop_legacy(False))
+
+    def test_legacy_scratch_drop_uses_literal_name(self, monkeypatch):
+        mod = self._load_module()
+        monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@db.example:5432/qqagent")
+        executed = []
+
+        class Admin:
+            async def execute(self, sql):
+                executed.append(sql)
+
+            async def close(self):
+                pass
+
+        async def connect(_url):
+            return Admin()
+
+        monkeypatch.setattr(mod, "_connect", connect)
+        asyncio.run(mod.drop_legacy(True))
+        assert executed == ["DROP DATABASE IF EXISTS agent_demo_scratch WITH (FORCE)"]
 
 
 @pg_only2

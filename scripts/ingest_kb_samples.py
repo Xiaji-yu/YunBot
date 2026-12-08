@@ -12,7 +12,7 @@
 **大文件（>2MB 或切块数超上限）自动切块**：在同目录的 ``<文件名>/`` 子目录里写出
 ``001.md``、``002.md``…（源文件保留），每个块作为独立来源导入，来源名形如
 ``文件名/001.md``，因此不再受 2MB / 块数上限的截断；超过 32MB 的源文件仍拒绝。
-任一文件导入失败退出码为 1，全部成功为 0；存在待替换项（--replace 未给、
+任一文件导入或清理失败退出码为 1，全部成功为 0；存在待替换项（--replace 未给、
 需人工决策）退出码为 2。
 """
 
@@ -53,8 +53,9 @@ def _is_sample_location(location: str) -> bool:
         return False
 
 
-async def _prune(kb, sources: list[dict], *, dry_run: bool) -> int:
+async def _prune(kb, sources: list[dict], *, dry_run: bool) -> tuple[int, int]:
     removed = 0
+    failed = 0
     for s in sources:
         if s.get("kind") != "sample":
             continue
@@ -70,11 +71,12 @@ async def _prune(kb, sources: list[dict], *, dry_run: bool) -> int:
         try:
             await kb.delete_source(s["id"])
         except Exception as exc:
+            failed += 1
             print(f"⚠ 僵尸来源 #{s['id']} {s['name']} 删除失败：{_exc_brief(exc)}")
             continue
         print(f"🧹 删除僵尸来源 #{s['id']} {s['name']}（文件已不存在）")
         removed += 1
-    return removed
+    return removed, failed
 
 
 def _latest_by_name(sources: list[dict]) -> dict:
@@ -88,6 +90,15 @@ def _latest_by_name(sources: list[dict]) -> dict:
         name = s.get("name")
         if name:
             by_name.setdefault(name, s)
+    return by_name
+
+
+def _group_by_name(sources: list[dict]) -> dict[str, list[dict]]:
+    by_name: dict[str, list[dict]] = {}
+    for source in sources:
+        name = source.get("name")
+        if name:
+            by_name.setdefault(str(name), []).append(source)
     return by_name
 
 
@@ -137,19 +148,12 @@ async def _process_file(
     replace: bool,
     dry_run: bool,
     extra_superseded: list[dict] | None = None,
+    same_name: list[dict] | None = None,
 ) -> dict:
-    """处理单个语料文件：判重 → 写入 → （**成功之后**）删除旧来源。
+    """处理单个语料文件：判重 → 写入 → （**成功之后**）删除失效来源。
 
-    返回一份计数增量，键为
-    ``imported/skipped/changed_pending/oversized/failed/dropped/cleaned``。
-
-    H1 保证：``add_file`` 抛异常时立即返回，**绝不**删除旧来源——库里留着的仍是
-    可用的旧内容；只有新来源成功入库后才删旧（删除本身失败也只是留下重复，
-    由打印的提示引导人工清理）。
-
-    ``extra_superseded``：**切块 → 整体**反向迁移时库里残留的 ``文件名/00N.md``
-    旧块来源（源文件变小或上限调大后不再切块）。它们与新整体来源同属一份语料，
-    整体来源确认在库后必须一并清理，否则检索里同一份内容出现两次。
+    ``same_name`` 是库里全部同名历史来源；只保留一条指纹匹配的基准来源，
+    其余同名旧记录与反向迁移的旧块来源都在新内容确认后清理。
     """
     from agentcore.rag.ingest import MAX_INGEST_BYTES, content_digest
 
@@ -158,33 +162,43 @@ async def _process_file(
         print(f"⏭ {path.name}: 超过 2MB 上限，跳过")
         return {"oversized": 1}
 
+    olds = list(same_name or ([old] if old is not None else []))
+    if old is not None and all(s.get("id") != old.get("id") for s in olds):
+        olds.insert(0, old)
     extras = list(extra_superseded or [])
-    old_digest = ((old.get("meta") or {}) or {}).get("sha256") if old else None
     digest = content_digest(path.read_text(encoding="utf-8", errors="replace"))
-    unchanged = old is not None and old_digest == digest
+    matching = [
+        s for s in olds if ((s.get("meta") or {}) or {}).get("sha256") == digest
+    ]
+    unchanged = bool(matching)
+    canonical = matching[0] if matching else None
+    superseded: list[dict] = [s for s in olds if s is not canonical]
+    seen = {id(s) for s in superseded}
+    for stale in extras:
+        if id(stale) not in seen:
+            superseded.append(stale)
+            seen.add(id(stale))
 
-    if unchanged and not extras:
+    if unchanged and not superseded:
         print(f"⏭ {path.name}: 内容未变，跳过")
         return {"skipped": 1}
-    if (old is not None or extras) and not replace:
-        # 旧记录无指纹（历史存量）/ 语料被改过 / 残留旧块来源：默认只提示，不擅自删数据
-        if old is not None and not unchanged:
-            why = "无内容指纹（历史存量）" if not old_digest else "内容已变化"
-        else:
-            why = f"库中仍有 {len(extras)} 个旧块来源（已不再切块）"
-        print(f"⚠ {path.name}: 同名来源{why}，需 --replace 才会更新（当前跳过）")
+    if superseded and not replace:
+        why = "内容已变化" if not unchanged else "存在重复/失效的同名旧来源"
+        print(f"⚠ {path.name}: {why}，需 --replace 才会更新（当前跳过）")
         return {"changed_pending": 1}
 
     if dry_run:
-        if old is not None:
-            print(
-                f"[dry-run] 将替换 #{old['id']} {path.name}（先写入新来源，成功后再删旧）"
-            )
-        elif extras:
-            print(f"[dry-run] 将导入 {path.name} 并清理 {len(extras)} 个旧块来源")
-        else:
+        if not unchanged and not superseded:
             print(f"[dry-run] 将导入 {path.name}（{size} 字节）")
-        return {"changed_pending": 1} if (old is not None or extras) else {}
+            return {}
+        if not unchanged:
+            print(
+                f"[dry-run] 将替换 {path.name}（先写入新来源，成功后再删 "
+                f"{len(superseded)} 个失效旧来源）"
+            )
+        else:
+            print(f"[dry-run] 将清理 {path.name} 的 {len(superseded)} 个失效旧来源")
+        return {"changed_pending": 1}
 
     dropped = 0
     if not unchanged:
@@ -207,30 +221,17 @@ async def _process_file(
         )
 
     removed = 0
-    if old is not None and not unchanged:
-        # H1 修复：新来源已入库落地，此刻删旧才安全；删除失败只是留下重复，不丢数据
-        try:
-            await kb.delete_source(old["id"])
-            removed += 1
-        except Exception as exc:
-            print(
-                f"⚠ {path.name}: 新来源已入库，但旧来源 #{old['id']} 删除失败：{_exc_brief(exc)}\n"
-                f"    → 库中可能同时存在两条同名来源，请重跑本脚本或手动 /kb forget #{old['id']}"
-            )
-        else:
-            print(f"♻ 已替换 {path.name}（旧来源 #{old['id']} 已删除）")
-    for stale in extras:
+    for stale in superseded:
         try:
             await kb.delete_source(stale["id"])
             removed += 1
         except Exception as exc:
-            print(f"⚠ {path.name}: 旧块来源 #{stale['id']} 删除失败：{_exc_brief(exc)}")
+            print(
+                f"⚠ {path.name}: 失效旧来源 #{stale['id']} 删除失败：{_exc_brief(exc)}"
+            )
         else:
-            print(f"♻ 已清理不再切块的旧块来源 #{stale['id']}（{stale.get('name')}）")
+            print(f"♻ 已清理失效旧来源 #{stale['id']}（{stale.get('name')}）")
 
-    # 计数口径（与 tests/test_ingest_script.py 锁定的一致）：imported 表示
-    # 「该来源本轮被处理过一次」，清理掉的旧块用 cleaned 单独表达，
-    # 不改 imported 的含义（改成 0 会破坏下游汇总的合计语义）
     outcome: dict = {"imported": 1, "dropped": dropped}
     if removed and unchanged:
         outcome["cleaned"] = removed
@@ -269,16 +270,16 @@ async def _process_split_source(
     matched_names: set[str] = set()
     for unit in units:
         olds = related.get(unit["name"], [])
-        if any(
-            ((s.get("meta") or {}) or {}).get("sha256") == unit["sha256"] for s in olds
-        ):
+        matching = [
+            s
+            for s in olds
+            if ((s.get("meta") or {}) or {}).get("sha256") == unit["sha256"]
+        ]
+        if matching:
             matched_names.add(unit["name"])  # 该份已在库且内容未变
-            # 但同名里可能还压着被遮蔽的旧指纹来源（部分失败重跑的残留）——照样替换
-            superseded.extend(
-                s
-                for s in olds
-                if ((s.get("meta") or {}) or {}).get("sha256") != unit["sha256"]
-            )
+            canonical = matching[0]  # list_sources 最新在前，只保留这一条基准来源
+            # 同指纹重复条与旧指纹条都属于历史残留，不能继续遮蔽后续判重。
+            superseded.extend(s for s in olds if s is not canonical)
             continue
         pending.append(unit)
         superseded.extend(olds)  # 该份的全部同名旧来源都将被替换
@@ -388,13 +389,19 @@ async def main(
 
     sources = await kb.list_sources(limit=100000)
     by_name = _latest_by_name(sources)
+    names = _group_by_name(sources)
+    prune_failed = 0
 
     if prune:
-        removed = await _prune(kb, sources, dry_run=dry_run)
-        print(f"僵尸清理：{'将删除' if dry_run else '已删除'} {removed} 条")
+        removed, prune_failed = await _prune(kb, sources, dry_run=dry_run)
+        print(
+            f"僵尸清理：{'将删除' if dry_run else '已删除'} {removed} 条，"
+            f"失败 {prune_failed} 条"
+        )
         # 清理后重新取一次快照，避免后续判重用到已删来源
         sources = await kb.list_sources(limit=100000)
         by_name = _latest_by_name(sources)
+        names = _group_by_name(sources)
 
     from agentcore.rag.ingest import (
         DEFAULT_SAMPLES_CONFIRM_MB,
@@ -454,6 +461,7 @@ async def main(
                 replace=replace,
                 dry_run=dry_run,
                 extra_superseded=extras,
+                same_name=names.get(path.name, []),
             )
         imported += outcome.get("imported", 0)
         split_parts += outcome.get("imported_parts", 0)
@@ -466,7 +474,7 @@ async def main(
 
     print(
         f"\n汇总：导入 {imported} / 跳过 {skipped} / 待替换 {changed_pending} / "
-        f"超限 {oversized} / 失败 {failed}；"
+        f"超限 {oversized} / 失败 {failed} / 清理失败 {prune_failed}；"
         f"切块份数 {split_parts}；清理重复来源 {cleaned_total}；"
         f"丢弃块数合计 {dropped_total}"
     )
@@ -476,7 +484,7 @@ async def main(
         print(
             "提示：丢弃来自单来源块数上限，可用 AGENT_KB_MAX_CHUNKS_PER_SOURCE 提高后配合 --replace 重灌"
         )
-    if failed:
+    if failed or prune_failed:
         sys.exit(1)
     if changed_pending:
         # 有待替换项属于"没做完"，用非零码提醒（2 = 需人工决策）

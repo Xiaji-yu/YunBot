@@ -7,9 +7,11 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import importlib
 import json
+import os
 import types
 from pathlib import Path
 from types import SimpleNamespace
@@ -279,6 +281,75 @@ class TestUpdateInterlock:
             assert update_mod.update_in_progress() == ""
         assert "更新锁已释放" in caplog.text
 
+    def test_reboot_guard_holds_lock_until_close(self, tmp_path, monkeypatch):
+        self._patch_state(monkeypatch, tmp_path)
+        guard = update_mod.try_acquire_update_lock()
+        assert guard is not None
+        try:
+            assert update_mod.update_in_progress() != ""
+        finally:
+            guard.close()
+        assert update_mod.update_in_progress() == ""
+
+    def test_lock_contention_is_the_only_none_result(self, tmp_path, monkeypatch):
+        """只有 flock 的 EAGAIN/EWOULDBLOCK 才表示「更新正占用」。"""
+        self._patch_state(monkeypatch, tmp_path)
+
+        def contended(*_a, **_k):
+            raise BlockingIOError(errno.EAGAIN, "resource temporarily unavailable")
+
+        monkeypatch.setattr(update_mod.fcntl, "flock", contended)
+        assert update_mod.try_acquire_update_lock() is None
+
+    @pytest.mark.parametrize("error_number", [errno.ENOSPC, errno.EACCES, errno.EIO])
+    def test_non_contention_lock_errors_propagate(
+        self, tmp_path, monkeypatch, error_number
+    ):
+        """磁盘满/权限/I/O 错误不能被误报成更新占用，否则重启自愈通道被关死。"""
+        self._patch_state(monkeypatch, tmp_path)
+
+        def failed(*_a, **_k):
+            raise OSError(error_number, os.strerror(error_number))
+
+        monkeypatch.setattr(update_mod.fcntl, "flock", failed)
+        with pytest.raises(OSError) as caught:
+            update_mod.try_acquire_update_lock()
+        assert caught.value.errno == error_number
+
+    @pytest.mark.parametrize(
+        ("stage", "message"),
+        [
+            ("open", "无法打开更新锁文件"),
+            ("flock", "探测更新锁失败"),
+        ],
+    )
+    def test_probe_non_contention_error_fails_open_with_warning(
+        self, tmp_path, monkeypatch, caplog, stage, message
+    ):
+        """探测锁本身遇环境错误也不能误报更新占用；放行且必须留痕。"""
+        self._patch_state(monkeypatch, tmp_path)
+        if stage == "open":
+            real_open = Path.open
+            lock_path = tmp_path / "update.lock"
+
+            def denied(self, *args, **kwargs):
+                if self == lock_path:
+                    raise OSError(errno.ENOSPC, "disk full")
+                return real_open(self, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "open", denied)
+        else:
+
+            def failed(*_a, **_k):
+                raise OSError(errno.EIO, "I/O error")
+
+            monkeypatch.setattr(update_mod.fcntl, "flock", failed)
+
+        with caplog.at_level("WARNING", logger=update_mod.__name__):
+            assert update_mod.update_in_progress() == ""
+        assert message in caplog.text
+        assert "放行重启" in caplog.text
+
     def test_early_phase_also_blocks(self, tmp_path, monkeypatch):
         """脚本已起来但还没写 state（preflight/fetch 阶段）同样在窗口内。
 
@@ -441,3 +512,107 @@ class TestSpawner:
         assert argv[-2:] == ["--notify-to", "private:1"]
         assert str(update_mod.ROOT / "scripts" / "self_update.py") in argv
         assert captured["env"]["XDG_RUNTIME_DIR"].startswith("/run/user/")
+
+    @staticmethod
+    def _capture_argv(monkeypatch) -> dict:
+        captured: dict = {}
+
+        def fake_run(argv, **kwargs):
+            captured["argv"] = argv
+            captured["env"] = kwargs.get("env")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(update_mod.subprocess, "run", fake_run)
+        return captured
+
+    def test_skip_ci_check_env_passes_flag(self, monkeypatch):
+        """M6：`/update` 必须能把 `--skip-ci-check` 传给脚本。
+
+        它原本只是脚本的 CLI 参数，命令面拼 argv 时不传，于是 gh 未登录 /
+        api.github.com 不可达的存量部署一律被 fail-closed 拒绝（1.2.0 起更新不可用）。
+        """
+        captured = self._capture_argv(monkeypatch)
+        monkeypatch.setenv("AGENT_UPDATE_SKIP_CI_CHECK", "1")
+
+        ok, reason = update_mod._spawn_update("private:1")
+
+        assert ok, reason
+        argv = captured["argv"]
+        assert "--skip-ci-check" in argv
+        assert argv[-2:] == ["--notify-to", "private:1"], (
+            "回执目标必须仍是末尾两个参数，不能被 flag 挤掉"
+        )
+
+    @pytest.mark.parametrize("raw", [None, "0", "false", "off"])
+    def test_ci_gate_kept_unless_explicitly_enabled(self, monkeypatch, raw):
+        captured = self._capture_argv(monkeypatch)
+        if raw is None:
+            monkeypatch.delenv("AGENT_UPDATE_SKIP_CI_CHECK", raising=False)
+        else:
+            monkeypatch.setenv("AGENT_UPDATE_SKIP_CI_CHECK", raw)
+
+        ok, reason = update_mod._spawn_update("private:1")
+
+        assert ok, reason
+        assert "--skip-ci-check" not in captured["argv"]
+
+
+class TestWatcherLifetimeAndNoticeAtomicity:
+    @pytest.mark.asyncio
+    async def test_notice_guard_works_without_os_nofollow(self, monkeypatch, tmp_path):
+        import os
+
+        monkeypatch.setattr(update_mod, "UPDATE_STATE", tmp_path / "update.json")
+        monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+        async with update_mod._notice_guard():
+            pass
+
+    @pytest.mark.asyncio
+    async def test_watcher_task_is_strongly_referenced(self, monkeypatch):
+        import asyncio
+
+        gate = asyncio.Event()
+
+        async def parked(_target):
+            await gate.wait()
+
+        monkeypatch.setattr(update_mod, "_watch_result", parked)
+        update_mod._start_watcher("private:1")
+        assert len(update_mod._WATCHER_TASKS) == 1
+        gate.set()
+        await asyncio.gather(*list(update_mod._WATCHER_TASKS))
+        assert update_mod._WATCHER_TASKS == set()
+
+    @pytest.mark.asyncio
+    async def test_concurrent_watchers_send_terminal_notice_once(
+        self, monkeypatch, tmp_path
+    ):
+        import asyncio
+
+        state = tmp_path / "update.json"
+        state.write_text(
+            json.dumps(
+                {"status": "failed", "reason": "boom", "notify_to": "private:1"}
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(update_mod, "UPDATE_STATE", state)
+        monkeypatch.setattr(
+            update_mod,
+            "asyncio",
+            types.SimpleNamespace(sleep=lambda _seconds: asyncio.sleep(0)),
+        )
+        sent = []
+
+        async def fake_send(_target, _text):
+            sent.append(1)
+            await asyncio.sleep(0.05)
+            return True
+
+        monkeypatch.setattr(update_mod, "_send", fake_send)
+        await asyncio.gather(
+            update_mod._watch_result("private:1"),
+            update_mod._watch_result("private:1"),
+        )
+        assert len(sent) == 1
+        assert json.loads(state.read_text(encoding="utf-8"))["notified"] is True

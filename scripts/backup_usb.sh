@@ -15,7 +15,9 @@
 set -euo pipefail
 
 USB_ROOT="${USB_ROOT:-/mnt/usb-backup/backup}"
-SRC="${SRC:-/home/xiaji/code/yunbot}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+SRC="${SRC:-$REPO_ROOT}"
 KEEP="${KEEP:-8}"
 MAX_AGE_H="${MAX_AGE_H:-30}"
 

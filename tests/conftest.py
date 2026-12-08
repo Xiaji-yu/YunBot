@@ -57,6 +57,18 @@ def _isolate_totp(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_docs(monkeypatch, tmp_path):
+    """把文档临时区与按次配额关进 tmp。
+
+    文档现在落在 ``workspace/files/``（跟随 WORKSPACE_DIR），若不隔离，带
+    file 段的用例会把测试文件写进仓库工作区，并让后续用例读到假的「最近文件」。
+    """
+    monkeypatch.setenv("AGENT_DOC_DIR", str(tmp_path / "files"))
+    monkeypatch.setenv("AGENT_DOC_QUOTA", str(tmp_path / "state" / "doc_quota.json"))
+    monkeypatch.setenv("AGENT_DOC_QUOTA_MB", "500")
+
+
+@pytest.fixture(autouse=True)
 def _isolate_budget_env(monkeypatch, tmp_path):
     """隔离成本预算的 env 与账本目录。
 

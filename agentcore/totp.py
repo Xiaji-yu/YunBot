@@ -62,6 +62,10 @@ def load_or_create_secret() -> str:
                 # 会抛 binascii.Error，/2fa 与全部写路由 500 死锁。按损坏重生成。
                 logger.warning("2fa secret 非 base32，重新生成", exc_info=True)
             else:
+                try:
+                    os.chmod(p, 0o600)
+                except OSError:
+                    logger.warning("2fa secret 权限收紧失败（%s）", p, exc_info=True)
                 return secret
     except FileNotFoundError:
         pass

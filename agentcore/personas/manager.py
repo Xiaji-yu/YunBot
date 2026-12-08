@@ -44,6 +44,8 @@ _TOMBSTONE_NAME = ".deleted.json"
 # 这两个上限防的是误操作导入巨型文件，不是防攻击。
 _BODY_MAX = 20000
 _DESCRIPTION_MAX = 500
+# 旧文件可能绕过 save 校验；扫描时先按字符上限的 UTF-8 上界限制读取规模。
+_MAX_SCAN_BYTES = (_BODY_MAX + _DESCRIPTION_MAX + 4096) * 4
 
 
 def render_persona_md(
@@ -113,11 +115,11 @@ def _read_tombstones(runtime_dir: Path) -> set[str]:
         data = json.loads((runtime_dir / _TOMBSTONE_NAME).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return set()
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
         logger.warning("personas tombstone 读取失败：%s", runtime_dir, exc_info=True)
-        return set()
+        raise OSError("personas tombstone 读取失败") from exc
     if not isinstance(data, list):
-        return set()
+        raise OSError("personas tombstone 格式损坏：期望 JSON 列表")
     return {str(x) for x in data if isinstance(x, str)}
 
 
@@ -203,6 +205,14 @@ class PersonaManager:
             return personas
         for md in sorted(self.dir.glob("*.md")):
             try:
+                if md.stat().st_size > _MAX_SCAN_BYTES:
+                    self._warn_once(
+                        ("size", md.name),
+                        "persona file %s exceeds scan limit %d bytes, skipped",
+                        md.name,
+                        _MAX_SCAN_BYTES,
+                    )
+                    continue
                 text = md.read_text(encoding="utf-8")
             except Exception:
                 self._warn_once(("read", md.name), "cannot read persona file %s", md)
@@ -221,9 +231,17 @@ class PersonaManager:
                     ("badname", md.name), "persona name %r invalid, skipped", name
                 )
                 continue
+            description = str(meta.get("description") or "")
+            if len(body) > _BODY_MAX or len(description) > _DESCRIPTION_MAX:
+                self._warn_once(
+                    ("limits", md.name),
+                    "persona file %s exceeds body/description limit, skipped",
+                    md.name,
+                )
+                continue
             personas[name] = Persona(
                 name=name,
-                description=str(meta.get("description") or ""),
+                description=description,
                 body=body,
                 default=bool(meta.get("default", False)),
                 file=str(md),
@@ -277,6 +295,9 @@ class PersonaManager:
         name = (name or "").strip()
         text = render_persona_md(name, description, body, default)
         self.dir.mkdir(parents=True, exist_ok=True)
+        # tombstone 损坏时必须在写文件前失败；否则同名保存会落盘后才在
+        # _discard_tombstone 报错，调用方看到失败但文件已经被覆盖。
+        _read_tombstones(self.dir)
         # 原子替换：半截文件不会留在目录里被 _scan 读成坏人格（name 已过
         # _NAME_RE，tmp 名不含路径字符）
         tmp = self.dir / f".{name}.{os.getpid()}.tmp"
@@ -295,7 +316,14 @@ class PersonaManager:
             os.replace(tmp, self.dir / f"{name}.md")
         finally:
             tmp.unlink(missing_ok=True)
-        _discard_tombstone(self.dir, f"{name}.md")
+        try:
+            _discard_tombstone(self.dir, f"{name}.md")
+        except OSError:
+            # 文件已原子替换成功，tombstone 清理失败不能再把整次 save 报成失败。
+            # 保留响亮告警；现存文件仍会正常扫描，最坏只影响下次删除后的播种语义。
+            logger.warning(
+                "persona %s 已保存，但清理 tombstone 失败", name, exc_info=True
+            )
         self.refresh()
         persona = self.get(name)
         if persona is None:  # refresh 后仍读不到 = 落盘没成功，别让调用方以为写好了

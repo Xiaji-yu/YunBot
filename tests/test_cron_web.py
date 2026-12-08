@@ -8,6 +8,7 @@
 """
 
 import datetime as dt
+import json
 
 import pytest
 
@@ -107,6 +108,16 @@ class TestNormalize:
             cron_web.normalize_payload(_base(trusted=True), {"10000"})
         with pytest.raises(cron_web.CronWebError):
             cron_web.normalize_payload(_base(trusted=True, owner="20000"), {"10000"})
+
+    @pytest.mark.parametrize("raw", ["false", "0", "off", "disabled", "nope"])
+    def test_trusted_dirty_strings_fail_closed(self, raw):
+        item = cron_web.normalize_payload(_base(trusted=raw, owner="10000"), {"10000"})
+        assert item["trusted"] is False
+        assert item["enabled"] is True
+
+    def test_enabled_dirty_string_fails_closed(self):
+        item = cron_web.normalize_payload(_base(enabled="false"), {"10000"})
+        assert item["enabled"] is False
 
     def test_trusted_defaults_disabled(self):
         item = cron_web.normalize_payload(_base(trusted=True, owner="10000"), {"10000"})
@@ -249,6 +260,22 @@ class TestPersistence:
         state = jobs_mod._load_state(jobs_mod.state_path())
         assert state[jid]["nextRunAtMs"] == int(item["next_run_ts"] * 1000)
 
+    def test_once_persists_absolute_execution_time(self, cron_dir):
+        from agentcore import tz
+        from agentcore.scheduler import jobs as jobs_mod
+
+        tomorrow = (tz.now().date() + dt.timedelta(days=1)).isoformat()
+        item = cron_web.normalize_payload(
+            _base(freq="once", date=tomorrow, time="00:00"), {"10000"}
+        )
+        cron_web.save_agent_turn(item)
+        raw = json.loads((cron_dir / "jobs.json").read_text(encoding="utf-8"))["jobs"][
+            0
+        ]
+        assert raw["onceAtMs"] == int(item["next_run_ts"] * 1000)
+        loaded, _ = jobs_mod.load()
+        assert loaded[0].once_at_ms == item["once_at_ms"]
+
     def test_edit_keeps_id_and_updates_fields(self, cron_dir):
         from agentcore.scheduler import jobs as jobs_mod
 
@@ -288,6 +315,7 @@ class _FakeStore:
         self._next_id = 0
         self.fail_add = False
         self.fail_cancel_id: str | None = None
+        self.list_include_disabled: bool | None = None
 
     async def schedule_add(self, **kw):
         if self.fail_add:
@@ -305,7 +333,8 @@ class _FakeStore:
         return True
 
     async def schedule_list(self, user_id=None, include_disabled=False):
-        return [
+        self.list_include_disabled = include_disabled
+        rows = [
             {
                 "id": "r1",
                 "kind": "cron",
@@ -316,6 +345,9 @@ class _FakeStore:
                 "next_run": 1,
             }
         ]
+        if include_disabled:
+            rows.append({**rows[0], "id": "r2", "enabled": False})
+        return rows
 
 
 class TestReminder:
@@ -378,6 +410,8 @@ class TestReminder:
 
     @pytest.mark.asyncio
     async def test_list_all_filters_reminders(self, cron_dir):
-        data = await cron_web.list_all(_FakeStore())
+        store = _FakeStore()
+        data = await cron_web.list_all(store)
         assert data["jobs"] == []
         assert len(data["reminders"]) == 1
+        assert store.list_include_disabled is False

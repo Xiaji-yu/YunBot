@@ -12,7 +12,7 @@
 - 无可用中文字体时返回 None——调用方必须降级为原文本（宁可文本错位，
   也不要发出字体缺失的"豆腐块"图片）；进程内首次渲染时探测字体链并打
   **一条**汇总 WARNING（不再每条含表回复刷屏）
-- 单元格内转义竖线 ``\\|`` 不解析（MD 表格里罕见，先不处理）
+- 单元格内转义竖线 ``\\|`` 不拆列（保留原字符，避免无分隔行归一化误判列数）
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from agentcore.render import fonts as fonts_mod
 from agentcore.render.branding import add_brand_bar
-from agentcore.render.style import INK, LINE_SOFT, PAPER
+from agentcore.render.style import INK, LINE_SOFT, PAPER, PAPER_2
 
 logger = logging.getLogger(__name__)
 
@@ -81,8 +81,18 @@ def split_tables(text: str) -> tuple[list[str], str]:
     lines = text.split("\n")
     tables: list[str] = []
     kept: list[str] = []
+    in_fence = False
     i = 0
     while i < len(lines):
+        if lines[i].strip().startswith("```"):
+            kept.append(lines[i])
+            in_fence = not in_fence
+            i += 1
+            continue
+        if in_fence:
+            kept.append(lines[i])
+            i += 1
+            continue
         if _TABLE_LINE.match(lines[i]):
             j = i
             while j < len(lines) and _TABLE_LINE.match(lines[j]):
@@ -101,6 +111,34 @@ def split_tables(text: str) -> tuple[list[str], str]:
 
 
 _TITLE_RE = re.compile(r"^#{1,6}\s+(.*)$")
+
+
+def _pipe_is_escaped(text: str, pos: int) -> bool:
+    backslashes = 0
+    pos -= 1
+    while pos >= 0 and text[pos] == "\\":
+        backslashes += 1
+        pos -= 1
+    return backslashes % 2 == 1
+
+
+def split_pipe_cells(line: str) -> list[str]:
+    """按未转义的 ``|`` 拆列；``\\|`` 保留在原单元格内。"""
+    text = line.strip()
+    if text.startswith("|"):
+        text = text[1:]
+    if text.endswith("|") and not _pipe_is_escaped(text, len(text) - 1):
+        text = text[:-1]
+    cells: list[str] = []
+    buf: list[str] = []
+    for idx, ch in enumerate(text):
+        if ch == "|" and not _pipe_is_escaped(text, idx):
+            cells.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    cells.append("".join(buf).strip())
+    return cells
 
 
 def _parse_rows(table_md: str) -> tuple[list[str], list[list[str]]]:
@@ -122,7 +160,7 @@ def _parse_rows(table_md: str) -> tuple[list[str], list[list[str]]]:
             continue
         if _SEP_LINE.match(s):
             continue
-        cells = [c.strip() for c in s.strip("|").split("|")]
+        cells = split_pipe_cells(s)
         rows.append(cells)
     return titles, rows
 
@@ -200,16 +238,56 @@ def _fit_text(font: ImageFont.FreeTypeFont, text: str, max_w: int) -> str:
     return (text[:lo] + "…") if lo > 0 else "…"
 
 
+def compact_key_value_table(table_md: str, max_width: int) -> str:
+    """两列键值表行数较多时，按两行一组压成四列；放不下则原样返回。"""
+    titles, rows = _parse_rows(table_md)
+    if max_width <= 0 or len(rows) < 6 or any(len(row) != 2 for row in rows):
+        return table_md
+    header, data = rows[0], rows[1:]
+    if any(not row[0] or not row[1] for row in data):
+        return table_md
+
+    compact = [header + header]
+    for index in range(0, len(data), 2):
+        left = data[index]
+        right = data[index + 1] if index + 1 < len(data) else ["", ""]
+        compact.append(left + right)
+
+    try:
+        font = _load_table_font(compact, _BASE_FONT_SIZE)
+    except Exception:
+        return table_md
+    width = sum(
+        max(_text_w(font, row[col]) for row in compact) + 2 * _CELL_PAD_X
+        for col in range(4)
+    )
+    if width > max_width:
+        return table_md
+
+    lines = [f"# {title}" for title in titles]
+    lines.append("| " + " | ".join(compact[0]) + " |")
+    lines.append("| " + " | ".join("---" for _ in range(4)) + " |")
+    lines.extend("| " + " | ".join(row) + " |" for row in compact[1:])
+    return "\n".join(lines)
+
+
 def render_table_png(
     table_md: str,
     font_path: Path | None = None,
     *,
     show_brand: bool = True,
+    embedded: bool = False,
+    max_width: int | None = None,
 ) -> bytes | None:
     """把一个 MD 表格块渲染为 PNG bytes；无可用字体/超规模返回 None。
 
     ``show_brand=False`` 供文字卡片内嵌表格使用：外层已有品牌行，避免双水印。
+    ``embedded=True`` 使用卡片内嵌样式：浅灰表头、无外框，与正文融为一体。
+    ``max_width`` 让内嵌渲染直接按正文面板宽度排版，避免整图二次缩放把字号压到不可读。
     """
+    width_limit = _MAX_WIDTH if max_width is None else int(max_width)
+    if width_limit <= 0:
+        return None
     if font_path is None and not ensure_font_probed():
         return None
     titles, rows = _parse_rows(table_md)
@@ -281,8 +359,8 @@ def render_table_png(
         max(_text_w(font, r[c]) for r in rows) + 2 * _CELL_PAD_X for c in range(n_cols)
     ]
     total_w = sum(col_w)
-    if total_w > _MAX_WIDTH:
-        scaled = max(_MIN_FONT_SIZE, int(_BASE_FONT_SIZE * _MAX_WIDTH / total_w))
+    if total_w > width_limit:
+        scaled = max(_MIN_FONT_SIZE, int(_BASE_FONT_SIZE * width_limit / total_w))
         if scaled != _BASE_FONT_SIZE:
             try:
                 font = (
@@ -298,9 +376,9 @@ def render_table_png(
                 for c in range(n_cols)
             ]
             total_w = sum(col_w)
-    if total_w > _MAX_WIDTH:
+    if total_w > width_limit:
         # 最小字号仍超宽：等比分列宽（列数已 ≤ _MAX_COLS，不会出现除零）
-        scale = _MAX_WIDTH / total_w
+        scale = width_limit / total_w
         col_w = [max(1, int(w * scale)) for w in col_w]
         total_w = sum(col_w)
 
@@ -328,9 +406,11 @@ def render_table_png(
         )
         y += title_line_h
 
-    # 表头：墨底纸字（web .chip--ink 的实心表达）
+    # 表头：独立表格用墨底纸字；卡片内嵌表格用浅灰底墨字，减少突兀感。
     y0 = titles_h
-    draw.rectangle([0, y0, total_w, y0 + line_h], fill=INK)
+    header_fill = PAPER_2 if embedded else INK
+    header_text = INK if embedded else PAPER
+    draw.rectangle([0, y0, total_w, y0 + line_h], fill=header_fill)
 
     # 行分隔：数据行之间 1px 弱线（web .tbl td 的 border-bottom）——
     # 不再有斑马纹与竖向网格线
@@ -339,8 +419,9 @@ def render_table_png(
         draw.line([(0, y), (total_w, y)], fill=LINE_SOFT, width=1)
         y += line_h
 
-    # 外框（web .panel：1px 墨线直角）
-    draw.rectangle([0, y0, total_w - 1, total_h - 1], outline=INK, width=1)
+    # 独立表格保留外框；卡片内嵌表格依靠行分隔线，不再贴一层黑框。
+    if not embedded:
+        draw.rectangle([0, y0, total_w - 1, total_h - 1], outline=INK, width=1)
 
     # 文字（表头纸字 + 数据行墨字；左对齐 + 垂直居中；超宽二分截断加省略号）
     y = y0
@@ -351,7 +432,7 @@ def render_table_png(
                 (x + _CELL_PAD_X, y + _CELL_PAD_Y),
                 _fit_text(font, cell, col_w[ci] - 2 * _CELL_PAD_X),
                 font=font,
-                fill=PAPER if ri == 0 else INK,
+                fill=header_text if ri == 0 else INK,
             )
             x += col_w[ci]
         y += line_h

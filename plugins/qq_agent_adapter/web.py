@@ -36,11 +36,13 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import hmac
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -111,6 +113,11 @@ _ttl_warned = False
 # 3 个有效码/10⁶。15 分钟内 5 次失败即锁）。
 _LOGIN_FAIL_LIMIT = 5
 _LOGIN_FAIL_WINDOW_S = 900
+# M-5（REVIEW-4aa677a..7553fa1）：伪造/轮换源 IP 可让失败桶无界增长。窗口
+# 过期清理之外再加硬上限，超限按「最久未失败」淘汰——被淘汰的桶等于重新拿
+# 到 5 次额度，但只在键数已顶到上限（需先撑满 4096 个活跃桶）时才发生，
+# 内存有界优先于完美限速。
+_LOGIN_FAIL_MAX_KEYS = 4096
 _login_fails: dict[str, list[int]] = {}
 # 已记过「locked」取证事件的 IP（首次进入锁定态记一次；成功登录/键过期时清除
 # ——线3-L2：锁定态的后续尝试静默 429，不逐笔刷 recent 面板）
@@ -131,6 +138,8 @@ def _session_ttl_s() -> float:
         try:
             minutes = float(raw)
         except ValueError:
+            minutes = math.nan
+        if not math.isfinite(minutes):
             if not _ttl_warned:
                 logger.warning(
                     "AGENT_WEB_SESSION_TTL_MIN 非法值 %r，取默认 %d 分钟",
@@ -138,6 +147,7 @@ def _session_ttl_s() -> float:
                     _SESSION_TTL_DEFAULT_MIN,
                 )
                 _ttl_warned = True
+            minutes = _SESSION_TTL_DEFAULT_MIN
     return max(minutes, _SESSION_TTL_MIN_MIN) * 60
 
 
@@ -171,6 +181,73 @@ def _write_enabled() -> bool:
 
 def _client_ip(request) -> str:
     return request.client.host if request.client else ""
+
+
+def _trusted_proxies() -> list[str]:
+    raw = (os.getenv("AGENT_WEB_TRUSTED_PROXIES") or "").strip()
+    return [c.strip() for c in raw.split(",") if c.strip()]
+
+
+def _is_trusted_peer(addr) -> bool:
+    if addr.is_loopback:
+        return True
+    for cidr in _trusted_proxies():
+        try:
+            if addr in ipaddress.ip_network(cidr, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _login_client_ip(request) -> str:
+    """登录限速取真实客户端 IP，但只信任回环或显式代理清单的转发头。
+
+    **从右往左逐跳剥离可信代理**取第一个不可信跳；整条链都可信时取最左。
+    旧实现取 XFF 第一跳，而 nginx 的 ``proxy_add_x_forwarded_for`` 是追加不
+    清洗——客户端预置的 ``X-Forwarded-For: 1.2.3.4`` 会留在最左边，等于让
+    客户端自己决定限速桶（M-5，REVIEW-4aa677a..7553fa1）。
+    """
+    peer = _client_ip(request)
+    try:
+        addr = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer
+    if not _is_trusted_peer(addr):
+        return peer
+    hops = [
+        hop.strip()
+        for hop in (request.headers.get("x-forwarded-for") or "").split(",")
+        if hop.strip()
+    ]
+    if not hops:
+        # X-Real-IP 只有单值、无法逐跳剥离：仍只在 peer 可信时采信，反代必须
+        # 覆盖写（proxy_set_header）而非透传客户端提供的同名头
+        single = (request.headers.get("x-real-ip") or "").strip()
+        hops = [single] if single else []
+    if not hops:
+        return peer
+    parsed = []
+    for hop in hops:
+        try:
+            parsed.append(ipaddress.ip_address(hop))
+        except ValueError:
+            return peer  # 链上有非法值：fail-closed，不猜
+    for candidate in reversed(parsed):
+        if not _is_trusted_peer(candidate):
+            return str(candidate)
+    return str(parsed[0])
+
+
+def _write_os_error(exc: OSError) -> HTTPException:
+    if exc.errno in {errno.EROFS, errno.EACCES, errno.EPERM}:
+        detail = (
+            "write_failed_read_only_or_permission；检查 systemd ProtectSystem=strict 的"
+            " ReadWritePaths 是否包含 .env/config.yaml，以及运行用户/文件属主"
+        )
+    else:
+        detail = f"write_failed: {type(exc).__name__}: {exc}"
+    return HTTPException(status_code=500, detail=detail)
 
 
 def _env_value_or_none(key: str) -> str | None:
@@ -579,12 +656,7 @@ def _backup_settings() -> dict:
         except (TypeError, ValueError):
             return default
 
-    enabled = (os.getenv("AGENT_BACKUP_ENABLED", "1") or "").strip().lower() not in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }
+    enabled = env_bool("AGENT_BACKUP_ENABLED", True)
     return {
         "enabled": enabled,
         "dir": os.getenv("AGENT_BACKUP_DIR") or cfg.get("dir") or "data/backups",
@@ -633,6 +705,19 @@ def _find_backup(directory: Path, name: str) -> Path | None:
         if it["name"] == name:
             return Path(it["path"])
     return None
+
+
+def _nudge_config_path(default: str | Path) -> Path:
+    """Web 只写 CWD/data 内的 nudge 配置，拒绝借环境变量覆盖任意文件。"""
+    raw = (os.getenv("AGENT_NUDGE_CONFIG") or "").strip() or str(default)
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    root = (Path.cwd() / "data").resolve()
+    resolved = path.resolve()
+    if path.is_symlink() or resolved == root or root not in resolved.parents:
+        raise HTTPException(status_code=422, detail="nudge_config_outside_data")
+    return path
 
 
 def _nudge_service():
@@ -2395,12 +2480,22 @@ async function save(ev) {
   }
   return false;
 }
-function logout() {
-  // 服务端会话即时作废（fire-and-forget）：只清本地的话，标签页还开着时
-  // 旧凭证被偷仍可用到 TTL。
+async function logout() {
+  // 必须等服务端撤销成功再清本地；失败时保留会话并提示重试，避免用户
+  // 以为已退出而旧凭证仍可用到 TTL。
   const s = tok();
-  if (s) fetch("api/logout", { method: "POST", headers: { "Authorization": "Bearer " + s } }).catch(() => {});
+  const btn = document.getElementById("logoutBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch("api/logout", { method: "POST", headers: { "Authorization": "Bearer " + s } });
+    if (!r.ok) throw new Error("http " + r.status);
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    toast("服务端退出失败，请重试（本地会话仍保留）", "err");
+    return;
+  }
   sessionStorage.removeItem(KEY);
+  if (btn) btn.disabled = false;
   setView("overview"); // 从任意标签退出都回到总览，避免再登录时 load 停在日志视图的「不取数」分支
   document.getElementById("login").hidden = false;
   document.getElementById("app").hidden = true;
@@ -2430,7 +2525,7 @@ function logout() {
 })();
 
 function esc(s) {
-  return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 function num(n) { return (n === null || n === undefined) ? "—" : Number(n).toLocaleString(); }
 function pct(a, b) { return (b > 0) ? Math.min(100, Math.round(a / b * 100)) : 0; }
@@ -2749,7 +2844,7 @@ function settingRow(it, cluster) {
     : it.legacy
       ? '<span class="row__v--muted" style="font-size:11px">已迁移 → Providers</span>'
       : it.writable
-        ? '<button class="btn" onclick="editKey(\'' + it.key + '\')"><span>编辑</span></button>'
+        ? '<button type="button" class="btn" data-setting-key="' + esc(it.key) + '"><span>编辑</span></button>'
         : '<span class="row__v--muted" style="font-size:11px">SSH</span>';
   const hay = (it.key + " " + (it.label || "") + " " + (it.description || "")).toLowerCase();
   const rowOpen = locked
@@ -2762,6 +2857,16 @@ function settingRow(it, cluster) {
     '<span style="display:flex;gap:6px;align-items:center;flex-shrink:0">' + eff + ro +
     '<span class="mono" style="max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(fmtSetting(it)) + '</span>' +
     btn + '</span></div>';
+}
+// 动态键只进转义后的 data 属性，点击统一委托，避免 inline handler 拼接注入。
+function bindSettingRowActions() {
+  const box = document.getElementById("clusterPanel");
+  if (!box) return;
+  box.addEventListener("click", (event) => {
+    const btn = event.target.closest("button[data-setting-key]");
+    if (!btn || !box.contains(btn)) return;
+    editKey(btn.getAttribute("data-setting-key") || "");
+  });
 }
 function toast(msg, kind) {
   let wrap = document.getElementById("toasts");
@@ -2808,28 +2913,52 @@ function providerPanel(d) {
   const activeId = l.active_id || "";
   const rows = ps.map((p, i) => {
     const cur = p.id === activeId;
+    const pid = esc(p.id);
     const meta = esc(p.protocol) + " · " + esc(p.endpoint || "") + " · " + esc(p.model) +
       (p.key_set ? " · key 已设置" : " · 无 key") + (p.enabled ? "" : " · 已停用");
-    return '<div class="wrow" data-pid="' + esc(p.id) + '"><span class="wk"><b>' + esc(p.name) + '</b> ' +
-      '<span style="color:var(--muted)">' + esc(p.id) + '</span>' +
+    return '<div class="wrow" data-pid="' + pid + '"><span class="wk"><b>' + esc(p.name) + '</b> ' +
+      '<span style="color:var(--muted)">' + pid + '</span>' +
       '<span style="color:var(--muted);font-size:11px">' + meta + '</span></span>' +
       '<span style="display:flex;gap:6px;align-items:center">' +
       (cur ? chip("当前", "chip--ink")
         : (p.enabled
-          ? '<button class="btn" onclick="providerAct(event,\'set_active\',\'' + p.id + '\')"><span>设为主</span></button>'
+          ? '<button type="button" class="btn" data-provider-action="set_active" data-pid="' + pid + '"><span>设为主</span></button>'
           : chip("已停用", "chip--muted"))) +
-      '<button class="btn" onclick="providerTest(event,\'' + p.id + '\')"><span>测试</span></button>' +
-      '<button class="btn" onclick="providerEdit(\'' + p.id + '\')"><span>编辑</span></button>' +
-      (i > 0 ? '<button class="btn" onclick="providerMove(\'' + p.id + '\',-1)"><span>↑</span></button>' : '') +
-      (i < ps.length - 1 ? '<button class="btn" onclick="providerMove(\'' + p.id + '\',1)"><span>↓</span></button>' : '') +
-      '<button class="btn" onclick="providerAct(event,\'delete\',\'' + p.id + '\')"><span>删除</span></button>' +
+      '<button type="button" class="btn" data-provider-action="test" data-pid="' + pid + '"><span>测试</span></button>' +
+      '<button type="button" class="btn" data-provider-action="edit" data-pid="' + pid + '"><span>编辑</span></button>' +
+      (i > 0 ? '<button type="button" class="btn" data-provider-action="move" data-pid="' + pid + '" data-dir="-1"><span>↑</span></button>' : '') +
+      (i < ps.length - 1 ? '<button type="button" class="btn" data-provider-action="move" data-pid="' + pid + '" data-dir="1"><span>↓</span></button>' : '') +
+      '<button type="button" class="btn" data-provider-action="delete" data-pid="' + pid + '"><span>删除</span></button>' +
       "</span></div>";
   }).join("");
   return '<div class="sgrp-h">LLM Providers（' + ps.length + '）</div>' +
     (rows || '<div class="row row__v--muted">尚未配置 provider</div>') +
     '<div class="wrow"><span class="wk">新增 provider' +
     '<span style="color:var(--muted);font-size:11px">OpenAI / Anthropic；key 只写不回显</span></span>' +
-    '<button class="btn btn--solid" onclick="providerEdit()"><span>新增</span></button></div>';
+    '<button type="button" class="btn btn--solid" data-provider-action="edit"><span>新增</span></button></div>';
+}
+// LLM/搜索源共用 modelView 委托；data-pid 已转义，浏览器读回原始 id。
+function bindProviderPanelActions() {
+  const view = document.getElementById("modelView");
+  if (!view) return;
+  view.addEventListener("click", (event) => {
+    const btn = event.target.closest("button[data-provider-action],button[data-search-action]");
+    if (!btn || !view.contains(btn)) return;
+    const id = btn.getAttribute("data-pid") || "";
+    const providerAction = btn.getAttribute("data-provider-action");
+    if (providerAction) {
+      if (providerAction === "test") providerTest(event, id);
+      else if (providerAction === "edit") providerEdit(id);
+      else if (providerAction === "move") providerMove(id, Number(btn.getAttribute("data-dir")));
+      else if (providerAction === "set_active" || providerAction === "delete") providerAct(event, providerAction, id);
+      return;
+    }
+    const searchAction = btn.getAttribute("data-search-action");
+    if (searchAction === "test") searchProviderTest(event, id);
+    else if (searchAction === "edit") searchProviderEdit(id);
+    else if (searchAction === "move") searchProviderMove(id, Number(btn.getAttribute("data-dir")));
+    else if (searchAction === "delete") searchProviderAct(event, searchAction, id);
+  });
 }
 async function providerPost(body) {
   let res = await doPost("api/settings/llm/providers", body);
@@ -3107,18 +3236,19 @@ function searchProviderPanel(d) {
       'env 单源（SEARCH_API_KEY）。请修复或删除该文件后重载。</div>'
     : "";
   const rows = ps.map((p, i) => {
+    const pid = esc(p.id);
     const meta = esc(p.format) + " · " + (p.endpoint ? esc(p.endpoint) : "默认端点") +
       (p.key_set ? " · key 已设置" : " · 无 key") + (p.enabled ? "" : " · 已停用");
-    return '<div class="wrow" data-pid="' + esc(p.id) + '"><span class="wk"><b>' + esc(p.name) + '</b> ' +
-      '<span style="color:var(--muted)">' + esc(p.id) + '</span>' +
+    return '<div class="wrow" data-pid="' + pid + '"><span class="wk"><b>' + esc(p.name) + '</b> ' +
+      '<span style="color:var(--muted)">' + pid + '</span>' +
       '<span style="color:var(--muted);font-size:11px">' + meta + '</span></span>' +
       '<span style="display:flex;gap:6px;align-items:center">' +
       (p.enabled ? "" : chip("已停用", "chip--muted")) +
-      '<button class="btn" onclick="searchProviderTest(event,\'' + p.id + '\')"><span>测试</span></button>' +
-      '<button class="btn" onclick="searchProviderEdit(\'' + p.id + '\')"><span>编辑</span></button>' +
-      (i > 0 ? '<button class="btn" onclick="searchProviderMove(\'' + p.id + '\',-1)"><span>↑</span></button>' : '') +
-      (i < ps.length - 1 ? '<button class="btn" onclick="searchProviderMove(\'' + p.id + '\',1)"><span>↓</span></button>' : '') +
-      '<button class="btn" onclick="searchProviderAct(event,\'delete\',\'' + p.id + '\')"><span>删除</span></button>' +
+      '<button type="button" class="btn" data-search-action="test" data-pid="' + pid + '"><span>测试</span></button>' +
+      '<button type="button" class="btn" data-search-action="edit" data-pid="' + pid + '"><span>编辑</span></button>' +
+      (i > 0 ? '<button type="button" class="btn" data-search-action="move" data-pid="' + pid + '" data-dir="-1"><span>↑</span></button>' : '') +
+      (i < ps.length - 1 ? '<button type="button" class="btn" data-search-action="move" data-pid="' + pid + '" data-dir="1"><span>↓</span></button>' : '') +
+      '<button type="button" class="btn" data-search-action="delete" data-pid="' + pid + '"><span>删除</span></button>' +
       "</span></div>";
   }).join("");
   return '<div class="sgrp-h">搜索源（' + ps.length + '，按顺序 fallback）</div>' +
@@ -3126,7 +3256,7 @@ function searchProviderPanel(d) {
     (rows || '<div class="row row__v--muted">尚未配置搜索源</div>') +
     '<div class="wrow"><span class="wk">新增搜索源' +
     '<span style="color:var(--muted);font-size:11px">' + esc(fmtNames) + '；key 只写不回显</span></span>' +
-    '<button class="btn btn--solid" onclick="searchProviderEdit()"><span>新增</span></button></div>';
+    '<button type="button" class="btn btn--solid" data-search-action="edit"><span>新增</span></button></div>';
 }
 async function searchProviderPost(body) {
   let res = await doPost("api/settings/search/providers", body);
@@ -4927,10 +5057,10 @@ function renderBackup(d) {
         (it.has_sha256 ? " · sha256 ✓" : " · 无 sha256") +
       "</span></span>" +
       '<span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">' +
-        '<button class="btn" onclick="backupVerify(\'' + nameArg + '\')"><span>校验</span></button>' +
-        '<button class="btn" onclick="backupDownload(\'' + nameArg + '\')"><span>下载</span></button>' +
+        '<button type="button" class="btn" data-backup-action="verify" data-name="' + nameArg + '"><span>校验</span></button>' +
+        '<button type="button" class="btn" data-backup-action="download" data-name="' + nameArg + '"><span>下载</span></button>' +
         (d.write_enabled && !isLatest
-          ? '<button class="btn" onclick="backupDelete(\'' + nameArg + '\')"><span>删除</span></button>'
+          ? '<button type="button" class="btn" data-backup-action="delete" data-name="' + nameArg + '"><span>删除</span></button>'
           : "") +
       "</span></div>";
   }).join("");
@@ -4968,6 +5098,18 @@ function renderBackup(d) {
         rows || '<div class="row row__v--muted">暂无备份</div>') +
       "</div></section>";
 }
+(function () {
+  const view = document.getElementById("backupView");
+  if (!view) return;
+  view.addEventListener("click", (event) => {
+    const btn = event.target.closest("button[data-backup-action]");
+    if (!btn || !view.contains(btn)) return;
+    const name = btn.getAttribute("data-name") || "";
+    const actions = { verify: backupVerify, download: backupDownload, delete: backupDelete };
+    const run = actions[btn.getAttribute("data-backup-action")];
+    if (run) run(name);
+  });
+})();
 async function backupRun() {
   const r1 = await doPost("api/backup/run", {});
   if (r1.status !== 200) {
@@ -5118,6 +5260,8 @@ document.addEventListener("keydown", (e) => {
   }
 });
 gateInput(); // 浏览器自动填充不保证触发 input 事件：启动时对齐一次提交按钮的可用态
+bindSettingRowActions();
+bindProviderPanelActions();
 load();
 setInterval(load, 5000);
 </script>
@@ -5280,7 +5424,10 @@ def _mount_core_routes(app, _auth) -> None:
     async def _login(request: Request) -> JSONResponse:
         from agentcore.diagnostics import record as _record
 
-        ip = _client_ip(request)
+        peer_ip = _client_ip(request)
+        ip = _login_client_ip(request)
+        if not (_ip_allowed(peer_ip) or _ip_allowed(ip)):
+            raise HTTPException(status_code=403, detail="source ip not allowed")
         now = int(time.time())
         # 线3-L3（REVIEW-63f9444..858afcc）：失败 IP 键的过期清理（对照
         # _used_confirms 的 stale 清理），防 IPv6 轮换/伪造源下键无界增长
@@ -5292,8 +5439,14 @@ def _mount_core_routes(app, _auth) -> None:
         for k in stale:
             _login_fails.pop(k, None)
             _login_lock_notified.discard(k)
-        if not _ip_allowed(ip):
-            raise HTTPException(status_code=403, detail="source ip not allowed")
+        if len(_login_fails) > _LOGIN_FAIL_MAX_KEYS:
+            overflow = len(_login_fails) - _LOGIN_FAIL_MAX_KEYS
+            oldest = sorted(
+                _login_fails.items(), key=lambda kv: max(kv[1]) if kv[1] else 0
+            )[:overflow]
+            for k, _v in oldest:
+                _login_fails.pop(k, None)
+                _login_lock_notified.discard(k)
 
         def _fail_list() -> list:
             fails = [
@@ -6219,6 +6372,8 @@ def _mount_settings_write_routes(app, _auth) -> None:
                 raise HTTPException(status_code=409, detail=str(e)) from e
             except cw.EnvWriteError as e:
                 raise HTTPException(status_code=500, detail=str(e)) from e
+            except OSError as e:
+                raise _write_os_error(e) from e
         old_value = result.old
         backup = result.backup
         if scope == "yaml":
@@ -6674,10 +6829,7 @@ def _mount_nudge_write_routes(app, _auth) -> None:
 
         # 配置路径不依赖服务实例：targets 还是空时服务根本没注册，
         # 而"写下第一个目标"恰恰是启用它的前提
-        path = Path(
-            (os.getenv("AGENT_NUDGE_CONFIG") or "").strip()
-            or nudge_mod.DEFAULT_CONFIG_FILE
-        )
+        path = _nudge_config_path(nudge_mod.DEFAULT_CONFIG_FILE)
         # 前端只提交 UI 渲染的字段：缺的键必须沿用当前配置，不能掉回
         # 内置默认（否则改一次 max_chars 就把 max_failures /
         # retry_delay_seconds 这类没上 UI 的参数静默重置）
@@ -6741,7 +6893,7 @@ def _mount_nudge_write_routes(app, _auth) -> None:
                         old.unlink(missing_ok=True)
                 ok = nudge_mod.save_nudge_config(path, cfg)
             except OSError as e:
-                raise HTTPException(status_code=500, detail=f"write_failed: {e}") from e
+                raise _write_os_error(e) from e
         if not ok:
             raise HTTPException(status_code=500, detail="write_failed")
         svc = _nudge_service()
@@ -6887,7 +7039,7 @@ def _mount_persona_write_routes(app, _auth) -> None:
             except ValueError as e:
                 raise HTTPException(status_code=422, detail=str(e)) from e
             except OSError as e:
-                raise HTTPException(status_code=500, detail=str(e)) from e
+                raise _write_os_error(e) from e
         from agentcore.diagnostics import record as _record
 
         _record(
@@ -6958,7 +7110,7 @@ def _mount_persona_write_routes(app, _auth) -> None:
             except ValueError as e:
                 raise HTTPException(status_code=422, detail=str(e)) from e
             except OSError as e:
-                raise HTTPException(status_code=500, detail=str(e)) from e
+                raise _write_os_error(e) from e
         if not ok:
             raise HTTPException(status_code=404, detail="persona_not_found")
         from agentcore.diagnostics import record as _record

@@ -278,6 +278,29 @@ class TestChangeCommandRequiresSuperuser:
         assert calls and "会话已重置" in calls[0]
 
     @pytest.mark.asyncio
+    async def test_reset_uses_store_reset_contract(self, monkeypatch):
+        admin = self._admin()
+        calls = []
+        self._stub_finish(monkeypatch, admin.reset, calls)
+        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
+        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+
+        class _Memory:
+            async def resolve_session(self, user_id, group_id):
+                return "session-1"
+
+            async def reset_session(self, session_id):
+                calls.append(("reset", session_id))
+
+        class _Driver:
+            _agent_memory = _Memory()
+
+        monkeypatch.setattr(admin, "_get_driver", lambda: _Driver())
+        with pytest.raises(FinishedException):
+            await admin.handle_reset(self._event())
+        assert ("reset", "session-1") in calls
+
+    @pytest.mark.asyncio
     async def test_install_rejected_for_non_superuser(self, monkeypatch):
         admin = self._admin()
         calls = []

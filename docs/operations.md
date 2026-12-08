@@ -8,13 +8,13 @@
 
 | 配置项 | 标注 | 默认 | 说明 |
 |---|---|---|---|
-| `AGENT_LOG_DIR` / `AGENT_LOG_KEEP_DAYS` | 选配 | `data/logs` / `14` | 按天落盘轮转（含聊天明文，勿分享） |
+| `AGENT_LOG_DIR` / `AGENT_LOG_KEEP_DAYS` | 选配 | `data/logs` / `14` | 按天落盘轮转（目录 0700、当前/轮转文件 0600；含聊天明文，勿分享） |
 | `AGENT_LOG_CONTENT` | 选配 | `1` | 置 `0` 后日志只记 `<len=N>`/段类型，不落消息正文（适配层 + agentcore 内容日志；不可经 web 改） |
 | `AGENT_ARCHIVE_ENABLED` / `_DIR` / `_KEEP_DAYS` | 选配（默认开） | `1` / `data/archive` / `7` | JSONL 归档（数据库之外的副本） |
 | `AGENT_BACKUP_ENABLED` / `_DIR` / `_KEEP` / `_CRON` | 选配（默认开） | `1` / `data/backups` / `7` / `30 3 * * *` | 每日备份 |
 | `AGENT_BACKUP_MIRROR_DIR` | 选配（**推荐**） | 空 = 无异地副本 | 异地镜像目录 |
 | `AGENT_BACKUP_ENCRYPT` / `AGENT_BACKUP_AGE_RECIPIENT` | 选配 | 空 / 空 | age 公钥加密备份（产物 `.sql.gz.age`；开启后不回退明文 JSONL） |
-| `PG_CONTAINER` | 选配 | `yunbot-db-1` | 容器内 `pg_dump` 回退路径 |
+| `PG_CONTAINER` | 选配 | 空 = 自动探测 `yunbot-db-1` / `agent-demo-db-1` | 容器内 `pg_dump` 回退路径；旧项目名部署保持为空 |
 | `AGENT_BUDGET_DAILY_TOKENS` / `AGENT_BUDGET_ENFORCE` / `AGENT_PRICE_PROMPT_PER_M` / `_COMPLETION_PER_M` / `AGENT_BUDGET_DIR` | 选配 | `0` / `0` / 空 / 空 / `data/budget` | 成本预算与账本 |
 | `AGENT_SHUTDOWN_FLUSH_TIMEOUT` | 选配 | `30` | 停机 flush deadline（`0` = 不限） |
 | `AGENT_MAX_CONCURRENT_TURNS` / `AGENT_TURN_TIMEOUT` | 选配 | `4` / `180` | 全局并发闸门 / **单回合总期限**（覆盖"等闸门 + 跑引擎"整段，见 [FIX-turn-deadline-20261104.md](../review/FIX-turn-deadline-20261104.md)） |
@@ -51,11 +51,11 @@ flush 要过全局 LLM 闸门，无界等待会被 SIGKILL 反而全丢。
   `docker login ghcr.io` 用 PAT）
 
 `docker compose` 在**解析期**就要求 `env_file` 指向的 `.env` 存在，缺了连 `db` 都起不来
-（实测 fresh clone：`env file …/.env: no such file or directory`）。而 `.env.example`
-是隐藏文件、`data/` 下的运行期子目录也不在版本控制里——纯手工很容易卡在这三步。自举命令：
+（实测 fresh clone：`env file …/.env: no such file or directory`）。而模板
+（`.env.minimal.example` / `.env.example`）是隐藏文件、`data/` 下的运行期子目录也不在版本控制里——纯手工很容易卡在这三步。自举命令：
 
 ```bash
-python scripts/deploy.py docker        # 生成 .env(0600) + 建 data 子目录 + compose 预检
+python scripts/deploy.py docker        # 生成 .env(0600，最小模板) + 建 data 子目录 + compose 预检
 python scripts/deploy.py docker --up   # 再进一步，直接 docker compose up -d db bot
 ```
 
@@ -73,16 +73,18 @@ python scripts/deploy.py docker --up   # 再进一步，直接 docker compose up
 `COMPOSE_PROJECT_NAME=yunbot`。
 
 **只有图形界面、连不上 SSH 的 NAS**（Docker 管理页只能粘贴 compose 或上传文件）：
-页面没有生成文件的入口，等价操作是把 `.env.example` 复制一份改名 `.env`（NAS 文件管理器
+页面没有生成文件的入口，等价操作是把 `.env.minimal.example` 复制一份改名 `.env`（NAS 文件管理器
 默认隐藏以点开头的文件，要先打开「显示隐藏文件」），再在编辑器里填 LLM 三件套；
-`data/` 下那 10 个子目录会被 Docker 自动创建成 `root:root`，镜像的
+`data/` 下那 15 个运行期子目录会被 Docker 自动创建成 `root:root`，镜像的
 `docker-entrypoint.sh` 启动时会把它们修成 `1000:1000`，**不需要手工 mkdir**。
-`config.yaml` 随仓库提供，任何部署方式都**不需要**另行拷贝。
+`config.yaml` 随仓库提供；使用 `deploy.py docker` 会自动预建，手工用 Docker Web UI
+时需先创建一个空文件，避免单文件挂载被 Docker 补成目录。
 
 ### 挂载边界（最容易踩的一条）
 
 `data/` **只挂运行期子目录**（`logs`/`archive`/`backups`/`budget`/`workspace`/
-`cache`/`sessions`/`privacy`/`skills`/`kb_samples`），绝不能把空卷挂到 `/app/data`
+`cron`/`personas`/`cache`/`sessions`/`privacy`/`skills`/`kb_samples`/`state`/
+`mirror`/`ssh`），绝不能把空卷挂到 `/app/data`
 本身——镜像里的 `data/fonts/`（屏显臻宋 + `wqy-zenhei.ttc`，
 `agentcore/render/fonts.py` 按 `parents[2]/data/fonts` 解析）会被遮掉，
 症状是**文字卡片/表格渲染静默失败**。
@@ -123,7 +125,7 @@ known_hosts 的 TOFU 持久化，未配置相应功能时挂着不占事。
 | ffmpeg | 点歌 silk 转码 | `silk_available()` 恒 False，点歌整体不注册 |
 | PG 16 的 `pg_dump`/`psql` | 备份 / 恢复 | 见下 |
 | tzdata + `TZ` | 时效锚点 | 默认 UTC 对中文用户日期差一天 |
-| 文泉驿字体 | 文字卡片渲染 | 渲染静默失败 |
+| 屏显臻宋 + 文泉驿字体 | 文字卡片渲染（默认展示字体 + 全字面兜底） | 渲染静默失败 |
 
 PG 客户端版本是个坑：Debian bookworm 的 `postgresql-client` 是 **PG 15**，而服务端
 是 `pgvector:pg16`（PG 16），pg_dump 会以 `aborting because of server version
@@ -214,10 +216,9 @@ B 步自替换。若确实需要外部重启，别用容器部署。
   `.env` 文件。这与 systemd `EnvironmentFile=.env` 部署的限制同源——那边改 `.env`
   也要 `systemctl restart`。表现是「配置改了但像没生效」，而 ACL 未授权只记 DEBUG，
   极易被误判成功能坏了。
-- **`AGENT_SSH_KEY_*` 与 `data/ssh/known_hosts` 在容器内默认不可用**：密钥路径指向
-  宿主机文件系统，容器里看不到；`known_hosts` 目录也没有挂载（`data/` 只挂 10 个
-  运行期子目录）。因此 `ssh_run` 技能在容器内会按「凭据缺失」处理，且 TOFU 首连记录
-  无法跨容器重建持久化。需要内网设备诊断时，把密钥目录与 `data/ssh` 一并挂进去。
+- **`AGENT_SSH_KEY_*` 的宿主路径在容器内默认不可用**：私钥路径指向宿主机文件系统，
+  容器里看不到，需要额外只读挂载密钥目录。compose 已默认挂载 `data/ssh/`，
+  `known_hosts` 的 TOFU 记录会跨容器重建持久化；未配置 SSH 功能时该目录留着不占事。
 - **`stop_grace_period: 60s` 与 `AGENT_SHUTDOWN_FLUSH_TIMEOUT` 是耦合的**：优雅停机
   的顺序是 `scheduler → debounce flush → store.aclose`，而 flush 要过全局 LLM 闸门。
   把 flush 超时调到 >60s 会被 SIGKILL 打断，反而全丢——调大前先同步放大
@@ -269,6 +270,21 @@ docker compose -p yunbot-test up -d
 **任何一步失败都不会重启**；只有「依赖同步或冒烟失败」与「重启后 90 秒内没等到新
 boot marker」会触发 `git reset --hard <更新前提交>` + 重建依赖 + 再重启，并把结果写进
 `data/state/update.json`（0600），由新进程在 `on_bot_connect` 时回执。
+
+**CI 门禁与它的逃生门**（1.2.0 新增前置）：merge 之前脚本会用 `gh api
+repos/<slug>/commits/<sha>/check-runs` 校验目标提交——全部 completed 且至少一条
+success 才继续；查询失败（gh 没装、没登录、`api.github.com` 不可达——国内服务器
+常见）一律 fail-closed 拒绝。两条处置：
+
+1. 装好并登录 `gh`（`gh auth login`），让门禁能真的查；
+2. 明确接受「更新的是未经 CI 验证的提交」后跳过——脚本侧加 `--skip-ci-check`；
+   `/update` 命令面读 `AGENT_UPDATE_SKIP_CI_CHECK`（与 `AGENT_UPDATE_OK` 同口径，
+   **由 systemd unit 以 `Environment=` 注入，不要写进 `.env`**），为真时把该 flag
+   放进 `systemd-run` 的 argv（用户管理器的 unit 不继承 bot unit 的 `Environment=`）。
+   跳过会在 `data/logs/update.log` 留一行「已按 --skip-ci-check 跳过 GitHub
+   CI/Checks 门禁」，事后可查这次到底验没验。
+
+容器部署不受影响：镜像里没有 `gh`，`/update` 本就只在源码 + systemd 部署下可用。
 
 **回执的两条时间边界**（2026-11 评审 M2/M3 修订）：
 
@@ -348,8 +364,9 @@ python scripts/seed_dev_data.py --yes --truncate --users 50 --facts 3000
 
 控制台日志之外，按天落盘到 `data/logs/agent.log`（午夜轮转，保留 `AGENT_LOG_KEEP_DAYS`
 份历史文件，默认 14 ⇒ 实际最多约 15 天；设 `0` 关闭落盘），目录可用 `AGENT_LOG_DIR`
-覆盖（相对路径按 CWD，部署建议用绝对路径）。**日志含聊天内容明文**，`data/logs/` 已
-gitignore 绝不入库，请勿把该目录放进任何公开同步盘——把 `AGENT_LOG_DIR` 指到仓库内
+覆盖（相对路径按 CWD，部署建议用绝对路径）。目录权限为 `0700`，当前与轮转文件权限为
+`0600`（启动时也会收紧已有文件），避免同机其他用户读取。**日志含聊天内容明文**，
+`data/logs/` 已 gitignore 绝不入库，请勿把该目录放进任何公开同步盘——把 `AGENT_LOG_DIR` 指到仓库内
 其它路径会让这条 gitignore 保护失效。隐私敏感部署可设 `AGENT_LOG_CONTENT=0`：日志只留
 `<len=N>` 与段类型，不落正文（排障时看不到原文）。开关在 `agentcore/logging_setup.py`
 单点判定，适配层 `[msg]`/`[reply]` 与引擎侧 `LLM step` 输出、`skill call` 参数、长期事实/
@@ -382,11 +399,14 @@ gitignore 绝不入库，请勿把该目录放进任何公开同步盘——把 
 | 层 | 内容 | 作用 |
 |---|---|---|
 | **A. 聊天记录归档** | 每条消息实时追加到 `data/archive/messages-YYYY-MM-DD.jsonl`（**数据库之外的文件**），滚动保留 `AGENT_ARCHIVE_KEEP_DAYS`（默认 7 天） | 任何针对数据库的误操作都碰不到它；明文可 grep；可直接回灌 |
-| **B. 每日数据库备份** | 每天 `backup.cron`（默认 03:30）备份整库到 `data/backups/`，保留最近 `AGENT_BACKUP_KEEP` 份 | 连 facts / 人格 / 知识库 / 会话一起保；最坏只丢一天 |
+| **B. 每日数据库备份** | 每天 `backup.cron`（默认 03:30）备份核心业务库到 `data/backups/`，保留最近 `AGENT_BACKUP_KEEP` 份 | 连 facts / 人格 / 知识库 / 会话一起保；**排除统计四表**，最坏只丢一天 |
 | **C. 蒸馏读归档** | 每日蒸馏的输入是 **数据库 ∪ 归档**（按消息 id 去重） | 即使库被清空，知识库仍能继续从归档沉淀，成长不断流 |
 
 备份实现优先用 **pg_dump**（宿主机没有 pg 客户端时自动改用 PG 容器里的 `pg_dump`，
-容器名由 `PG_CONTAINER` 指定），失败则降级为 **asyncpg 全表 JSONL 导出**，无外部依赖。
+容器名由 `PG_CONTAINER` 指定），失败则降级为 **asyncpg 核心表 JSONL 导出**，无外部依赖。
+两条路径都排除 `schema_migrations` 与统计四表 `group_msg_daily` / `group_word_daily` /
+`group_reviews` / `group_messages_raw`；每日备份**不包含群统计与原文归档**，需要这些数据时
+必须另行做表级备份或独立采集备份。
 
 **加密备份（可选，age recipient-only）**：隐私敏感部署可在备份离开 `pg_dump` 时就加密
 （`pg_dump → gzip → age` 全流式，**明文 SQL 不落盘**）：

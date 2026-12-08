@@ -30,6 +30,7 @@ import re
 import socket
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -141,6 +142,18 @@ def _host_allowed(host: str) -> bool:
         return True
     hosts = _allowed_hosts()
     return any(host == h or host.endswith("." + h) for h in hosts)
+
+
+def _log_url(url: str) -> str:
+    """日志只留 scheme/host/port，路径与 query 都可能带签名 token。"""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        if parts.port:
+            host += f":{parts.port}"
+        return f"{parts.scheme}://{host}"
+    except Exception:
+        return "<invalid-url>"
 
 
 def normalize_image_url(url: str) -> str:
@@ -257,7 +270,7 @@ async def fetch_image_bytes(
     url = normalize_image_url(url)
     if not is_allowed_image_url(url):
         logger.warning(
-            "image url rejected (not https / not in allowlist): %s", url[:80]
+            "image url rejected (not https / not in allowlist): %s", _log_url(url)
         )
         return None
     if client is None:
@@ -274,18 +287,24 @@ async def fetch_image_bytes(
                 # 每跳都做 IP 层校验：白名单域名也可能被解析/重定向到内网（M3）
                 safe, why = await host_ips_are_safe(httpx.URL(current).host or "")
                 if not safe:
-                    logger.warning("image host rejected (%s): %s", why, current[:80])
+                    logger.warning(
+                        "image host rejected (%s): %s", why, _log_url(current)
+                    )
                     return None
                 async with client.stream("GET", current) as resp:
                     if resp.status_code in (301, 302, 303, 307, 308):
                         loc = resp.headers.get("location") or ""
                         current = str(httpx.URL(current).join(loc))
                         if not is_allowed_image_url(current):
-                            logger.warning("image redirect rejected: %s", current[:80])
+                            logger.warning(
+                                "image redirect rejected: %s", _log_url(current)
+                            )
                             return None
                         continue
                     if resp.status_code >= 400:
-                        logger.warning("image http %s: %s", resp.status_code, url[:80])
+                        logger.warning(
+                            "image http %s: %s", resp.status_code, _log_url(url)
+                        )
                         return None
                     content_type = (
                         (resp.headers.get("content-type") or "")
@@ -303,10 +322,10 @@ async def fetch_image_bytes(
                             logger.warning(
                                 "image too large (>%s), skip: %s",
                                 MAX_BYTES,
-                                url[:80],
+                                _log_url(url),
                             )
                             raise ImageTooLargeError(
-                                f"image too large (>{MAX_BYTES}): {url[:80]}"
+                                f"image too large (>{MAX_BYTES}): {_log_url(url)}"
                             )
                         chunks.append(chunk)
                     data = b"".join(chunks)
@@ -316,7 +335,7 @@ async def fetch_image_bytes(
                     if ct is None:
                         return None
                     return data, ct
-            logger.warning("too many redirects: %s", url[:80])
+            logger.warning("too many redirects: %s", _log_url(url))
             return None
     except ImageTooLargeError:
         # F2（REVIEW 2026-11-02）：可区分信号必须穿透下面那个宽 except，
@@ -324,11 +343,11 @@ async def fetch_image_bytes(
         raise
     except TimeoutError:
         logger.warning(
-            "image fetch deadline (%ss) exceeded: %s", _TOTAL_DEADLINE, url[:80]
+            "image fetch deadline (%ss) exceeded: %s", _TOTAL_DEADLINE, _log_url(url)
         )
         return None
     except Exception:
-        logger.exception("image fetch failed: %s", url[:80])
+        logger.exception("image fetch failed: %s", _log_url(url))
         return None
 
 
@@ -412,7 +431,7 @@ async def download_image(
             quota_bytes,
         )
     except Exception:
-        logger.exception("image save failed: %s", url[:80])
+        logger.exception("image save failed: %s", _log_url(url))
         return None
 
 
@@ -492,6 +511,18 @@ def _image_like_file_name(data) -> str:
             if Path(name).suffix.lower() in _IMAGE_EXTS:
                 return name
     return ""
+
+
+def file_segments(segs, limit: int = 3) -> list[dict]:
+    """消息段里的 file 段 data 列表（引用/转发解析用；扩展名由调用方过滤）。"""
+    out: list[dict] = []
+    for seg in _coerce_segments(segs):
+        stype, data = _seg_info(seg)
+        if stype == "file" and isinstance(data, dict):
+            out.append(data)
+            if len(out) >= limit:
+                break
+    return out
 
 
 def media_from_segments(segs) -> list[MediaItem]:
@@ -734,6 +765,42 @@ def _as_dict(obj) -> dict:
     return {}
 
 
+def _forward_child_group_ids(payload) -> list[str]:
+    """合并转发子消息里显式带发源群号的节点（M-3）。"""
+    out: list[str] = []
+    for item in _messages_of_forward(payload):
+        child = _as_dict(item)
+        gid = str(child.get("group_id") or "")
+        if gid:
+            out.append(gid)
+    return out
+
+
+def _session_mismatch(data, *, group_id=None, user_id=None, message_type=None) -> str:
+    """校验回捞结果归属；响应未提供的字段保持兼容，显式不一致即拒绝。"""
+    payload = _as_dict(data)
+    expected_type = str(message_type or "")
+    actual_type = str(payload.get("message_type") or "")
+    if expected_type and actual_type and actual_type != expected_type:
+        return f"message_type={actual_type}!={expected_type}"
+    if group_id:
+        actual_group = str(payload.get("group_id") or "")
+        if actual_group and actual_group != str(group_id):
+            return f"group_id={actual_group}!={group_id}"
+        # M-3（REVIEW-4aa677a..7553fa1）：标准 OneBot 11 的 get_forward_msg 顶层
+        # 只有 messages、不带归属字段——旧实现只看顶层，对转发通道恒过。顶层缺失
+        # 时退到子消息的发源群号（合并转发节点通常带）；任一节点不一致即拒绝。
+        # 子消息的 user_id 是**发送者**语义，不拿它比对私聊预期，避免误拒。
+        for child_group in _forward_child_group_ids(payload):
+            if child_group != str(group_id):
+                return f"group_id={child_group}!={group_id}"
+    elif user_id:
+        actual_user = str(payload.get("user_id") or "")
+        if actual_user and actual_user != str(user_id):
+            return f"user_id={actual_user}!={user_id}"
+    return ""
+
+
 def _find_segments(data, _depth: int = 0) -> list[object]:
     """宽容地取消息段列表：list / dict.message / dict.data.message / CQ 码字符串 / pydantic。"""
     if _depth > 5:  # 防间接循环引用导致 RecursionError
@@ -753,7 +820,12 @@ def _find_segments(data, _depth: int = 0) -> list[object]:
 
 
 async def resolve_quoted_media(
-    bot, reply_id, max_images: int = MAX_PER_MESSAGE, group_id=None
+    bot,
+    reply_id,
+    max_images: int = MAX_PER_MESSAGE,
+    group_id=None,
+    user_id=None,
+    message_type=None,
 ) -> dict:
     """通过 get_msg 取被引用消息的内容与图片。异常返回空结构。
 
@@ -763,12 +835,26 @@ async def resolve_quoted_media(
     调用方（``pipeline._resolve_reply``）靠这个字段做二段解析。
     ``group_id`` 用于把引用里的 at 段渲染成群名片（查不到名字照旧回落裸号）。
     """
-    result = {"text": "", "images": [], "forward_id": ""}
+    result = {"text": "", "images": [], "forward_id": "", "files": []}
     try:
         data = await bot.get_msg(message_id=_coerce_msg_id(reply_id))
     except Exception:
         logger.warning(
             "resolve quoted message failed: reply_id=%s", reply_id, exc_info=True
+        )
+        return result
+    mismatch = _session_mismatch(
+        data, group_id=group_id, user_id=user_id, message_type=message_type
+    )
+    if mismatch:
+        logger.warning(
+            "resolve quoted message rejected: reply_id=%s expected_type=%s "
+            "expected_group=%s expected_user=%s mismatch=%s",
+            reply_id,
+            message_type,
+            group_id,
+            user_id,
+            mismatch,
         )
         return result
     segs = _find_segments(data)
@@ -779,6 +865,7 @@ async def resolve_quoted_media(
         names=await resolve_at_names(bot, group_id, at_target_ids(segs)),
     )
     result["images"] = images[:max_images]
+    result["files"] = file_segments(segs)
     result["forward_id"] = extract_forward_id(segs) or ""
     if not result["text"] and not result["images"] and not result["forward_id"]:
         # 定位「引用群文件图片」等形状的直接证据；只记形状不记内容（隐私约束 M4）
@@ -958,6 +1045,8 @@ async def resolve_forward_content(
     per_item_cap: int = 300,
     total_cap: int = 1500,
     group_id=None,
+    user_id=None,
+    message_type=None,
 ) -> dict:
     """通过 get_forward_msg 取合并转发内容：逐条文本 + 图片。
 
@@ -967,7 +1056,14 @@ async def resolve_forward_content(
     调用方据此给出可见提示而不是静默忽略。
     ``group_id`` 用于把转发正文里的 at 段渲染成群名片（查不到名字照旧回落裸号）。
     """
-    result = {"texts": [], "images": [], "count": 0, "shown": 0, "error": ""}
+    result = {
+        "texts": [],
+        "images": [],
+        "files": [],
+        "count": 0,
+        "shown": 0,
+        "error": "",
+    }
     if bot is None:
         result["error"] = "no bot available to call get_forward_msg"
         logger.warning(
@@ -980,6 +1076,21 @@ async def resolve_forward_content(
         result["error"] = f"{type(e).__name__}: {e}"
         logger.warning(
             "resolve forward failed: forward_id=%s err=%s", forward_id, e, exc_info=True
+        )
+        return result
+    mismatch = _session_mismatch(
+        data, group_id=group_id, user_id=user_id, message_type=message_type
+    )
+    if mismatch:
+        result["error"] = "session mismatch"
+        logger.warning(
+            "resolve forward rejected: forward_id=%s expected_type=%s "
+            "expected_group=%s expected_user=%s mismatch=%s",
+            forward_id,
+            message_type,
+            group_id,
+            user_id,
+            mismatch,
         )
         return result
     messages = _messages_of_forward(data)
@@ -996,6 +1107,7 @@ async def resolve_forward_content(
         return result
     texts: list[str] = []
     images: list[MediaItem] = []
+    files: list[dict] = []
     total = 0
     extracted_items = 0
     # 先把所有节点的 at 目标收齐一次性查名字（每条消息共用一份 names），
@@ -1018,6 +1130,7 @@ async def resolve_forward_content(
             texts.append(t)
             total += len(t)
         images.extend(media_from_segments(segs))
+        files.extend(file_segments(segs))
     if extracted_items == 0:
         result["error"] = "nodes present but no recognizable segments"
         logger.warning(
@@ -1028,6 +1141,7 @@ async def resolve_forward_content(
         )
     result["texts"] = texts
     result["images"] = images[:MAX_PER_MESSAGE]
+    result["files"] = files[:3]
     result["shown"] = len(messages[:max_items])
     logger.debug(
         "forward msg=%s shape=%s count=%d shown=%d extracted=%d",

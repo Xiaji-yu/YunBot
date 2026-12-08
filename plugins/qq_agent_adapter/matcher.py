@@ -6,6 +6,7 @@
 
 import asyncio
 import logging
+import math
 import os
 import re
 import time
@@ -26,6 +27,7 @@ from .debounce import trace as _turn_trace
 from .media import _seg_info, extract_forward_id
 from .outbound import default_throttle, deliver_reply
 from .pipeline import (
+    _try_get_bot,
     build_payload,
     chat_key,
     get_bot,
@@ -236,6 +238,28 @@ async def handle_group_record(event: MessageEvent):
         if not who:
             who = str(event.get_user_id())
         plain = _plain_text(event)
+        # 文档登记：群文件消息通常不带 @（「先发文件、再 @ 总结」），未触发的
+        # 消息只能在这里登记，否则 @ 轮次查不到文件。与 _build 的登记按
+        # (scope, message_id, file_id, name, size) 幂等，重复不会产生两条。
+        # 先做便宜的段过滤：没有文档段时连 bot 都不取。
+        try:
+            from .doc_ingest import file_items, ingest_allowed, ingest_documents
+
+            if file_items(segs) and ingest_allowed(
+                str(event.get_user_id()), str(event.group_id)
+            ):
+                docs = await ingest_documents(
+                    segs=segs,
+                    user_id=str(event.get_user_id()),
+                    group_id=str(event.group_id),
+                    uploader_name=who or str(event.get_user_id()),
+                    message_id=str(getattr(event, "message_id", "") or ""),
+                    bot=_try_get_bot(str(getattr(event, "self_id", "") or "")),
+                )
+                for line in docs:
+                    logger.info("[doc] %s", _log_text(line, 300))
+        except Exception:
+            logger.warning("group doc ingest failed", exc_info=True)
         # 群聊上下文与群发言统计是两个独立开关：context 关掉不影响统计，
         # 统计关掉也不影响上下文（AGENT_GROUP_STATS 默认 0，opt-in）
         if context_enabled():
@@ -297,9 +321,13 @@ def _seg_types(event) -> str:
 def _debounce_seconds() -> float:
     v = os.getenv("AGENT_DEBOUNCE", "3").strip()
     try:
-        return max(0.0, float(v))
-    except Exception:
+        value = float(v)
+    except (TypeError, ValueError):
         return 3.0
+    if not math.isfinite(value):
+        logger.warning("AGENT_DEBOUNCE=%r 不是有限数值，回退 3", v)
+        return 3.0
+    return max(0.0, value)
 
 
 _debouncer = None  # 模块级单例；delay 变化时重建（M14：不再用 globals() hack）
@@ -595,6 +623,9 @@ def _turn_timeout_seconds() -> float:
         value = float(raw)
     except ValueError:
         logger.warning("AGENT_TURN_TIMEOUT=%r 不是数字，回退 180", raw)
+        return 180.0
+    if not math.isfinite(value):
+        logger.warning("AGENT_TURN_TIMEOUT=%r 不是有限数值，回退 180", raw)
         return 180.0
     if value < 0:
         logger.warning("AGENT_TURN_TIMEOUT=%r 为负，回退 180", raw)

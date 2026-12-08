@@ -8,6 +8,7 @@ from agentcore.skills.archive_skills import register_archive_skills
 from agentcore.skills.basic_tools import register_basic_skills
 from agentcore.skills.cron_skills import register_cron_skills
 from agentcore.skills.db_skills import register_db_skills
+from agentcore.skills.doc_skills import register_doc_skills
 from agentcore.skills.file_sender import register_file_skills
 from agentcore.skills.homeassistant_skill import register_homeassistant_skills
 from agentcore.skills.info_skills import register_info_skills
@@ -49,6 +50,11 @@ def register_builtin_skills(registry: SkillRegistry) -> None:
     register_utility_skills(registry)
     logger.info("Utility skills registered: now, date_calc, unit_convert, random")
 
+    # 文档读取（PDF / 纯文本）：doc_list / doc_read。文件在消息到达时由适配层
+    # 下载登记，技能按需读取；AGENT_DOC_ENABLED=0 时整体不注册。
+    register_doc_skills(registry)
+    logger.info("Doc skills registered: doc_list, doc_read")
+
     # 信息类：网页摘要（翻译走 data/skills/translator.yaml 的 prompt skill）
     register_info_skills(registry)
     logger.info("Info skill registered: summarize_url")
@@ -88,6 +94,9 @@ def register_builtin_skills(registry: SkillRegistry) -> None:
                         },
                     ],
                     permission="public",
+                    # 同 search_web：显式 guest 才不被 install() 收窄成仅私聊
+                    # （M-1，REVIEW-4aa677a..7553fa1）。
+                    guest=True,
                 ),
                 handler=search_multi,
             )

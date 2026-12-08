@@ -20,6 +20,7 @@ import math
 
 from PIL import Image, ImageDraw
 
+from agentcore.logging_setup import log_text
 from agentcore.render.branding import BRAND_HEIGHT, add_brand_bar
 from agentcore.render.fonts import ensure_font_probed, font_for
 from agentcore.render.style import INK, INK_SOFT, MUTED, PAPER, hatch
@@ -169,14 +170,18 @@ def _render(title: str, words: list[tuple[str, int]]) -> bytes | None:
         pos = _place(boxes, w, h, idx)
         if pos is None:
             dropped += 1
-            logger.debug("cloud: 词 %r 放置失败（画布已满），丢弃", word)
+            logger.debug(
+                "cloud: 词 %r 放置失败（画布已满），丢弃", log_text(word, max_len=80)
+            )
             continue
         x, y = pos
         # 墨阶上色：按词序在三档间循环（高频词先放=更大更靠中心）
         tinted = Image.new("RGBA", layer.size, (0, 0, 0, 0))
         solid = Image.new("RGBA", layer.size, _COLORS[idx % len(_COLORS)] + (255,))
         tinted.paste(solid, (0, 0), layer)
-        img.paste(tinted, (x, y), tinted)
+        # _place 的坐标属于“含品牌栏”的最终画布；当前 img 仍是内容图，
+        # add_brand_bar 随后会整体下移 BRAND_HEIGHT，粘贴前必须先扣掉。
+        img.paste(tinted, (x, y - BRAND_HEIGHT), tinted)
         boxes.append((x, y, x + w, y + h))
     if dropped:
         logger.info("cloud: %d 个词因画布不足被丢弃", dropped)

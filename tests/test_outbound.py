@@ -286,6 +286,25 @@ class TestSplitMessage:
             "\n", ""
         ).replace(" ", "")
 
+    def test_hard_cut_preserves_indentation_at_chunk_start(self):
+        text = "def f():\n" + ("    " + "x" * 80) + "\n    return 1\n"
+        chunks = split_message(text, 30)
+        assert len(chunks) > 2
+        assert any(chunk.startswith("    ") for chunk in chunks[1:]), chunks
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("\n\nhello\n\n", ["hello"]),
+            (" \n\t\n", []),
+            ("\n    indented  \n", ["    indented  "]),
+            ("\n\nfirst\n\nsecond\n\n", ["first", "second"]),
+        ],
+    )
+    def test_short_and_multi_segment_paths_trim_the_same_edges(self, text, expected):
+        """单段快速路径也必须裁边，不能把首尾空白行原样发出。"""
+        assert split_message(text, 100) == expected
+
 
 # ---------------------------------------------------------------------------
 # 分层投递
@@ -436,6 +455,43 @@ class TestDeliverReplyRouting:
         kwargs = bot.calls[0][1]
         assert kwargs["message_type"] == "private"
         assert kwargs["user_id"] == 7
+
+
+class TestTextSendUncertain:
+    @pytest.mark.asyncio
+    async def test_single_text_uncertain_returns_mode_without_raising(self):
+        class TimeoutBot(FakeBot):
+            async def send_private_msg(self, **kwargs):
+                raise TimeoutError("response lost after send")
+
+        mode = await deliver_reply(
+            TimeoutBot(),
+            kind="private",
+            ident=9,
+            text="短回复",
+            throttle=no_wait_throttle(),
+        )
+        assert mode == outbound.MODE_TEXT_UNCONFIRMED
+
+    @pytest.mark.asyncio
+    async def test_chunked_text_uncertain_does_not_become_generic_failure(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("AGENT_REPLY_SINGLE_MAX", "100")
+        monkeypatch.setenv("AGENT_REPLY_FORWARD", "0")
+
+        class TimeoutBot(FakeBot):
+            async def send_group_msg(self, **kwargs):
+                raise TimeoutError("response lost after send")
+
+        mode = await deliver_reply(
+            TimeoutBot(),
+            kind="group",
+            ident=1,
+            text=long_text(400),
+            throttle=no_wait_throttle(),
+        )
+        assert mode == outbound.MODE_CHUNKED_UNCONFIRMED
 
 
 class TestDeliverReplyFallback:
@@ -1736,9 +1792,30 @@ class TestTableToImageHardening:
             text=f"前言。\n\n{tables}",
             throttle=no_wait_throttle(),
         )
-        # 不抛异常；超出上限的表 + 全部原表降级纯文本后照常投递
-        assert "前言" in (bot.delivered[0][1] if bot.delivered else "")
+        # 不抛异常；确定发送失败的原表必须全部拼回正文，不能静默丢表格。
+        delivered = "\n".join(str(message) for _, message in bot.delivered)
+        assert "前言" in delivered
+        for i in range(n):
+            assert f"| 表{i} |" in delivered
         assert mode in (MODE_SINGLE, MODE_CHUNKED)
+
+    @pytest.mark.asyncio
+    async def test_uncertain_table_send_does_not_resend_body(self, monkeypatch):
+        async def uncertain(*args, **kwargs):
+            raise TimeoutError("response lost after send")
+
+        monkeypatch.setattr(outbound, "_send_image", uncertain)
+        bot = FakeBot()
+        table = "| 职业 | 圣聆初雪 |\n|---|---|\n| 定位 | 六星阵法术师 |"
+        mode = await deliver_reply(
+            bot,
+            kind="group",
+            ident=777,
+            text=table,
+            throttle=no_wait_throttle(),
+        )
+        assert mode == MODE_TABLE_IMAGE
+        assert bot.delivered == []
 
 
 async def _raising_send(bot, kind, ident, png, throttle=None):
@@ -1787,3 +1864,238 @@ class TestMaxWaitReleaseWarning:
         ):
             assert await th.acquire("group:1") == 0.0
         assert not [r for r in caplog.records if "软上限" in r.message]
+
+
+def test_bool_env_delegates_to_boolenv(monkeypatch):
+    calls = []
+
+    def fake_bool(name, default):
+        calls.append((name, default))
+        return False
+
+    monkeypatch.setattr(outbound, "env_bool", fake_bool)
+    assert outbound._env_bool("TEST_OUTBOUND_BOOL", True) is False
+    assert calls == [("TEST_OUTBOUND_BOOL", True)]
+
+
+@pytest.mark.parametrize("raw", ["nan", "inf", "-inf", "1e400"])
+def test_float_env_rejects_non_finite(monkeypatch, raw):
+    monkeypatch.setenv("TEST_OUTBOUND_FLOAT", raw)
+    assert outbound._env_float("TEST_OUTBOUND_FLOAT", 1.5) == 1.5
+
+
+@pytest.mark.asyncio
+async def test_idle_eviction_keeps_min_interval_anchor(caplog):
+    import logging
+
+    ft = FakeTime()
+    th = OutboundThrottle(
+        min_interval=10.0,
+        global_min_interval=0.0,
+        per_window=0,
+        max_targets=1,
+        max_wait=0.0,
+        clock=ft.clock,
+        sleep=ft.sleep,
+    )
+    await th.acquire("group:a")
+    await th.acquire("group:b")  # 淘汰 a 的 bucket
+    ft.t += 1.0
+    with caplog.at_level(logging.WARNING, logger="plugins.qq_agent_adapter.outbound"):
+        waited = await th.acquire("group:a")
+    assert waited == pytest.approx(9.0)
+    assert not [r for r in caplog.records if "软上限" in r.message], (
+        "max_wait=0 不应每条出站都告警"
+    )
+
+
+class TestContentSwitchErrorLogs:
+    """AGENT_LOG_CONTENT=0 时，协议端异常/结果正文不得绕开关落盘。"""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("error", "expected_status", "type_name"),
+        [
+            (
+                RuntimeError("FORWARD-ERROR-PAYLOAD"),
+                outbound.FORWARD_FAILED,
+                "RuntimeError",
+            ),
+            (
+                TimeoutError("FORWARD-TIMEOUT-PAYLOAD"),
+                outbound.FORWARD_UNCERTAIN,
+                "TimeoutError",
+            ),
+        ],
+    )
+    async def test_forward_errors_only_log_type(
+        self, monkeypatch, caplog, error, expected_status, type_name
+    ):
+        monkeypatch.setenv("AGENT_LOG_CONTENT", "0")
+        marker = str(error)
+        bot = FakeBot(
+            fail_apis={
+                "send_group_forward_msg": error,
+                "send_forward_msg": error,
+            }
+        )
+        with caplog.at_level(logging.WARNING, logger=outbound.__name__):
+            status = await outbound._try_forward(
+                bot, "group", 1, ["a", "b"], "10001", "助手", no_wait_throttle()
+            )
+        assert status == expected_status
+        assert marker not in caplog.text
+        assert type_name in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("error", "expected_status", "type_name"),
+        [
+            (
+                RuntimeError("GROUP-FILE-ERROR-PAYLOAD"),
+                outbound.FORWARD_FAILED,
+                "RuntimeError",
+            ),
+            (
+                TimeoutError("GROUP-FILE-TIMEOUT-PAYLOAD"),
+                outbound.FORWARD_UNCERTAIN,
+                "TimeoutError",
+            ),
+        ],
+    )
+    async def test_group_file_errors_only_log_type(
+        self, monkeypatch, caplog, error, expected_status, type_name
+    ):
+        monkeypatch.setenv("AGENT_LOG_CONTENT", "0")
+        marker = str(error)
+        bot = FakeBot(group_upload_error=error)
+        with caplog.at_level(logging.WARNING, logger=outbound.__name__):
+            status = await outbound._send_file(
+                bot, "group", 1, "body", throttle=no_wait_throttle()
+            )
+        assert status == expected_status
+        assert marker not in caplog.text
+        assert type_name in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("error", "expected_status", "type_name"),
+        [
+            (
+                RuntimeError("PRIVATE-FILE-ERROR-PAYLOAD"),
+                outbound.FORWARD_FAILED,
+                "RuntimeError",
+            ),
+            (
+                TimeoutError("PRIVATE-FILE-TIMEOUT-PAYLOAD"),
+                outbound.FORWARD_UNCERTAIN,
+                "TimeoutError",
+            ),
+        ],
+    )
+    async def test_private_file_errors_only_log_type(
+        self, monkeypatch, caplog, error, expected_status, type_name
+    ):
+        monkeypatch.setenv("AGENT_LOG_CONTENT", "0")
+        marker = str(error)
+        stub_file_send(monkeypatch, raises=error)
+        with caplog.at_level(logging.WARNING, logger=outbound.__name__):
+            status = await outbound._send_file(
+                FakeBot(), "private", 9, "body", throttle=no_wait_throttle()
+            )
+        assert status == expected_status
+        assert marker not in caplog.text
+        assert type_name in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("result", "expected_status"),
+        [
+            ("FILE_UNCERTAIN: PRIVATE-RESULT-PAYLOAD", outbound.FORWARD_UNCERTAIN),
+            ("[文件发送失败] PRIVATE-RESULT-PAYLOAD", outbound.FORWARD_FAILED),
+        ],
+    )
+    async def test_private_file_result_only_logs_length(
+        self, monkeypatch, caplog, result, expected_status
+    ):
+        monkeypatch.setenv("AGENT_LOG_CONTENT", "0")
+
+        async def fake(*_a, **_k):
+            return result
+
+        monkeypatch.setattr("agentcore.skills.file_sender.send_markdown_file", fake)
+        with caplog.at_level(logging.WARNING, logger=outbound.__name__):
+            status = await outbound._send_file(
+                FakeBot(), "private", 9, "body", throttle=no_wait_throttle()
+            )
+        assert status == expected_status
+        assert "PRIVATE-RESULT-PAYLOAD" not in caplog.text
+        assert "<len=" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_chunked_exception_does_not_log_traceback_when_content_disabled(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.setenv("AGENT_LOG_CONTENT", "0")
+        monkeypatch.setenv("AGENT_REPLY_SINGLE_MAX", "100")
+        monkeypatch.setenv("AGENT_REPLY_FORWARD", "0")
+        marker = "CHUNKED-ERROR-PAYLOAD"
+
+        class FirstChunkFails(FakeBot):
+            async def send_group_msg(self, **kwargs):
+                if self._send_count == 0:
+                    self._send_count += 1
+                    raise RuntimeError(marker)
+                await super().send_group_msg(**kwargs)
+
+        with caplog.at_level(logging.WARNING, logger=outbound.__name__):
+            mode = await deliver_reply(
+                FirstChunkFails(),
+                kind="group",
+                ident=1,
+                text=long_text(400),
+                throttle=no_wait_throttle(),
+            )
+        assert mode == MODE_CHUNKED
+        assert marker not in caplog.text
+        assert "RuntimeError" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_content_enabled_keeps_exception_diagnostics(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.setenv("AGENT_LOG_CONTENT", "1")
+        marker = "PRIVATE-FILE-DIAGNOSTIC-PAYLOAD"
+        stub_file_send(monkeypatch, raises=RuntimeError(marker))
+        with caplog.at_level(logging.ERROR, logger=outbound.__name__):
+            status = await outbound._send_file(
+                FakeBot(), "private", 9, "body", throttle=no_wait_throttle()
+            )
+        assert status == outbound.FORWARD_FAILED
+        assert marker in caplog.text
+
+
+def test_table_exception_log_respects_content_switch(monkeypatch, caplog):
+    monkeypatch.setenv("AGENT_LOG_CONTENT", "0")
+
+    def boom(_table):
+        raise RuntimeError("render failed")
+
+    monkeypatch.setattr(outbound, "render_table_png", boom)
+    secret = "LLM-SECRET-TABLE-CONTENT"
+    table = f"| {secret} |\n|---|\n| value |"
+    with caplog.at_level(logging.WARNING, logger="plugins.qq_agent_adapter.outbound"):
+        assert split_message(table, 100)
+        # 直接调用交付路径，确保异常日志实际产生。
+        import asyncio
+
+        asyncio.run(
+            deliver_reply(
+                FakeBot(),
+                kind="group",
+                ident=1,
+                text=table,
+                throttle=no_wait_throttle(),
+            )
+        )
+    assert secret not in caplog.text

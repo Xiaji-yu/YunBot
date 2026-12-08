@@ -27,6 +27,7 @@ reply 或 forward 段时不附——被引/转发内容本身就是最强语境�
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 
@@ -77,9 +78,19 @@ def context_lines() -> int:
 
 def _ttl() -> float:
     try:
-        return max(1.0, float(os.getenv("AGENT_GROUP_CONTEXT_TTL", "900")))
+        ttl = float(os.getenv("AGENT_GROUP_CONTEXT_TTL", "900"))
     except ValueError:
         return TTL_DEFAULT
+    if not math.isfinite(ttl):
+        # inf 让「超龄即丢弃」判定恒真（消息永驻缓冲、内存只增不减）；nan 在
+        # max() 下会静默变成 1 秒。两者都是误配，退回默认并留痕。
+        logger.warning(
+            "AGENT_GROUP_CONTEXT_TTL 非有限值（%s），回退默认 %s 秒",
+            os.getenv("AGENT_GROUP_CONTEXT_TTL", ""),
+            TTL_DEFAULT,
+        )
+        return TTL_DEFAULT
+    return max(1.0, ttl)
 
 
 class GroupContextBuffer:
@@ -87,14 +98,26 @@ class GroupContextBuffer:
 
     def __init__(
         self,
-        max_lines: int = MAX_LINES_DEFAULT,
-        ttl: float = TTL_DEFAULT,
+        max_lines: int | None = None,
+        ttl: float | None = None,
         max_chars: int = MAX_CHARS_DEFAULT,
     ):
-        self.max_lines = max(1, int(max_lines))
-        self.ttl = float(ttl)
+        # 缺省值动态读取，避免模块级单例在 import 时固化配置。
+        self._fixed_max_lines = max_lines
+        self._fixed_ttl = ttl
         self.max_chars = max(64, int(max_chars))
         self._data: dict[str, list[dict]] = {}
+
+    @property
+    def max_lines(self) -> int:
+        value = (
+            context_lines() if self._fixed_max_lines is None else self._fixed_max_lines
+        )
+        return max(1, int(value))
+
+    @property
+    def ttl(self) -> float:
+        return float(_ttl() if self._fixed_ttl is None else self._fixed_ttl)
 
     def record(
         self,
@@ -161,6 +184,7 @@ class GroupContextBuffer:
             return []
         exclude = str(exclude_message_id) if exclude_message_id is not None else ""
         picked = [r for r in alive if not (exclude and r["mid"] == exclude)]
+        picked = picked[-self.max_lines :]
         if limit is not None:
             picked = picked[-max(1, int(limit)) :]
         # 从最新往回累计字数，超预算就丢更旧的消息。成本按**渲染后**的行算：
@@ -224,7 +248,4 @@ class GroupContextBuffer:
         return len(self._data)
 
 
-group_context = GroupContextBuffer(
-    max_lines=context_lines(),
-    ttl=_ttl(),
-)
+group_context = GroupContextBuffer()

@@ -10,8 +10,14 @@ import io
 
 from PIL import Image
 
+from agentcore.render import table as table_mod
 from agentcore.render.branding import BRAND_HEIGHT
-from agentcore.render.table import render_table_png, split_tables
+from agentcore.render.style import INK, PAPER, PAPER_2
+from agentcore.render.table import (
+    compact_key_value_table,
+    render_table_png,
+    split_tables,
+)
 
 TABLE = """| 职业 | 圣聆初雪 | 结城理 |
 |---|---|---|
@@ -66,8 +72,45 @@ class TestSplitTables:
         assert "前言" in rest and "中场" in rest and "结语" in rest
         assert "|" not in rest
 
+    def test_table_inside_code_fence_is_not_extracted(self):
+        fenced = f"```python\n{TABLE}\n```"
+        tables, rest = split_tables(fenced)
+        assert tables == []
+        assert rest == fenced
+
+    def test_only_table_outside_code_fence_is_extracted(self):
+        fenced = f"```md\n{TABLE}\n```"
+        tables, rest = split_tables(f"前言\n\n{TABLE}\n\n{fenced}\n\n结语")
+        assert len(tables) == 1
+        assert fenced in rest
+        assert "前言" in rest and "结语" in rest
+
     def test_empty_text(self):
         assert split_tables("") == ([], "")
+
+
+class TestCompactKeyValueTable:
+    TABLE = (
+        "| 项目 | 内容 |\n| --- | --- |\n"
+        "| 名称 | 示例 |\n| 索引 | EX |\n| 地位 | 领袖 |\n"
+        "| 伤害 | 物理 |\n| 攻击 | 远程 |\n| 行动 | 地面 |"
+    )
+
+    def test_pairs_two_rows_into_four_columns(self):
+        compact = compact_key_value_table(self.TABLE, max_width=1200)
+        assert "| 项目 | 内容 | 项目 | 内容 |" in compact
+        assert "| 名称 | 示例 | 索引 | EX |" in compact
+        assert "| 地位 | 领袖 | 伤害 | 物理 |" in compact
+        assert "| 攻击 | 远程 | 行动 | 地面 |" in compact
+
+    def test_keeps_original_when_width_is_too_small(self):
+        assert compact_key_value_table(self.TABLE, max_width=80) == self.TABLE
+
+    def test_does_not_compact_non_two_column_table(self):
+        table = "| 属性 | 级别0 | 级别1 |\n| --- | --- | --- |\n" + "\n".join(
+            f"| 项目{i} | {i} | {i + 1} |" for i in range(6)
+        )
+        assert compact_key_value_table(table, max_width=1200) == table
 
 
 class TestRenderTablePng:
@@ -155,13 +198,24 @@ class TestRenderGuards:
         assert render_table_png("\n".join(rows)) is not None
         assert any("仅显示前" in t for t in drawn), f"未绘制截断注释：{drawn[-5:]}"
 
-    def test_overlong_cell_truncated(self):
+    def test_overlong_cell_truncated(self, monkeypatch):
         from agentcore.render.table import _MAX_CELL_CHARS
 
         long_cell = "长" * (_MAX_CELL_CHARS + 500)
         tbl = f"| 表头 |\n|---|\n| {long_cell} |"
+        captured: list[str] = []
+        real_fit = table_mod._fit_text
+
+        def spy_fit(font, text, max_w):
+            captured.append(text)
+            return real_fit(font, text, max_w)
+
+        monkeypatch.setattr(table_mod, "_fit_text", spy_fit)
         png = render_table_png(tbl)
-        assert png is not None  # 渲染成功（截断加省略号），不再 O(n²) 挂住
+        assert png is not None
+        assert any(
+            len(text) == _MAX_CELL_CHARS + 1 and text.endswith("…") for text in captured
+        ), "超长单元格必须在测量/绘制前真实截断"
 
     def test_fit_text_binary_search(self):
         from agentcore.render.table import _fit_text, _load_font
@@ -233,6 +287,18 @@ class TestTitleRows:
         assert (203, 201, 195) in set(img.getdata())  # 行分隔弱线 #cbc9c3
         assert (44, 62, 80) not in mid  # 旧 #2C3E50 深蓝表头不得残留
         assert (245, 246, 250) not in set(img.getdata())  # 旧 #F5F6FA 斑马纹不得残留
+
+    def test_embedded_style_blends_into_card(self):
+        embedded = Image.open(
+            io.BytesIO(render_table_png(TABLE, show_brand=False, embedded=True))
+        ).convert("RGB")
+        standalone = Image.open(
+            io.BytesIO(render_table_png(TABLE, show_brand=False))
+        ).convert("RGB")
+        assert embedded.getpixel((0, 0)) == PAPER_2
+        assert embedded.getpixel((0, embedded.height - 1)) == PAPER
+        assert standalone.getpixel((0, 0)) == INK
+        assert standalone.getpixel((0, standalone.height - 1)) == INK
 
 
 # ==========================================================================

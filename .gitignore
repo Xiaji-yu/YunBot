@@ -35,6 +35,7 @@ desktop.ini
 
 # Environment / secrets
 .env
+.env.bak-*
 .env.local
 .env.*.local
 # 与 .env 同纪律：config/ 下是 deploy.py 首启自举的凭据载体（LLM key / 协议端 token）
@@ -88,6 +89,11 @@ data/privacy/
 # 成本用量账本与运行日志（含聊天明文，绝不入库）
 data/budget/
 data/logs/
+
+# 文档读取缓存（用户上传的原文与抽取文本）与索引/配额
+data/docs/
+data/state/doc_index.json
+data/state/doc_quota.json
 
 # LLM 沙箱工作区（本地临时/缓存）
 data/workspace/

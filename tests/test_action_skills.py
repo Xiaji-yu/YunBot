@@ -65,7 +65,14 @@ class TestServiceCtrl:
         assert "action" in out and "restart" in out
 
     def test_unit_shape_rejected(self):
-        for bad in ("../evil", "a; rm -rf /", "nginx.service extra", ""):
+        for bad in (
+            "../evil",
+            "a; rm -rf /",
+            "nginx.service extra",
+            "--help",
+            "-x",
+            "",
+        ):
             out = await_sync(A.service_ctrl("restart", bad))
             assert "非法字符" in out, bad
 
@@ -167,8 +174,9 @@ class TestDocker:
         assert "--format" in argv
 
     def test_logs_bad_container_name(self):
-        out = await_sync(A.docker_logs("a;b"))
-        assert "非法字符" in out
+        for bad in ("a;b", "--help", "-x"):
+            out = await_sync(A.docker_logs(bad))
+            assert "非法字符" in out, bad
 
     @pytest.mark.asyncio
     async def test_logs_lines_clamped(self, monkeypatch):
@@ -184,6 +192,14 @@ class TestDocker:
 
     def test_pg_container_refused(self, monkeypatch):
         monkeypatch.setenv("PG_CONTAINER", "agent-demo-db-1")
+        out = await_sync(A.docker_ctrl("stop", "agent-demo-db-1"))
+        assert "拒绝" in out and "数据库" in out
+
+    def test_legacy_pg_container_refused_even_with_wrong_explicit_name(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
+        monkeypatch.setenv("PG_CONTAINER", "yunbot-db-1")
         out = await_sync(A.docker_ctrl("stop", "agent-demo-db-1"))
         assert "拒绝" in out and "数据库" in out
 
@@ -215,9 +231,18 @@ class TestDocker:
         assert "--all" not in argv, "具名容器与 --all 不同时用（目标集冲突）"
 
     def test_stats_bad_container_name(self):
-        for bad in ("a;b", "../evil", "web extra", "a$(id)"):
+        for bad in ("a;b", "../evil", "web extra", "a$(id)", "--help", "-x"):
             out = await_sync(A.docker_stats(bad))
             assert "非法字符" in out, bad
+
+    @pytest.mark.asyncio
+    async def test_ctrl_flag_like_container_name_never_spawns(self, monkeypatch):
+        action_calls, readonly_calls = _patch_runs(monkeypatch)
+        for bad in ("--help", "-x"):
+            out = await A.docker_ctrl("stop", bad)
+            assert "非法字符" in out, bad
+        assert action_calls == []
+        assert readonly_calls == []
 
     @pytest.mark.asyncio
     async def test_stats_available_at_low_level(self, monkeypatch):
@@ -236,6 +261,11 @@ class TestDocker:
 
 
 class TestProcKill:
+    @pytest.fixture(autouse=True)
+    def _fake_proc_identity(self, monkeypatch):
+        monkeypatch.setattr(A, "_proc_starttime", lambda pid: f"start-{pid}")
+        monkeypatch.setattr(A, "_pid_matches", lambda pid, pattern: True)
+
     def _patch_targets(self, monkeypatch, pids):
         monkeypatch.setattr(A, "_kill_targets", lambda pattern: list(pids))
 
@@ -309,6 +339,35 @@ class TestProcKill:
         assert killed == [(111, 15), (222, 15)]
         assert "已发送 SIGTERM" in out
         assert A._PENDING == {}, "执行后必须清掉待确认项"
+
+    @pytest.mark.asyncio
+    async def test_reused_pid_is_not_killed(self, monkeypatch):
+        self._patch_targets(monkeypatch, [111])
+        starts = {111: "old-start"}
+        monkeypatch.setattr(A, "_proc_starttime", lambda pid: starts.get(pid))
+        killed: list = []
+        monkeypatch.setattr(A.os, "kill", lambda p, s: killed.append((p, s)))
+        first = await A.proc_kill("vite", "TERM", "", "u1")
+        token = re.search(r"确认码 ([0-9a-f]+)", first).group(1)
+        starts[111] = "new-start"
+
+        out = await A.proc_kill("vite", "TERM", token, "u1")
+
+        assert killed == []
+        assert "被复用" in out
+
+    @pytest.mark.asyncio
+    async def test_new_matching_pid_is_not_killed(self, monkeypatch):
+        self._patch_targets(monkeypatch, [111])
+        killed: list = []
+        monkeypatch.setattr(A.os, "kill", lambda p, s: killed.append((p, s)))
+        first = await A.proc_kill("vite", "TERM", "", "u1")
+        token = re.search(r"确认码 ([0-9a-f]+)", first).group(1)
+        monkeypatch.setattr(A, "_kill_targets", lambda pattern: [111, 222])
+
+        await A.proc_kill("vite", "TERM", token, "u1")
+
+        assert killed == [(111, 15)]
 
     @pytest.mark.asyncio
     async def test_kill_signal_nine(self, monkeypatch):
@@ -421,6 +480,39 @@ class TestRunBuildScript:
         assert "构建脚本输出开始" in out
         assert "build done" in out
         assert "构建脚本输出结束" in out
+
+    @pytest.mark.asyncio
+    async def test_build_output_is_stream_capped(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(A, "workspace_root", lambda: tmp_path)
+        (tmp_path / "scripts").mkdir()
+        (tmp_path / "scripts" / "build.sh").write_text("#!/bin/sh\nexit 0\n")
+        (tmp_path / "scripts" / "build.sh").chmod(0o755)
+        monkeypatch.setattr(A, "_MAX_BUILD_OUTPUT_BYTES", 16)
+        killed = []
+
+        class StreamProc:
+            def __init__(self):
+                self.stdout = self
+                self.chunks = [b"x" * 32, b""]
+                self.pid = 4242
+
+            async def read(self, n):
+                return self.chunks.pop(0)
+
+            def kill(self):
+                killed.append("kill")
+
+            async def wait(self):
+                return 0
+
+        async def fake_exec(*args, **kwargs):
+            return StreamProc()
+
+        monkeypatch.setattr(A.asyncio, "create_subprocess_exec", fake_exec)
+        monkeypatch.setattr(A.os, "killpg", lambda pid, sig: killed.append("killpg"))
+        out = await A.run_build_script("build")
+        assert "输出超过字节上限" in out
+        assert killed and killed[0] == "killpg"
 
     @pytest.mark.asyncio
     async def test_registry_execute_with_name_kwarg(self, monkeypatch, tmp_path):
@@ -602,6 +694,38 @@ class TestNpmUpdate:
         assert "x" * 4001 not in out
 
     @pytest.mark.asyncio
+    async def test_output_is_stream_capped(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("AGENT_NPM_GLOBAL_PACKAGES", "deepseek-ai/dsh")
+        monkeypatch.setattr(A, "workspace_root", lambda: tmp_path)
+        monkeypatch.setattr(A, "which", lambda name: True)
+        monkeypatch.setattr(A, "_MAX_NPM_OUTPUT_BYTES", 16)
+        killed = []
+
+        class StreamProc:
+            def __init__(self):
+                self.stdout = self
+                self.chunks = [b"x" * 32, b""]
+                self.pid = 4242
+
+            async def read(self, n):
+                return self.chunks.pop(0)
+
+            def kill(self):
+                killed.append("kill")
+
+            async def wait(self):
+                return 0
+
+        async def fake_exec(*args, **kwargs):
+            return StreamProc()
+
+        monkeypatch.setattr(A.asyncio, "create_subprocess_exec", fake_exec)
+        monkeypatch.setattr(A.os, "killpg", lambda pid, sig: killed.append("killpg"))
+        out = await A.npm_update("deepseek-ai/dsh")
+        assert "输出超过字节上限" in out
+        assert killed and killed[0] == "killpg"
+
+    @pytest.mark.asyncio
     async def test_timeout_kills_process_group(self, monkeypatch, tmp_path):
         """L3：90s 超时杀整个进程组（start_new_session 的存在意义）。"""
         import asyncio as _asyncio
@@ -716,6 +840,18 @@ class TestNpmUpdate:
         """low 档不注册（medium+ 门在登记表门之前，双层）。"""
         monkeypatch.setenv("AGENT_NPM_GLOBAL_PACKAGES", "deepseek-ai/dsh")
         assert "npm_update" not in self._reg_with(monkeypatch, level="low").skills
+
+    @pytest.mark.asyncio
+    async def test_handler_rechecks_medium_level(self, monkeypatch):
+        monkeypatch.setenv("SUPERUSERS", "10001")
+        monkeypatch.setenv("AGENT_NPM_GLOBAL_PACKAGES", "deepseek-ai/dsh")
+        reg = self._reg_with(monkeypatch, level="medium")
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "low")
+
+        out = await reg.skills["npm_update"].handler(
+            package="deepseek-ai/dsh", user_id="10001"
+        )
+        assert "medium" in out
 
     @pytest.mark.asyncio
     async def test_non_admin_denied(self, monkeypatch):

@@ -14,7 +14,7 @@
 | `AGENT_KILL_CONFIRM_TTL` / `AGENT_BUILD_TIMEOUT` | 选配 | `120` / `300` | 两段确认 TTL / 构建脚本超时 |
 | `AGENT_DB_CONNECT_TIMEOUT` / `AGENT_DB_TIMEOUT_MS` / `AGENT_DB_MAX_ROWS` | 选配 | `10` / `10000` / `200` | `db_query` 限制 |
 | `AGENT_EXTRACT_MAX_ENTRIES` / `AGENT_EXTRACT_MAX_MB` | 选配 | `20000` / `1024` | `extract`/`pack_zip` 解压炸弹上限（条目数 / 总大小 MB） |
-| `AGENT_FETCH_ALLOW_RANGES` | 选配 | `198.18.0.0/15` | `fetch_url` SSRF 白名单 |
+| `AGENT_FETCH_ALLOW_RANGES` | 选配 | 空（严格模式） | `fetch_url` SSRF 额外放行段；仅透明代理部署按需显式填写 |
 | `AGENT_LOG_ALLOWLIST` | 选配 | `/var/log` | `log_tail` 允许目录 |
 | `AGENT_SSH_HOSTS` + `AGENT_SSH_KEY_<名>` 或 `AGENT_SSH_PASSWORD_<名>` | **必配**（启用 `ssh_run`） | 空 = 整个功能关闭 | 内网主机清单与凭据（密码不进 argv/日志） |
 | `AGENT_SSH_KNOWN_HOSTS` | 选配 | 默认路径 | 不得落在 fs 可写工作区内 |
@@ -41,12 +41,13 @@
 | 实用 | `random` | public | 抽签、随机数、骰子（2d6+3）、抛硬币 |
 | 实用 | `calc` | public | 安全算术（四则/幂/取模 + sqrt/round/log 等函数白名单） |
 | 实用 | `get_weather` | public | 天气查询（wttr.in），可带未来几天预报 |
+| 文档 | `doc_list` / `doc_read` | public | 列出/读取本会话 7 天内上传的 PDF/文本。私聊仅 superuser；群聊每群每天 10 次解析；正文过不可信围栏，长文档本地压缩后交给模型，可按页码读原文（见 [features-messaging.md](features-messaging.md)「文档读取」） |
 | 文件 | `send_markdown_file` / `send_workspace_file` | public / **superuser** | `content` = 把文本存成文件发出去；`path` = 把工作区里的文件**原样**发出去（服务端直读，不经模型、无 6000 字截断；`send_workspace_file` 是它的 superuser 别名）。群聊自动上传群文件；上传失败如实告知，**不会改成私发** |
-| 图片 | `render_text_image` | public | 把文字/歌词/长文渲染成项目风格长图（纸色底、墨线面板）直接发到当前会话；Markdown 表格与连续空格分隔的纯文本表格自动按固定列宽对齐，其余文字保持正文换行；6000 字软上限（超出截断并在图内标注）、12000 字硬上限（拒绝并提示摘要/分段）、标题 100 字软截断、画布高 ≤4000px、渲染 10s 超时 + 并发闸门 2；无中文字体或渲染失败降级为文本 |
+| 图片 | `render_text_image` | public | 把文字/歌词/长文渲染成项目风格长图（纸色底、墨线面板）直接发到当前会话；Markdown 标题转为卡片内小节标题；标准 Markdown 表格（以及模型漏写 `|---|` 分隔行时自动补全的管道表格）与连续空格分隔的纯文本表格自动按固定列宽对齐，并使用浅灰表头、无外框、左对齐的卡片内嵌样式；两列键值表行数较多且宽度允许时，自动按两行一组压成四列以缩短长图，其余文字保持正文换行；6000 字软上限（超出截断并在图内标注）、12000 字硬上限（拒绝并提示摘要/分段）、标题 100 字软截断、画布高 ≤4000px、渲染 10s 超时 + 并发闸门 2；无中文字体或渲染失败降级为文本 |
 | 音乐 | `play_music` | **restricted** | 群内语音放歌（需 `AGENT_MUSIC_API_URL` + `NAPCAT_HTTP_URL` + pysilk/ffmpeg；**群白名单硬闸**在 handler 内，未开放群调用即拒）。见 [features-interaction.md](features-interaction.md) 的「点歌 / 放歌」一节 |
 | 阶段 | `reminder_add` / `reminder_list` / `reminder_cancel` | **superuser** | 定时提醒（AC-cron-superuser-only 收窄：仅超管，私聊/群聊均可用，群友自助提醒下线；见 [features-community.md](features-community.md) 的「定时提醒」一节） |
 | 阶段 | `cron_job_add` / `cron_job_list` / `cron_job_cancel` | **superuser** | 定时自主任务（agent_turn）：自然语言创建/查看/取消自主任务（支持「每天下午2点半」「30 14 * * *」等），到点自主调工具执行并投递 |
-| 社区 | `my_group_review` | public | 群发言周点评（人格化锐评），per-user 冷却 + 同周缓存。见 [features-community.md](features-community.md) |
+| 社区 | `my_group_review` | public | 群发言周点评（人格化锐评），per-user 冷却 + 完整周缓存（本周刷新）。见 [features-community.md](features-community.md) |
 | 运维 | `system_status` | **superuser** | 主机概览：负载/内存/**swap 归因**/磁盘/进程/GPU/Docker（含本机信息，仅管理员） |
 | 运维 | `proc_detail` / `disk_usage` / `port_check` / `service_status` / `log_tail` | **superuser** | 进程（CPU/内存/**RSS/swap**）、磁盘、端口监听、systemd 服务、日志尾部（全只读） |
 | 动作 | `service_ctrl` / `docker_ps` / `docker_logs` / `docker_stats` / `docker_ctrl` / `proc_kill` / `run_build_script` / `npm_update` | **superuser** | 管理员动作类：服务/容器控制（自保护：拒 bot 自身与 DB 容器）、两段确认杀进程、构建脚本、npm 全局包更新（登记表制）；按 `AGENT_PERMISSION_LEVEL` 分档（见「权限级别与管理员动作类能力」一节） |
@@ -103,8 +104,8 @@
 > 钉进连接层，`media.py` 的图片抓取有同样的残留——当前均以「白名单 + 代理场景放行段
 > 可配置」缓解。
 
-> 透明代理（Clash 等 fake-IP）会把外网域名解析到 `198.18.0.0/15`，该段默认放行；
-> 置空 `AGENT_FETCH_ALLOW_RANGES` 可切到严格模式。
+> 透明代理（Clash 等 fake-IP）会把外网域名解析到 `198.18.0.0/15`。默认严格模式拒绝该段；
+> 只有明确依赖代理且评估过内网转发风险时，才显式设置 `AGENT_FETCH_ALLOW_RANGES=198.18.0.0/15`。
 
 **`log_tail` 只能读 `AGENT_LOG_ALLOWLIST` 指定目录下的文件（默认 `/var/log`）**，
 端口检查读 `/proc/net/tcp`，服务查询只允许 `systemctl is-active/status` —— 全部只读。

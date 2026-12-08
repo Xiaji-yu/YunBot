@@ -430,11 +430,10 @@ class TestRebootAfterReply:
 
     @pytest.mark.asyncio
     async def test_update_window_aborts_before_irreversible_step(self, rb, monkeypatch):
-        """M5（REVIEW-6867995..e079b8d）：互锁复查贴近不可逆动作。
+        """更新窗口内必须在停机前放弃，且不落 reboot-notice。
 
-        入口处的检查到 execve 之间隔着宽限+停机编排（QQ 侧可达数十秒），
-        /update 的脚本可能恰在窗口内拿到锁——停机编排完成后发现窗口开着
-        就必须放弃重启，且不落 reboot-notice（否则会有「重启完毕」假回执）。
+        旧实现先停机再复查，命中互锁时进程已半停；现在放弃点前移，并在停机
+        到 perform_reboot 之间持续持更新锁。
         """
         order = []
 
@@ -453,8 +452,57 @@ class TestRebootAfterReply:
 
         monkeypatch.setattr(rb, "perform_reboot", _must_not_reboot)
         await rb.reboot_after_reply(delay=0.0, target="private:42")
-        assert order == ["shutdown"], "停机编排已完成（放弃点在其后）"
+        assert order == [], "更新窗口内不得进入停机编排"
         assert notices == [], "放弃重启不得落 reboot-notice"
+
+    @pytest.mark.asyncio
+    async def test_update_lock_is_held_during_shutdown(self, rb, monkeypatch, tmp_path):
+        from plugins.qq_agent_adapter import update_cmd
+
+        monkeypatch.setattr(update_cmd, "STATE_DIR", tmp_path)
+        monkeypatch.setattr(update_cmd, "UPDATE_STATE", tmp_path / "update.json")
+        observed = []
+
+        async def fake_shutdown():
+            observed.append(update_cmd.update_in_progress() != "")
+
+        monkeypatch.setattr(rb, "_shutdown_everything", fake_shutdown)
+        monkeypatch.setattr(rb, "perform_reboot", lambda **kw: None)
+        await rb.reboot_after_reply(delay=0.0)
+        assert observed == [True], "停机到 reboot 之间必须一直占着更新互锁"
+
+    @pytest.mark.asyncio
+    async def test_non_contention_lock_error_keeps_recovery_path(
+        self, rb, monkeypatch, caplog
+    ):
+        """锁文件打不开/磁盘满不是更新占用：告警后仍走重启恢复通道。"""
+        import errno
+        import logging
+
+        from plugins.qq_agent_adapter import update_cmd
+
+        order = []
+
+        def failed_lock():
+            raise OSError(errno.ENOSPC, "disk full")
+
+        async def fake_shutdown():
+            order.append("shutdown")
+
+        monkeypatch.setattr(rb, "update_block_reason", lambda: "")
+        monkeypatch.setattr(update_cmd, "try_acquire_update_lock", failed_lock)
+        monkeypatch.setattr(rb, "_shutdown_everything", fake_shutdown)
+        monkeypatch.setattr(rb, "perform_reboot", lambda **kw: order.append("reboot"))
+        with caplog.at_level(logging.WARNING, logger=rb.__name__):
+            await rb.reboot_after_reply(delay=0.0)
+
+        assert order == ["shutdown", "reboot"]
+        assert any(
+            "更新互锁" in record.getMessage()
+            and "无互锁保护" in record.getMessage()
+            and record.levelno == logging.WARNING
+            for record in caplog.records
+        ), caplog.text
 
     def test_schedule_reboot_keeps_strong_ref(self, rb, monkeypatch):
         """挂起的重启任务必须被强引用持有，完成后自动移除。

@@ -20,6 +20,7 @@ from collections.abc import Awaitable, Callable
 import httpx
 
 from agentcore.budget import record_embedding_usage
+from agentcore.logging_setup import log_text
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,10 @@ DEFAULT_DIM = 2048  # 与 facts 表 vector(2048) 一致
 DEFAULT_EMBED_BATCH = 10  # 单次请求的文本条数上限：DashScope 等服务超限直接 400
 DEFAULT_EMBED_TIMEOUT = 30.0  # 单次请求超时（秒）；本地 CPU 推理需要调大
 DEFAULT_EMBED_PROGRESS_EVERY = 200  # 每嵌入多少块打一条进度日志（0 = 关闭）
+
+
+class EmbeddingDimensionError(RuntimeError):
+    """远端向量维度与运行期/库 schema 不一致，必须停止写入而不是静默污染。"""
 
 
 class EmbeddingClient:
@@ -184,16 +189,19 @@ class EmbeddingClient:
             )
         else:
             vecs = await self._remote_embed(texts)
-        # 成功路径：维度一致性检查（DB 列维度在 init 时已固定，只告警不静默改，
-        # 避免运行期维度漂移导致 save_fact 全部失败）
+        # DB 列维度在 init 时已固定；运行期漂移必须 fail-closed，不能返回坏向量
+        # 让 facts/KB 静默写入失败，却在上层虚报 remembered/ingested。
         if vecs:
             real_dim = len(vecs[0])
-            if real_dim != self.dim:
-                logger.warning(
-                    "embedding model returned dim=%s but runtime dim=%s; "
-                    "re-run with matching config / AGENT_MIGRATE_VECTOR=1 if schema needs change",
-                    real_dim,
+            if any(len(vec) != real_dim for vec in vecs) or real_dim != self.dim:
+                logger.error(
+                    "embedding dimension mismatch: runtime=%s returned=%s",
                     self.dim,
+                    real_dim,
+                )
+                raise EmbeddingDimensionError(
+                    f"embedding dimension mismatch: runtime={self.dim}, "
+                    f"returned={real_dim}; refusing to store incompatible vectors"
                 )
         return vecs
 
@@ -415,7 +423,7 @@ class EmbeddingClient:
                 raise RuntimeError(
                     f"embeddings API {resp.status_code}"
                     f"（第 {start + 1}-{start + len(batch)} 条 / 共 {total} 条）："
-                    f"重试 {budget} 次仍失败：{resp.text[:300]}"
+                    f"重试 {budget} 次仍失败：{log_text(resp.text, 300)}"
                 )
             if resp.status_code in (413, 422):
                 # L12：这两类的真实含义是"请求过大/单条超 token"，唯一有效指引
@@ -423,7 +431,7 @@ class EmbeddingClient:
                 raise RuntimeError(
                     f"embeddings API {resp.status_code}"
                     f"（第 {start + 1}-{start + len(batch)} 条 / 共 {total} 条）："
-                    f"{resp.text[:300]}"
+                    f"{log_text(resp.text, 300)}"
                     f"（请求被拒：请调小 EMBEDDING_BATCH={self.batch} 或缩短单条文本）"
                 )
             if resp.status_code >= 400:
@@ -432,10 +440,15 @@ class EmbeddingClient:
                 raise RuntimeError(
                     f"embeddings API {resp.status_code}"
                     f"（第 {start + 1}-{start + len(batch)} 条 / 共 {total} 条）："
-                    f"{resp.text[:300]}"
+                    f"{log_text(resp.text, 300)}"
                     "（配置错误不重试：请检查 EMBEDDING_MODEL / EMBEDDING_BASE_URL 与服务商一致）"
                 )
-            data = resp.json()
+            try:
+                data = resp.json()
+            except Exception as exc:
+                raise RuntimeError(
+                    f"embeddings API returned invalid JSON: {log_text(resp.text, 300)}"
+                ) from exc
             # M7 成本预算：embedding 用量（total_tokens）按日累计
             record_embedding_usage(data.get("usage"), model=self.model)
             items = data.get("data") or []

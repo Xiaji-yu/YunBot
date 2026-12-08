@@ -5,7 +5,10 @@
 文件尾部，不新开 test_pg_groupstats 批次文件（AGENTS §2.7）。
 """
 
+import asyncio
 import datetime as dt
+import importlib
+import json
 import os
 
 import pytest
@@ -15,6 +18,12 @@ from agentcore import tz
 from agentcore.groupstats import config as gs_config
 from agentcore.groupstats import ranking, tokenize
 from agentcore.groupstats.collector import StatsCollector
+from agentcore.groupstats.raw import (
+    RawArchiveBuffer,
+    RawArchiveStore,
+    recompute_window,
+    row_word_counts,
+)
 from agentcore.groupstats.store import InMemoryStatsStore, open_store
 
 
@@ -192,6 +201,25 @@ def collector():
     return StatsCollector(InMemoryStatsStore(), allowed_groups={"g1"})
 
 
+async def _shutdown_scheduler_after_job_starts(job, started: asyncio.Event) -> None:
+    """用真实 AsyncIOScheduler 启动一次性任务，阻塞后 shutdown(wait=False)。"""
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+    scheduler = AsyncIOScheduler()
+    scheduler.add_job(
+        job,
+        "date",
+        run_date=dt.datetime.now(dt.UTC),
+        id="stats-flush-cancel",
+        max_instances=1,
+    )
+    scheduler.start()
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1)
+    finally:
+        scheduler.shutdown(wait=False)
+
+
 class TestCollector:
     def test_non_allowed_group_skipped(self, collector):
         collector.record("g2", "u1", "小明", "服务器又炸了")
@@ -211,6 +239,25 @@ class TestCollector:
     def test_empty_text_skipped(self, collector):
         collector.record("g1", "u1", "小明", "   ")
         assert collector.pending() == (0, 0)
+
+    def test_missing_timestamp_samples_clock_once(self, monkeypatch):
+        """午夜跨日时 day 与 hour 必须来自同一个 now_ts。"""
+        collector_mod = importlib.import_module("agentcore.groupstats.collector")
+        day = dt.date(2026, 12, 7)
+        before = dt.datetime.combine(day, dt.time(23, 59, 59), tzinfo=tz.zoneinfo())
+        after = before + dt.timedelta(seconds=1)
+        clock = iter([before.timestamp(), after.timestamp()])
+        monkeypatch.setattr(collector_mod.time, "time", lambda: next(clock))
+
+        def today_date():
+            return dt.datetime.fromtimestamp(next(clock), tz.zoneinfo()).date()
+
+        monkeypatch.setattr(collector_mod.tz, "today_date", today_date)
+        col = StatsCollector(InMemoryStatsStore(), allowed_groups={"g1"})
+        col.record("g1", "u1", "小明", "服务器又炸了", ts=None)
+        row = next(iter(col._daily.values()))
+        assert row["day"] == day
+        assert row["hours"] == {23: 1}
 
     def test_blocked_user_not_recorded(self):
         """统计黑名单（典型是群里的其它机器人）：整条不录，榜单与词频都不计。
@@ -296,6 +343,107 @@ class TestCollector:
     async def test_flush_empty_is_noop(self, collector):
         await collector.flush()  # 不抛异常即可
         assert collector.pending() == (0, 0)
+
+    @pytest.mark.asyncio
+    async def test_scheduler_cancel_during_daily_restores_whole_batch(self):
+        """停机取消 daily await 时，尚未提交的整批必须合并回内存。"""
+
+        class BlockingStore(InMemoryStatsStore):
+            def __init__(self):
+                super().__init__()
+                self.started = asyncio.Event()
+
+            async def upsert_daily(self, rows):
+                self.started.set()
+                await asyncio.Event().wait()
+
+        store = BlockingStore()
+        col = StatsCollector(store, allowed_groups={"g1"})
+        col.record("g1", "u1", "小明", "服务器又炸了", ts=_ts_today(19))
+        cancelled = asyncio.Event()
+
+        async def flush():
+            try:
+                await col.flush()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        await _shutdown_scheduler_after_job_starts(flush, store.started)
+        await asyncio.wait_for(cancelled.wait(), timeout=1)
+        assert col.pending() == (1, 1)
+
+    @pytest.mark.asyncio
+    async def test_scheduler_cancel_during_words_restores_only_words(self):
+        """daily 已提交后取消 words await，只能合并 words，避免 daily 双计。"""
+
+        class BlockingWordsStore(InMemoryStatsStore):
+            def __init__(self):
+                super().__init__()
+                self.started = asyncio.Event()
+
+            async def upsert_words(self, rows):
+                self.started.set()
+                await asyncio.Event().wait()
+
+        store = BlockingWordsStore()
+        col = StatsCollector(store, allowed_groups={"g1"})
+        col.record("g1", "u1", "小明", "服务器又炸了", ts=_ts_today(19))
+        cancelled = asyncio.Event()
+
+        async def flush():
+            try:
+                await col.flush()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        await _shutdown_scheduler_after_job_starts(flush, store.started)
+        await asyncio.wait_for(cancelled.wait(), timeout=1)
+        assert col.pending() == (0, 1)
+        today = tz.today_date()
+        assert await store.user_ranking("g1", today, today, 5) == [
+            {"user_id": "u1", "msgs": 1, "chars": len("服务器又炸了")}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_empty_flush_still_prunes_old_days_once(self):
+        """M31（REVIEW-full-4aa677a）：安静群也必须执行每日 retention。"""
+
+        class CountingStore(InMemoryStatsStore):
+            def __init__(self):
+                super().__init__()
+                self.deletes = 0
+
+            async def delete_before(self, day):
+                self.deletes += 1
+                return await super().delete_before(day)
+
+        store = CountingStore()
+        old = tz.today_date() - dt.timedelta(days=40)
+        await store.upsert_daily(
+            [
+                {
+                    "group_id": "g1",
+                    "user_id": "u1",
+                    "day": old,
+                    "nickname": "",
+                    "msgs": 1,
+                    "chars": 2,
+                    "hours": {},
+                }
+            ]
+        )
+        await store.upsert_words(
+            [{"group_id": "g1", "day": old, "word": "服务器", "count": 1}]
+        )
+        col = StatsCollector(store, allowed_groups={"g1"}, retention_days=30)
+        await col.flush()
+        assert store.deletes == 1
+        assert await store.user_ranking("g1", old, old, 5) == []
+        assert await store.word_freq("g1", old, old, 5) == []
+        await col.flush()
+        assert store.deletes == 1
 
     @pytest.mark.asyncio
     async def test_flush_failure_merges_back_no_double_count(self, collector):
@@ -439,6 +587,221 @@ class TestCollector:
         col2 = StatsCollector(store2, allowed_groups={"g1"}, retention_days=1)
         await col2._maybe_retention()
         assert store2.cutoff == dt.date(2025, 10, 20)  # 只留今天
+
+
+# --------------------------------------------------------------- 原文归档回归
+
+
+class _FakeRawStore:
+    def __init__(self, *, block=False):
+        self.rows: list[dict] = []
+        self.deleted_before: list[dt.date] = []
+        self.block = block
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def insert_rows(self, rows):
+        if self.block:
+            self.started.set()
+            await self.release.wait()
+        self.rows.extend(rows)
+
+    async def delete_before(self, day):
+        self.deleted_before.append(day)
+
+
+class _EnforcingRawStore(_FakeRawStore):
+    """模拟 PG 主键：同 (group_id, message_id) 第二次插入被静默丢弃。"""
+
+    enforces_message_id_pk = True
+
+    def __init__(self):
+        super().__init__()
+        self._keys: set[tuple[str, str]] = set()
+
+    async def insert_rows(self, rows):
+        for row in rows:
+            key = (row["group_id"], row["message_id"])
+            if key in self._keys:
+                continue
+            self._keys.add(key)
+            self.rows.append(row)
+
+
+def _record_archive(buf: RawArchiveBuffer, **over) -> None:
+    values = {
+        "group_id": "456",
+        "user_id": "u1",
+        "nickname": "群友甲",
+        "message_id": "m1",
+        "text": "服务器又炸了",
+        "ts": _ts_today(12),
+    }
+    values.update(over)
+    buf.record(**values)
+
+
+class TestRawArchiveRegressions:
+    @pytest.mark.asyncio
+    async def test_scheduler_cancel_during_insert_restores_rows(self):
+        """停机取消归档 insert 时，已换出的批次必须回到缓冲。"""
+
+        class BlockingStore(_FakeRawStore):
+            async def insert_rows(self, rows):
+                self.started.set()
+                await self.release.wait()
+
+        store = BlockingStore()
+        buf = RawArchiveBuffer(store, allowed_groups={"456"})
+        _record_archive(buf, message_id="m1")
+        cancelled = asyncio.Event()
+
+        async def flush():
+            try:
+                await buf.flush()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        await _shutdown_scheduler_after_job_starts(flush, store.started)
+        await asyncio.wait_for(cancelled.wait(), timeout=1)
+        assert buf.pending() == 1
+        assert buf._pending_ids == {("456", "m1")}
+
+    @pytest.mark.asyncio
+    async def test_reused_message_id_across_flush_is_preserved(self, caplog):
+        """跨 flush 复用 id 也不能被 PG ON CONFLICT 静默吞掉。"""
+        assert RawArchiveStore.enforces_message_id_pk is True
+        store = _EnforcingRawStore()
+        buf = RawArchiveBuffer(store, allowed_groups={"456"})
+        _record_archive(buf, message_id="dup", text="第一次")
+        await buf.flush()
+        with caplog.at_level("WARNING"):
+            _record_archive(buf, message_id="dup", text="第二次")
+        second_id = buf._rows[0]["message_id"]
+        assert second_id.startswith("dup#") and second_id != "dup"
+        assert "最近" in caplog.text
+        await buf.flush()
+        assert [row["text"] for row in store.rows] == ["第一次", "第二次"]
+
+    def test_recent_id_cache_is_ttl_and_capacity_bounded(self, monkeypatch):
+        from agentcore.groupstats import raw as raw_mod
+
+        clock = [100.0]
+        monkeypatch.setattr(raw_mod.time, "monotonic", lambda: clock[0])
+        store = _EnforcingRawStore()
+        buf = RawArchiveBuffer(
+            store,
+            allowed_groups={"456"},
+            recent_id_ttl=10,
+            recent_id_max=2,
+        )
+
+        async def flush_id(mid: str) -> None:
+            _record_archive(buf, message_id=mid)
+            await buf.flush()
+
+        asyncio.run(flush_id("a"))
+        asyncio.run(flush_id("b"))
+        asyncio.run(flush_id("c"))
+        assert set(buf._recent_ids) == {("456", "b"), ("456", "c")}
+        clock[0] += 11
+        asyncio.run(flush_id("d"))
+        assert set(buf._recent_ids) == {("456", "d")}
+
+    @pytest.mark.asyncio
+    async def test_word_text_memory_is_bounded_and_warns(self, caplog):
+        store = _FakeRawStore()
+        buf = RawArchiveBuffer(
+            store,
+            allowed_groups={"456"},
+            max_word_text_bytes=4096,
+            max_word_text_total_bytes=5000,
+        )
+        for i in range(3):
+            _record_archive(buf, message_id=f"m{i}", text="a" * 2100)
+        assert sum("_word_text" in row for row in buf._rows) == 2
+        assert buf._word_text_bytes == 4200
+        assert "完整正文词频" in caplog.text
+        await buf.flush()
+        assert buf._word_text_bytes == 0
+
+    @pytest.mark.asyncio
+    async def test_single_oversized_word_text_is_not_retained(self, caplog):
+        store = _FakeRawStore()
+        buf = RawArchiveBuffer(
+            store,
+            allowed_groups={"456"},
+            max_word_text_bytes=4096,
+        )
+        _record_archive(buf, text="服" * 2500)
+        row = buf._rows[0]
+        assert "_word_text" not in row
+        assert row["chars"] == 2500
+        assert "完整正文词频" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_empty_flush_still_prunes_once_per_day(self):
+        """M31：原文归档空缓冲也不能让 retention 永久停更。"""
+        store = _FakeRawStore()
+        buf = RawArchiveBuffer(store, allowed_groups={"456"}, retention_days=30)
+        await buf.flush()
+        await buf.flush()
+        assert store.deleted_before == [
+            dt.date.fromordinal(tz.today_date().toordinal() - 29)
+        ]
+
+    @pytest.mark.asyncio
+    async def test_flush_keeps_ids_recorded_while_awaiting_insert(self):
+        """L31：flush 成功只清本批 id，不能误删 await 期间新到消息的去重状态。"""
+        store = _FakeRawStore(block=True)
+        buf = RawArchiveBuffer(store, allowed_groups={"456"})
+        _record_archive(buf, message_id="m1")
+        task = asyncio.create_task(buf.flush())
+        await asyncio.wait_for(store.started.wait(), timeout=1)
+        _record_archive(buf, message_id="m1", text="重复 id 的新消息")
+        _record_archive(buf, message_id="m2", text="flush 期间的新消息")
+        store.release.set()
+        await asyncio.wait_for(task, timeout=1)
+
+        ids = [row["message_id"] for row in buf._rows]
+        assert len(ids) == 2
+        assert ids[0].startswith("m1#") and ids[0] != "m1"
+        assert ids[1] == "m2"
+        assert buf._pending_ids == {("456", ids[0]), ("456", ids[1])}
+
+    @pytest.mark.asyncio
+    async def test_long_message_word_counts_use_full_text(self):
+        """L32：text 截到 2000 字后，尾词仍必须进入归档重算词频。"""
+        store = _FakeRawStore()
+        buf = RawArchiveBuffer(store, allowed_groups={"456"})
+        long_text = "服务器" * 1000 + "显卡"
+        _record_archive(buf, text=long_text)
+        await buf.flush()
+
+        row = store.rows[0]
+        assert row["text"] == long_text[:2000]
+        assert "显卡" not in row["text"]
+        assert row["words"]["服务器"] == 1000
+        assert row["words"]["显卡"] == 1
+        assert "_word_text" not in row
+        out = recompute_window(store.rows)
+        assert out["per_user"]["u1"]["chars"] == len(long_text)
+        assert out["words"]["服务器"] == 1000
+        assert out["words"]["显卡"] == 1
+        assert "显卡" not in recompute_window(store.rows, frozenset({"显卡"}))["words"]
+
+    def test_stored_word_counts_accept_pg_json_string(self):
+        assert row_word_counts(
+            {"words": json.dumps({"显卡": 2}, ensure_ascii=False)}
+        ) == {"显卡": 2}
+        assert row_word_counts({"words": "broken"}) == {}
+
+    def test_raw_ddl_adds_words_column_idempotently(self):
+        from agentcore.groupstats.raw import DDL
+
+        assert "words      JSONB NOT NULL DEFAULT '{}'" in DDL
+        assert "ALTER TABLE group_messages_raw ADD COLUMN IF NOT EXISTS words" in DDL
 
 
 # --------------------------------------------------------------- 榜单计算
@@ -623,6 +986,22 @@ class TestStoreContract:
         await any_store.upsert_daily([_row("u1", day=_DAY2, hours={19: 1, 20: 4})])
         hist = await any_store.hour_histogram("g1", _DAY, _DAY2)
         assert hist == {19: 6, 20: 4}
+
+    @pytest.mark.asyncio
+    async def test_user_hour_histogram_is_scoped_to_user(self, any_store):
+        await any_store.upsert_daily(
+            [
+                _row("u1", hours={9: 2}),
+                _row("u1", day=_DAY2, hours={9: 1, 18: 4}),
+                _row("u2", hours={23: 99}),
+            ]
+        )
+        assert await any_store.user_hour_histogram("g1", "u1", _DAY, _DAY2) == {
+            9: 3,
+            18: 4,
+        }
+        assert await any_store.user_hour_histogram("g1", "u2", _DAY, _DAY2) == {23: 99}
+        assert await any_store.user_hour_histogram("g1", "ghost", _DAY, _DAY2) == {}
 
     @pytest.mark.asyncio
     async def test_word_freq_limit_and_order(self, any_store):

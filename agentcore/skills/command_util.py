@@ -41,6 +41,37 @@ def _safe_env() -> dict[str, str]:
 
 DEFAULT_TIMEOUT = 6
 DEFAULT_MAX_LINES = 20
+_MIN_OUTPUT_BYTES = 8000
+_MAX_OUTPUT_BYTES = 64 * 1024
+
+
+def _output_limit(max_lines: int) -> int:
+    return max(_MIN_OUTPUT_BYTES, min(max_lines * 512, _MAX_OUTPUT_BYTES))
+
+
+async def read_limited_output(proc, max_bytes: int) -> tuple[bytes, bool]:
+    """流式读取 stdout；超过上限立即停止读取并返回截断标记。"""
+    stdout = getattr(proc, "stdout", None)
+    if stdout is None:  # 测试替身兼容；真实子进程始终有 stdout
+        out, _ = await proc.communicate()
+        data = out or b""
+        return data[:max_bytes], len(data) > max_bytes
+    buf = bytearray()
+    while True:
+        chunk = await stdout.read(65536)
+        if not chunk:
+            return bytes(buf), False
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            return bytes(buf[:max_bytes]), True
+
+
+async def _kill_process_group(proc) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
+    await proc.wait()
 
 
 async def run_readonly(
@@ -65,15 +96,14 @@ async def run_readonly(
         return f"(执行失败: {e})"
     try:
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            out, truncated = await asyncio.wait_for(
+                read_limited_output(proc, _output_limit(max_lines)), timeout=timeout
+            )
         except TimeoutError:
-            # D1（REVIEW 2026-11-02）：杀整个进程组，孙进程不成孤儿
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                proc.kill()
-            await proc.wait()
+            await _kill_process_group(proc)
             return f"(命令超时 {timeout}s，已终止)"
+        if truncated:
+            await _kill_process_group(proc)
     except Exception as e:
         logger.exception("readonly command failed: %s", cmd)
         return f"(执行失败: {e})"
@@ -84,6 +114,8 @@ async def run_readonly(
             "\n".join(lines[:max_lines])
             + f"\n…（仅显示前 {max_lines} 行，共 {len(lines)} 行）"
         )
+    if truncated:
+        text += "\n…（输出超过字节上限，已截断并终止进程）"
     return text or "(无输出)"
 
 
@@ -114,15 +146,14 @@ async def run_action(
         return f"(执行失败: {e})"
     try:
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            out, truncated = await asyncio.wait_for(
+                read_limited_output(proc, _output_limit(max_lines)), timeout=timeout
+            )
         except TimeoutError:
-            # D1（REVIEW 2026-11-02）：杀整个进程组，孙进程不成孤儿
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                proc.kill()
-            await proc.wait()
+            await _kill_process_group(proc)
             return f"(命令超时 {timeout}s，已终止)"
+        if truncated:
+            await _kill_process_group(proc)
     except Exception as e:
         logger.exception("action command failed: %s", cmd)
         return f"(执行失败: {e})"
@@ -133,6 +164,8 @@ async def run_action(
             "\n".join(lines[:max_lines])
             + f"\n…（仅显示前 {max_lines} 行，共 {len(lines)} 行）"
         )
+    if truncated:
+        text += "\n…（输出超过字节上限，已截断并终止进程）"
     return text or "(无输出)"
 
 

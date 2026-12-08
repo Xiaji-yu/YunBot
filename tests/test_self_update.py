@@ -101,13 +101,14 @@ class TestPreflight:
 
         monkeypatch.setattr(update, "_run", fake_run)
         monkeypatch.setattr(update, "_pid_runs_this_checkout", lambda pid: False)
+        assert update.UNIT_CANDIDATES == ("yunbot", "agent-demo")
         assert update.main_pid() is None
         assert seen == [
             ["systemctl", "show", "-p", "MainPID", "--value", unit]
-            for unit in update.UNIT_CANDIDATES
+            for unit in ("yunbot", "agent-demo")
         ] + [
             ["systemctl", "--user", "show", "-p", "MainPID", "--value", unit]
-            for unit in update.UNIT_CANDIDATES
+            for unit in ("yunbot", "agent-demo")
         ], "system 总线的 PID 归属不对时还要试 user 总线与旧 unit（升级兼容）"
 
         monkeypatch.setattr(update, "_pid_runs_this_checkout", lambda pid: True)
@@ -188,6 +189,194 @@ class TestPreflight:
 
         monkeypatch.setattr(update.os, "readlink", _boom)
         assert update._pid_runs_this_checkout(7) is False
+
+
+class TestChecksGate:
+    @staticmethod
+    def _checks(runs):
+        return json.dumps({"check_runs": runs})
+
+    def test_all_checks_must_complete_successfully(self, monkeypatch):
+        monkeypatch.setattr(
+            update,
+            "_run",
+            lambda *_a, **_k: _proc(
+                stdout=self._checks(
+                    [
+                        {"name": "CI", "status": "completed", "conclusion": "success"},
+                        {
+                            "name": "lint",
+                            "status": "completed",
+                            "conclusion": "skipped",
+                        },
+                    ]
+                )
+            ),
+        )
+        assert update.ci_checks_passed("a" * 40, "owner/repo")[0] is True
+
+        monkeypatch.setattr(
+            update,
+            "_run",
+            lambda *_a, **_k: _proc(
+                stdout=self._checks(
+                    [{"name": "CI", "status": "completed", "conclusion": "failure"}]
+                )
+            ),
+        )
+        ok, reason = update.ci_checks_passed("a" * 40, "owner/repo")
+        assert ok is False and "failure" in reason
+
+    def test_pending_or_missing_checks_fail_closed(self, monkeypatch):
+        monkeypatch.setattr(
+            update,
+            "_run",
+            lambda *_a, **_k: _proc(
+                stdout=self._checks(
+                    [{"name": "CI", "status": "in_progress", "conclusion": None}]
+                )
+            ),
+        )
+        assert update.ci_checks_passed("a" * 40, "owner/repo")[0] is False
+        monkeypatch.setattr(
+            update, "_run", lambda *_a, **_k: _proc(stdout=self._checks([]))
+        )
+        ok, reason = update.ci_checks_passed("a" * 40, "owner/repo")
+        assert ok is False and "没有任何" in reason
+        monkeypatch.setattr(
+            update,
+            "_run",
+            lambda *_a, **_k: _proc(
+                stdout=self._checks(
+                    [{"name": "CI", "status": "completed", "conclusion": "skipped"}]
+                )
+            ),
+        )
+        assert update.ci_checks_passed("a" * 40, "owner/repo")[0] is False
+
+    def test_paginates_until_last_page(self, monkeypatch):
+        """L（线5）：check-runs 默认只回 30 条，不翻页会让第 2 页的 failure 漏检。"""
+        page1 = [
+            {"name": f"job{i}", "status": "completed", "conclusion": "success"}
+            for i in range(update._CHECKS_PER_PAGE)
+        ]
+        page2 = [{"name": "late", "status": "completed", "conclusion": "failure"}]
+        calls = []
+
+        def fake_run(argv, **_k):
+            calls.append(argv)
+            return _proc(stdout=self._checks(page1 if len(calls) == 1 else page2))
+
+        monkeypatch.setattr(update, "_run", fake_run)
+        ok, reason = update.ci_checks_passed("a" * 40, "owner/repo")
+        assert ok is False and "failure" in reason
+        assert len(calls) == 2
+        assert f"per_page={update._CHECKS_PER_PAGE}" in calls[0][-1]
+        assert "page=1" in calls[0][-1] and "page=2" in calls[1][-1]
+
+    def test_page_cap_fails_closed(self, monkeypatch):
+        """每页都满 = 无法确认是否还有失败项，按上限 fail-closed（且不能死循环）。"""
+        full = [
+            {"name": "CI", "status": "completed", "conclusion": "success"}
+        ] * update._CHECKS_PER_PAGE
+        calls = []
+
+        def fake_run(argv, **_k):
+            calls.append(argv)
+            return _proc(stdout=self._checks(full))
+
+        monkeypatch.setattr(update, "_run", fake_run)
+        ok, reason = update.ci_checks_passed("a" * 40, "owner/repo")
+        assert ok is False and "分页超过" in reason
+        assert len(calls) == update._CHECKS_MAX_PAGES
+
+    def test_gh_or_api_failure_fails_closed(self, monkeypatch):
+        monkeypatch.setattr(
+            update, "_run", lambda *_a, **_k: _proc(127, stderr="gh not found")
+        )
+        ok, reason = update.ci_checks_passed("a" * 40, "owner/repo")
+        assert ok is False and "--skip-ci-check" in reason
+
+    def test_gh_missing_names_cause_and_both_escape_hatches(self, monkeypatch):
+        """M6：gh 缺失时不能只丢一句被截断的报错。
+
+        存量 systemd 部署升级到 1.2.0 后 `/update` 才开始要求 gh——国内服务器
+        api.github.com 常不可达，首次遇到只看到一行 gh 报错无从下手。文案必须
+        点明原因与两条处置（CLI flag / unit Environment=）。
+        """
+        monkeypatch.setattr(
+            update,
+            "_run",
+            lambda *_a, **_k: _proc(127, stderr="FileNotFoundError: gh"),
+        )
+        ok, reason = update.ci_checks_passed("a" * 40, "owner/repo")
+        assert ok is False
+        assert "找不到 gh" in reason
+        assert "--skip-ci-check" in reason
+        assert "AGENT_UPDATE_SKIP_CI_CHECK" in reason
+
+    def test_unauthenticated_or_unreachable_names_cause(self, monkeypatch):
+        monkeypatch.setattr(
+            update, "_run", lambda *_a, **_k: _proc(1, stderr="gh: not logged in")
+        )
+        ok, reason = update.ci_checks_passed("a" * 40, "owner/repo")
+        assert ok is False
+        assert "未登录" in reason
+        assert "AGENT_UPDATE_SKIP_CI_CHECK" in reason
+
+    @staticmethod
+    def _patch_main(monkeypatch, tmp_path, *, ci_ok):
+        monkeypatch.setattr(update, "STATE_DIR", tmp_path)
+        monkeypatch.setattr(update, "LOCK_FILE", tmp_path / "update.lock")
+        monkeypatch.setattr(update, "UPDATE_STATE", tmp_path / "update.json")
+        monkeypatch.setattr(update, "LOG_FILE", tmp_path / "update.log")
+        monkeypatch.setattr(update, "acquire_lock", lambda: object())
+        monkeypatch.setattr(update, "preflight", lambda: (True, "ok"))
+        monkeypatch.setattr(update, "dirty_paths", lambda: [])
+        prev, target = "1" * 40, "2" * 40
+        calls = []
+
+        def fake_git(*args, **_kwargs):
+            calls.append(args)
+            if args[:2] == ("rev-parse", "HEAD"):
+                return _proc(stdout=prev + "\n")
+            if args[:2] == ("rev-parse", "origin/main"):
+                return _proc(stdout=target + "\n")
+            if args[:2] == ("merge", "--ff-only"):
+                return _proc(1, stderr="merge stopped")
+            return _proc()
+
+        monkeypatch.setattr(update, "git", fake_git)
+        monkeypatch.setattr(
+            update,
+            "ci_checks_passed",
+            lambda *_a, **_k: (ci_ok, "CI red" if not ci_ok else ""),
+        )
+        return calls
+
+    def test_main_refuses_before_merge_when_ci_not_green(self, monkeypatch, tmp_path):
+        calls = self._patch_main(monkeypatch, tmp_path, ci_ok=False)
+        assert update.main([]) == 2
+        assert not any(args[:2] == ("merge", "--ff-only") for args in calls)
+        state = json.loads((tmp_path / "update.json").read_text(encoding="utf-8"))
+        assert state["status"] == "refused" and "CI red" in state["reason"]
+
+    def test_skip_flag_is_explicit_and_bypasses_gate(self, monkeypatch, tmp_path):
+        calls = self._patch_main(monkeypatch, tmp_path, ci_ok=False)
+
+        def forbidden(*_a, **_k):
+            raise AssertionError("--skip-ci-check 不应查询 CI")
+
+        monkeypatch.setattr(update, "ci_checks_passed", forbidden)
+        assert update.main(["--skip-ci-check"]) == 1  # 后续 fake merge 按预期失败
+        assert any(args[:2] == ("merge", "--ff-only") for args in calls)
+
+    def test_skip_flag_leaves_audit_trail(self, monkeypatch, tmp_path):
+        """跳过 CI 门禁必须留痕：否则「更新了没跑过 CI 的提交」与正常更新无从区分。"""
+        self._patch_main(monkeypatch, tmp_path, ci_ok=False)
+        assert update.main(["--skip-ci-check"]) == 1
+        text = (tmp_path / "update.log").read_text(encoding="utf-8")
+        assert "跳过 GitHub CI/Checks 门禁" in text
 
 
 class TestBootReady:

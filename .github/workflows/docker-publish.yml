@@ -13,7 +13,7 @@ name: Docker Publish
 # 触发方式（二选一）：
 #   ① 合并进 main 后自动构建发布（push 触发）
 #   ② Actions 页 → Docker Publish → Run workflow → 选任意分支
-#      （workflow_dispatch，功能分支立即可验，不必等合并）
+#      （workflow_dispatch，功能分支只推 sha 标签验镜像，绝不覆盖 latest）
 #
 # 镜像可见性：GHCR 新 package 默认跟随仓库可见性；若首次发布后仍是 private，
 # 在 GitHub → Packages → yunbot → Package settings 改 public，NAS 才能
@@ -34,23 +34,37 @@ jobs:
     # （与 docker-arm64.yml 实测一致）；缓存热了会快很多，留足余量
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       # GHCR 镜像名必须全小写（Docker tag 规范）；GitHub 用户名可能含大写，
-      # 用 bash 小写展开归一化，避免 login/tag 因大小写不一致而对不上
-      - name: Normalize image owner (lowercase)
+      # 用 bash 小写展开归一化。latest 只在 main 引用上出现，任意分支手动
+      # 发布也不能覆盖供应链的稳定标签。
+      - name: Select image tags
+        id: image
         run: |
-          echo "OWNER_LC=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
-          echo "SHA_S=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          sha="${GITHUB_SHA::7}"
+          {
+            echo "tags<<EOF"
+            echo "ghcr.io/$owner/yunbot:sha-$sha"
+            echo "ghcr.io/$owner/agent-demo:sha-$sha"
+            if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
+              echo "ghcr.io/$owner/yunbot:latest"
+              echo "ghcr.io/$owner/agent-demo:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       # arm64 runtime 阶段有 RUN（apt / uv sync / 冒烟），没有 binfmt 会在
       # 第一条 arm64 指令上 exec format error（同 docker-arm64.yml 的教训）
-      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Login to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -59,7 +73,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           # 双架构：Dockerfile 的 multiarch glob（libpq 按 /lib/*-linux-gnu/
@@ -67,11 +81,7 @@ jobs:
           # （含绿联 ARM NAS）可直接 pull 同一 tag
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: |
-            ghcr.io/${{ env.OWNER_LC }}/yunbot:latest
-            ghcr.io/${{ env.OWNER_LC }}/yunbot:sha-${{ env.SHA_S }}
-            ghcr.io/${{ env.OWNER_LC }}/agent-demo:latest
-            ghcr.io/${{ env.OWNER_LC }}/agent-demo:sha-${{ env.SHA_S }}
+          tags: ${{ steps.image.outputs.tags }}
           # 构建缓存：与 docker-arm64.yml 共用（同 repo 的 gha scope），二次
           # 构建未变的层直接命中
           cache-from: type=gha

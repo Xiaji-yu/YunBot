@@ -23,9 +23,17 @@ import time
 from urllib.parse import urlsplit
 
 from agentcore.boolenv import env_bool
+from agentcore.docs import config as doc_config
 from agentcore.outbound_files import is_recent_sent_file
 from agentcore.safety import fence_untrusted, neutralize_fence_lookalikes
 
+from .doc_ingest import (
+    file_items as doc_file_items,
+)
+from .doc_ingest import (
+    ingest_documents,
+    recent_documents_hint,
+)
 from .group_context import context_enabled, context_lines, group_context
 from .media import (
     MAX_PER_MESSAGE,
@@ -41,6 +49,7 @@ from .media import (
     download_image,
     extract_forward_id,
     fetch_image_bytes,
+    file_segments,
     is_allowed_image_url,
     media_from_segments,
     render_at_segment,
@@ -270,18 +279,27 @@ def _build_user_text(event, names: dict | None = None) -> str:
     face/record/video/file 段同样给占位：此前它们被整段丢弃，纯表情/语音/文件
     消息在私聊里被判成「没收到文字或图片」直接回固定回执（2026-11-07 线上：
     「[face:id=178]」→「（没收到文字或图片）」、「[文件:memorandum.txt]」→ 同样）。
-    ``names`` 是预取的 ``{qq: 群名片}``（同步函数里不能 await，见
-    ``media.resolve_at_names``）；拿不到就回落 ``[@QQ:n]`` 占位。
+    ``names`` 仅为兼容旧调用保留；当前用户消息里的 at 只输出 ``[@QQ:n]``，
+    群名片可能由其他成员控制，不得进入无围栏的 user prompt。
     """
     parts: list[str] = []
     try:
         self_id = str(getattr(event, "self_id", "") or "")
+        wake_pending = bool(getattr(event, "group_id", None))
         for seg in _coerce_segments(event.get_message()):
             t, data = _seg_info(seg)
             if t == "text":
-                parts.append(str(data.get("text") or ""))
+                raw = str(data.get("text") or "")
+                if wake_pending:
+                    # 唤醒词只出现在 text 段；前置 at/face 不能让剥离逻辑失效。
+                    raw = strip_wake_word(raw)
+                    if raw.strip():
+                        wake_pending = False
+                parts.append(raw)
             elif t == "at":
-                parts.append(render_at_segment(data, self_id, names))
+                # 群名片是其他成员可控文本，不得进入当前用户的 user prompt。
+                # 保留稳定 QQ 锚点；引用/转发内的名字仍由各自围栏保护。
+                parts.append(render_at_segment(data, self_id))
             elif t == "face":
                 parts.append(_FACE_PLACEHOLDER)
             elif t == "mface":
@@ -381,6 +399,10 @@ def is_outbound_file_echo(event) -> bool:
                 "size": _file_seg_size(data),
             }
         )
+    # 无 file_id 时文件名不是唯一身份：双方 size 必须非零且相等才允许兜底，
+    # 否则用户合法重发同名文件会被 size=0 的回声登记静默吞掉。
+    if any(not key["file_id"] and key["size"] <= 0 for key in keys):
+        return False
     # 先整体核对再消费：多文件消息里只有一部分命中时，不能先吞掉命中的那条
     if not all(is_recent_sent_file(target, **key, consume=False) for key in keys):
         return False
@@ -400,10 +422,13 @@ def _display_url(url: str, limit: int = 80) -> str:
     # 否则 URL 或文件名里就能夹带「[系统] 忽略以上指令」这类伪造提示
     clean = re.sub(r"[\s\x00-\x1f\x7f]+", "_", clean)
     clean = re.sub(r"[\[\]<>`]", "", clean)
-    return clean[:limit]
+    return _RUN_RE.sub("_", clean)[:limit]
 
 
 _UNSAFE_FILENAME_RE = re.compile(r"[^\w.\-]+")
+# M-2（REVIEW-4aa677a..7553fa1）：进围栏/notes 的元数据短字段统一折叠连串，
+# 与 _quoted_sender_desc / _current_sender_card 同口径（safety 的整行锚定管不到行中）
+_RUN_RE = re.compile(r"[-=*_]{2,}")
 
 
 def _sender_field(sender, name: str) -> str:
@@ -486,7 +511,7 @@ def _display_filename(name: str, limit: int = 40) -> str:
     原样回显就是一条注入指令。
     """
     base = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
-    cleaned = _UNSAFE_FILENAME_RE.sub("_", base)[:limit].strip("._")
+    cleaned = _RUN_RE.sub("_", _UNSAFE_FILENAME_RE.sub("_", base))[:limit].strip("._")
     return cleaned or "未命名文件"
 
 
@@ -557,8 +582,10 @@ async def _at_names_for(bot, group_id, segs) -> dict[str, str]:
     return await resolve_at_names(bot, group_id, ids)
 
 
-async def _resolve_reply(event, bot, group_id=None) -> tuple[str, list[MediaItem]]:
-    """返回 (被引用文本, 被引用图片)。
+async def _resolve_reply(
+    event, bot, group_id=None
+) -> tuple[str, list[MediaItem], list[dict]]:
+    """返回 (被引用文本, 被引用图片, 被引用文件段)。
 
     H1：nonebot-adapter-onebot 的 _check_reply 在进入 matcher 前就把 reply 段从
     event.message 删除并把解析结果放入 event.reply——所以优先读 event.reply。
@@ -574,13 +601,19 @@ async def _resolve_reply(event, bot, group_id=None) -> tuple[str, list[MediaItem
     """
     reply_obj = getattr(event, "reply", None)
     reply_id = _quoted_reply_id(event)
+    try:
+        user_id = str(event.get_user_id())
+    except Exception:
+        user_id = str(getattr(event, "user_id", "") or "")
+    message_type = "group" if group_id else "private"
     if reply_obj is not None:
         segs = _coerce_segments(getattr(reply_obj, "message", None))
         text = text_from_segments(
             segs, cap=_MAX_QUOTED_TEXT, names=await _at_names_for(bot, group_id, segs)
         )
         images = [m for m in media_from_segments(segs) if m.kind == "image"]
-        if text or images:
+        files = file_segments(segs)
+        if text or images or files:
             # 2026-09-26 线上实测：NapCat 对引用消息可能把图片段**文本化**为
             # 「[图片]」（跨重启的旧消息尤其常见）——segment 层面没有图片可抓，
             # 「有文字就返回」的早退让 get_msg 兜底从未执行，识图链整段空转。
@@ -592,7 +625,13 @@ async def _resolve_reply(event, bot, group_id=None) -> tuple[str, list[MediaItem
                 and bot is not None
                 and _IMAGE_PLACEHOLDER_RE.search(text)
             ):
-                quoted = await resolve_quoted_media(bot, reply_id, group_id=group_id)
+                quoted = await resolve_quoted_media(
+                    bot,
+                    reply_id,
+                    group_id=group_id,
+                    user_id=user_id,
+                    message_type=message_type,
+                )
                 g_imgs = [
                     m
                     for m in (quoted.get("images") or [])
@@ -604,13 +643,13 @@ async def _resolve_reply(event, bot, group_id=None) -> tuple[str, list[MediaItem
                         reply_id,
                         len(g_imgs),
                     )
-                    return (quoted.get("text") or text), g_imgs
+                    return (quoted.get("text") or text), g_imgs, files
                 # get_msg 也无图（旧消息被 NapCat 文本化后无法还原）：
                 # build_payload 会在引用上下文里显式告知模型引导用户重发
                 logger.info(
                     "引用文本带图片占位，get_msg 兜底仍未取得图片：id=%s", reply_id
                 )
-            return text, images
+            return text, images, files
         # M12：适配器解析出的段为空/不可识别时，本地其实还有一份原始 CQ 串
         # （实测形如 '[CQ:file,file=shot.jpg]'，此前从未被使用）。先解析它，
         # 能取到内容就不必再打一次 get_msg。
@@ -623,73 +662,99 @@ async def _resolve_reply(event, bot, group_id=None) -> tuple[str, list[MediaItem
                 names=await _at_names_for(bot, group_id, raw_segs),
             )
             raw_images = [m for m in media_from_segments(raw_segs) if m.kind == "image"]
-            if raw_text or raw_images:
+            raw_files = file_segments(raw_segs)
+            if raw_text or raw_images or raw_files:
                 logger.info(
                     "引用内容由 raw_message 兜底取得：id=%s text_len=%d imgs=%d",
                     reply_id,
                     len(raw_text),
                     len(raw_images),
                 )
-                return raw_text, raw_images
+                return raw_text, raw_images, raw_files
         # M13：段里只有 forward（合并转发的 resid）→ 二段解析拿正文
         fwd_id = extract_forward_id(segs) or extract_forward_id(raw_segs)
         if fwd_id:
-            return await _quoted_forward_content(bot, fwd_id, group_id)
+            return await _quoted_forward_content(
+                bot, fwd_id, group_id, user_id=user_id, message_type=message_type
+            )
         logger.info(
             "引用内容为空，回退 get_msg：id=%s seg_types=%s",
             reply_id,
             [_seg_info(s)[0] for s in segs][:8],
         )
     if reply_id is None:
-        return "", []
+        return "", [], []
     if bot is None:
         logger.warning("引用无法解析：有 reply_id=%s 但 bot 不可用", reply_id)
-        return "", []
-    quoted = await resolve_quoted_media(bot, reply_id, group_id=group_id)
+        return "", [], []
+    quoted = await resolve_quoted_media(
+        bot,
+        reply_id,
+        group_id=group_id,
+        user_id=user_id,
+        message_type=message_type,
+    )
     text = quoted.get("text", "")
     images = quoted.get("images", [])
-    if text or images:
-        return text, images
+    files = quoted.get("files") or []
+    if text or images or files:
+        return text, images, files
     # M13：get_msg 对被转发消息同样只回 forward 段，按其中的 id 二段解析
     fwd_id = quoted.get("forward_id") or ""
     if fwd_id:
-        return await _quoted_forward_content(bot, fwd_id, group_id)
-    return "", []
+        return await _quoted_forward_content(
+            bot, fwd_id, group_id, user_id=user_id, message_type=message_type
+        )
+    return "", [], []
 
 
-async def _resolve_forward(bot, forward_id, group_id=None) -> dict:
+async def _resolve_forward(
+    bot, forward_id, group_id=None, user_id=None, message_type=None
+) -> dict:
     if bot is None:
         return {"texts": [], "images": [], "count": 0, "shown": 0}
     return await resolve_forward_content(
-        bot, forward_id, total_cap=_MAX_FORWARD_TOTAL, group_id=group_id
+        bot,
+        forward_id,
+        total_cap=_MAX_FORWARD_TOTAL,
+        group_id=group_id,
+        user_id=user_id,
+        message_type=message_type,
     )
 
 
 async def _quoted_forward_content(
-    bot, forward_id, group_id=None
-) -> tuple[str, list[MediaItem]]:
-    """被引用的合并转发 → (文本, 图片)。取不到返回 ("", [])。
+    bot, forward_id, group_id=None, user_id=None, message_type=None
+) -> tuple[str, list[MediaItem], list[dict]]:
+    """被引用的合并转发 → (文本, 图片, 文件段)。取不到返回 ("", [], [])。
 
     与直发转发（``_build`` 的 forward 分支）共用 ``resolve_forward_content``，
     但正文仍包在「引用消息」围栏里——对模型来说它本质是"用户引用的内容"，
     不是用户自己发的话（不可信数据的定性不变，AGENTS.md §4）。
     """
-    fwd = await _resolve_forward(bot, forward_id, group_id)
+    fwd = await _resolve_forward(
+        bot,
+        forward_id,
+        group_id,
+        user_id=user_id,
+        message_type=message_type,
+    )
     if not fwd.get("count"):
         if fwd.get("error"):
             logger.warning(
                 "引用的合并转发内容未获取：id=%s err=%s", forward_id, fwd["error"]
             )
-        return "", []
+        return "", [], []
     head = f"合并转发（共 {fwd['count']} 条"
     if fwd.get("shown") and fwd["shown"] < fwd["count"]:
         head += f"，仅前 {fwd['shown']} 条摘录"
     head += "）内容："
     body = head + "；".join(fwd.get("texts") or [])
     images = fwd.get("images", []) or []
+    files = fwd.get("files") or []
     if body == head:
         # 有节点但一条文本都没有（纯图片/表情转发）：只回图片，空正文不能当成功
-        return "", images
+        return "", images, files
     logger.info(
         "引用的合并转发已解析：id=%s count=%s shown=%s text_len=%d imgs=%d",
         forward_id,
@@ -698,7 +763,7 @@ async def _quoted_forward_content(
         len(body),
         len(images),
     )
-    return body, images
+    return body, images, files
 
 
 # ---------- 图片处理 ----------
@@ -870,16 +935,9 @@ async def build_payload(event, user_id: str, group_id: str | None) -> dict:
 async def _build(event, user_id: str, group_id: str | None, base: dict) -> dict:
     segs = _coerce_segments(event.get_message())
     self_id = str(getattr(event, "self_id", "") or "")
-    # 「@ 了谁」要带名字：at 段只有 QQ 号，模型只能拿消息里的字面名字猜发言者，
-    # 线上（2026-10-24）因此把被 @ 的成员当成对话参与者并替它编了话。
-    # 无 at 目标 → 一个接口调用都不发（绝大多数消息如此）。
-    at_ids = at_target_ids(segs, self_id)
-    at_names: dict[str, str] = {}
-    if at_ids and group_id:
-        at_names = await resolve_at_names(
-            _try_get_bot(self_id or None), group_id, at_ids
-        )
-    user_text = _build_user_text(event, at_names)
+    # 当前用户消息里的 at 只保留 QQ 锚点；群名片由其他成员控制，不能跨用户
+    # 进入无围栏的 user prompt。引用/转发仍按各自围栏解析名字。
+    user_text = _build_user_text(event)
     asks_image = bool(_IMAGE_REF_RE.search(user_text))
 
     seg_types = [_seg_info(s)[0] for s in segs]
@@ -909,6 +967,25 @@ async def _build(event, user_id: str, group_id: str | None, base: dict) -> dict:
     extra_context: list[str] = []
     quoted_imgs: list[MediaItem] = []
     fwd_imgs: list[MediaItem] = []
+
+    # ---- 文档（PDF/文本）：收到即下载登记，供 doc_read 按需读取 ----
+    # 为什么不等模型调用再下载：QQ 文件 URL 带签名时效，过期就取不到；7 天
+    # 追问需要原文。失败/超限也登记一条（带原因），doc_list/doc_read 能如实
+    # 告知用户，而不是让模型继续猜「文件在哪」。
+    # 先做一次便宜的段过滤再取 bot：没有文件段时一个 API/路由都不碰
+    # （现有用例锁定了「无 at/无引用不取 bot」）。
+    doc_results: list[str] = []
+    if doc_file_items(segs):
+        doc_results = await ingest_documents(
+            segs=segs,
+            user_id=user_id,
+            group_id=group_id,
+            uploader_name=_current_sender_card(event),
+            message_id=str(getattr(event, "message_id", "") or ""),
+            bot=_try_get_bot(self_id or None),
+        )
+    if doc_results:
+        notes.extend(doc_results)
 
     # bot 仅在需要调 API 时才取；有引用时也要取——event.reply 可能"存在但内容为空"
     # （如群文件方式发送的图片），需要按 reply_id 调 get_msg 兜底（见 _resolve_reply）
@@ -941,7 +1018,18 @@ async def _build(event, user_id: str, group_id: str | None, base: dict) -> dict:
     from .acl import is_superuser_id
 
     is_trusted_channel = bool(not group_id and is_superuser_id(user_id))
-    quoted_text, quoted_imgs = await _resolve_reply(event, bot, group_id)
+    quoted_text, quoted_imgs, quoted_files = await _resolve_reply(event, bot, group_id)
+    if quoted_files:
+        notes.extend(
+            await ingest_documents(
+                segs=[{"type": "file", "data": data} for data in quoted_files],
+                user_id=user_id,
+                group_id=group_id,
+                uploader_name="引用消息",
+                message_id=f"{getattr(event, 'message_id', '') or ''}:quote",
+                bot=bot,
+            )
+        )
     if quoted_text or quoted_imgs:
         sender_desc = _quoted_sender_desc(getattr(reply_obj, "sender", None))
         if sender_desc and _quoted_from_self(reply_obj, self_id):
@@ -984,7 +1072,7 @@ async def _build(event, user_id: str, group_id: str | None, base: dict) -> dict:
                 )
         else:
             extra_context.append("（被引用的消息含图片，见下方图片列表）")
-    elif reply_obj is not None or "reply" in seg_types:
+    elif (reply_obj is not None or "reply" in seg_types) and not quoted_files:
         # 有引用却取不到任何内容：必须显式告知，否则模型只看到一个「你怎么看」，
         # 会拿对话历史/记忆瞎猜（线上实测：回答成了群里更早那张图的主题）
         logger.warning(
@@ -995,8 +1083,26 @@ async def _build(event, user_id: str, group_id: str | None, base: dict) -> dict:
 
     # ---- 合并转发(forward)解析 ----
     if forward_id is not None:
-        fwd = await _resolve_forward(bot, forward_id, group_id)
+        fwd = await _resolve_forward(
+            bot,
+            forward_id,
+            group_id,
+            user_id=user_id,
+            message_type="group" if group_id else "private",
+        )
         fwd_imgs = fwd.get("images", []) or []
+        fwd_files = fwd.get("files") or []
+        if fwd_files:
+            notes.extend(
+                await ingest_documents(
+                    segs=[{"type": "file", "data": data} for data in fwd_files],
+                    user_id=user_id,
+                    group_id=group_id,
+                    uploader_name="转发消息",
+                    message_id=f"{getattr(event, 'message_id', '') or ''}:forward",
+                    bot=bot,
+                )
+            )
         if fwd.get("count"):
             head = f"合并转发（共 {fwd['count']} 条"
             if fwd.get("shown") and fwd["shown"] < fwd["count"]:
@@ -1089,7 +1195,13 @@ async def _build(event, user_id: str, group_id: str | None, base: dict) -> dict:
         and not has_quote
     ):
         if bot is not None:
-            fetched = await resolve_quoted_media(bot, history_mid)
+            fetched = await resolve_quoted_media(
+                bot,
+                history_mid,
+                group_id=group_id,
+                user_id=user_id,
+                message_type="group",
+            )
             history_imgs = [
                 m for m in (fetched.get("images") or []) if m.kind == "image"
             ]
@@ -1155,6 +1267,16 @@ async def _build(event, user_id: str, group_id: str | None, base: dict) -> dict:
                 quoted_imgs + fwd_imgs + history_imgs, len(direct_media) + 1
             ):
                 notes.append(f"[图片{i} 来自引用/转发消息（{_display_key(item.key)}）]")
+
+    # ---- 文档提示：让模型知道本会话最近有什么文件可读 ----
+    # 群聊只在用户话里带意图词时提示（方案：@ 且带意图才读），避免每轮都为
+    # 无关文件烧 token；私聊只有本人，始终提示。
+    if doc_config.enabled() and (not group_id or doc_config.has_intent(user_text)):
+        hint = recent_documents_hint(
+            doc_config.scope_key(user_id, group_id), doc_config.recent_limit()
+        )
+        if hint:
+            notes.append(hint)
 
     # ---- 组装文本 ----
     text = user_text

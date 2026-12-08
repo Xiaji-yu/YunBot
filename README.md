@@ -1,7 +1,7 @@
 # YunBot
 
 ![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue)
-![Version](https://img.shields.io/badge/version-1.1.0-blue)
+![Version](https://img.shields.io/badge/version-1.2.0-blue)
 ![Status](https://img.shields.io/badge/status-stable-green)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -106,8 +106,11 @@ source .venv/bin/activate
 # python3 -m venv .venv
 # pip install -e ".[dev]"
 
-cp .env.example .env
-# 编辑 .env：填入 LLM 配置、数据库地址、协议端鉴权
+python scripts/deploy.py env      # 最小模板 → .env（只含 6 个核心键）
+# 编辑 .env：填 LLM 三件套、SUPERUSERS、ALLOWED_GROUPS
+# 需要全量配置项参考时用：python scripts/deploy.py env --full
+
+# 也可手工复制（等价）：cp .env.minimal.example .env
 
 # 点歌功能需要 ffmpeg（不装不报错，但点歌技能静默不注册）
 sudo apt install -y ffmpeg
@@ -138,7 +141,7 @@ python scripts/deploy.py all          # env → 预检 → 装依赖 → 起本�
 | 命令 | 作用 |
 |---|---|
 | `check` | 只读预检：Python≥3.11、平台提示、LLM 三件套 / `SUPERUSERS` 占位 / PG 可达性、时区与 CWD 提醒。**放行门**（strict）：配置类问题必须处理 |
-| `env` | `.env.example → .env`（已存在则拒绝覆盖；`--force` 先备份再重建，备份 0600） |
+| `env` | 最小模板 → `.env`（默认只含 6 个核心键；`--full` 用全量 `.env.example`；已存在则拒绝覆盖，`--force` 先备份再重建，备份 0600） |
 | `install [--dev]` | 建 `.venv` + `uv sync --locked`（`--dev` 连带 pytest/ruff）；**需要 uv**，缺失时明确报错，不回退 pip（避免绕过 `uv.lock`） |
 | `db [--down]` | `docker compose up -d db` 并轮询到 healthy；`--down` 只停、保留数据卷 |
 | `systemd [--install] [--user] [--run-as NAME]` | 生成常驻 unit（绝对路径 `WorkingDirectory`、`EnvironmentFile=.env`、`Restart=always` + `ProtectSystem=strict` 等硬化）；默认只预览，`--install` 才落盘（system 级需 sudo），**不 enable/start** |
@@ -209,7 +212,7 @@ B 步的 `os.execve` 只带启动时抓的出生环境快照，不会重读文�
 
 ## 配置速查
 
-全部配置项、默认值与语义见 [docs/configuration.md](docs/configuration.md)；`.env.example` 是**唯一事实源**（每个键一行注释，含「值内出现 `#` 需加引号」的写法约定）。
+全部配置项、默认值与语义见 [docs/configuration.md](docs/configuration.md)；`.env.example` 是**全量事实源**（每个键一行注释，含「值内出现 `#` 需加引号」的写法约定）。启动只需 [`.env.minimal.example`](.env.minimal.example) 里的 6 个核心键（LLM 三件套、`SUPERUSERS`、`ALLOWED_GROUPS`、协议端 token），其余都有默认值。
 
 > **标注约定**：**必配** = 不设置则该功能不可用（示例值只是占位符）；**选配** = 有可用默认值或仅用于调优。
 
@@ -236,7 +239,7 @@ B 步的 `os.execve` 只带启动时抓的出生环境快照，不会重读文�
 
 | 主题 | 功能 |
 |---|---|
-| 消息与媒体 | 私聊直答 / 群聊唤醒词或 @ / 防抖合并 / 群聊上下文 / 图片识别 / 引用与转发解析 / 长回复分层投递与出站节流 |
+| 消息与媒体 | 私聊直答 / 群聊唤醒词或 @ / 防抖合并 / 群聊上下文 / 图片识别 / PDF 与文本读取 / 引用与转发解析 / 长回复分层投递与出站节流 |
 | 记忆与知识库 | 长期事实（按会话作用域） / 历史裁剪与滚动摘要 / 对话时间线警示 / 公共知识库（摄取·蒸馏·检索） / MediaWiki 直查 |
 | 群组与社区 | 群发言榜与词云（opt-in） / 群消息原文归档（opt-in、仅 PG） / 定时提醒 / 定时内容推送 / 主动联系（沉默检测器，默认关闭） |
 | 工具、沙箱与权限 | skills 工具集 / 工作区与命令白名单 / SSH 只读诊断 / 权限级别（low/medium/high）与管理员动作类 / run_shell / db_query / 自定义 *.py 工具技能（data/skills） |

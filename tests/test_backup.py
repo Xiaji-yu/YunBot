@@ -5,6 +5,7 @@
 现在必须 `conn.cursor(...)` 分批 + 每批 to_thread 序列化，失败清理 `.part`。
 """
 
+import asyncio
 import gzip
 import hashlib
 import json
@@ -922,7 +923,7 @@ class TestRestoreSqlNoDeadlock:
         class _Stdout:
             def read(self):
                 read_started.set()
-                release.wait(timeout=5)
+                release.wait()
                 return b""
 
         class _Proc:
@@ -948,14 +949,27 @@ class TestRestoreSqlNoDeadlock:
             B.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0)
         )
         monkeypatch.setattr(B.subprocess, "Popen", lambda cmd, **k: _Proc(cmd))
-        try:
-            with pytest.raises(RuntimeError, match="恢复超时"):
+        errors: list[Exception] = []
+
+        def run_restore():
+            try:
                 B._restore_sql(
                     "postgresql://u:S3cr3t!pw@h:5432/yunbot_scratch", dump, False
                 )
+            except Exception as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=run_restore, daemon=True)
+        thread.start()
+        thread.join(timeout=2)
+        try:
+            assert not thread.is_alive(), "stdout 未释放时 wait(timeout) 仍必须可达"
             assert read_started.is_set()
+            assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+            assert "恢复超时" in str(errors[0])
         finally:
             release.set()
+            thread.join(timeout=2)
 
 
 # ==========================================================================
@@ -1434,3 +1448,315 @@ class TestUsbScriptGuards:
         assert "yunbot-2026-10-18" in remaining  # mtime 较新，必须留
         assert len(remaining) == 8  # 7 旧 + 当天
         assert f"yunbot-{today:%Y-%m-%d}" in remaining
+
+
+class TestArchiveRestoreStreaming:
+    """归档回灌不得物化全量 records，会话缓存必须有界。"""
+
+    class _Tx:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    class _Conn:
+        def __init__(self):
+            self.connected = False
+            self.closed = False
+
+        def transaction(self):
+            return TestArchiveRestoreStreaming._Tx()
+
+        async def execute(self, *_a, **_k):
+            return "INSERT 0 1"
+
+        async def close(self):
+            self.closed = True
+
+    @pytest.mark.asyncio
+    async def test_formal_restore_consumes_records_while_connected(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from agentcore.backup import archive_restore as mod
+
+        conn = self._Conn()
+
+        class Archive:
+            def iter_records(self, *_a, **_k):
+                yield {"id": 1, "user_id": "u", "group_id": None}
+                assert conn.connected, "不得在连接数据库前把整个归档读进内存"
+                yield {"id": 2, "user_id": "u", "group_id": None}
+
+        async def connect(_url):
+            conn.connected = True
+            return conn
+
+        async def find(_conn, user, group, _stats):
+            return 1
+
+        monkeypatch.setattr(mod, "MessageArchive", lambda _p: Archive())
+        monkeypatch.setitem(sys.modules, "asyncpg", SimpleNamespace(connect=connect))
+        monkeypatch.setattr(mod, "_find_or_create_session", find)
+        out = await mod.restore_from_archive(
+            "postgresql://x/y", "unused", dry_run=False
+        )
+        assert out["records"] == 2 and out["messages_inserted"] == 2
+        assert conn.closed
+
+    @pytest.mark.asyncio
+    async def test_session_cache_is_bounded_lru(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from agentcore.backup import archive_restore as mod
+
+        conn = self._Conn()
+        calls = []
+
+        class Archive:
+            def iter_records(self, *_a, **_k):
+                for n in (1, 2, 3, 1):
+                    yield {"id": n, "user_id": str(n), "group_id": None}
+
+        async def connect(_url):
+            conn.connected = True
+            return conn
+
+        async def find(_conn, user, _group, _stats):
+            calls.append(user)
+            return len(calls)
+
+        monkeypatch.setattr(mod, "MessageArchive", lambda _p: Archive())
+        monkeypatch.setitem(sys.modules, "asyncpg", SimpleNamespace(connect=connect))
+        monkeypatch.setattr(mod, "_find_or_create_session", find)
+        monkeypatch.setattr(mod, "_SESSION_CACHE_MAX", 2)
+        out = await mod.restore_from_archive(
+            "postgresql://x/y", "unused", dry_run=False
+        )
+        assert out["records"] == 4
+        assert calls == ["1", "2", "3", "1"], "LRU 淘汰后重新访问必须重新查/建会话"
+
+    @pytest.mark.asyncio
+    async def test_dry_run_counts_without_connecting(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from agentcore.backup import archive_restore as mod
+
+        class Archive:
+            def iter_records(self, *_a, **_k):
+                yield {"id": 1, "user_id": "u", "group_id": None}
+                yield {"id": 2, "user_id": "u", "group_id": None}
+
+            def days(self, **_k):
+                return ["2026-12-07"]
+
+        async def forbidden(_url):
+            raise AssertionError("dry-run 不得连接数据库")
+
+        monkeypatch.setattr(mod, "MessageArchive", lambda _p: Archive())
+        monkeypatch.setitem(sys.modules, "asyncpg", SimpleNamespace(connect=forbidden))
+        out = await mod.restore_from_archive("postgresql://x/y", "unused", dry_run=True)
+        assert out == {
+            "status": "dry-run",
+            "records": 2,
+            "sessions": 1,
+            "days": ["2026-12-07"],
+            "first_id": 1,
+            "last_id": 2,
+        }
+
+
+class TestFullReviewBackupSafety:
+    """REVIEW-full-4aa677a：H9/M24/M30 与敏感复制窗口回归。"""
+
+    def test_transient_read_error_is_retained_by_prune(self, tmp_path, monkeypatch):
+        p = tmp_path / "yunbot-2026-12-07.sql.gz"
+        with gzip.open(p, "wb") as fh:
+            fh.write(b"SELECT 1;\n")
+
+        def denied(*_a, **_k):
+            raise PermissionError("transient NFS read error")
+
+        monkeypatch.setattr(db_backup.gzip, "open", denied)
+        check = db_backup.verify_backup(p)
+        assert check["ok"] is False and check["status"] == "unreadable"
+        assert db_backup.prune_backups(tmp_path, keep=1) == []
+        assert p.exists(), "瞬时 I/O 错误不是损坏证明，绝不能删备份"
+
+    def test_proven_corruption_is_still_pruned(self, tmp_path):
+        p = tmp_path / "yunbot-2026-12-07.sql.gz"
+        p.write_bytes(b"not gzip")
+        check = db_backup.verify_backup(p)
+        assert check["ok"] is False and check["status"] == "corrupt"
+        assert db_backup.prune_backups(tmp_path, keep=1) == [p.name]
+        assert not p.exists()
+
+    def test_unreadable_backups_are_observable_and_outside_rotation(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """不可读备份仍 fail-closed 保留，但必须明确告警其不参与轮转的涨盘风险。"""
+        import logging
+
+        old = tmp_path / "yunbot-2026-12-01.sql.gz"
+        new = tmp_path / "yunbot-2026-12-02.sql.gz"
+        unreadable = tmp_path / "yunbot-2026-12-03.sql.gz"
+        for path, payload in (
+            (old, b"old backup"),
+            (new, b"new backup"),
+            (unreadable, b"unreadable backup"),
+        ):
+            with gzip.open(path, "wb") as fh:
+                fh.write(payload)
+        os.utime(old, (1000, 1000))
+        os.utime(new, (2000, 2000))
+        os.utime(unreadable, (3000, 3000))
+        real_open = db_backup.gzip.open
+
+        def deny_one(path, *args, **kwargs):
+            if Path(path) == unreadable:
+                raise PermissionError("transient NFS read error")
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(db_backup.gzip, "open", deny_one)
+        with caplog.at_level(logging.ERROR, logger=db_backup.__name__):
+            removed = db_backup.prune_backups(tmp_path, keep=1)
+
+        assert removed == [old.name], "不可读文件不得挤占可读备份的 keep 名额"
+        assert new.exists() and unreadable.exists()
+        assert "1 份备份不可读" in caplog.text
+        assert f"共 {unreadable.stat().st_size} 字节" in caplog.text
+        assert "不参与 keep=1 轮转" in caplog.text
+        assert "只增不减" in caplog.text
+        assert "修复权限/存储 I/O" in caplog.text
+
+    def test_unreadable_checksum_sidecar_fails_restore(self, tmp_path, monkeypatch):
+        p = tmp_path / "yunbot-2026-12-07.sql.gz"
+        with gzip.open(p, "wb") as fh:
+            fh.write(b"SELECT 1;\n")
+        sidecar = Path(f"{p}.sha256")
+        sidecar.write_text("deadbeef\n", encoding="utf-8")
+        real_read = Path.read_text
+
+        def denied(self, *args, **kwargs):
+            if self == sidecar:
+                raise PermissionError("sidecar unreadable")
+            return real_read(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", denied)
+        check = db_backup.verify_backup(p)
+        assert check["ok"] is False
+        assert check["status"] == "unreadable"
+        assert check["checksum"] == "unreadable"
+
+        async def forbidden(*_a, **_k):
+            raise AssertionError("sidecar 不可读时绝不能进入恢复执行体")
+
+        monkeypatch.setattr(db_backup, "_restore_sql", forbidden)
+        with pytest.raises(RuntimeError, match="sidecar 不可读"):
+            asyncio.run(db_backup.restore_database("postgresql://u:p@host/db", p))
+
+    def test_same_day_backup_never_overwrites(self, tmp_path):
+        first = db_backup._backup_path(tmp_path, "yunbot", ".sql.gz")
+        first.write_bytes(b"first")
+        second = db_backup._backup_path(tmp_path, "yunbot", ".sql.gz")
+        assert second != first
+        second.write_bytes(b"second")
+        assert first.read_bytes() == b"first"
+        assert second.read_bytes() == b"second"
+
+    def test_restore_snapshot_forces_pg_dump(self, tmp_path, monkeypatch):
+        import importlib.util
+        from types import SimpleNamespace
+
+        root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location(
+            "backup_db_cli", root / "scripts" / "backup_db.py"
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        monkeypatch.setattr(mod, "_looks_like_bot_running", lambda: False)
+        monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@host/db")
+        seen = []
+
+        async def fake_backup(_url, out_dir, **kwargs):
+            seen.append(kwargs)
+            return {"path": str(Path(out_dir) / "pre-restore-test.sql.gz")}
+
+        async def fake_restore(*_a, **_k):
+            return {"restored": True}
+
+        monkeypatch.setattr(mod, "backup_database", fake_backup)
+        monkeypatch.setattr(mod, "restore_database", fake_restore)
+        args = SimpleNamespace(
+            file="source.sql.gz",
+            yes=True,
+            dry_run=False,
+            dir=str(tmp_path),
+            keep=7,
+            force=False,
+            allow_newer_schema=False,
+        )
+        mod.cmd_restore(args)
+        assert seen[0]["strategy"] == "pg_dump", (
+            "恢复前快照绝不能回退到没有 DDL 的 JSONL"
+        )
+
+    def test_mirror_copy_has_no_copy2_window(self, tmp_path, monkeypatch):
+        src = tmp_path / "src" / "messages-2026-12-07.jsonl.gz"
+        src.parent.mkdir()
+        src.write_bytes(b"payload")
+        src.chmod(0o600)
+
+        real_copy = db_backup.shutil.copy2
+
+        def checked(_src, dst):
+            assert stat.S_IMODE(Path(dst).stat().st_mode) == 0o600
+            return real_copy(_src, dst)
+
+        monkeypatch.setattr(db_backup.shutil, "copy2", checked)
+        ok, dst = db_backup._mirror_backup(src, tmp_path / "mirror", keep=5)
+        assert ok and dst
+        assert stat.S_IMODE(Path(dst).stat().st_mode) == 0o600
+
+    def test_mirror_copy_failure_preserves_old_destination(self, tmp_path, monkeypatch):
+        src = tmp_path / "src.sql.gz"
+        src.write_bytes(b"new")
+        dst = tmp_path / "mirror.sql.gz"
+        dst.write_bytes(b"old-good-backup")
+
+        def broken_copy(_src, tmp):
+            Path(tmp).write_bytes(b"partial")
+            raise OSError("NAS disconnected")
+
+        monkeypatch.setattr(db_backup.shutil, "copy2", broken_copy)
+        with pytest.raises(OSError, match="NAS disconnected"):
+            db_backup._copy2_0600(src, dst)
+        assert dst.read_bytes() == b"old-good-backup"
+        assert list(tmp_path.glob(".mirror.sql.gz.*.tmp")) == []
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics")
+    def test_part_open_rejects_symlink(self, tmp_path):
+        target = tmp_path / "target"
+        target.write_bytes(b"keep")
+        part = tmp_path / "backup.sql.gz.part"
+        part.symlink_to(target)
+        with pytest.raises(OSError):
+            db_backup._open_part_0600(part)
+        assert target.read_bytes() == b"keep"
+
+    def test_backup_enabled_invalid_string_warns(self, monkeypatch, caplog):
+        from plugins.qq_agent_adapter import _register_backup_jobs
+
+        class _Scheduler:
+            def __init__(self):
+                self.jobs = []
+
+            def add_cron(self, job_id, _cron, _func, *, name=""):
+                self.jobs.append(job_id)
+                return True
+
+        monkeypatch.setenv("AGENT_BACKUP_ENABLED", "disabled")
+        scheduler = _Scheduler()
+        _register_backup_jobs(scheduler, None, {})
+        assert scheduler.jobs == ["db_backup"]  # 缺省仍开，但脏值不能再静默
+        assert "AGENT_BACKUP_ENABLED" in caplog.text and "不是布尔值" in caplog.text

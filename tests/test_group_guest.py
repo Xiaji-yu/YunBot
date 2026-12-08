@@ -219,6 +219,57 @@ class TestGuestSkillDrift:
         assert _group_extra_skills() == {"a", "b"}
 
 
+class TestSearchGuestAxis:
+    """M-1（REVIEW-4aa677a..7553fa1）：搜索是 public 且满足访客四标准。
+
+    ``install()`` 的 sessions 收窄要求 manifest 显式 ``guest=True``；缺了就是
+    群聊搜索静默失效（schema 不可见 + execute 拒绝）——1.2.0 的功能回归。
+    """
+
+    def test_search_web_visible_in_group(self, monkeypatch):
+        from agentcore.skills import search as search_mod
+        from agentcore.skills.registry import SkillRegistry
+
+        class _Cfg:
+            max_results = 5
+
+        class _State:
+            cfg = _Cfg()
+
+        monkeypatch.setattr(search_mod, "get_search_client", lambda: _State())
+        manifest, handler = search_mod.create_search_skill()
+        r = SkillRegistry(_AllowAllChecker())
+        r.install(manifest, handler=handler)
+        names = [s["function"]["name"] for s in r.get_schemas("guest", "999")]
+        assert "search_web" in names
+        assert r.skills["search_web"].sessions == "all"
+
+    def test_search_multi_manifest_declares_guest(self):
+        """search_multi 的 manifest 在 builtin.py 内联构造（无工厂可调）——用 AST
+        钉住 guest=True（删掉即红），避免注册全量内置技能带来的副作用。"""
+        tree = ast.parse(
+            (ROOT / "agentcore" / "skills" / "builtin.py").read_text(encoding="utf-8")
+        )
+        found = False
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            if not (isinstance(fn, ast.Name) and fn.id == "SkillManifest"):
+                continue
+            name_kw = next((kw for kw in node.keywords if kw.arg == "name"), None)
+            if name_kw is None or not isinstance(name_kw.value, ast.Constant):
+                continue
+            if name_kw.value.value != "search_multi":
+                continue
+            found = True
+            guest_kw = next((kw for kw in node.keywords if kw.arg == "guest"), None)
+            assert guest_kw is not None and guest_kw.value.value is True, (
+                "search_multi 缺 guest=True → 群聊搜索失效"
+            )
+        assert found, "builtin.py 里找不到 search_multi 的 manifest"
+
+
 class TestSecretPathGuards:
     """敏感路径必须被 gitignore（H3 的 main 变体 + cgroup/personas 新目录）。"""
 

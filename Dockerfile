@@ -14,7 +14,7 @@
 ARG PYTHON_VERSION=3.12
 
 # ---------------------------------------------------------------- builder
-FROM python:${PYTHON_VERSION}-slim-bookworm AS builder
+FROM python:${PYTHON_VERSION}-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS builder
 
 # uv 从 PyPI 装进 builder：ghcr.io 的官方静态镜像实测拉取极慢（23MB 要几分钟），
 # 而 files.pythonhosted.org 秒级。关键不是来源而是语义——uv sync --locked 会校验
@@ -99,10 +99,10 @@ RUN python -c "import bot"
 # （debian multiarch：/lib/<tuple>-linux-gnu，amd64=x86_64、arm64=aarch64），
 # 所以下面取 libpq 的那行必须用 glob 而不是写死 tuple——写死会让另一半架构
 # lstat 失败、整个构建中止（2026-10-27 绿联 ARM NAS 实测）。
-FROM postgres:16-bookworm AS pgtools
+FROM postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37 AS pgtools
 
 # ---------------------------------------------------------------- runtime
-FROM python:${PYTHON_VERSION}-slim-bookworm AS runtime
+FROM python:${PYTHON_VERSION}-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS runtime
 
 # 系统依赖。缺任何一样都是**静默降级**——不报错，只是功能消失：
 # - ffmpeg：点歌 silk 转码探测 PATH 里的 ffmpeg（agentcore/music/silk.py），
@@ -208,7 +208,7 @@ EXPOSE 8080
 # （如 `autoheal`）或把 healthcheck 换成能穿透到 driver 的探针。docs/operations.md
 # 「容器化部署」已把这条写给运维。
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD python -c "import socket;s=socket.create_connection(('127.0.0.1',8080),3);s.close()"
+    CMD python -c "import os,socket;s=socket.create_connection(('127.0.0.1',int(os.environ.get('PORT','8080'))),3);s.close()"
 
 ENTRYPOINT ["docker-entrypoint.sh"]
 CMD ["python", "bot.py"]

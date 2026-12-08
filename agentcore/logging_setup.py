@@ -77,7 +77,7 @@ def bridge_loguru(handler: logging.Handler) -> bool:
                     level,
                     str(rec["file"].path),
                     int(rec["line"] or 0),
-                    str(rec["message"]),
+                    log_text(str(rec["message"]), max_len=None),
                     (),
                     rec["exception"],
                 )
@@ -91,6 +91,29 @@ def bridge_loguru(handler: logging.Handler) -> bool:
     except Exception:
         logger.warning("loguru 日志桥接失败，框架日志仍只进控制台", exc_info=True)
         return False
+
+
+class _PrivateTimedRotatingFileHandler(logging.handlers.TimedRotatingFileHandler):
+    """日志只允许属主读写；轮转改名不会把旧的宽权限带到新文件。"""
+
+    def _open(self):
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        fd = os.open(self.baseFilename, flags, 0o600)
+        try:
+            os.chmod(self.baseFilename, 0o600)
+            return os.fdopen(fd, self.mode, encoding=self.encoding, errors=self.errors)
+        except Exception:
+            os.close(fd)
+            raise
+
+    def doRollover(self):
+        # 已有文件可能是升级前创建的 0644；先收紧再 rename，轮转后才能一直私有。
+        for old in Path(self.baseFilename).parent.glob(
+            f"{Path(self.baseFilename).name}.*"
+        ):
+            if old.is_file():
+                old.chmod(0o600)
+        super().doRollover()
 
 
 def setup_file_logging(
@@ -122,7 +145,11 @@ def setup_file_logging(
     path = Path(log_dir if log_dir is not None else os.getenv(DIR_ENV, "data/logs"))
     try:
         path.mkdir(parents=True, exist_ok=True)
-        handler = logging.handlers.TimedRotatingFileHandler(
+        path.chmod(0o700)
+        for old in path.glob("agent.log.*"):
+            if old.is_file():
+                old.chmod(0o600)
+        handler = _PrivateTimedRotatingFileHandler(
             path / "agent.log", when="midnight", backupCount=keep, encoding="utf-8"
         )
         handler.setFormatter(logging.Formatter(FORMAT))

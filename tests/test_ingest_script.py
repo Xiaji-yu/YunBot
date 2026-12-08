@@ -110,6 +110,63 @@ async def test_delete_failure_only_warns_and_counts_as_imported(mod, tmp_path, c
 
 
 @pytest.mark.asyncio
+async def test_prune_reports_delete_failures(mod, tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "SAMPLES_DIR", tmp_path)
+    kb = _FakeKB(delete_error=RuntimeError("db timeout"))
+    sources = [
+        {
+            "id": "1",
+            "name": "gone.md",
+            "kind": "sample",
+            "location": str(tmp_path / "gone.md"),
+        }
+    ]
+    assert await mod._prune(kb, sources, dry_run=False) == (0, 1)
+
+
+@pytest.mark.asyncio
+async def test_whole_file_cleans_all_historical_same_name_sources(mod, tmp_path):
+    from agentcore.rag.ingest import content_digest
+
+    path = _write_sample(tmp_path, "同样的内容\n")
+    digest = content_digest(path.read_text(encoding="utf-8"))
+    kb = _FakeKB()
+    newest = _old_source(mod, path, digest=digest, sid="9")
+    older = _old_source(mod, path, digest="stale", sid="3")
+
+    outcome = await mod._process_file(
+        kb,
+        path,
+        newest,
+        replace=True,
+        dry_run=False,
+        same_name=[newest, older],
+    )
+
+    assert [c[0] for c in kb.calls] == ["delete"]
+    assert kb.calls[0][1] == "3", "只删失效旧来源，保留指纹匹配的最新基准"
+    assert outcome == {"imported": 1, "dropped": 0, "cleaned": 1}
+
+
+@pytest.mark.asyncio
+async def test_whole_file_changed_deletes_every_old_same_name_source(mod, tmp_path):
+    path = _write_sample(tmp_path)
+    kb = _FakeKB()
+    olds = [
+        _old_source(mod, path, digest="stale-new", sid="9"),
+        _old_source(mod, path, digest="stale-old", sid="3"),
+    ]
+
+    outcome = await mod._process_file(
+        kb, path, olds[0], replace=True, dry_run=False, same_name=olds
+    )
+
+    assert [c[0] for c in kb.calls] == ["add", "delete", "delete"]
+    assert {c[1] for c in kb.calls[1:]} == {"9", "3"}
+    assert outcome.get("imported") == 1
+
+
+@pytest.mark.asyncio
 async def test_new_file_never_touches_delete(mod, tmp_path):
     path = _write_sample(tmp_path)
     kb = _FakeKB()
@@ -333,6 +390,28 @@ async def test_split_shadowed_old_source_prevents_false_skip(mod, tmp_path):
     assert outcome == {"cleaned": 1}
 
 
+@pytest.mark.asyncio
+async def test_split_same_digest_duplicates_keep_only_newest_canonical(mod, tmp_path):
+    from agentcore.rag.ingest import content_digest
+
+    plan = _split_plan(tmp_path)
+    kb = _FakeKB()
+    u1, u2 = plan["units"]
+    d1 = content_digest(u1["path"].read_text())
+    d2 = content_digest(u2["path"].read_text())
+    sources = [
+        _old(u1["name"], digest=d1, sid="20"),
+        _old(u1["name"], digest=d1, sid="99"),
+        _old(u2["name"], digest=d2, sid="21"),
+    ]
+
+    outcome = await mod._process_split_source(kb, plan, sources, replace=True)
+
+    assert [c[0] for c in kb.calls] == ["delete"]
+    assert kb.calls[0][1] == "99"
+    assert outcome == {"cleaned": 1}
+
+
 # ---------- 反向迁移：切块 → 不再切块（源文件变小 / 上限调大） ----------
 @pytest.mark.asyncio
 async def test_whole_file_with_stale_parts_requires_replace(mod, tmp_path):
@@ -467,6 +546,48 @@ async def test_split_unchanged_keeps_blocks_for_reuse(mod, tmp_path):
     outcome = await mod._process_split_source(kb, plan, sources, replace=False)
     assert outcome == {"skipped": 1}
     assert (plan["dir"] / "001.md").is_file()
+
+
+@pytest.mark.asyncio
+async def test_main_exit_code_reflects_prune_failure(mod, tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "load_dotenv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mod, "_load_config", lambda: {"rag": {}})
+    monkeypatch.setattr(mod, "SAMPLES_DIR", tmp_path)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    (tmp_path / "a.md").write_text("新语料", encoding="utf-8")
+
+    class _Embedding:
+        async def probe_dim(self):
+            return 8
+
+    class _KB:
+        chunk_chars = 600
+        max_chunks_per_source = 200
+
+        async def list_sources(self, limit=50):
+            return [
+                {
+                    "id": "1",
+                    "name": "gone.md",
+                    "kind": "sample",
+                    "location": str(tmp_path / "gone.md"),
+                    "meta": {},
+                }
+            ]
+
+        async def delete_source(self, source_id):
+            raise RuntimeError("delete failed")
+
+        async def add_file(self, path, name=None, kind=None):
+            return {"chunks": 1, "chunks_total": 1, "dropped": 0}
+
+    monkeypatch.setattr(
+        "agentcore.embedding.load_embedding_client_from_env", lambda: _Embedding()
+    )
+    monkeypatch.setattr("agentcore.rag.KnowledgeBase", lambda *a, **k: _KB())
+    with pytest.raises(SystemExit) as ei:
+        await mod.main(prune=True)
+    assert ei.value.code == 1
 
 
 class TestRestoreBotRunningGate:

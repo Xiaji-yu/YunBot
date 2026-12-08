@@ -65,7 +65,7 @@ data/          # 示例语料/测试数据
 
 - **`main`**：始终保持可发布（CI 绿）；不直接在 `main` 上堆未完成的改动。
 - **版本分支**：每个版本从 `main` 切一条 `release/<version>`，在其上完成该版本的收尾与修复。
-  当前版本分支：**`release/1.1.0`**（版本号 `1.1.0`，正式稳定版，以 `pyproject.toml` 为准）。
+  当前版本分支：**`release/1.2.0`**（版本号 `1.2.0`，正式稳定版，以 `pyproject.toml` 为准）。
 - **后续更新**：每次更新（功能 / 修复 / 文档）都**开新分支**——`feat/<主题>`、`fix/<主题>`，
   或下一个版本的 `release/<version>`——经 PR 合回 `main`；**不要在 `main` 或已发布的 release 分支上继续开发**。
 - **分支命名**：`release/1.0.0-beta`、`release/1.1.0`、`feat/group-stats`、`fix/runner-whitelist`。
@@ -74,8 +74,15 @@ data/          # 示例语料/测试数据
 - **发版流程**：
   1. 在 `release/<version>` 分支上确认 `pyproject.toml`、README 徽章与文档齐平——**改 `pyproject.toml` 的 version 后必须跑 `uv lock` 并提交 `uv.lock`**（lock 记录项目自身版本，`uv sync --locked` 在 CI 上会直接拒绝：`lockfile needs to be updated`，2026-11-01 发 1.0.4 实测）；
   2. 跑交付前检查清单（默认套件 + `ruff check` / `ruff format --check`；动过存储/备份再跑带 `TEST_DATABASE_URL` 的套件；`scripts/check_review_docs.py`）；
-  3. 打标签并推送：`git tag -a v<version> -m "<version>"` → `git push origin release/<version> --follow-tags`；
-  4. 在 GitHub 以该 tag 建 Release（写变更摘要）。
+  3. 将 `release/<version>` 经 PR 合入 `main`，不要在 release 分支上直接打发布 tag；
+  4. 在本地 `main` 快进到合并提交后打标签并显式推送：
+     ```bash
+     git switch main
+     git pull --ff-only origin main
+     git tag -a v<version> -m "<version>"
+     git push origin v<version>
+     ```
+  5. 在 GitHub 以该 tag 建 Release（写变更摘要）。
 
 ## Issue / PR
 

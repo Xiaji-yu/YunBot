@@ -9,6 +9,7 @@ ACL 与每目标上限、失败退避与停用告警，以及提醒与推送**�
 """
 
 import asyncio
+import datetime as dt
 import logging
 import time
 
@@ -1580,3 +1581,294 @@ class TestNotifyBudgetWiring:
         svc._budget = budget
         assert (await svc.tick())["sent"] == 1
         assert budget.by_kind("private:1") == {"push": 1, "remind": 1}
+
+
+class TestSchedulerDrain:
+    """停机 drain：停新触发、等在飞任务、deadline 后取消。"""
+
+    @pytest.mark.asyncio
+    async def test_drain_waits_for_inflight_and_blocks_new(self):
+        from agentcore.scheduler import AgentScheduler, _guard
+
+        sched = AgentScheduler()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls = []
+
+        async def blocking():
+            calls.append("blocking")
+            started.set()
+            await release.wait()
+
+        async def late():
+            calls.append("late")
+
+        task = asyncio.create_task(
+            _guard(blocking, "x", sched._inflight, lambda: sched._draining)()
+        )
+        await started.wait()
+        drain_task = asyncio.create_task(sched.drain(timeout=1))
+        await asyncio.sleep(0)
+        await _guard(late, "late", sched._inflight, lambda: sched._draining)()
+        assert calls == ["blocking"], "drain 开始后不得再执行新任务"
+        release.set()
+        await drain_task
+        await task
+        assert calls == ["blocking"]
+
+    @pytest.mark.asyncio
+    async def test_drain_cancels_after_deadline(self):
+        from agentcore.scheduler import AgentScheduler, _guard
+
+        sched = AgentScheduler()
+        started = asyncio.Event()
+
+        async def blocked():
+            started.set()
+            await asyncio.Event().wait()
+
+        task = asyncio.create_task(
+            _guard(blocked, "x", sched._inflight, lambda: sched._draining)()
+        )
+        await started.wait()
+        await asyncio.wait_for(sched.drain(timeout=0.02), timeout=1)
+        assert task.cancelled()
+        assert sched._inflight == set()
+
+    @pytest.mark.asyncio
+    async def test_drain_zero_timeout_waits_without_cancelling(self):
+        """L（线4）：`timeout=0` = 不限时（无 deadline），docstring 声明后行为必须吻合。
+
+        在飞任务自然结束后 drain 才返回：不取消、不打 ERROR。
+        """
+        from agentcore.scheduler import AgentScheduler, _guard
+
+        sched = AgentScheduler()
+        started = asyncio.Event()
+        finished = []
+
+        async def slow():
+            started.set()
+            await asyncio.sleep(0.05)
+            finished.append("done")
+
+        task = asyncio.create_task(
+            _guard(slow, "x", sched._inflight, lambda: sched._draining)()
+        )
+        await started.wait()
+        await asyncio.wait_for(sched.drain(timeout=0), timeout=2)
+        assert finished == ["done"]
+        assert not task.cancelled()
+        assert sched._inflight == set()
+
+
+class TestFullReviewSchedulerSafety:
+    """REVIEW-full-4aa677a：L22 午夜语义与 M28 先占用后投递。"""
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "今天晚上12点",
+                dt.datetime(
+                    2026, 12, 8, 0, 0, tzinfo=dt.timezone(dt.timedelta(hours=8))
+                ),
+            ),
+            (
+                "明天凌晨12点",
+                dt.datetime(
+                    2026, 12, 8, 0, 0, tzinfo=dt.timezone(dt.timedelta(hours=8))
+                ),
+            ),
+            (
+                "明天晚上12点",
+                dt.datetime(
+                    2026, 12, 9, 0, 0, tzinfo=dt.timezone(dt.timedelta(hours=8))
+                ),
+            ),
+            (
+                "3天后晚上12点",
+                dt.datetime(
+                    2026, 12, 11, 0, 0, tzinfo=dt.timezone(dt.timedelta(hours=8))
+                ),
+            ),
+            # 「半夜 12 点」= 当天 24:00；旧实现不认「半夜」→ 中午 12:00
+            (
+                "今天半夜12点",
+                dt.datetime(
+                    2026, 12, 8, 0, 0, tzinfo=dt.timezone(dt.timedelta(hours=8))
+                ),
+            ),
+            (
+                "明天半夜12点",
+                dt.datetime(
+                    2026, 12, 9, 0, 0, tzinfo=dt.timezone(dt.timedelta(hours=8))
+                ),
+            ),
+            # 「半夜 3 点」保持 03:00（半夜不进 _PERIOD_HINT，否则被加成 15:00）
+            (
+                "明天半夜3点",
+                dt.datetime(
+                    2026, 12, 8, 3, 0, tzinfo=dt.timezone(dt.timedelta(hours=8))
+                ),
+            ),
+        ],
+    )
+    def test_midnight_natural_language(self, text, expected):
+        import datetime as dt
+
+        from agentcore.scheduler.reminder import parse_when
+
+        now = dt.datetime(2026, 12, 7, 10, 0, tzinfo=dt.timezone(dt.timedelta(hours=8)))
+        parsed = parse_when(text, now)
+        assert parsed["ok"] is True
+        assert dt.datetime.fromtimestamp(parsed["run_at"], now.tzinfo) == expected
+
+    def test_daily_midnight_is_zero_hour(self):
+        import datetime as dt
+
+        from agentcore.scheduler.reminder import parse_when
+
+        now = dt.datetime(2026, 12, 7, 10, 0, tzinfo=dt.timezone(dt.timedelta(hours=8)))
+        parsed = parse_when("每天晚上12点", now)
+        assert parsed["cron"] == "0 0 * * *"
+
+    @pytest.mark.asyncio
+    async def test_reminder_claims_before_send_and_claim_failure_is_zero_send(self):
+        from agentcore.memory.store import InMemoryMemoryStore
+        from agentcore.scheduler.reminder import ReminderService
+
+        store = InMemoryMemoryStore()
+        await store.schedule_add(
+            kind="once",
+            target="private:1",
+            message="喝水",
+            user_id="1",
+            next_run=time.time() - 1,
+        )
+        events = []
+
+        class _Sink(_FakeSink):
+            async def send_once(self, target, message, *, ref=""):
+                events.append("send")
+                return await super().send_once(target, message, ref=ref)
+
+        real_mark = store.schedule_mark_fired
+
+        async def mark(sid, next_run):
+            events.append("mark")
+            await real_mark(sid, next_run)
+
+        store.schedule_mark_fired = mark
+        sink = _Sink()
+        await ReminderService(store, sink).tick()
+        assert events == ["mark", "send"], "必须先写调度状态再发送"
+
+        store2 = InMemoryMemoryStore()
+        await store2.schedule_add(
+            kind="once",
+            target="private:1",
+            message="喝水",
+            user_id="1",
+            next_run=time.time() - 1,
+        )
+        sink2 = _FakeSink()
+
+        async def denied(*_a, **_k):
+            raise RuntimeError("state write failed")
+
+        store2.schedule_mark_fired = denied
+        with pytest.raises(RuntimeError, match="state write failed"):
+            await ReminderService(store2, sink2).tick()
+        assert sink2.sent == [], "状态无法占用时不得发送"
+
+    @pytest.mark.asyncio
+    async def test_push_claims_before_send(self):
+        from agentcore.memory.store import InMemoryMemoryStore
+
+        store = InMemoryMemoryStore()
+        await _add_job_row(
+            store, params={"job_key": "早", "prompt": "", "template": "早"}
+        )
+        events = []
+
+        class _Sink(_FakeSink):
+            async def send_once(self, target, message, *, ref=""):
+                events.append("send")
+                return await super().send_once(target, message, ref=ref)
+
+        real_mark = store.schedule_mark_fired
+
+        async def mark(sid, next_run):
+            events.append("mark")
+            await real_mark(sid, next_run)
+
+        store.schedule_mark_fired = mark
+        service, _sink, _llm = _service(store, sink=_Sink())
+        await service.tick()
+        assert events == ["mark", "send"], "push 也必须先推进调度再发送"
+
+    @pytest.mark.asyncio
+    async def test_nudge_final_state_failure_does_not_repeat_delivery(
+        self, tmp_path, monkeypatch
+    ):
+        from agentcore.memory.store import InMemoryMemoryStore
+        from agentcore.scheduler.nudge import NudgeConfig, NudgeService
+
+        store = InMemoryMemoryStore()
+        await store.init()
+        session = await store.resolve_session("1", None)
+        await store.append_message(session, "user", "你好")
+        last_user = await store.last_user_message_ts(session)
+        await store.schedule_add(
+            kind="once",
+            target="private:1",
+            message="",
+            user_id="__nudge__",
+            cron="",
+            next_run=time.time() - 1,
+            action="nudge",
+            params={"unanswered": 0, "last_user_seen": last_user},
+        )
+
+        class _Engine:
+            async def generate_proactive(self, *_a, **_k):
+                return "主动消息"
+
+        cfg = NudgeConfig(
+            enabled=True,
+            targets=["private:1"],
+            quiet_start="00:00",
+            quiet_end="00:00",
+            min_idle_seconds=0,
+            first_min_seconds=60,
+            first_max_seconds=60,
+            hot_topics=False,
+            memory_events=False,
+            daily_cap_normal=0,
+            max_daily_total=5,
+        )
+        svc = NudgeService(
+            store,
+            _FakeSink(),
+            _Engine(),
+            config=cfg,
+            config_path=tmp_path / "missing.json",
+        )
+        real_mark = store.schedule_mark_fired
+        calls = 0
+
+        async def flaky(_sid, next_run):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("post-send state write failed")
+            await real_mark(_sid, next_run)
+
+        monkeypatch.setattr(store, "schedule_mark_fired", flaky)
+        row = (await store.schedule_list("__nudge__", include_disabled=True))[0]
+        with pytest.raises(RuntimeError, match="post-send"):
+            await svc._process(row, time.time(), cfg)
+        fresh = (await store.schedule_list("__nudge__", include_disabled=True))[0]
+        assert await svc._process(fresh, time.time(), cfg) == "scheduled"
+        assert len(svc.sink.sent) == 1, "最终状态写失败不得让下一 tick 重复投递"
