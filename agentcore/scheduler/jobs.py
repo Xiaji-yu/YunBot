@@ -43,6 +43,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -99,9 +100,17 @@ class CronJob:
     trusted: bool = False
     # 运行态（sidecar 合并进来的，不落回 jobs.json）
     next_run_at_ms: int = 0
+    # Web 一次性任务的绝对执行时刻；cron 表达式本身没有年份字段，靠它防止
+    # 停机跨年后补跑上一年的一次性任务。
+    once_at_ms: int = 0
     last_run_at_ms: int = 0
     last_status: str = ""
     raw: dict = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        # 技能面会直接构造 CronJob；在这里统一收敛，避免 "false"/"disabled"
+        # 等脏字符串在 CronJob 外被 bool() 成放权声明。
+        self.trusted = env_flag("cron.trusted", self.trusted, False)
 
     def public(self) -> dict:
         """对外形态：不含 message 全文（可能很长），只给长度与前 80 字。"""
@@ -222,12 +231,7 @@ def _validate_job(raw: Any, index: int) -> tuple[CronJob | None, str | None]:
         )
     # trusted/owner：轮次放权声明（语义见 CronJob 字段注释）。owner 缺失或
     # 非 ASCII 数字串 → 按「无 owner」处理，agent_turn 侧再叠加 trusted 判定。
-    trusted_raw = raw.get("trusted", False)
-    trusted = (
-        str(trusted_raw).strip().lower() not in {"0", "false", "no", "off", ""}
-        if isinstance(trusted_raw, str)
-        else bool(trusted_raw)
-    )
+    trusted = env_flag(f"jobs[{index}].trusted", raw.get("trusted", False), False)
     owner = str(raw.get("owner") or "").strip()
     if owner and not (owner.isascii() and owner.isdigit()):
         return None, f"{name}: owner 非法（应为纯数字 QQ 号）：{owner!r}"
@@ -251,6 +255,7 @@ def _validate_job(raw: Any, index: int) -> tuple[CronJob | None, str | None]:
         owner=owner,
         trusted=trusted,
         next_run_at_ms=_as_ms(state.get("nextRunAtMs")),
+        once_at_ms=_as_ms(raw.get("onceAtMs")),
         last_run_at_ms=_as_ms(state.get("lastRunAtMs")),
         last_status=str(state.get("lastStatus") or ""),
         raw=raw,
@@ -331,13 +336,21 @@ def write_lock(path: Path | None = None):
 
 
 def _load_state(path: Path | None = None) -> dict[str, dict]:
-    """读 sidecar 运行态；缺失/损坏返回空 dict（运行态丢了只影响显示，不炸任务）。"""
+    """读 sidecar 运行态；仅缺失返回空 dict。
+
+    损坏/不可读必须 fail-closed：把损坏状态当成 ``{}`` 会让所有 enabled 任务的
+    nextRunAtMs 归零，并在下一个 tick 立即以（可能 trusted 的）身份执行。
+    """
     p = path or state_path()
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, json.JSONDecodeError):
+    except FileNotFoundError:
         return {}
-    return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError) as exc:
+        raise JobsError(f"cron 运行态 {p} 读取失败：{type(exc).__name__}") from exc
+    if not isinstance(data, dict):
+        raise JobsError(f"cron 运行态 {p} 顶层必须是对象")
+    return data
 
 
 def load(path: Path | None = None) -> tuple[list[CronJob], list[str]]:
@@ -383,6 +396,21 @@ def _atomic_write(path: Path, text: str) -> None:
         raise
 
 
+def _copy2_0600(src: Path, dst: Path) -> None:
+    """复制备份时创建即 0600，避免 copy2 先按 umask 落 0644 的窗口。"""
+    fd = os.open(
+        dst,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    shutil.copy2(src, dst)
+    os.chmod(dst, 0o600)
+
+
 def _dump_job(job: CronJob, now_ms: int) -> dict:
     """导出回 OpenClaw 形态（字段名一致，两边互拷）——**纯配置，不含 state**
     （运行态在 sidecar；互拷方文件里的 state 字段导入时已作初值）。"""
@@ -408,6 +436,7 @@ def _dump_job(job: CronJob, now_ms: int) -> dict:
         "createdAtMs": job.created_at_ms or now_ms,
         "updatedAtMs": now_ms,
         "deleteAfterRun": job.delete_after_run,
+        **({"onceAtMs": job.once_at_ms} if job.once_at_ms else {}),
     }
 
 
@@ -438,14 +467,11 @@ def save(jobs: list[CronJob], path: Path | None = None) -> None:
 
     backup = None
     if p.exists():
-        import shutil
-
         bdir = p.parent / "backups"
         bdir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 10**6:06d}"
         backup = bdir / f"{p.name}.{stamp}.bak"
-        shutil.copy2(p, backup)
-        os.chmod(backup, 0o600)
+        _copy2_0600(p, backup)
         for old in sorted(bdir.glob(f"{p.name}.*.bak"))[:-_BACKUP_KEEP]:
             old.unlink(missing_ok=True)
 
@@ -456,17 +482,13 @@ def save(jobs: list[CronJob], path: Path | None = None) -> None:
         assert not errs, errs
     except Exception:
         if backup is not None:
-            import shutil
-
-            shutil.copy2(backup, p)
+            _copy2_0600(backup, p)
         else:
             p.unlink(missing_ok=True)
         raise JobsError("jobs_verify_failed_rolled_back") from None
     if [j.id for j in check] != [j.id for j in jobs]:
         if backup is not None:
-            import shutil
-
-            shutil.copy2(backup, p)
+            _copy2_0600(backup, p)
         raise JobsError("jobs_verify_failed_rolled_back")
     logger.info("cron jobs saved: %d jobs", len(jobs))
 

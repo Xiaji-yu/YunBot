@@ -8,7 +8,11 @@ from typing import Any
 
 import yaml
 
+from agentcore.boolenv import parse_bool
+
 RE_NAME = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z0-9_]+)*$")
+RE_PARAM_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PARAM_TYPES = {"string", "integer", "number", "boolean", "object", "array", "null"}
 
 
 @dataclass
@@ -35,22 +39,49 @@ class SkillManifest:
             raise ValueError("Prompt skills require a non-empty prompt")
         if self.permission not in {"public", "superuser", "private"}:
             raise ValueError(f"Invalid permission: {self.permission}")
+        if not isinstance(self.guest, bool):
+            raise ValueError("Skill guest must be boolean")
+        if not isinstance(self.parameters, list):
+            raise ValueError("Skill parameters must be a list")
+        seen: set[str] = set()
+        for param in self.parameters:
+            if not isinstance(param, dict):
+                raise ValueError("Each skill parameter must be a mapping")
+            name = param.get("name")
+            if not isinstance(name, str) or not RE_PARAM_NAME.fullmatch(name):
+                raise ValueError(f"Invalid skill parameter name: {name!r}")
+            if name in seen:
+                raise ValueError(f"Duplicate skill parameter: {name}")
+            seen.add(name)
+            if "required" in param and not isinstance(param["required"], bool):
+                raise ValueError(f"Parameter {name} required must be boolean")
+            if "type" in param:
+                ptype = param["type"]
+                if not isinstance(ptype, str) or ptype not in _PARAM_TYPES:
+                    raise ValueError(f"Parameter {name} has invalid type: {ptype!r}")
 
     @classmethod
     def from_yaml(cls, text: str) -> SkillManifest:
         data = yaml.safe_load(text) or {}
         if not isinstance(data, dict):
             raise ValueError("Skill manifest must be a YAML mapping")
+        parameters = data.get("parameters", [])
+        if parameters is None:
+            parameters = []
+        if not isinstance(parameters, list):
+            raise ValueError("Skill parameters must be a list")
+        raw_guest = data.get("guest", False)
+        guest = raw_guest if isinstance(raw_guest, bool) else parse_bool(raw_guest)
+        if guest is None:
+            raise ValueError("Skill guest must be boolean")
         manifest = cls(
             name=str(data.get("name", "")).strip(),
             description=str(data.get("description", "")).strip(),
             type=str(data.get("type", "prompt")).strip(),
             prompt=str(data.get("prompt", "")).strip(),
-            parameters=[
-                p for p in (data.get("parameters") or []) if isinstance(p, dict)
-            ],
+            parameters=parameters,
             permission=str(data.get("permission", "public")).strip(),
-            guest=bool(data.get("guest", False)),
+            guest=guest,
         )
         manifest.validate()
         return manifest

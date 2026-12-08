@@ -226,6 +226,31 @@ async def test_flush_all_isolates_runner_exception():
     assert d.pending_keys() == []
 
 
+@pytest.mark.asyncio
+async def test_flush_external_cancel_waits_for_inner_runner():
+    """外部取消不能把 inner runner 留到 memory 关闭之后继续跑。"""
+    d = Debouncer(delay=60)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def runner(parts):
+        started.set()
+        await release.wait()
+        finished.set()
+
+    await d.push("k", {"t": "a"}, runner)
+    task = asyncio.create_task(d.flush_all())
+    await started.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    assert finished.is_set() is False
+    assert task.done() is False, "flush 必须等待 inner runner，而非向外抛取消"
+    release.set()
+    assert await task == (1, 0)
+    assert finished.is_set()
+
+
 # ==========================================================================
 # REVIEW 批次回归（原 test_review_concurrency_fixes / test_review_5_fixes）
 # ==========================================================================
@@ -426,6 +451,58 @@ async def test_config_change_keeps_pending_window_alive():
     assert flushed == 1, "换实例后旧窗口的消息必须仍可被 flush 到"
     assert abandoned == 0
     assert len(calls) == 1 and calls[0][0]["t"] == "在吗"
+
+
+@pytest.mark.asyncio
+async def test_adopt_pending_merges_same_key_without_losing_parts():
+    old = Debouncer(delay=60)
+    new = Debouncer(delay=60)
+    calls = []
+
+    async def runner(parts):
+        calls.append(list(parts))
+
+    await old.push("k", "old", runner)
+    await new.push("k", "new", runner)
+    assert await new.adopt_pending(old) == 1
+    await new.flush_all()
+    assert calls == [["old", "new"]]
+
+
+@pytest.mark.asyncio
+async def test_adopt_pending_shares_running_key_lock():
+    old = Debouncer(delay=0.01)
+    new = Debouncer(delay=0.01)
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    second_started = asyncio.Event()
+    active = 0
+    peak = 0
+
+    async def runner(parts):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        try:
+            if parts == ["old"]:
+                first_started.set()
+                await release_first.wait()
+            else:
+                second_started.set()
+        finally:
+            active -= 1
+
+    await old.push("k", "old", runner)
+    await asyncio.wait_for(first_started.wait(), timeout=1)
+    try:
+        await new.adopt_pending(old)
+        await new.push("k", "new", runner)
+        await asyncio.sleep(0.05)
+        assert second_started.is_set() is False, "热切换后同 key runner 不得并发"
+    finally:
+        release_first.set()
+    await asyncio.wait_for(second_started.wait(), timeout=1)
+    assert peak == 1
 
 
 def _stages(caplog) -> list[str]:

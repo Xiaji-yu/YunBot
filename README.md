@@ -1,21 +1,22 @@
 # YunBot
 
 ![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue)
-![Version](https://img.shields.io/badge/version-1.1.1-blue)
+![Version](https://img.shields.io/badge/version-1.2.1-blue)
 ![Status](https://img.shields.io/badge/status-stable-green)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-**一个模块化、可自托管的 QQ 智能体**：OneBot v11 协议端 ↔ NoneBot2（反向 WebSocket）↔ 本项目。
-LLM 走 OpenAI 兼容接口（从 `.env` 读取，**不绑死任何供应商**）；核心 `agentcore` 与平台解耦，
+**YunBot 是一款可部署在云服务器或自部署服务器上的 QQ 智能体**，围绕自然聊天、长期记忆与服务器运维构建。
+名字里的 **Yun 取自“云”**：既强调云端部署，也强调你可以把它放在自己的服务器上自部署，数据与配置由自己掌握。
+它通过 OneBot v11 协议端接入 QQ，LLM 走 OpenAI 兼容接口（从 `.env` 读取，**不绑死任何供应商**）；核心 `agentcore` 与平台解耦，
 插件层只做协议适配，可单测、可替换。
 
 **核心能力**
 
-- **对话与路由**：私聊直答；群聊只认唤醒词或 @机器人；防抖合并、群聊上下文、图片识图与引用/转发解析
-- **记忆与知识**：长期事实（按会话作用域隔离）、滚动摘要与对话时间线警示、pgvector 语义检索、每日蒸馏、MediaWiki 直查
-- **工具与安全**：命令白名单沙箱、权限三级制（low/medium/high）、不可信内容围栏与脱敏、SSH 只读诊断、文字/歌词渲染成项目风格长图
-- **群组与运营**：发言榜/词云、原文归档、定时提醒与内容推送、主动联系（沉默检测器）、Web 总览与全部设置、成本预算
-- **可运维**：三层记录保全（归档 + 备份 + 异地镜像）、性能与内存基线、启动自检
+- **聊天与交互**：私聊直答；群聊只认唤醒词或 @机器人；防抖合并、群聊上下文、图片识图与引用/转发解析、人格与成长层、文字/歌词渲染成长图
+- **记忆与知识**：长期事实按会话作用域隔离，配合滚动摘要、对话时间线、pgvector 语义检索、每日蒸馏与 MediaWiki 直查，让机器人记住上下文也能持续积累知识
+- **服务器运维**：查看主机/进程/端口/磁盘/容器与服务状态，读取日志，执行白名单只读诊断与 SSH 只读检查，并提供归档、备份、恢复和异地镜像
+- **群组与自动化**：发言榜/词云、原文归档、定时提醒与内容推送、主动联系（沉默检测器）、Web 总览与全部设置、成本预算
+- **安全与可运维**：命令白名单沙箱、权限三级制（low/medium/high）、不可信内容围栏与脱敏、性能与内存基线、启动自检
 
 ## 文档
 
@@ -105,8 +106,11 @@ source .venv/bin/activate
 # python3 -m venv .venv
 # pip install -e ".[dev]"
 
-cp .env.example .env
-# 编辑 .env：填入 LLM 配置、数据库地址、协议端鉴权
+python scripts/deploy.py env      # 最小模板 → .env（只含 6 个核心键）
+# 编辑 .env：填 LLM 三件套、SUPERUSERS、ALLOWED_GROUPS
+# 需要全量配置项参考时用：python scripts/deploy.py env --full
+
+# 也可手工复制（等价）：cp .env.minimal.example .env
 
 # 点歌功能需要 ffmpeg（不装不报错，但点歌技能静默不注册）
 sudo apt install -y ffmpeg
@@ -137,7 +141,7 @@ python scripts/deploy.py all          # env → 预检 → 装依赖 → 起本�
 | 命令 | 作用 |
 |---|---|
 | `check` | 只读预检：Python≥3.11、平台提示、LLM 三件套 / `SUPERUSERS` 占位 / PG 可达性、时区与 CWD 提醒。**放行门**（strict）：配置类问题必须处理 |
-| `env` | `.env.example → .env`（已存在则拒绝覆盖；`--force` 先备份再重建，备份 0600） |
+| `env` | 最小模板 → `.env`（默认只含 6 个核心键；`--full` 用全量 `.env.example`；已存在则拒绝覆盖，`--force` 先备份再重建，备份 0600） |
 | `install [--dev]` | 建 `.venv` + `uv sync --locked`（`--dev` 连带 pytest/ruff）；**需要 uv**，缺失时明确报错，不回退 pip（避免绕过 `uv.lock`） |
 | `db [--down]` | `docker compose up -d db` 并轮询到 healthy；`--down` 只停、保留数据卷 |
 | `systemd [--install] [--user] [--run-as NAME]` | 生成常驻 unit（绝对路径 `WorkingDirectory`、`EnvironmentFile=.env`、`Restart=always` + `ProtectSystem=strict` 等硬化）；默认只预览，`--install` 才落盘（system 级需 sudo），**不 enable/start** |
@@ -208,7 +212,7 @@ B 步的 `os.execve` 只带启动时抓的出生环境快照，不会重读文�
 
 ## 配置速查
 
-全部配置项、默认值与语义见 [docs/configuration.md](docs/configuration.md)；`.env.example` 是**唯一事实源**（每个键一行注释，含「值内出现 `#` 需加引号」的写法约定）。
+全部配置项、默认值与语义见 [docs/configuration.md](docs/configuration.md)；`.env.example` 是**全量事实源**（每个键一行注释，含「值内出现 `#` 需加引号」的写法约定）。启动只需 [`.env.minimal.example`](.env.minimal.example) 里的 6 个核心键（LLM 三件套、`SUPERUSERS`、`ALLOWED_GROUPS`、协议端 token），其余都有默认值。
 
 > **标注约定**：**必配** = 不设置则该功能不可用（示例值只是占位符）；**选配** = 有可用默认值或仅用于调优。
 

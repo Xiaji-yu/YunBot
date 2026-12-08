@@ -14,11 +14,15 @@ from __future__ import annotations
 
 import json
 import logging
+from collections import OrderedDict
+from itertools import chain
 from pathlib import Path
 
 from agentcore.memory.archive import MessageArchive
 
 logger = logging.getLogger(__name__)
+
+_SESSION_CACHE_MAX = 4096
 
 
 async def restore_from_archive(
@@ -33,25 +37,33 @@ async def restore_from_archive(
     import asyncpg
 
     archive = MessageArchive(archive_dir)
-    # M（REVIEW-a604023..679c9b3）：恢复不能走默认 20 万**读行**上限——超限会静默
-    # 截断（dry-run 统计同样偏小）。显式 limit=None 表示不限。
-    records = [
-        r
-        for r in archive.iter_records(
-            0, since_day=since_day, until_day=until_day, limit=None
-        )
-    ]
-    if not records:
+    # 恢复不能走默认 20 万读行上限；也不能先物化整个列表（大归档会 OOM）。
+    iterator = iter(
+        archive.iter_records(0, since_day=since_day, until_day=until_day, limit=None)
+    )
+    try:
+        first = next(iterator)
+    except StopIteration:
         return {"status": "empty", "records": 0, "days": []}
+    records = chain((first,), iterator)
 
     if dry_run:
+        count = 0
+        sessions: set[tuple[str, str | None]] = set()
+        first_id = last_id = None
+        for rec in records:
+            count += 1
+            sessions.add((str(rec.get("user_id") or "unknown"), rec.get("group_id")))
+            if first_id is None:
+                first_id = rec.get("id")
+            last_id = rec.get("id")
         return {
             "status": "dry-run",
-            "records": len(records),
-            "sessions": len({(r.get("user_id"), r.get("group_id")) for r in records}),
+            "records": count,
+            "sessions": len(sessions),
             "days": archive.days(since_day=since_day, until_day=until_day),
-            "first_id": records[0].get("id"),
-            "last_id": records[-1].get("id"),
+            "first_id": first_id,
+            "last_id": last_id,
         }
 
     conn = await asyncpg.connect(db_url)
@@ -61,10 +73,12 @@ async def restore_from_archive(
         "messages_inserted": 0,
         "messages_skipped": 0,
     }
-    session_cache: dict[tuple[str, str | None], int] = {}
+    session_cache: OrderedDict[tuple[str, str | None], int] = OrderedDict()
+    record_count = 0
     try:
         async with conn.transaction():
             for rec in records:
+                record_count += 1
                 user_id = str(rec.get("user_id") or "unknown")
                 group_id = rec.get("group_id")
                 key = (user_id, group_id)
@@ -72,6 +86,10 @@ async def restore_from_archive(
                 if sid is None:
                     sid = await _find_or_create_session(conn, user_id, group_id, stats)
                     session_cache[key] = sid
+                    if len(session_cache) > _SESSION_CACHE_MAX:
+                        session_cache.popitem(last=False)
+                else:
+                    session_cache.move_to_end(key)
                 raw_id = rec.get("id")
                 try:
                     msg_id = int(raw_id or 0)
@@ -104,7 +122,7 @@ async def restore_from_archive(
             )
     finally:
         await conn.close()
-    result = {**stats, "status": "ok", "records": len(records)}
+    result = {**stats, "status": "ok", "records": record_count}
     logger.info("archive restore: %s", result)
     return result
 

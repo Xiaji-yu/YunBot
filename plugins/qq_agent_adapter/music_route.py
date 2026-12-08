@@ -484,8 +484,13 @@ async def _play_song(song: Song, group_id: str | None) -> str:
             _env_cache_mb("AGENT_MUSIC_CACHE_MB", DEFAULT_CACHE_MB) * 1024 * 1024,
         )
 
+    from .outbound import default_throttle
+
     status = await send_group_voice(
-        int(group_id), silk, label=f"{song.label}（{song.duration_seconds}s）"
+        int(group_id),
+        silk,
+        label=f"{song.label}（{song.duration_seconds}s）",
+        throttle=default_throttle(),
     )
     if status == "ok":
         return f"♪ {song.label}"

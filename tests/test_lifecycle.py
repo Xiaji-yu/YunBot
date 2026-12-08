@@ -51,6 +51,22 @@ class TestShutdownOrder:
         assert order == ["sched:stop", "deb:flush", "mem:aclose"]
 
     @pytest.mark.asyncio
+    async def test_scheduler_drain_precedes_flush(self):
+        order: list[str] = []
+
+        class Scheduler:
+            async def drain(self, timeout):
+                assert timeout > 0
+                order.append("sched:drain")
+
+        await shutdown_agent(
+            debouncer=_Recorder("deb", order),
+            memory=_Recorder("mem", order),
+            scheduler=Scheduler(),
+        )
+        assert order == ["sched:drain", "deb:flush", "mem:aclose"]
+
+    @pytest.mark.asyncio
     async def test_stats_flush_between_debounce_and_aclose(self):
         """群统计 flush 必须夹在防抖 flush 与 memory.aclose 之间。
 

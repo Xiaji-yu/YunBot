@@ -53,7 +53,8 @@ _PERIOD_HINT = {
 }
 
 _TIME_RE = re.compile(
-    r"(凌晨|早上|上午|中午|下午|傍晚|晚上|夜里)?\s*(\d{1,2})\s*(?:[点:：时])\s*(\d{1,2})?\s*分?"
+    r"(半夜|凌晨|早上|上午|中午|下午|傍晚|晚上|夜里)?"
+    r"\s*(\d{1,2})\s*(?:[点:：时])\s*(\d{1,2})?\s*分?"
 )
 _OFFSET_RE = re.compile(r"(\d+)\s*(秒|分钟|分|小时|钟头|天|日)\s*(?:后|之后|以后)")
 _COMPOUND_OFFSET_RE = re.compile(
@@ -66,23 +67,35 @@ _WEEKLY_RE = re.compile(r"每?周\s*([一二三四五六日天1-7])")
 _WEEKDAY_RE = re.compile(r"(工作日|周一至周五|每个工作日)")
 
 
-def _hour_minute(
+def _time_fields(
     text: str, default_hour: int = 9, default_minute: int = 0
-) -> tuple[int, int]:
-    """从文本里取「几点几分」；带 上午/下午 等修饰时换算成 24 小时制。"""
+) -> tuple[int, int, int]:
+    """返回 ``(时, 分, 跨日偏移)``；晚上 12 点是次日 00:00，凌晨 12 点是当天 00:00。"""
     m = _TIME_RE.search(text or "")
     if not m:
-        return default_hour, default_minute
+        return default_hour, default_minute, 0
     hint, hh, mm = m.group(1), int(m.group(2)), int(m.group(3) or 0)
     if not m.group(3) and "半" in (text or "")[m.end() : m.end() + 2]:
         mm = 30
-    if hint and hh < 12:
+    bump = 0
+    if hh == 12 and hint in ("晚上", "夜里", "半夜", "凌晨"):
+        hh = 0
+        if hint != "凌晨":
+            bump = 1
+    elif hint and hh < 12:
         if hint == "中午":
             hh = 12
         elif hint in _PERIOD_HINT and _PERIOD_HINT[hint] == 12:
             hh += 12
     if hh > 23 or mm > 59:
         raise ValueError(f"时间不合法：{m.group(0).strip()}")
+    return hh, mm, bump
+
+
+def _hour_minute(
+    text: str, default_hour: int = 9, default_minute: int = 0
+) -> tuple[int, int]:
+    hh, mm, _bump = _time_fields(text, default_hour, default_minute)
     return hh, mm
 
 
@@ -147,12 +160,12 @@ def parse_when(text: str, now: dt.datetime | None = None) -> dict:
         n, unit = int(m.group(1)), m.group(2)
         if unit in ("天", "日") and _TIME_RE.search(raw):
             # 「3天后 8点」：日期按天数推，时刻用指定的（统一时区，M11）
-            hh, mm = _hour_minute(raw)
+            hh, mm, bump = _time_fields(raw)
             shifted = _shift(now, dt.timedelta(days=n))
             if shifted is None:
                 return {"ok": False, "error": _TOO_FAR}
             run_at = dt.datetime.combine(
-                shifted.date(),
+                shifted.date() + dt.timedelta(days=bump),
                 dt.time(hh, mm),
                 tzinfo=tz.zoneinfo(),
             )
@@ -226,13 +239,15 @@ def parse_when(text: str, now: dt.datetime | None = None) -> dict:
     has_time = bool(_TIME_RE.search(raw))
     if day is not None:
         try:
-            hh, mm = _hour_minute(raw)
+            hh, mm, bump = _time_fields(raw)
         except ValueError as e:
             return {"ok": False, "error": str(e)}
         # M11：combine 带统一时区——aware run_at 与 aware now 可直接比较，
         # 且 run_at.timestamp() 的 epoch 与 cron 路径同源（否则 UTC 宿主机上
         # once 比 cron 差 8 小时）
-        run_at = dt.datetime.combine(day, dt.time(hh, mm), tzinfo=tz.zoneinfo())
+        run_at = dt.datetime.combine(
+            day + dt.timedelta(days=bump), dt.time(hh, mm), tzinfo=tz.zoneinfo()
+        )
         if run_at <= now:
             # 用户明确指定了日期（含「今天」）已过去：直接说清楚，不偷偷改明天
             return {
@@ -244,10 +259,12 @@ def parse_when(text: str, now: dt.datetime | None = None) -> dict:
     # 3) 只有时间点：今天该点，已过则明天
     if has_time:
         try:
-            hh, mm = _hour_minute(raw)
+            hh, mm, bump = _time_fields(raw)
         except ValueError as e:
             return {"ok": False, "error": str(e)}
-        run_at = dt.datetime.combine(now.date(), dt.time(hh, mm), tzinfo=tz.zoneinfo())
+        run_at = dt.datetime.combine(
+            now.date() + dt.timedelta(days=bump), dt.time(hh, mm), tzinfo=tz.zoneinfo()
+        )
         if run_at <= now:
             run_at += dt.timedelta(days=1)  # 没写日期时：今天已过 → 明天
         return _once(run_at, run_at.strftime("%m-%d %H:%M"), now)
@@ -320,25 +337,24 @@ class ReminderService:
         sent = failed = 0
         uncertain = 0
         for row in due:
+            next_run = None
+            if row["kind"] == "cron" and row["cron"]:
+                next_run = next_cron_time(row["cron"], now)
+            # 先占用本轮再发送：发送成功/结果不确定后若进程崩溃，下一 tick
+            # 也不会把同一条提醒重发。一次性任务先停用，确定失败时再恢复。
+            await self.store.schedule_mark_fired(row["id"], next_run)
             outcome = await self.sink.send_once(
                 row["target"], f"⏰ 提醒：{row['message']}", ref=str(row["id"])
             )
             if outcome == "uncertain":
-                # 结果不确定绝不重发：像成功一样推进调度（宁可少发一次，
-                # 不把同一条提醒发两遍）；单独计数便于观测
                 uncertain += 1
                 logger.warning(
                     "reminder %s delivery uncertain, not resending: %s",
                     row["id"],
                     log_text(str(row["message"] or ""), 60),
                 )
-                next_run = None
-                if row["kind"] == "cron" and row["cron"]:
-                    next_run = next_cron_time(row["cron"], now)
-                await self.store.schedule_mark_fired(row["id"], next_run)
                 continue
             elif outcome == "failed":
-                # 机器人没连接/发送失败：顺延重试，别把提醒弄丢
                 failed += 1
                 logger.warning(
                     "reminder %s delivery failed, retry in %ss: %s",
@@ -346,14 +362,11 @@ class ReminderService:
                     self.retry_delay,
                     log_text(str(row["message"] or ""), 60),
                 )
+                await self.store.schedule_set_enabled(row["id"], True)
                 await self.store.schedule_mark_fired(row["id"], now + self.retry_delay)
                 continue
             sent += 1
             self._budget.record(str(row["target"]), "remind", now)
-            next_run = None
-            if row["kind"] == "cron" and row["cron"]:
-                next_run = next_cron_time(row["cron"], now)
-            await self.store.schedule_mark_fired(row["id"], next_run)
         if due:
             logger.info(
                 "reminders: due=%d sent=%d failed=%d uncertain=%d",

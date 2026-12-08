@@ -264,6 +264,21 @@ async def test_get_history_tolerates_corrupt_tool_calls_jsonb(store, clean):
 
 
 @pytest.mark.asyncio
+async def test_kb_atomic_source_rolls_back_on_chunk_sql_error(store, clean):
+    """PG 独有面：块写入 SQL 失败时，同事务内的来源行必须一起回滚。"""
+    with pytest.raises(asyncpg.PostgresError):
+        await store.kb_add_source_with_chunks(
+            "坏向量来源",
+            "manual",
+            "",
+            {"last_message_id": 99},
+            ["块"],
+            [[0.1]],  # dim=8，pgvector 拒绝错误维度
+        )
+    assert await store.kb_stats() == {"sources": 0, "chunks": 0}
+
+
+@pytest.mark.asyncio
 async def test_kb_delete_source_atomic_on_failure(store, clean):
     """L7 回归：来源删除失败时块删除必须整体回滚（不留 0-chunk 空壳）。"""
     vec = [0.1] * 8

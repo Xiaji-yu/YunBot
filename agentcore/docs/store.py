@@ -31,6 +31,8 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from agentcore.logging_setup import log_text
+
 from .config import doc_root, keep_days, quota_bytes
 
 logger = logging.getLogger(__name__)
@@ -109,11 +111,24 @@ def _file_name(uploader: str, name: str, entry_id: str) -> str:
     return f"{_safe_uid(uploader)}_{stem}_{entry_id[:8]}{suffix}"
 
 
+def _contained_path(path: Path) -> Path:
+    root = doc_root().resolve()
+    resolved = path.resolve()
+    if resolved == root or root not in resolved.parents:
+        raise ValueError("document path escapes doc root")
+    return resolved
+
+
 def _atomic_write(path: Path, data: bytes) -> None:
+    path = _contained_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
     tmp = path.with_name(path.name + ".part")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(
+        tmp,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as f:
@@ -129,24 +144,46 @@ def _scope_dir(scope: str) -> Path:
 
 
 def _meta_path(entry: DocEntry) -> Path:
-    return doc_root() / entry.rel_dir / (entry.file_name + _META_SUFFIX)
+    return _contained_path(
+        doc_root() / entry.rel_dir / (entry.file_name + _META_SUFFIX)
+    )
 
 
 def _pages_path(entry: DocEntry) -> Path:
-    return doc_root() / entry.rel_dir / (entry.file_name + _PAGES_SUFFIX)
+    return _contained_path(
+        doc_root() / entry.rel_dir / (entry.file_name + _PAGES_SUFFIX)
+    )
 
 
-def _read_meta(path: Path) -> DocEntry | None:
+def _read_meta(path: Path, expected_scope: str | None = None) -> DocEntry | None:
     try:
+        path = _contained_path(path)
         raw = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
     if not isinstance(raw, dict):
         return None
     try:
-        return DocEntry.from_dict(raw)
+        entry = DocEntry.from_dict(raw)
     except Exception:
         return None
+    required = ("id", "scope", "name", "uploader", "rel_dir", "file_name")
+    if not all(isinstance(raw.get(key), str) for key in required):
+        return None
+    if not re.fullmatch(r"[0-9a-f]{16}", entry.id):
+        return None
+    if entry.rel_dir != _safe_scope(entry.scope):
+        return None
+    if expected_scope is not None and entry.rel_dir != expected_scope:
+        return None
+    if entry.file_name != _file_name(entry.uploader, entry.name, entry.id):
+        return None
+    if not all(
+        isinstance(value, (int, float)) and not isinstance(value, bool)
+        for value in (entry.created_at, entry.expires_at)
+    ):
+        return None
+    return entry
 
 
 def _write_meta(entry: DocEntry) -> None:
@@ -157,13 +194,17 @@ def _write_meta(entry: DocEntry) -> None:
 
 
 def _entry_files(entry: DocEntry) -> list[Path]:
-    base = doc_root() / entry.rel_dir / entry.file_name
+    base = _contained_path(doc_root() / entry.rel_dir / entry.file_name)
     return [base, base.with_name(base.name + _PAGES_SUFFIX), _meta_path(entry)]
 
 
 def _entry_size(entry: DocEntry) -> int:
+    try:
+        paths = _entry_files(entry)
+    except ValueError:
+        return 0
     total = 0
-    for path in _entry_files(entry):
+    for path in paths:
         try:
             total += path.stat().st_size
         except OSError:
@@ -171,19 +212,35 @@ def _entry_size(entry: DocEntry) -> int:
     return total
 
 
-def _remove_entry(entry: DocEntry) -> None:
-    for path in _entry_files(entry):
+def _remove_entry(entry: DocEntry) -> bool:
+    """删除条目的全部落盘文件；**全部成功才返回 True**。
+
+    被路径遏制拒删（``_entry_files`` 抛 ValueError）或任一 ``unlink`` 失败
+    （OSError）时返回 False：调用方靠返回值决定是否计入「已删除」，否则
+    purge/prune 的计数与日志会虚报（磁盘上文件其实还在）。
+    """
+    try:
+        paths = _entry_files(entry)
+    except ValueError:
+        logger.warning(
+            "doc remove rejected unsafe entry: %s", log_text(entry.file_name)
+        )
+        return False
+    ok = True
+    for path in paths:
         try:
             path.unlink(missing_ok=True)
         except OSError:
-            logger.warning("doc remove failed: %s", path, exc_info=True)
+            logger.warning("doc remove failed: %s", log_text(str(path)), exc_info=True)
+            ok = False
+    return ok
 
 
 def _iter_entries(root: Path):
     if not root.is_dir():
         return
     for meta in root.glob(f"*/*{_META_SUFFIX}"):
-        entry = _read_meta(meta)
+        entry = _read_meta(meta, expected_scope=meta.parent.name)
         if entry is not None:
             yield entry
 
@@ -194,28 +251,51 @@ def purge_expired(now: float | None = None) -> int:
     removed = 0
     for entry in list(_iter_entries(doc_root())):
         if entry.expires_at <= now:
-            _remove_entry(entry)
-            removed += 1
+            if _remove_entry(entry):
+                removed += 1
     if removed:
         logger.info("doc cache purged: %d expired entries", removed)
     return removed
 
 
-def _prune_for_incoming(incoming: int) -> None:
-    """总大小超配额时按创建时间最旧优先删除整组文件。"""
+def maintenance(now: float | None = None) -> int:
+    """周期维护入口（供调度器调用）；当前执行 TTL 清理。"""
+    return purge_expired(now)
+
+
+def _prune_for_incoming(incoming: int, scope: str) -> None:
+    """全局总大小超配额时，先淘汰 incoming scope 最旧，再淘汰全局最旧。
+
+    这样保持“临时区总上限”语义，同时避免新 scope 的第一份大文件立刻挤掉
+    其他会话的文档。
+    """
     limit = quota_bytes()
     if limit <= 0:
         return
     entries = list(_iter_entries(doc_root()))
-    total = sum(_entry_size(e) for e in entries)
+    total = sum(_entry_size(entry) for entry in entries)
     if total + incoming <= limit:
         return
-    for entry in sorted(entries, key=lambda e: e.created_at):
+    safe_scope = _safe_scope(scope)
+    same_scope = sorted(
+        (entry for entry in entries if _safe_scope(entry.scope) == safe_scope),
+        key=lambda entry: entry.created_at,
+    )
+    global_order = sorted(entries, key=lambda entry: entry.created_at)
+    removed: set[str] = set()
+    for entry in [*same_scope, *global_order]:
         if total + incoming <= limit:
             break
+        if entry.id in removed:
+            continue
         total -= _entry_size(entry)
-        _remove_entry(entry)
-        logger.info("doc quota prune: removed %s (%s)", entry.file_name, entry.scope)
+        removed.add(entry.id)
+        if _remove_entry(entry):
+            logger.info(
+                "doc quota prune: removed %s (%s)",
+                log_text(entry.file_name),
+                entry.scope,
+            )
 
 
 def add_entry(
@@ -246,17 +326,37 @@ def add_entry(
     file_name = _file_name(uploader, name, entry_id)
     texts = page_texts or []
     keep_source = state in _OK_STATES and source_path is not None
+    moved_source: Path | None = None
+    source_error = ""
     if keep_source and source_path is not None:
-        _prune_for_incoming(size)
+        _prune_for_incoming(size, scope)
+        dest: Path | None = None
         try:
             scope_dir.mkdir(parents=True, exist_ok=True)
             os.chmod(scope_dir, 0o700)
             dest = scope_dir / file_name
             os.replace(source_path, dest)
+            moved_source = source_path
             os.chmod(dest, 0o600)
         except OSError:
-            logger.warning("doc source move failed: %s", source_path, exc_info=True)
+            logger.warning(
+                "doc source move failed: %s", log_text(str(source_path)), exc_info=True
+            )
+            # replace 已成功但后续 chmod 失败时，把源文件搬回临时区；搬回失败
+            # 也必须清掉 dest，不能留下没有 sidecar 的孤儿文件。
+            if moved_source is not None and dest is not None:
+                try:
+                    os.replace(dest, moved_source)
+                except OSError:
+                    try:
+                        dest.unlink(missing_ok=True)
+                    except OSError:
+                        logger.exception(
+                            "doc orphan cleanup failed: %s", log_text(str(dest))
+                        )
             keep_source = False
+            state = "failed"
+            source_error = "源文件保存失败，请重新发送"
 
     entry = DocEntry(
         id=entry_id,
@@ -269,7 +369,7 @@ def add_entry(
         chars=sum(len(t) for t in texts),
         kind=kind,
         state=state,
-        reason=reason,
+        reason=reason or source_error,
         created_at=now,
         expires_at=now + keep_days() * 86400,
         rel_dir=_safe_scope(scope),
@@ -277,6 +377,26 @@ def add_entry(
         file_id=file_id,
         file_name=file_name,
     )
+
+    def _cache_write_failed(where: str) -> DocEntry:
+        logger.warning(
+            "doc %s write failed: %s", where, log_text(entry.file_name), exc_info=True
+        )
+        for path in (_pages_path(entry), _meta_path(entry)):
+            try:
+                path.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                pass
+        dest = scope_dir / file_name
+        if moved_source is not None and dest.exists():
+            try:
+                os.replace(dest, moved_source)
+            except OSError:
+                dest.unlink(missing_ok=True)
+        entry.state = "failed"
+        entry.reason = "文档缓存写入失败，请重新发送"
+        return entry
+
     if keep_source:
         try:
             _atomic_write(
@@ -284,13 +404,11 @@ def add_entry(
                 json.dumps(texts, ensure_ascii=False).encode("utf-8"),
             )
         except Exception:
-            logger.warning(
-                "doc pages write failed: %s", _pages_path(entry), exc_info=True
-            )
+            return _cache_write_failed("pages")
     try:
         _write_meta(entry)
     except Exception:
-        logger.warning("doc meta write failed: %s", entry.file_name, exc_info=True)
+        return _cache_write_failed("meta")
     return entry
 
 
@@ -298,7 +416,7 @@ def _find_by_id(scope_dir: Path, entry_id: str) -> DocEntry | None:
     if not scope_dir.is_dir():
         return None
     for meta in scope_dir.glob(f"*{_META_SUFFIX}"):
-        entry = _read_meta(meta)
+        entry = _read_meta(meta, expected_scope=scope_dir.name)
         if entry is not None and entry.id == entry_id:
             return entry
     return None
@@ -317,16 +435,20 @@ def recent(
 ) -> list[DocEntry]:
     """当前作用域最近上传的条目（最新优先，已过期的不返回）。"""
     now = time.time() if now is None else now
+    # 没有新上传时也要靠访问路径清理，避免过期文件永久占用磁盘。
+    purge_expired(now)
     scope_dir = _scope_dir(scope)
     if not scope_dir.is_dir():
         return []
     rows: list[DocEntry] = []
     for meta in scope_dir.glob(f"*{_META_SUFFIX}"):
-        entry = _read_meta(meta)
+        entry = _read_meta(meta, expected_scope=scope_dir.name)
         if entry is not None and entry.expires_at > now:
             rows.append(entry)
     rows.sort(key=lambda e: e.created_at, reverse=True)
-    return rows[: (limit or 5)]
+    if limit is not None and limit <= 0:
+        return []
+    return rows[: (5 if limit is None else limit)]
 
 
 def find(scope: str, ref: str, now: float | None = None) -> DocEntry | None:
@@ -352,8 +474,8 @@ def find(scope: str, ref: str, now: float | None = None) -> DocEntry | None:
 
 def read_pages(entry: DocEntry) -> list[str]:
     """读取逐页文本；文件缺失/损坏返回空列表。"""
-    path = _pages_path(entry)
     try:
+        path = _pages_path(entry)
         raw = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return []

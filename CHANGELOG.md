@@ -3,19 +3,77 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
-## [Unreleased]
+## [1.2.1] - 2026-12-08
+
+### 修复
+
+- **不可信内容围栏**：破折号归一整为 Unicode `Pd` 全类别，并覆盖片假名长音符、数学减号与方框绘图横线族；文件名/URL 等元数据短字段统一折叠连串，阻止整行或行中围栏 lookalike 穿透。
+- **群聊搜索**：`search_web` / `search_multi` 显式声明 `guest=True`，恢复 1.2.0 起被 `install()` 收窄误伤的群聊可见性与执行。
+- **消息与文档边界**：标准 OneBot 转发响应缺少顶层群号时改校验子消息群号；文档清理只在真实删除成功时计数；下载 `.part` 增加 `O_NOFOLLOW`；群上下文 TTL 拒绝 `inf/-inf/nan`；curl 非法端口返回明确拒绝；IDN 域名 DNS pin 统一 IDNA key。
+- **登录与自更新**：可信代理下从右往左解析 XFF，非法跳 fail-closed，登录失败桶键数有上限；`/update` 的 CI/Checks 查询支持分页，并在 gh 缺失或 API 不可达时给出可操作说明。
+- **调度与归档**：`半夜12点` 修正为次日 00:00，`半夜3点` 保持 03:00；`drain(timeout=0)` 明确为不限时；归档切词期间取消 flush 的恢复路径补回归；cron `state.json` 损坏时明确应修 JSON 而非删除。
+- **沙箱与运维**：`.git` 符号链接/越界 gitdir 指针拒绝；Git 执行守卫补 `gpg.program`/`log.showSignature`；`WorkspaceFS.list` 不跟随符号链接、不泄漏目标大小；calc 超大结果返回明确错误；fake-IP 默认严格首次拒绝时告警；`/reboot` 在更新锁状态不可确认时仍允许自愈并记录无互锁保护；不可读备份保留策略新增汇总告警。
+- **日志与出站**：转发/文件/逐块异常日志遵守 `AGENT_LOG_CONTENT`；`split_message` 单段与多段统一裁掉首尾空行。
+- **主备切换与历史工具结果**：provider 链降级/恢复通知按进入请求时的实际服务快照取模型名，不再误报 `.env` 旧值或链次模型（`fd3d058` 补入发版说明）；历史 tool content 仅接受字符串与合法文本块数组，非法形状连同对应 tool_call 一起丢弃，避免 Python repr 与孤儿调用。
+- **Web 与部署**：设置/provider/search 动态动作统一事件委托，动态 ID 先转义，移除可拼接动态 onclick 的面；部署占位识别补 `CHANGE_ME`、`<...>` 与裸域名。
+
+### 变更
+
+- 新增 `/update` CI 门禁逃生门：systemd unit 可注入 `AGENT_UPDATE_SKIP_CI_CHECK=1`（不写入 `.env`），跳过时在 `data/logs/update.log` 留痕；默认仍 fail-closed。
+- 发版流程文档修正：release 分支先合 main，再在 main 上创建 annotated tag 并显式 push，避免 `--follow-tags` 推不出实际 tag。
+- AGENTS 测试计数改为引用 BACKLOG 的机器生成块，由 `check_review_docs.py --check-stats` 实跑核对，不再手抄第二份数字。
+
+## [1.2.0] - 2026-12-07
 
 ### 新增
+
+- **最小配置模板**：新增 `.env.minimal.example`，只保留 6 个核心键（LLM 三件套、
+  `SUPERUSERS`、`ALLOWED_GROUPS`、协议端 token）；`python scripts/deploy.py env`
+  默认用它生成 `.env`，`--full` 仍用全量 `.env.example`。新部署不必在 196 个键里
+  找必需项。程序加载逻辑不变，已有 `.env` 不受影响。
 
 - **文档读取（PDF / 纯文本）**：收到文件消息即下载到 `workspace/files/`（默认 7 天
   TTL + 500MB 总大小最旧淘汰），模型按需调用 `doc_list` / `doc_read` 读取；支持私聊、
   群聊「先发文件、再 @ 总结」、引用/转发里的文件段尽力解析；长文档本地压缩后一次
   汇总，可按页码读原文；扫描件/加密/超页数明确回执。新增 `AGENT_DOC_*` 配置。
+- **配置与命令**：新增 `AGENT_DOC_ENABLED`、`AGENT_DOC_MAX_MB`、`AGENT_DOC_MAX_PAGES`、
+  `AGENT_DOC_KEEP_DAYS`、`AGENT_DOC_QUOTA_MB`、`AGENT_DOC_GROUP_DAILY`、`AGENT_DOC_RECENT`、
+  `AGENT_DOC_MAX_CHARS`、`AGENT_DOC_DIR`、`AGENT_DOC_QUOTA`、
+  `AGENT_WEB_TRUSTED_PROXIES`；最小模板明确 `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`、
+  `SUPERUSERS`、`ALLOWED_GROUPS`、`ONEBOT_ONEV11_ACCESS_TOKEN`。
 
 ### 变更
 
+- **`AGENT_FETCH_ALLOW_RANGES` 默认值收紧为空**（该键 v1.1.1 已有，不是新增）：不再默认
+  放行 `198.18.0.0/15`（Clash 等透明代理的 fake-IP 段，可能被公网通配域名解析利用）。
+  依赖 fake-IP 的部署需显式填写该段并评估代理转发到内网的风险。
 - 群聊文件消息（未被 @）现在会登记到文档缓存，供随后 @ 时读取；未带意图词时不会
   注入文档提示，避免无关文件占用上下文。
+
+### 修复
+
+- **日志隐私**：文件日志目录收紧为 `0700`，当前与轮转文件收紧为 `0600`；词云丢弃词日志
+  也遵守 `AGENT_LOG_CONTENT`。
+- **群统计与归档**：空缓冲仍执行保留期清理；个人周报使用本人小时直方图，本周点评每次
+  刷新；周报空 ACL 按 fail-closed 处理；归档增强切词卸载到线程；长消息保存完整原文词频，
+  重算不再只统计截断的 2000 字；flush 不再误删 await 期间新到消息的去重状态。
+- **渲染与文档**：字体逐码点覆盖缓存改为有界 LRU；修正设置簇/凭据数、容器运行期目录与
+  `data/ssh`、默认字体、文档读取配额等过期说明。
+- **停机与归档边界**：scheduler 取消在途 stats/archive flush 时按提交边界恢复批次；
+  message_id 跨 flush 复用加后缀保留；长正文词频缓冲增加单条/总字节上限与告警。
+- **渲染细节**：代码围栏内的表格不再被摘取；概览主机名使用动态字体回落并按同字体测宽。
+- **备份口径**：明确每日 pg_dump/JSONL 排除四张群统计表，群统计与原文归档需另行备份。
+- **全量评审安全修复**：封堵 curl glob/fake-IP SSRF、`extract(dest=".git")` 覆盖 Git 配置后
+  `git diff` 执行任意命令（解压目标与**每个最终路径**复用 `_assert_writable`；Git 守卫补齐
+  section 尾注释解析、`core.attributesFile` 扫描与父目录 symlink 绕行）、Git 父仓库逃逸、
+  文档 sidecar 路径穿越与 DNS rebinding、备份 XSS/prune 误删、日志与凭据泄漏；补齐
+  Unicode/控制字符围栏、跨用户文档名/群名片注入、legacy tool 历史重放与坏 tool_calls 防御。
+- **全量评审可靠性修复**：文档 ACL/TTL/配额与原子登记、文本发送三态、Debouncer 热切换、
+  引用转发会话归属校验、`/reset` 清摘要、蒸馏水位与原子入库、embedding 维度 fail-closed、
+  调度 drain 与一次性任务重试、镜像备份原子复制、归档流式恢复、`/update` 自更新新增
+  上游 CI/Checks 门禁（查 `gh api …/check-runs`，查询失败或未全绿即拒绝更新）。
+- **部署与可观测性**：systemd 默认非 root 且允许 Web 写 `.env`/`config.yaml`；可信代理清单独立于
+  客户端准入 CIDR；TOTP/日志/备份权限收紧；CI Actions 与基础镜像固定 digest。
 
 ## [1.1.1] - 2026-12-06
 

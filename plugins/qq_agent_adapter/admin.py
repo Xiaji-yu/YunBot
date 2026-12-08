@@ -86,16 +86,8 @@ async def handle_reset(event: MessageEvent):
         memory = getattr(driver, "_agent_memory", None)
         if memory is not None:
             session_id = await memory.resolve_session(user_id, group_id)
-            if hasattr(memory, "messages") and hasattr(memory, "sessions"):
-                # 只清消息、保留 session 映射：与 PG 实现一致，且让按会话作用域保存的
-                # 长期记忆（facts.session_id）在 /reset 后仍可召回
-                memory.messages.pop(session_id, None)
-            elif hasattr(memory, "pool"):
-                async with memory.pool.acquire() as conn:
-                    await conn.execute(
-                        "DELETE FROM messages WHERE session_id=$1",
-                        int(session_id),
-                    )
+            # 存储层同时清消息与滚动摘要；保留 session 身份和按会话作用域保存的 facts。
+            await memory.reset_session(session_id)
     except Exception:
         logger.exception("reset session failed")
     await reset.finish(f"会话已重置（session={session_id}）")

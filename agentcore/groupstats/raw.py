@@ -17,15 +17,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
-from collections import deque
+import time
+from collections import OrderedDict, deque
 from datetime import date, datetime
 
 import asyncpg
 
 from agentcore import tz
 from agentcore.groupstats.store import _clean_text
-from agentcore.groupstats.tokenize import cut
+from agentcore.groupstats.tokenize import cut, filter_words
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +36,12 @@ KIND_FORWARD = "forward"
 KIND_IMAGE = "image"
 KIND_REPLY = "reply"
 KIND_TEXT = "text"
+
+# 跨 flush 的 id 复用保护与长正文词频缓冲上限（均可由测试覆盖的小型注入参数）。
+_RECENT_ID_TTL = 300.0
+_RECENT_ID_MAX = 10000
+_MAX_WORD_TEXT_BYTES = 1024 * 1024
+_MAX_WORD_TEXT_TOTAL_BYTES = 8 * 1024 * 1024
 
 # 自建表（AGENTS.md §4 的登记例外 / BACKLOG §2.8，同 store.py）：不受
 # schema_migrations 校验和覆盖，表集合由 test_stats_tables_match_embedded_ddl 锁住。
@@ -47,10 +56,13 @@ CREATE TABLE IF NOT EXISTS group_messages_raw (
     kind       TEXT NOT NULL DEFAULT 'text',
     text       TEXT NOT NULL DEFAULT '',
     chars      INTEGER NOT NULL DEFAULT 0,
+    words      JSONB NOT NULL DEFAULT '{}',
     reply_to   TEXT NOT NULL DEFAULT '',
     forward_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (group_id, message_id)
 );
+-- 旧表补列：长消息的 text 只留 2000 字，完整原文的词频必须在写入时另存。
+ALTER TABLE group_messages_raw ADD COLUMN IF NOT EXISTS words JSONB NOT NULL DEFAULT '{}';
 CREATE INDEX IF NOT EXISTS gmraw_gut_idx   ON group_messages_raw(group_id, user_id, ts DESC);
 CREATE INDEX IF NOT EXISTS gmraw_gt_idx    ON group_messages_raw(group_id, ts DESC);
 CREATE INDEX IF NOT EXISTS gmraw_day_idx   ON group_messages_raw(day);
@@ -90,8 +102,31 @@ def reply_to_of(segs) -> str:
     return ""
 
 
+def row_word_counts(row: dict) -> dict[str, int]:
+    """读取长消息写入时保存的完整原文词频；旧行/坏 JSON 返回空。"""
+    raw = row.get("words")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for word, count in raw.items():
+        try:
+            n = int(count)
+        except (TypeError, ValueError):
+            continue
+        if word and n > 0:
+            out[str(word)] = n
+    return out
+
+
 class RawArchiveStore:
     """PG 原文归档存储。**无内存降级**——持久化是该功能的意义本身。"""
+
+    enforces_message_id_pk = True
 
     def __init__(self, db_url: str):
         self.db_url = db_url
@@ -132,6 +167,7 @@ class RawArchiveStore:
                 r["kind"],
                 r["text"],
                 int(r.get("chars") or 0),
+                json.dumps(r.get("words") or {}, ensure_ascii=False),
                 r.get("reply_to") or "",
                 r.get("forward_id") or "",
             )
@@ -142,8 +178,8 @@ class RawArchiveStore:
                 await conn.executemany(
                     "INSERT INTO group_messages_raw "
                     "(group_id, message_id, user_id, ts, day, nickname, kind, "
-                    " text, chars, reply_to, forward_id) "
-                    "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) "
+                    " text, chars, words, reply_to, forward_id) "
+                    "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12) "
                     "ON CONFLICT (group_id, message_id) DO NOTHING",
                     payload,
                 )
@@ -178,7 +214,7 @@ class RawArchiveStore:
                 rows = await conn.fetch(
                     "SELECT group_id, message_id, user_id, "
                     "       to_timestamp(extract(epoch from ts)) AS ts, "
-                    "       nickname, kind, text, chars, reply_to, forward_id "
+                    "       nickname, kind, text, chars, words, reply_to, forward_id "
                     "FROM group_messages_raw "
                     "WHERE group_id=$1 AND user_id=$2 AND ts BETWEEN $3 AND $4 "
                     "ORDER BY ts DESC LIMIT $5",
@@ -192,7 +228,7 @@ class RawArchiveStore:
                 rows = await conn.fetch(
                     "SELECT group_id, message_id, user_id, "
                     "       to_timestamp(extract(epoch from ts)) AS ts, "
-                    "       nickname, kind, text, chars, reply_to, forward_id "
+                    "       nickname, kind, text, chars, words, reply_to, forward_id "
                     "FROM group_messages_raw "
                     "WHERE group_id=$1 AND ts BETWEEN $2 AND $3 "
                     "ORDER BY ts DESC LIMIT $4",
@@ -250,12 +286,28 @@ class RawArchiveStore:
         return int(value or 0)
 
 
+def _prepare_word_counts(
+    rows: list[dict], extra_stopwords: frozenset[str] | set[str]
+) -> None:
+    """flush 线程内按完整原文切词；成功后移除内存中的长正文。"""
+    for row in rows:
+        source = row.get("_word_text")
+        if source is None:
+            continue
+        counts: dict[str, int] = {}
+        for word in cut(source, extra_stopwords):
+            counts[word] = counts.get(word, 0) + 1
+        row["words"] = counts
+        row.pop("_word_text", None)
+
+
 class RawArchiveBuffer:
     """内存缓冲：record 同步 O(1)（不进热路径 DB），flush 批量落库。
 
     失败语义照 stats collector：先换出再写，失败（事务回滚）后按原顺序合并回
     队首，与下一批一起重试；ON CONFLICT DO NOTHING 保证重试不双写。
-    超 ``max_rows`` 丢最旧并 ERROR——内存有界，宁可丢也不 OOM。
+    超 ``max_rows`` 丢最旧并 ERROR；完整正文词频另有单条/总字节上限，超限告警后
+    退化为截断 text 词频——内存有界，宁可丢精度也不 OOM。
     """
 
     def __init__(
@@ -265,11 +317,27 @@ class RawArchiveBuffer:
         max_rows: int = 50000,
         retention_days: int = 30,
         allowed_groups: frozenset[str] = frozenset(),
+        extra_stopwords: frozenset[str] | set[str] = frozenset(),
+        recent_id_ttl: float = _RECENT_ID_TTL,
+        recent_id_max: int = _RECENT_ID_MAX,
+        max_word_text_bytes: int = _MAX_WORD_TEXT_BYTES,
+        max_word_text_total_bytes: int = _MAX_WORD_TEXT_TOTAL_BYTES,
     ):
         self.store = store
         self._max = max(1, int(max_rows))
         self._retention = max(1, int(retention_days))
         self._allowed = frozenset(allowed_groups or ())
+        self._extra_stopwords = frozenset(extra_stopwords or ())
+        self._recent_id_ttl = max(0.0, float(recent_id_ttl))
+        self._recent_id_max = max(1, int(recent_id_max))
+        self._enforces_message_id_pk = bool(
+            getattr(store, "enforces_message_id_pk", False)
+        )
+        self._recent_ids: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._max_word_text_bytes = max(1, int(max_word_text_bytes))
+        self._max_word_text_total_bytes = max(1, int(max_word_text_total_bytes))
+        self._word_text_bytes = 0
+        self._word_text_warned: set[str] = set()
         self._rows: deque[dict] = deque()
         # (gid, message_id) 在缓冲内的去重集合。PK 是
         # (group_id, message_id) + ON CONFLICT DO NOTHING：同缓冲内两条
@@ -278,6 +346,35 @@ class RawArchiveBuffer:
         self._pending_ids: set[tuple[str, str]] = set()
         self._noids_seq = 0
         self._last_prune_day: date | None = None
+
+    def _prune_recent_ids(self, now: float) -> None:
+        while self._recent_ids:
+            _key, seen = next(iter(self._recent_ids.items()))
+            if now - seen < self._recent_id_ttl:
+                break
+            self._recent_ids.popitem(last=False)
+        while len(self._recent_ids) > self._recent_id_max:
+            self._recent_ids.popitem(last=False)
+
+    def _warn_word_text_limit(
+        self, reason: str, size: int, *, chars: bool = False
+    ) -> None:
+        if reason in self._word_text_warned:
+            return
+        self._word_text_warned.add(reason)
+        logger.warning(
+            "group archive: 完整正文词频缓冲达到上限（%s，本条 %d %s，"
+            "当前 %d bytes），本条按截断 text 重算词频",
+            reason,
+            size,
+            "字符" if chars else "bytes",
+            self._word_text_bytes,
+        )
+
+    def _release_word_text(self, rows: list[dict]) -> None:
+        for row in rows:
+            self._word_text_bytes -= int(row.pop("_word_text_bytes", 0) or 0)
+        self._word_text_bytes = max(0, self._word_text_bytes)
 
     def record(
         self,
@@ -313,16 +410,20 @@ class RawArchiveBuffer:
                 # 静默吞掉 ⇒ 追加缓冲内自增序号。
                 self._noids_seq += 1
                 base_mid = f"noids-{int(ts * 1000)}-{uid}-{self._noids_seq}"
+            now = time.monotonic()
+            self._prune_recent_ids(now)
             mid = base_mid
-            if (gid, mid) in self._pending_ids:
-                # 协议端 message_id 非全局唯一（或同消息重复投递）——两种
-                # 语义无法区分，而静默丢一条是永久数据丢失 ⇒ 加后缀保留两条
-                # 并 WARNING 留痕（flush 重试的幂等仍由 PG ON CONFLICT 负责）。
-                while (gid, mid) in self._pending_ids:
+            recent_hit = self._enforces_message_id_pk and (gid, mid) in self._recent_ids
+            if (gid, mid) in self._pending_ids or recent_hit:
+                # 协议端 message_id 可能跨 flush 复用；PG 的 ON CONFLICT 会静默
+                # 吞掉第二条，因此缓冲内与最近已落库 id 都要加后缀保留。
+                while (gid, mid) in self._pending_ids or (
+                    self._enforces_message_id_pk and (gid, mid) in self._recent_ids
+                ):
                     self._noids_seq += 1
                     mid = f"{base_mid}#{self._noids_seq}"
                 logger.warning(
-                    "group archive: 群 %s message_id=%r 在缓冲内重复"
+                    "group archive: 群 %s message_id=%r 在缓冲内或最近已落库"
                     "（协议端非全局唯一或重复投递），已加后缀保留本条",
                     gid,
                     base_mid,
@@ -332,46 +433,80 @@ class RawArchiveBuffer:
             if len(self._rows) >= self._max:
                 dropped = self._rows.popleft()  # 丢最旧（调用方按冷却/频率兜底）
                 self._pending_ids.discard((dropped["group_id"], dropped["message_id"]))
+                self._release_word_text([dropped])
                 logger.error(
                     "group archive: 缓冲超过 %d 行上限，丢弃最旧一行（flush 是否卡住？）",
                     self._max,
                 )
-            self._rows.append(
-                {
-                    "group_id": gid,
-                    "message_id": mid,
-                    "user_id": uid,
-                    "ts": float(ts),
-                    "day": moment.date(),
-                    "nickname": _clean_text(nickname or "")[:32],
-                    "kind": classify_kind(
-                        has_forward=bool(forward_id),
-                        has_image=bool(has_image),
-                        is_reply=bool(reply_to),
-                    ),
-                    "text": body[:2000],  # 单条截断：防超长刷屏文本占爆存储
-                    "chars": len(body),
-                    "reply_to": str(reply_to or ""),
-                    "forward_id": str(forward_id or ""),
-                }
-            )
+            row = {
+                "group_id": gid,
+                "message_id": mid,
+                "user_id": uid,
+                "ts": float(ts),
+                "day": moment.date(),
+                "nickname": _clean_text(nickname or "")[:32],
+                "kind": classify_kind(
+                    has_forward=bool(forward_id),
+                    has_image=bool(has_image),
+                    is_reply=bool(reply_to),
+                ),
+                "text": body[:2000],  # 单条截断：防超长刷屏文本占爆存储
+                "chars": len(body),
+                "reply_to": str(reply_to or ""),
+                "forward_id": str(forward_id or ""),
+            }
+            if len(body) > 2000:
+                # 完整原文只留在内存到 flush；单条与总字节双重封顶，避免大批
+                # 长消息把缓冲撑爆。超限只退化为截断 text 词频并告警。
+                size = None
+                if len(body) <= self._max_word_text_bytes:
+                    size = len(body.encode("utf-8"))
+                if size is None:
+                    self._warn_word_text_limit("单条上限", len(body), chars=True)
+                elif size > self._max_word_text_bytes:
+                    self._warn_word_text_limit("单条上限", size)
+                elif self._word_text_bytes + size > self._max_word_text_total_bytes:
+                    self._warn_word_text_limit("总缓冲上限", size)
+                else:
+                    row["_word_text"] = body
+                    row["_word_text_bytes"] = size
+                    self._word_text_bytes += size
+            self._rows.append(row)
         except Exception:
             logger.warning("group archive record failed", exc_info=True)
 
     async def flush(self) -> None:
         """批量落库；失败合并回队首等下一批（事务回滚 ⇒ 重试安全）。"""
         if not self._rows:
+            await self._maybe_prune()
             return
         rows = list(self._rows)
         self._rows.clear()
         try:
+            if any("_word_text" in row for row in rows):
+                await asyncio.to_thread(
+                    _prepare_word_counts, rows, self._extra_stopwords
+                )
             await self.store.insert_rows(rows)
+        except asyncio.CancelledError:
+            # scheduler shutdown 会取消在途 insert；批次已换出，必须原样还回缓冲。
+            self._rows.extendleft(reversed(rows))
+            raise
         except Exception:
             self._rows.extendleft(reversed(rows))
             logger.exception("group archive flush 失败，已合并回缓冲等下一批重试")
             return
-        # 已落库：ON CONFLICT 幂等交给 PG，缓冲内去重集合随之清空
-        self._pending_ids.clear()
+        # 只移除本批：await 期间新到的消息仍要靠这些 id 去重。
+        now = time.monotonic()
+        self._prune_recent_ids(now)
+        for row in rows:
+            key = (row["group_id"], row["message_id"])
+            self._pending_ids.discard(key)
+            if self._enforces_message_id_pk:
+                self._recent_ids[key] = now
+                self._recent_ids.move_to_end(key)
+        self._prune_recent_ids(now)
+        self._release_word_text(rows)
         await self._maybe_prune()
 
     async def _maybe_prune(self) -> None:
@@ -399,8 +534,9 @@ def recompute_window(
     """从归档原文重算窗口聚合（对账用）：per-user 条数/字数 + 词频。
 
     口径与实时采集对齐：**只计有文本的消息**（stats 的 record 跳过空文本，
-    纯图片行两边都不计）；词频用同一套 ``cut()``（停用词/长度规则同源）。
-    停用词表在两次计算之间变过的话对账必然有差——用例固定窗口与配置。
+    纯图片行两边都不计）；长消息用写入时保存的完整词频，短消息与旧行按同一套
+    ``cut()`` 重切（停用词/长度规则同源）。停用词表在两次计算之间变过的话
+    对账必然有差——用例固定窗口与配置。
 
     ``extra_stopwords`` 必须传 ``gs_config.extra_stopwords()``：实时采集的
     ``record()`` 用它过滤词频，这里不传就对不上（A3，REVIEW 2026-11-02）。
@@ -417,6 +553,13 @@ def recompute_window(
         # chars 用 record 时记的**截断前**全长（实时采集同口径）：归档
         # text 截到 2000 字，直接用 len(text) 会让长消息对账少算。
         cur["chars"] += int(r.get("chars") or len(text))
-        for w in cut(text, extra_stopwords):
-            words[w] = words.get(w, 0) + 1
+        counts = row_word_counts(r)
+        if counts:
+            # 长消息的词频来自完整原文；读取时仍按当前停用词/词性口径过滤。
+            for w in filter_words(counts, extra_stopwords):
+                words[w] = words.get(w, 0) + counts[w]
+        else:
+            # 短消息与升级前旧行没有 words，按保留的 text 回退。
+            for w in cut(text, extra_stopwords):
+                words[w] = words.get(w, 0) + 1
     return {"per_user": per_user, "words": words}

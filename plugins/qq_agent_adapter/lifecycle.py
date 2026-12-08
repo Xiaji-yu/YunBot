@@ -43,7 +43,7 @@ async def shutdown_agent(
     **之后**——它们写自己的 PG 表（与 memory 池独立的连接），但要赶在事件循环
     停止前做完；放 extra_closers 里就太晚了（那是在 memory 关闭之后）。
     """
-    _stop_scheduler(scheduler)
+    await _drain_scheduler(scheduler)
     await _flush_debouncer(debouncer)
     await _run_flush(stats_flush)
     await _run_flush(archive_flush)
@@ -83,9 +83,17 @@ async def _run_flush(flush: Callable[[], Awaitable[None]] | None) -> None:
         logger.exception("shutdown flush failed")
 
 
-def _stop_scheduler(scheduler: Any) -> None:
+async def _drain_scheduler(scheduler: Any) -> None:
+    """先停新触发并等在飞任务落库，超时后才取消。"""
     if scheduler is None:
         return
+    drain = getattr(scheduler, "drain", None)
+    if drain is not None:
+        try:
+            await drain(timeout=_flush_timeout())
+            return
+        except Exception:
+            logger.exception("scheduler drain failed")
     try:
         scheduler.shutdown(wait=False)
     except Exception:

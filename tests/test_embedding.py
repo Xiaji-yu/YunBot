@@ -4,7 +4,11 @@ import math
 import httpx
 import pytest
 
-from agentcore.embedding.client import EmbeddingClient, load_embedding_client_from_env
+from agentcore.embedding.client import (
+    EmbeddingClient,
+    EmbeddingDimensionError,
+    load_embedding_client_from_env,
+)
 
 
 class TestLocalEmbedding:
@@ -89,6 +93,8 @@ class TestRemoteEmbedding:
 
     @pytest.mark.asyncio
     async def test_error_surfaces_body_and_batch_range(self, monkeypatch):
+        monkeypatch.setenv("AGENT_LOG_CONTENT", "1")
+
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(
                 400, json={"error": {"message": "input array size exceed limit 10"}}
@@ -100,6 +106,36 @@ class TestRemoteEmbedding:
         msg = str(ei.value)
         assert "400" in msg and "第 1-10 条 / 共 12 条" in msg
         assert "input array size exceed limit 10" in msg
+
+    @pytest.mark.asyncio
+    async def test_error_body_respects_log_content_switch(self, monkeypatch, caplog):
+        import logging
+
+        monkeypatch.setenv("AGENT_LOG_CONTENT", "0")
+        canary = "CANARY-embedding-error-body"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(400, text=canary)
+
+        _patch_transport(monkeypatch, handler)
+        with caplog.at_level(logging.WARNING, logger="agentcore.embedding.client"):
+            with pytest.raises(RuntimeError) as ei:
+                await self._client(dim=2).embed_many(["x"])
+        assert canary not in str(ei.value)
+        assert canary not in caplog.text
+        assert "<len=" in str(ei.value)
+
+    @pytest.mark.asyncio
+    async def test_dimension_drift_fails_closed(self, monkeypatch):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"data": [{"index": 0, "embedding": [1.0, 2.0, 3.0]}]},
+            )
+
+        _patch_transport(monkeypatch, handler)
+        with pytest.raises(EmbeddingDimensionError, match="dimension mismatch"):
+            await self._client(dim=2).embed_many(["x"])
 
     def test_loader_reads_batch_env(self, monkeypatch):
         monkeypatch.setenv("EMBEDDING_BASE_URL", "https://api.test")

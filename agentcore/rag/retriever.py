@@ -60,7 +60,9 @@ def format_block(hits: list[dict], max_chars: int = 2400) -> str:
             continue
         src = h.get("source_name") or h.get("kind") or "知识库"
         # M（REVIEW-a604023..679c9b3）：公共库内容必须打散围栏 lookalike，
-        # 否则内容里的「----- …结束 -----」可提前闭合围栏，把注入文本甩到围栏之外
+        # 否则内容里的「----- …结束 -----」可提前闭合围栏，把注入文本甩到围栏之外。
+        # 来源名同样可由外部投喂/文件名构造，必须与正文同口径清洗。
+        src = neutralize_fence_lookalikes(str(src))
         entry = f"[{i}]（来源：{src}）\n{neutralize_fence_lookalikes(chunk)}"
         remaining = max_chars - used
         if remaining <= 0:

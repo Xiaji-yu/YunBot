@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from pathlib import Path
 
 from agentcore import tz
@@ -64,6 +65,7 @@ def _zone_for(tz_name: str | None):
 # 于是这类 job 每 60s 跑一次完整 LLM 回合 + 投递，无限烧 token 且永不标记
 # failed。负哨兵让调用方能区分两者；0 仍表示「从没跑过 / 依赖缺失」。
 _NEVER_FIRE = -1
+_ONCE_GRACE_MS = 5 * 60 * 1000
 
 
 def _next_run_ms(cron: str, tz_name: str | None) -> int:
@@ -118,6 +120,7 @@ class AgentTurnRunner:
         scheduler=None,
         group_allowed=None,
         jobs_path: Path | None = None,
+        retry_delay: int = 120,
     ):
         self.engine = engine
         self.sink = sink
@@ -127,6 +130,7 @@ class AgentTurnRunner:
         # load/update_state 都以它为准，测试不传就会写真实文件（jobs.py 的
         # docstring 有同款教训）
         self._jobs_path = jobs_path
+        self.retry_delay = max(1, int(retry_delay))
         # 坏文件/坏条目的告警去重：tick 是 60s 一轮，不去重会把同一条错误刷
         # 1440 次/天（与 personas._warn_once 同思路）。
         self._last_error: str | None = None
@@ -143,6 +147,17 @@ class AgentTurnRunner:
         # P3：全局打扰预算。agent_turn 原本是四类主动投递里唯一没有上限的——
         # 一条 * * * * * 的 job 就能把一个群每分钟刷一遍。
         self._budget = get_notify_budget()
+
+    def _next_after(self, job: CronJob, status: str) -> int:
+        if job.delete_after_run:
+            if status == "failed":
+                return int(time.time() * 1000) + self.retry_delay * 1000
+            if status in {"ok", "uncertain"}:
+                # 停用落盘失败时也不能立刻重跑；至少守到宽限边界，届时 tick
+                # 会按过期一次性任务停用。
+                anchor = job.once_at_ms or int(time.time() * 1000)
+                return anchor + _ONCE_GRACE_MS + 1
+        return _next_run_ms(job.cron, job.tz)
 
     def _warn_once(self, msg: str) -> None:
         if msg == self._last_error:
@@ -188,6 +203,29 @@ class AgentTurnRunner:
             self._lock = asyncio.Lock()
         return self._lock
 
+    def _disable_once(self, job: CronJob) -> None:
+        """把一次性任务落盘停用；失败只告警，绝不继续执行。"""
+        try:
+            from agentcore.scheduler import jobs as jobs_mod
+
+            with jobs_mod.write_lock(self._jobs_path):
+                loaded, _errs = jobs_mod.load(self._jobs_path)
+                for j in loaded:
+                    if j.id == job.id:
+                        j.enabled = False
+                jobs_mod.save(loaded, self._jobs_path)
+            logger.info(
+                "cron job %s (%s) 为一次性任务（deleteAfterRun），已停用",
+                job.id,
+                job.name,
+            )
+        except Exception:
+            logger.warning(
+                "cron job %s 一次性停用落盘失败（将跳过后续补跑）",
+                job.id,
+                exc_info=True,
+            )
+
     async def run_job(self, job: CronJob) -> str:
         """执行一条 job（M9：与 tick / 手动试跑互斥），返回三态：
         ``ok`` / ``failed`` / ``uncertain``。"""
@@ -206,6 +244,12 @@ class AgentTurnRunner:
         target = parse_target(job.to)
         if target is None:
             logger.warning("cron job %s (%s) 目标非法：%r", job.id, job.name, job.to)
+            update_state(
+                job.id,
+                status="failed",
+                next_run_ms=self._next_after(job, "failed"),
+                path=self._jobs_path,
+            )
             return "failed"
         # M1：白名单外目标零投递（写在 next_run 推进之后——失败的 job 也要
         # 推进到下个周期，否则下个 tick 立即重试同样的失败）
@@ -219,7 +263,7 @@ class AgentTurnRunner:
             update_state(
                 job.id,
                 status="failed",
-                next_run_ms=_next_run_ms(job.cron, job.tz),
+                next_run_ms=self._next_after(job, "failed"),
                 path=self._jobs_path,
             )
             return "failed"
@@ -238,7 +282,7 @@ class AgentTurnRunner:
             update_state(
                 job.id,
                 status="failed",
-                next_run_ms=_next_run_ms(job.cron, job.tz),
+                next_run_ms=self._next_after(job, "failed"),
                 path=self._jobs_path,
             )
             return "failed"
@@ -313,36 +357,17 @@ class AgentTurnRunner:
         update_state(
             job.id,
             status=status,
-            next_run_ms=_next_run_ms(job.cron, job.tz),
+            next_run_ms=self._next_after(job, status),
             path=self._jobs_path,
         )
-        if status == "ok" and job.delete_after_run:
+        if job.delete_after_run and status in {"ok", "uncertain"}:
             # M7（REVIEW-6867995..e079b8d）：一次性语义的执行侧落地——
             # deleteAfterRun 此前只有解析/落盘/面板三处消费，执行侧从不删除
             # 也从不停用：跑成后 last_status=ok 让它从「待处理」面板消失，
             # 明年同一时刻却照常触发且不可见（旧判据至少还挂假阳性，新判据
             # 彻底静默）。这里跑成即停用并落盘（write_lock 与 M9 写锁同口径，
             # 临界区内无 await），面板不再挂榜、明年不再触发。
-            try:
-                from agentcore.scheduler import jobs as jobs_mod
-
-                with jobs_mod.write_lock(self._jobs_path):
-                    loaded, _errs = jobs_mod.load(self._jobs_path)
-                    for j in loaded:
-                        if j.id == job.id:
-                            j.enabled = False
-                    jobs_mod.save(loaded, self._jobs_path)
-                logger.info(
-                    "cron job %s (%s) 为一次性任务（deleteAfterRun），跑成即停用",
-                    job.id,
-                    job.name,
-                )
-            except Exception:
-                logger.warning(
-                    "cron job %s 一次性停用落盘失败（明年会再触发一次）",
-                    job.id,
-                    exc_info=True,
-                )
+            self._disable_once(job)
         return status
 
     async def tick(self) -> None:
@@ -366,6 +391,14 @@ class AgentTurnRunner:
         now_ms = int(tz.now().timestamp() * 1000)
         for job in jobs:
             if not job.enabled:
+                continue
+            # 一次性任务带绝对时刻；停机跨年后不能按「月份+日期」每年补跑。
+            if (
+                job.delete_after_run
+                and job.once_at_ms
+                and now_ms > job.once_at_ms + _ONCE_GRACE_MS
+            ):
+                self._disable_once(job)
                 continue
             # 到点判断：nextRunAtMs 缺省/已过期（<=now）即执行。首次运行
             # （next_run_at_ms == 0）立即跑一次——新 job 不该等到下个周期。

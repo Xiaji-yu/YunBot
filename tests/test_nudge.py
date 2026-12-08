@@ -1871,6 +1871,27 @@ class TestEventExtraction:
         assert len(dawn) == 1
         got2 = dt.datetime.fromtimestamp(dawn[0]["at"], tz.zoneinfo())
         assert (got2.date(), got2.hour) == (today + dt.timedelta(days=1), 0)
+        # 「半夜 12 点」= 当天 24:00，与「晚上 12 点」同义；旧实现不认「半夜」，
+        # 把它算成中午 12:00（提醒早到 12 小时）。
+        midnight = extract_events("明天半夜12点开会", now)
+        assert len(midnight) == 1
+        got3 = dt.datetime.fromtimestamp(midnight[0]["at"], tz.zoneinfo())
+        assert (got3.date(), got3.hour, got3.minute) == (
+            today + dt.timedelta(days=2),
+            0,
+            0,
+        )
+        # 「半夜 3 点」必须是 03:00——半夜不能进 _PERIOD_HINT（否则被加成 15:00）
+        small = extract_events("明天半夜3点开会", now)
+        assert len(small) == 1
+        got4 = dt.datetime.fromtimestamp(small[0]["at"], tz.zoneinfo())
+        assert (got4.date(), got4.hour) == (today + dt.timedelta(days=1), 3)
+        # 夜里/夜间 的 hh==12 分支此前是死分支（正则不认这两个词），现可达
+        for word in ("夜里", "夜间"):
+            night2 = extract_events(f"明天{word}12点开会", now)
+            assert len(night2) == 1
+            got5 = dt.datetime.fromtimestamp(night2[0]["at"], tz.zoneinfo())
+            assert (got5.date(), got5.hour) == (today + dt.timedelta(days=2), 0)
         # 明晚也进词表（旧实现只认今晚/明早/明天）
         late = extract_events("明晚8点开会", now)
         assert len(late) == 1

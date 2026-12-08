@@ -561,6 +561,16 @@ def _wire_archive(memory, CONFIG):
     return memory, archive
 
 
+def _register_doc_maintenance(scheduler):
+    """每小时清理过期文档，不能只依赖下一次上传触发 TTL 淘汰。"""
+    from agentcore.docs.store import maintenance
+
+    async def _tick():
+        await asyncio.to_thread(maintenance)
+
+    scheduler.add_interval("docs_ttl", 3600, _tick, name="文档 TTL 清理")
+
+
 def _register_reminder_jobs(scheduler, skill_registry, memory):
     """定时提醒：注册 LLM 工具 + 轮询投递，返回共享 Sink。"""
     # 定时提醒：注册 LLM 工具 + 每 30 秒检查一次到点提醒
@@ -784,12 +794,7 @@ def _cron_jobs_dir() -> str:
 def _register_backup_jobs(scheduler, archive, backup_cfg):
     """每日数据库备份 + 归档轮转（备份关闭时只保留归档清理）。"""
     # 每日数据库备份（连 facts/人格/知识库一起保），并把归档滚动清理接到同一调度
-    backup_enabled = os.getenv("AGENT_BACKUP_ENABLED", "1").strip().lower() not in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }
+    backup_enabled = env_bool("AGENT_BACKUP_ENABLED", True)
     if backup_enabled:
         from agentcore.backup import backup_database
 
@@ -1083,6 +1088,7 @@ else:
                 "kb_digest", kb.digest_cron, kb.digest, name="每天从记忆蒸馏知识入库"
             )
 
+        _register_doc_maintenance(scheduler)
         sink = _register_reminder_jobs(scheduler, skill_registry, memory)
 
         _register_groupstats_jobs(

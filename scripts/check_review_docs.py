@@ -174,11 +174,12 @@ def check_changelog() -> list[str]:
 
     * 范围只取**最新一个**有段 tag——发布时正在写的正是这一段；历史段不追溯
       （已发布的段落改写没有收益，还会把门禁变成考古）；
-    * env 键只算 ``.env.example`` 里新增、且**当前仍在 ``settings_spec.ENV_SPECS``**
-      里的——那是 web 设置面的单一 schema，也就是「用户能指名的配置」；
+    * env 键按**两个 tag 的 ``.env.example`` 键集合差**计算，且当前仍在
+      ``settings_spec.ENV_SPECS`` 里的——那是 web 设置面的单一 schema，也就是
+      「用户能指名的配置」；不能只看 diff 新增行，键在文件内移动会被误判为新增；
       compose/deploy 脚本类的 env（NAPCAT_HTTP_URL、FILES、MOUNTS…）不算，
       它们不是 bot 的功能面；
-    * 命令只算 ``plugins/`` 下新增的 ``on_command("<名字>"`` 注册。
+    * 命令只算 ``plugins/`` 下 diff **新增行**里的 ``on_command("<名字>"`` 注册。
 
     取不到 tag（浅克隆 / 无 tag）或取不到 ENV_SPECS 时**跳过**并返回空——
     门禁不能因为环境不全而误伤 CI。
@@ -204,15 +205,35 @@ def check_changelog() -> list[str]:
     diff = _git("diff", f"{tags[1]}..{tag}")
     if not diff:
         return []
-    env_added = sorted(set(re.findall(r"^\+\s*([A-Z][A-Z0-9_]{3,})=", diff, re.M)))
+    # 键在 .env.example 内移动也会在 diff 里表现为「新增行」；按 tag 前后的键集合
+    # 做差，才能区分「真新增」与「只是挪了位置」（v1.2.1 tag CI 实测误报）。
+    prev_env = _git("show", f"{tags[1]}:.env.example")
+    curr_env = _git("show", f"{tag}:.env.example")
+    if not prev_env or not curr_env:
+        print("[skip] 发布漏记检查：取不到 .env.example，本次跳过 env 判据")
+        env_added: list[str] = []
+    else:
+        prev_keys = set(re.findall(r"^([A-Z][A-Z0-9_]{3,})=", prev_env, re.M))
+        curr_keys = set(re.findall(r"^([A-Z][A-Z0-9_]{3,})=", curr_env, re.M))
+        env_added = sorted(curr_keys - prev_keys)
     user_env = [k for k in env_added if k in spec_keys and k not in body]
     plugin_diff = _git("diff", f"{tags[1]}..{tag}", "--", "plugins/")
+    # 只看**新增行**：diff 的上下文行是未改动的既有注册，不算「新增命令」。
+    # 实测踩过（REVIEW-4aa677a..7553fa1 M-7）：1.2.0 区间只改了 update_cmd.py 的
+    # 别处，`on_command("update")` 作为上下文行进了 diff，整段扫描把 1.0.5 就已
+    # 发布的 /update 误判为新增，逼着 CHANGELOG 写假话。
+    added_lines = [
+        ln
+        for ln in plugin_diff.splitlines()
+        if ln.startswith("+") and not ln.startswith("+++")
+    ]
     # 命令名必须是「小写字母开头的标识符」：注释/文档字符串里的 on_command("<名字>")
     # 这类占位示例天然被滤掉（实测踩过：本函数自己的 docstring 就误报过一次）
     cmds_added = sorted(
         {
             name
-            for name in re.findall(r'on_command\(\s*"([^"]+)"', plugin_diff)
+            for ln in added_lines
+            for name in re.findall(r'on_command\(\s*"([^"]+)"', ln)
             if re.match(r"^[a-z][a-z0-9_]{0,20}$", name)
         }
     )

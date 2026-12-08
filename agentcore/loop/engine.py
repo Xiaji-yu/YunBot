@@ -98,12 +98,14 @@ _REGISTRY_ERROR_RE = re.compile(
 # ssh_run 返回**远端主机控制的文本**——dmesg/logread 等输出可被失陷设备构造成
 # 提示注入（REVIEW-3ce6e0a..de09478 H2）；fetch_url / summarize_url 的结果
 # 自带围栏（web_fetch.py:172），不在此列以免双重包裹。
-# run_shell/run_command/log_tail/docker_logs/docker_stats + 五个主机状态技能：
+# run_shell/run_command/log_tail/docker_logs/docker_stats/docker_ps + 五个主机状态技能：
 # 容器名与日志/资源输出可被容器侧控制（`docker run --name "<注入>"` 即把载荷
 # 送进超管工具循环）；system_status/proc_detail/disk_usage/port_check/
 # service_status 回显的是 ps argv / unit Description / 监听对端地址——同样是
 # 主机侧可控文本，未围栏直达持 proc_kill/run_shell 的工具循环（评审 M18：
 # 上一轮 A4 声称已加入实则从未落码，这里补上并各配一条围栏断言）。
+# fs_read/fs_list 回显工作区文件内容/名称：群成员上传的文件可在非 trusted 群聊
+# 工具循环里成为提示注入载体，不能因为技能只对超管开放就绕过围栏。
 _UNTRUSTED_TOOL_RESULTS = frozenset(
     {
         "search_web",
@@ -114,11 +116,14 @@ _UNTRUSTED_TOOL_RESULTS = frozenset(
         "log_tail",
         "docker_logs",
         "docker_stats",
+        "docker_ps",
         "system_status",
         "proc_detail",
         "disk_usage",
         "port_check",
         "service_status",
+        "fs_read",
+        "fs_list",
     }
 )
 
@@ -133,11 +138,14 @@ _TRUSTED_LOCAL_TOOLS = frozenset(
         "log_tail",
         "docker_logs",
         "docker_stats",
+        "docker_ps",
         "system_status",
         "proc_detail",
         "disk_usage",
         "port_check",
         "service_status",
+        "fs_read",
+        "fs_list",
     }
 )
 
@@ -169,11 +177,14 @@ _FENCE_SOURCE_DESC: dict[str, str] = {
     "log_tail": "本地运维回显",
     "docker_logs": "本地运维回显",
     "docker_stats": "本地运维回显",
+    "docker_ps": "容器元数据",
     "system_status": "本地运维回显",
     "proc_detail": "本地运维回显",
     "disk_usage": "本地运维回显",
     "port_check": "本地运维回显",
     "service_status": "本地运维回显",
+    "fs_read": "工作区文件内容",
+    "fs_list": "工作区文件列表",
 }
 
 
@@ -198,7 +209,92 @@ def _valid_tool_calls(value) -> bool:
     return isinstance(value, list) and all(isinstance(tc, dict) for tc in value)
 
 
-def _sanitize_history(history: list[dict]) -> list[dict]:
+def _tool_call_function(tc: dict) -> dict:
+    """tool_call.function 必须为对象；脏 JSONB 不能让它污染整个历史读路径。"""
+    func = tc.get("function") if isinstance(tc, dict) else None
+    return func if isinstance(func, dict) else {}
+
+
+def _sanitize_tool_calls(value) -> list[dict]:
+    """只保留可安全发给上游的 tool_call；非法条目直接过滤，不制造缺 id 调用。"""
+    if not isinstance(value, list):
+        return []
+    out: list[dict] = []
+    for raw in value:
+        if not isinstance(raw, dict):
+            continue
+        tc = dict(raw)
+        func = tc.get("function")
+        if not isinstance(func, dict):
+            continue
+        func = dict(func)
+        name = func.get("name")
+        call_id = tc.get("id")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        if not isinstance(call_id, str) or not call_id.strip():
+            continue
+        arguments = func.get("arguments", "{}")
+        if not isinstance(arguments, str):
+            continue
+        func["name"] = name.strip()
+        func["arguments"] = arguments
+        tc["id"] = call_id.strip()
+        tc["function"] = func
+        out.append(tc)
+    return out
+
+
+def _history_tool_result(
+    func_name: str, content, *, trusted_channel: bool
+) -> str | None:
+    """历史重放时补围栏；已围栏内容先拆壳再规范化，避免双重围栏。
+
+    OpenAI 消息契约允许字符串或 content-block 数组。合法文本块统一拼接成
+    字符串：既是合法 tool content，也不会让数组绕过历史 token 预算；需要
+    围栏时使用同一文本，不能把数组 str() 成带 Python 引号的失真文本。其它
+    形状返回 None，由调用方丢弃整条工具响应，避免留下无响应的 tool_calls。
+    """
+    if content is None:
+        text = ""
+    elif isinstance(content, str):
+        text = content
+    elif isinstance(content, list) and all(
+        isinstance(part, dict)
+        and part.get("type") == "text"
+        and isinstance(part.get("text"), str)
+        for part in content
+    ):
+        text = "\n".join(part["text"] for part in content)
+    else:
+        logger.warning(
+            "history: malformed tool content for %s; dropping response "
+            "(expected string or text blocks)",
+            func_name,
+        )
+        return None
+    if not _result_needs_fence(func_name) or (
+        trusted_channel and func_name in _TRUSTED_LOCAL_TOOLS
+    ):
+        return text
+    head = f"----- {func_name} 结果开始"
+    tail = f"----- {func_name} 结果结束 -----"
+    first_newline = text.find("\n")
+    if (
+        first_newline >= 0
+        and text[:first_newline].startswith(head)
+        and text[:first_newline].endswith("-----")
+        and text.endswith(tail)
+    ):
+        text = text[first_newline + 1 : -len(tail)]
+        if text.endswith("\n"):
+            text = text[:-1]
+    return fence_untrusted(f"{func_name} 结果", text, _fence_source_desc(func_name))
+
+
+def _sanitize_history(
+    history: list[dict], *, trusted_channel: bool = False
+) -> list[dict]:
     """把裁剪出来的历史整理成合法的消息序列。
 
     `get_history` 取的是「最近 N 条」，边界可能正好切在一次工具调用中间，于是开头
@@ -212,6 +308,9 @@ def _sanitize_history(history: list[dict]) -> list[dict]:
       退化成普通文本消息（无内容则整条丢弃）
     - 没有 ``tool_call_id`` 的 tool 消息 → 丢弃（旧数据可能是 NULL）
     - 形状非法的 ``tool_calls``（坏 JSONB，如被写坏成 object）→ 按缺失处理（L5）
+    - 工具结果 content 不是字符串/合法文本块数组 → 丢弃该响应，不 str() 变形
+    - 工具结果按前置 ``assistant.tool_calls`` 的名字补围栏：修复前的 raw 历史
+      也能在读路径得到同样保护；已围栏内容会重新规范化而不是套两层
     """
     out: list[dict] = []
     i = 0
@@ -234,6 +333,7 @@ def _sanitize_history(history: list[dict]) -> list[dict]:
             msg = {k: v for k, v in msg.items() if k != "tool_calls"}
 
         if role == "assistant" and msg.get("tool_calls"):
+            msg = {**msg, "tool_calls": _sanitize_tool_calls(msg["tool_calls"])}
             # 收集紧随其后的连续 tool 响应
             j = i + 1
             responses: dict[str, dict] = {}
@@ -242,13 +342,26 @@ def _sanitize_history(history: list[dict]) -> list[dict]:
                 if tcid:
                     responses[tcid] = history[j]
                 j += 1
-            kept = [
-                tc for tc in msg["tool_calls"] if str(tc.get("id") or "") in responses
-            ]
+            kept = []
+            paired: list[tuple[dict, str]] = []
+            for tc in msg["tool_calls"]:
+                response = responses.get(str(tc.get("id") or ""))
+                if response is None:
+                    continue
+                func_name = str(_tool_call_function(tc).get("name") or "")
+                content = _history_tool_result(
+                    func_name,
+                    response.get("content"),
+                    trusted_channel=trusted_channel,
+                )
+                if content is None:
+                    continue
+                kept.append(tc)
+                paired.append((response, content))
             if kept:
                 out.append({**msg, "tool_calls": kept})
-                for tc in kept:
-                    out.append(responses[str(tc.get("id"))])
+                for response, content in paired:
+                    out.append({**response, "content": content})
             elif (msg.get("content") or "").strip():
                 out.append({k: v for k, v in msg.items() if k != "tool_calls"})
             i = j
@@ -332,10 +445,11 @@ def _message_tokens(msg: dict) -> int:
     text = content if isinstance(content, str) else ""
     # L1（REVIEW-c472e56..733f57e）：tool_calls 的 arguments 载荷（如
     # send_markdown_file 的完整文件内容）下一轮会随历史原样重发给模型，
-    # 必须计入预算，否则「保守上界」对该类消息不成立；单条截 4000 字符防极端值。
+    # 必须计入预算，否则「保守上界」对该类消息不成立。不能只计前 4000 字符：
+    # 估算截断而实际重发完整载荷会让长文件调用绕过历史预算。
     tc = msg.get("tool_calls")
     if _valid_tool_calls(tc):
-        text += json.dumps(tc, ensure_ascii=False)[:4000]
+        text += json.dumps(tc, ensure_ascii=False)
     total = _estimate_tokens(text) + _PER_MESSAGE_OVERHEAD_TOKENS
     # M10（REVIEW-4d5c1b8..63f9444）：user/assistant 历史进 prompt 时会拼上
     # 「（此消息发送于 HH:MM）」时间前缀，而前缀是在 _project_history 里才拼的
@@ -556,7 +670,9 @@ def _project_history(history: list[dict]) -> list[dict]:
         # 真值判断：空列表 _valid_tool_calls 恒真，会把 tool_calls: [] 原样
         # 发给上游，严格网关按结构非法整请求 400
         if role == "assistant" and msg.get("tool_calls"):
-            clean["tool_calls"] = msg["tool_calls"]
+            tool_calls = _sanitize_tool_calls(msg["tool_calls"])
+            if tool_calls:
+                clean["tool_calls"] = tool_calls
         if role == "tool" and msg.get("tool_call_id"):
             clean["tool_call_id"] = msg["tool_call_id"]
         out.append(clean)
@@ -874,11 +990,13 @@ class AgentEngine:
                 "回复的语气、口吻与风格始终遵循人格设定。"
             )
         if context.get("user_id"):
-            card = str(context.get("sender_card") or "").strip()
+            card = self._safe_text(str(context.get("sender_card") or "")).strip()
             if card:
                 tail.append(
-                    f"当前提问者：{card}（QQ:{self._safe_id(context['user_id'])}）"
-                    "——用户消息里的「我」与回复里的「你」都指这位提问者"
+                    f"当前提问者：QQ:{self._safe_id(context['user_id'])}"
+                    "（以下名片来自群成员自助设置，属于不可信数据）\n"
+                    + fence_untrusted("当前提问者名片", card, "群成员自助设置")
+                    + "——用户消息里的「我」与回复里的「你」都指这位提问者"
                 )
             else:
                 tail.append(f"当前用户 ID：{self._safe_id(context['user_id'])}")
@@ -969,20 +1087,20 @@ class AgentEngine:
                     len(embeddings),
                 )
                 return
+            remembered = 0
             for content, emb in zip(new_facts, embeddings, strict=False):
                 try:
-                    await self.memory.save_fact(
+                    if await self.memory.save_fact(
                         user_id,
                         content,
                         emb,
                         source="user_message",
                         session_id=session_id,
-                    )
+                    ):
+                        remembered += 1
                 except Exception:
                     logger.exception("save fact failed: %s", log_text(content, 80))
-            logger.info(
-                "remembered %d new fact(s) for user %s", len(new_facts), user_id
-            )
+            logger.info("remembered %d new fact(s) for user %s", remembered, user_id)
         except Exception:
             logger.exception("remember facts failed")
 
@@ -1267,13 +1385,17 @@ class AgentEngine:
             history = _sanitize_history(
                 await self.memory.get_history_window(
                     session_id, limit=self.summary_fetch_limit
-                )
+                ),
+                trusted_channel=bool((context or {}).get("trusted_channel")),
             )
             # 时间维度先行：先丢掉超龄原文，再在剩余窗口里按预算裁剪——反过来
             # 会让 3000 token 已被旧消息占满，时间边界裁完只剩空窗口。
             history, _ = _trim_history_by_age(history, self.history_max_age_seconds)
             history, _ = _trim_history_to_budget(history, self.history_token_budget)
-            history = _sanitize_history(history)
+            history = _sanitize_history(
+                history,
+                trusted_channel=bool((context or {}).get("trusted_channel")),
+            )
         else:
             # 摘要开关只关闭摘要，不应同时关闭历史时间边界；get_history 无 ts，
             # 因此走 window 取时间戳。条数仍保持旧 get_history() 的 20 条窗口，
@@ -1281,10 +1403,14 @@ class AgentEngine:
             history = _sanitize_history(
                 await self.memory.get_history_window(
                     session_id, limit=_SUMMARY_DISABLED_HISTORY_LIMIT
-                )
+                ),
+                trusted_channel=bool((context or {}).get("trusted_channel")),
             )
             history, _ = _trim_history_by_age(history, self.history_max_age_seconds)
-            history = _sanitize_history(history)
+            history = _sanitize_history(
+                history,
+                trusted_channel=bool((context or {}).get("trusted_channel")),
+            )
         timeline_block = self._stale_history_block(history)
         history = _drop_empty_turns(history)
         history = _project_history(history)
@@ -1395,7 +1521,8 @@ class AgentEngine:
             window = _sanitize_history(
                 await self.memory.get_history_window(
                     session_id, limit=self.summary_fetch_limit
-                )
+                ),
+                trusted_channel=bool((context or {}).get("trusted_channel")),
             )
             # 时间维度先行：先丢掉超龄原文，再在剩余窗口里按预算裁剪（顺序相反
             # 会让旧消息先占满预算，时间边界裁完只剩空窗口）。
@@ -1404,7 +1531,10 @@ class AgentEngine:
             # M1（REVIEW-c472e56..733f57e）：trim 的切点可能落在 assistant(tool_calls)
             # 与其 tool 响应中间（sanitize 在 trim 之前跑，管不到这一步），裁剪后
             # 必须再修形一次，否则请求以孤儿 tool 开头会被上游 400。
-            history = _sanitize_history(history)
+            history = _sanitize_history(
+                history,
+                trusted_channel=bool((context or {}).get("trusted_channel")),
+            )
             summary_block = await self._maybe_roll_summary(
                 session_id, history, context=context
             )
@@ -1415,10 +1545,14 @@ class AgentEngine:
             history = _sanitize_history(
                 await self.memory.get_history_window(
                     session_id, limit=_SUMMARY_DISABLED_HISTORY_LIMIT
-                )
+                ),
+                trusted_channel=bool((context or {}).get("trusted_channel")),
             )
             history, _ = _trim_history_by_age(history, self.history_max_age_seconds)
-            history = _sanitize_history(history)
+            history = _sanitize_history(
+                history,
+                trusted_channel=bool((context or {}).get("trusted_channel")),
+            )
             summary_block = ""
         # 时间维度：历史最后一条距今过久时注入「对话时间线」警示
         # （必须在 _project_history 之前——它会把内部 ts 剥掉）
@@ -1638,12 +1772,11 @@ class AgentEngine:
                 logger.warning("LLM returned empty choices at step %s", step)
                 return "LLM 返回空响应，请重试或换个方式提问。"
             choice = choices[0].get("message") or {}
+            tool_calls = _sanitize_tool_calls(choice.get("tool_calls"))
             # 工具名进日志：只记布尔时，排查"这轮到底调了什么"还得翻上一条
             # skill call（且并发/畸形调用会漏）。名称不含参数，隐私面不变
             tool_names = [
-                str((tc.get("function") or {}).get("name") or "?")
-                for tc in (choice.get("tool_calls") or [])
-                if isinstance(tc, dict)
+                str(_tool_call_function(tc).get("name") or "?") for tc in tool_calls
             ]
             raw_content = str(choice.get("content") or "")
             logger.info(
@@ -1656,7 +1789,7 @@ class AgentEngine:
                 tool_names or "none",
             )
 
-            if choice.get("tool_calls"):
+            if tool_calls:
                 last_step_empty = False
                 # F4（REVIEW 2026-11-02）：本循环里唯一没有兜底的 append。
                 # 失败会让整回合异常逃出（matcher 落 [echo] 兜底、agent_turn
@@ -1665,7 +1798,7 @@ class AgentEngine:
                 # 丢掉没有配对 assistant 的孤儿 tool 消息。
                 try:
                     await self.memory.append_message(
-                        session_id, "assistant", "", tool_calls=choice["tool_calls"]
+                        session_id, "assistant", "", tool_calls=tool_calls
                     )
                 except Exception:
                     logger.exception("memory append failed for assistant tool_calls")
@@ -1673,11 +1806,11 @@ class AgentEngine:
                     {
                         "role": "assistant",
                         "content": "",
-                        "tool_calls": choice["tool_calls"],
+                        "tool_calls": tool_calls,
                     }
                 )
                 calls: list[tuple[dict, str, dict]] = []
-                for tc in choice["tool_calls"]:
+                for tc in tool_calls:
                     if not isinstance(tc, dict):
                         tc = {}
                     # 逐条防御：一个畸形 tool_call（function 缺失/arguments 非串）
@@ -1685,7 +1818,7 @@ class AgentEngine:
                     # 调用占位为空名，由 _exec_tool 回一条错误 tool 消息，
                     # 保持消息序列（tool 结果必须紧跟 assistant.tool_calls）
                     try:
-                        func = tc.get("function") or {}
+                        func = _tool_call_function(tc)
                         func_name = str(func.get("name") or "")
                         try:
                             func_args = json.loads(func.get("arguments") or "{}")
@@ -2021,7 +2154,7 @@ class AgentEngine:
                     )
                 except Exception:
                     logger.exception("memory append failed for final answer")
-                if self.growth is not None:
+                if self.growth is not None and not unattended:
                     try:
                         await self.growth.maybe_trigger(user_id, session_id)
                     except Exception:

@@ -22,7 +22,11 @@ from plugins.qq_agent_adapter import web
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    for key in ("AGENT_WEB_TOKEN", "AGENT_WEB_ALLOW_CIDRS"):
+    for key in (
+        "AGENT_WEB_TOKEN",
+        "AGENT_WEB_ALLOW_CIDRS",
+        "AGENT_WEB_TRUSTED_PROXIES",
+    ):
         monkeypatch.delenv(key, raising=False)
     # 会话/锁定/nonce 都是模块级记账，跨用例残留会把「锁定中」带进下一个
     # 用例（登录爆破用例尤其敏感）。
@@ -586,6 +590,144 @@ class TestLoginSession:
         )
         assert r.status_code == 200
         assert 43190 <= r.json()["expires_in"] <= 43200
+
+    @pytest.mark.parametrize("raw", ["nan", "inf", "-inf"])
+    def test_session_ttl_nonfinite_falls_back(self, monkeypatch, raw):
+        """M11：nan/inf 不能让会话永不过期或让签发接口崩溃。"""
+        monkeypatch.setenv("AGENT_WEB_SESSION_TTL_MIN", raw)
+        monkeypatch.delenv("AGENT_WEB_WRITE", raising=False)
+        monkeypatch.setattr(web, "_ttl_warned", False)
+        app = _mount(monkeypatch)
+        r = TestClient(app, headers={"Authorization": "Bearer t0ken"}).post(
+            f"{web.PREFIX}/api/login", json={"totp_code": ""}
+        )
+        assert r.status_code == 200
+        assert 43190 <= r.json()["expires_in"] <= 43200
+
+    def test_login_rate_limit_uses_forwarded_client_behind_loopback_proxy(
+        self, monkeypatch
+    ):
+        """L27：同机反代后的不同客户端不能共享一个登录失败桶。"""
+        app = _mount(monkeypatch)
+        for _ in range(5):
+            r = TestClient(
+                app,
+                headers={
+                    "Authorization": "Bearer bad",
+                    "X-Forwarded-For": "198.51.100.1",
+                },
+                client=("127.0.0.1", 5000),
+            ).post(f"{web.PREFIX}/api/login", json={})
+            assert r.status_code == 401
+        locked = TestClient(
+            app,
+            headers={"Authorization": "Bearer bad", "X-Forwarded-For": "198.51.100.1"},
+            client=("127.0.0.1", 5000),
+        ).post(f"{web.PREFIX}/api/login", json={})
+        assert locked.status_code == 429
+        other = TestClient(
+            app,
+            headers={"Authorization": "Bearer bad", "X-Forwarded-For": "198.51.100.2"},
+            client=("127.0.0.1", 5000),
+        ).post(f"{web.PREFIX}/api/login", json={})
+        assert other.status_code == 401
+
+    def test_untrusted_peer_cannot_spoof_login_bucket(self):
+        from types import SimpleNamespace
+
+        request = SimpleNamespace(
+            client=SimpleNamespace(host="192.0.2.10"),
+            headers={"x-forwarded-for": "198.51.100.1"},
+        )
+        assert web._login_client_ip(request) == "192.0.2.10"
+
+    def test_allow_cidrs_does_not_trust_forwarded_headers(self, monkeypatch):
+        """客户端准入 0.0.0.0/0 不得把任意 peer 变成可信代理。"""
+        app = _mount(monkeypatch, cidrs="0.0.0.0/0")
+        for n in range(5):
+            r = TestClient(
+                app,
+                headers={
+                    "Authorization": "Bearer bad",
+                    "X-Forwarded-For": f"198.51.100.{n + 1}",
+                },
+                client=("192.0.2.10", 5000),
+            ).post(f"{web.PREFIX}/api/login", json={})
+            assert r.status_code == 401
+        r = TestClient(
+            app,
+            headers={"Authorization": "Bearer bad", "X-Forwarded-For": "198.51.100.99"},
+            client=("192.0.2.10", 5000),
+        ).post(f"{web.PREFIX}/api/login", json={})
+        assert r.status_code == 429, "伪造 X-Forwarded-For 不得绕过真实 peer 的失败桶"
+
+    def test_explicit_trusted_proxy_can_forward_client_ip(self, monkeypatch):
+        from types import SimpleNamespace
+
+        monkeypatch.setenv("AGENT_WEB_TRUSTED_PROXIES", "192.0.2.0/24,2001:db8::/32")
+        request = SimpleNamespace(
+            client=SimpleNamespace(host="192.0.2.10"),
+            headers={"x-forwarded-for": "198.51.100.1"},
+        )
+        assert web._login_client_ip(request) == "198.51.100.1"
+
+    def test_trusted_proxy_ignores_client_supplied_xff(self, monkeypatch):
+        """M-5（REVIEW-4aa677a..7553fa1）：反代不清洗 XFF 时预置的最左跳必须被忽略。
+
+        nginx 的 proxy_add_x_forwarded_for 是**追加**——客户端自己发的
+        ``X-Forwarded-For: 1.2.3.4`` 会留在最左边。旧实现取第一跳，等于让
+        客户端决定 2FA 锁定桶（每伪造一个 IP 得 5 次尝试）。
+        """
+        from types import SimpleNamespace
+
+        monkeypatch.setenv("AGENT_WEB_TRUSTED_PROXIES", "10.0.0.0/8")
+        request = SimpleNamespace(
+            client=SimpleNamespace(host="10.0.0.2"),
+            headers={"x-forwarded-for": "1.2.3.4, 203.0.113.9"},
+        )
+        assert web._login_client_ip(request) == "203.0.113.9"
+
+    def test_all_trusted_chain_falls_back_to_leftmost(self, monkeypatch):
+        """整条链都是可信代理时无从分辨客户端，取最左跳（不回落到 peer）。"""
+        from types import SimpleNamespace
+
+        monkeypatch.setenv("AGENT_WEB_TRUSTED_PROXIES", "10.0.0.0/8")
+        request = SimpleNamespace(
+            client=SimpleNamespace(host="10.0.0.2"),
+            headers={"x-forwarded-for": "10.0.0.5, 10.0.0.9"},
+        )
+        assert web._login_client_ip(request) == "10.0.0.5"
+
+    def test_malformed_hop_fails_closed_to_peer(self, monkeypatch):
+        """链上有非法值时不猜（fail-closed），按真实 peer 计桶。"""
+        from types import SimpleNamespace
+
+        monkeypatch.setenv("AGENT_WEB_TRUSTED_PROXIES", "10.0.0.0/8")
+        request = SimpleNamespace(
+            client=SimpleNamespace(host="10.0.0.2"),
+            headers={"x-forwarded-for": "1.2.3.4, not-an-ip"},
+        )
+        assert web._login_client_ip(request) == "10.0.0.2"
+
+    def test_login_fail_keys_capped(self, monkeypatch):
+        """M-5：失败桶键空间有上限，超限按「最久未失败」淘汰。
+
+        过期清理（test_login_fail_keys_pruned）挡不住窗口内的伪造源洪泛——
+        每伪造一个 IP 打一次就留下一个键，内存随攻击线性增长。
+        """
+        app = self._write_app(monkeypatch)
+        cap = web._LOGIN_FAIL_MAX_KEYS
+        now = int(time.time())
+        for i in range(cap + 50):
+            web._login_fails[f"10.9.{i // 256}.{i % 256}"] = [now - 1]
+        web._login_fails["10.9.255.255"] = [now - 30]  # 最久未失败
+        web._login_fails["10.1.2.3"] = [now - 1]  # 本次登录的桶，插入最晚
+        self._c(app, "nope").post(
+            f"{web.PREFIX}/api/login", json={"totp_code": _totp()}
+        )
+        assert len(web._login_fails) <= cap
+        assert "10.9.255.255" not in web._login_fails, "最久未失败的键应先被淘汰"
+        assert "10.1.2.3" in web._login_fails, "当前登录的桶不得被淘汰"
 
     def test_login_ip_whitelist_enforced(self, monkeypatch):
         """白名单同样约束登录口，否则白名单形同虚设。"""
@@ -1650,6 +1792,34 @@ class TestSettingsWrite:
     def _post(self, c, body):
         return c.post(self.WRITE, json=body)
 
+    def test_read_only_config_write_returns_actionable_error(
+        self, monkeypatch, tmp_path
+    ):
+        import errno
+
+        from plugins.qq_agent_adapter import config_write as cw
+
+        c, _envf = self._mount_write(monkeypatch, tmp_path)
+        r1 = self._post(c, {"key": "AGENT_VISION", "value": "true"})
+        assert r1.status_code == 200 and r1.json()["need_confirm"] is True
+
+        def read_only(*_a, **_k):
+            raise OSError(errno.EROFS, "Read-only file system")
+
+        monkeypatch.setattr(cw, "write_env_key", read_only)
+        r2 = self._post(
+            c,
+            {
+                "key": "AGENT_VISION",
+                "value": "true",
+                "confirm_token": r1.json()["confirm_token"],
+                "confirm_nonce": r1.json()["confirm_nonce"],
+            },
+        )
+        assert r2.status_code == 500
+        assert "ReadWritePaths" in r2.json()["detail"]
+        assert ".env/config.yaml" in r2.json()["detail"]
+
     def test_gate_requires_both_write_and_cidrs(self, monkeypatch, tmp_path):
         # 无 AGENT_WEB_WRITE → 写路由不挂载
         c, _ = self._mount_write(monkeypatch, tmp_path, write=None)
@@ -1883,6 +2053,8 @@ class TestSettingsWrite:
             "BLOCKED_USERS",  # 黑名单
             "DATABASE_URL",  # 连接串/凭据
             "AGENT_SCHEDULER_TZ",  # 统一日键口径
+            "AGENT_NUDGE_CONFIG",  # 结构路径，写它等于选任意覆盖目标
+            "AGENT_BUDGET_DIR",  # 账本落点不得由 Web 自助改写
         ],
     )
     def test_permission_keys_not_writable(self, monkeypatch, tmp_path, key):
@@ -3403,13 +3575,15 @@ class TestNudgeWeb:
     RUN = f"{web.PREFIX}/api/nudge/run"
 
     def _mount(self, monkeypatch, tmp_path):
-        monkeypatch.setenv("AGENT_NUDGE_CONFIG", str(tmp_path / "nudge.json"))
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "data").mkdir(exist_ok=True)
+        monkeypatch.setenv("AGENT_NUDGE_CONFIG", str(tmp_path / "data" / "nudge.json"))
         monkeypatch.setenv("AGENT_NUDGE_HOTSPOT_FILE", str(tmp_path / "hot.json"))
         # 造一个"已启用"的配置，让服务能注册（mount 时读到的就是它）
         from agentcore.scheduler.nudge import NudgeConfig, save_nudge_config
 
         save_nudge_config(
-            tmp_path / "nudge.json",
+            tmp_path / "data" / "nudge.json",
             NudgeConfig(enabled=True, targets=["private:10001"]),
         )
         return TestSettingsWrite()._mount_write(monkeypatch, tmp_path)
@@ -3478,7 +3652,9 @@ class TestNudgeWeb:
         )
         assert r3.status_code == 200, r3.text
         assert r3.json()["ok"] is True
-        saved = json.loads((tmp_path / "nudge.json").read_text(encoding="utf-8"))
+        saved = json.loads(
+            (tmp_path / "data" / "nudge.json").read_text(encoding="utf-8")
+        )
         assert saved["max_chars"] == 80
         assert (tmp_path / "bk").exists()
         assert list((tmp_path / "bk").glob("nudge-*.json")), "改前必须备份"
@@ -3517,14 +3693,16 @@ class TestNudgeWeb:
             },
         )
         assert r2.status_code == 200, r2.text
-        saved = json.loads((tmp_path / "nudge.json").read_text(encoding="utf-8"))
+        saved = json.loads(
+            (tmp_path / "data" / "nudge.json").read_text(encoding="utf-8")
+        )
         assert saved["quiet_start"] == "23:30", "非法时刻回退默认"
         assert saved["max_chars"] == 500, "越界值被钳制"
 
     def test_save_keeps_keys_that_ui_does_not_render(self, monkeypatch, tmp_path):
         """前端只提交 NUDGE_FIELDS；缺的键必须沿用当前配置，不能掉回默认。"""
         c, _ = self._mount(monkeypatch, tmp_path)
-        path = tmp_path / "nudge.json"
+        path = tmp_path / "data" / "nudge.json"
         data = json.loads(path.read_text(encoding="utf-8"))
         data["max_failures"] = 9
         data["retry_delay_seconds"] = 42
@@ -3545,6 +3723,28 @@ class TestNudgeWeb:
         assert saved["max_chars"] == 80
         assert saved["max_failures"] == 9, "没上 UI 的键不能被静默重置"
         assert saved["retry_delay_seconds"] == 42
+
+    def test_save_rejects_config_path_outside_data(self, monkeypatch, tmp_path):
+        """M23：即使 env 被改坏，Web 也不能借 nudge 保存覆盖 .env/jobs.json。"""
+        c, _ = self._mount(monkeypatch, tmp_path)
+        target = tmp_path / ".env"
+        target.write_text("LLM_API_KEY=keep-me\n", encoding="utf-8")
+        monkeypatch.setenv("AGENT_NUDGE_CONFIG", str(target))
+        r = c.post(self.SAVE, json={"config": self._cfg()})
+        assert r.status_code == 422
+        assert r.json()["detail"] == "nudge_config_outside_data"
+        assert target.read_text(encoding="utf-8") == "LLM_API_KEY=keep-me\n"
+
+    def test_save_rejects_symlink_escape(self, monkeypatch, tmp_path):
+        c, _ = self._mount(monkeypatch, tmp_path)
+        outside = tmp_path / "outside.json"
+        outside.write_text("{}", encoding="utf-8")
+        link = tmp_path / "data" / "link.json"
+        link.symlink_to(outside)
+        monkeypatch.setenv("AGENT_NUDGE_CONFIG", str(link))
+        r = c.post(self.SAVE, json={"config": self._cfg()})
+        assert r.status_code == 422
+        assert outside.read_text(encoding="utf-8") == "{}"
 
     def test_run_requires_confirm_and_audits(self, monkeypatch, tmp_path):
         """试发仍走两段确认（challenge 防重放/防篡改）+ 审计；2FA 已前移到
@@ -3579,6 +3779,214 @@ class TestNudgeWeb:
             c.app, headers={"Authorization": "Bearer t0ken"}, client=("10.1.2.3", 5000)
         ).post(self.RUN, json={"kind": "normal"})
         assert r4.status_code == 401
+
+
+class TestFullReviewWebSafety:
+    """REVIEW-full-4aa677a：H8/L24/L25/L28 的配置与 JS 回归。"""
+
+    def test_setting_descriptions_match_implementation(self):
+        from plugins.qq_agent_adapter.settings_spec import ENV_SPECS
+
+        specs = {s.key: s for s in ENV_SPECS}
+        assert specs["AGENT_WEB_WRITE"].kind == "bool"
+        assert "AGENT_WEB_ALLOW_CIDRS" in specs["AGENT_WEB_WRITE"].description
+        assert "superuser 豁免" in specs["BLOCKED_USERS"].description
+        assert "不拉黑" in specs["BLOCKED_USERS"].description
+        assert specs["AGENT_NUDGE_CONFIG"].writable is False
+        assert specs["AGENT_BUDGET_DIR"].writable is False
+        assert "结构路径只读" in specs["AGENT_BUDGET_DIR"].description
+        assert specs["AGENT_WEB_TRUSTED_PROXIES"].writable is False
+        assert "回环始终可信" in specs["AGENT_WEB_TRUSTED_PROXIES"].description
+
+    @pytest.mark.parametrize("raw", ["0", "false", "no", "off"])
+    def test_backup_enabled_uses_boolenv(self, monkeypatch, raw):
+        monkeypatch.setenv("AGENT_BACKUP_ENABLED", raw)
+        assert web._backup_settings()["enabled"] is False
+
+    def test_backup_enabled_invalid_string_warns(self, monkeypatch, caplog):
+        from agentcore import boolenv
+
+        monkeypatch.setattr(boolenv, "_warned", set())
+        monkeypatch.setenv("AGENT_BACKUP_ENABLED", "disabled")
+        assert web._backup_settings()["enabled"] is True
+        assert "AGENT_BACKUP_ENABLED" in caplog.text and "不是布尔值" in caplog.text
+
+    def test_backup_js_uses_data_attributes_not_inline_handlers(self, tmp_path):
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node 不可用")
+        js = re.findall(r"<script>(.*?)</script>", web._PAGE, re.DOTALL)[-1]
+        esc = js[js.index("function esc(") : js.index("function num(")]
+        render = js[
+            js.index("function renderBackup(") : js.index(
+                '(function () {\n  const view = document.getElementById("backupView")'
+            )
+        ]
+        script = r"""
+const vm = require("vm");
+const code = require("fs").readFileSync(0, "utf8");
+const el = { innerHTML: "" };
+const ctx = {
+  document: { getElementById: () => el },
+  chip: t => t, secHead: () => "", panel: (_l, _n, i) => i,
+  row: (_k, v) => v, fmtTime: () => "", fmtBytes: () => "", num: () => "",
+};
+vm.createContext(ctx);
+vm.runInContext(code, ctx);
+const payload = "yunbot-a');globalThis.__xss=1;//.gz";
+ctx.renderBackup({ items: [{ name: payload, mtime: 0, kind: "pg_dump", bytes: 1, has_sha256: true }], write_enabled: true });
+if (/onclick="backup(?:Verify|Download|Delete)/.test(el.innerHTML)) throw new Error("backup filename still enters inline handler");
+if (el.innerHTML.includes(payload)) throw new Error("backup filename was not escaped");
+if (!el.innerHTML.includes("data-backup-action=")) throw new Error("missing delegated action");
+"""
+        r = subprocess.run(
+            [node, "-e", script], input=esc + render, capture_output=True, text=True
+        )
+        assert r.returncode == 0, r.stderr
+
+    def test_setting_and_provider_actions_use_escaped_data_attributes(self):
+        """G5：动态 ID 只进转义后的 data 属性，点击由容器委托分发。"""
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node 不可用")
+        js = re.findall(r"<script>(.*?)</script>", web._PAGE, re.DOTALL)[-1]
+
+        def fn(name):
+            start = js.index(f"function {name}(")
+            following = re.search(r"\n(?:async )?function ", js[start + 1 :])
+            end = start + 1 + following.start() if following else len(js)
+            return js[start:end]
+
+        code = "\n".join(
+            fn(name)
+            for name in (
+                "esc",
+                "chip",
+                "row",
+                "fmtSetting",
+                "settingRow",
+                "bindSettingRowActions",
+                "providerPanel",
+                "bindProviderPanelActions",
+                "searchProviderPanel",
+            )
+        )
+        script = r"""
+const vm = require("vm");
+const code = require("fs").readFileSync(0, "utf8");
+const views = {};
+for (const id of ["clusterPanel", "modelView"]) {
+  views[id] = {
+    listeners: {},
+    addEventListener(type, cb) { this.listeners[type] = cb; },
+    contains() { return true; },
+  };
+}
+const ctx = { document: { getElementById: id => views[id] || null } };
+vm.createContext(ctx);
+vm.runInContext(code, ctx);
+ctx.bindSettingRowActions();
+ctx.bindProviderPanelActions();
+const payload = "p'" + String.fromCharCode(34) + "><img src=x onerror=globalThis.__xss=1>&";
+const settingHtml = ctx.settingRow({ key: payload, label: "L", description: "", value: "v", default: "", writable: true, live: true }, null);
+const providerHtml = ctx.providerPanel({ llm: { active_id: "", providers: [{ id: payload, name: "N", protocol: "openai", endpoint: "", model: "m", key_set: false, enabled: true }] } });
+const searchHtml = ctx.searchProviderPanel({ model_config: { search: { providers: [{ id: payload, name: "S", format: "bocha", endpoint: "", key_set: false, enabled: true }] } } });
+for (const [name, html] of [["setting", settingHtml], ["provider", providerHtml], ["search", searchHtml]]) {
+  if (html.includes(payload)) throw new Error(name + " raw id entered HTML");
+  if (html.includes("onclick=")) throw new Error(name + " still uses inline handler");
+  if (html.includes("<img")) throw new Error(name + " escaped id became an attribute");
+}
+if (!settingHtml.includes("data-setting-key=")) throw new Error("missing setting data attribute");
+if (!providerHtml.includes("data-provider-action=") || !providerHtml.includes("data-pid=")) throw new Error("missing provider data attributes");
+if (!searchHtml.includes("data-search-action=") || !searchHtml.includes("data-pid=")) throw new Error("missing search data attributes");
+const calls = [];
+ctx.editKey = id => calls.push(["setting", id]);
+ctx.providerTest = (_ev, id) => calls.push(["provider-test", id]);
+ctx.providerEdit = id => calls.push(["provider-edit", id]);
+ctx.providerAct = (_ev, action, id) => calls.push(["provider-act", action, id]);
+ctx.providerMove = (id, dir) => calls.push(["provider-move", id, dir]);
+ctx.searchProviderTest = (_ev, id) => calls.push(["search-test", id]);
+ctx.searchProviderEdit = id => calls.push(["search-edit", id]);
+ctx.searchProviderAct = (_ev, action, id) => calls.push(["search-act", action, id]);
+ctx.searchProviderMove = (id, dir) => calls.push(["search-move", id, dir]);
+function click(view, attrs) {
+  const btn = { getAttribute: name => Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null };
+  views[view].listeners.click({ target: { closest: () => btn } });
+}
+click("clusterPanel", { "data-setting-key": payload });
+click("modelView", { "data-provider-action": "test", "data-pid": payload });
+click("modelView", { "data-provider-action": "edit", "data-pid": payload });
+click("modelView", { "data-provider-action": "move", "data-pid": payload, "data-dir": "-1" });
+click("modelView", { "data-provider-action": "set_active", "data-pid": payload });
+click("modelView", { "data-provider-action": "delete", "data-pid": payload });
+click("modelView", { "data-provider-action": "edit" });
+click("modelView", { "data-search-action": "test", "data-pid": payload });
+click("modelView", { "data-search-action": "edit", "data-pid": payload });
+click("modelView", { "data-search-action": "move", "data-pid": payload, "data-dir": "1" });
+click("modelView", { "data-search-action": "delete", "data-pid": payload });
+click("modelView", { "data-search-action": "edit" });
+const expected = [
+  ["setting", payload],
+  ["provider-test", payload], ["provider-edit", payload],
+  ["provider-move", payload, -1], ["provider-act", "set_active", payload],
+  ["provider-act", "delete", payload], ["provider-edit", ""],
+  ["search-test", payload], ["search-edit", payload],
+  ["search-move", payload, 1], ["search-act", "delete", payload],
+  ["search-edit", ""],
+];
+if (JSON.stringify(calls) !== JSON.stringify(expected)) throw new Error("delegated actions mismatch: " + JSON.stringify(calls));
+"""
+        r = subprocess.run(
+            [node, "-e", script], input=code, capture_output=True, text=True
+        )
+        assert r.returncode == 0, r.stderr
+
+    def test_logout_waits_for_server_and_keeps_session_on_failure(self, tmp_path):
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node 不可用")
+        js = re.findall(r"<script>(.*?)</script>", web._PAGE, re.DOTALL)[-1]
+        logout = js[js.index("async function logout(") : js.index("// 支持 #token")]
+        script = r"""
+const vm = require("vm");
+const code = require("fs").readFileSync(0, "utf8");
+let cleared = false;
+const el = () => ({ value: "", type: "", hidden: false, disabled: false,
+  focus() {}, select() {}, classList: { remove() {} } });
+const ctx = {
+  document: { getElementById: () => el() },
+  sessionStorage: { removeItem: () => { cleared = true; } },
+  tok: () => "sid", KEY: "k", setView() {}, gateErr() {}, toast() {},
+};
+vm.createContext(ctx);
+vm.runInContext(code, ctx);
+(async () => {
+  let resolveFetch;
+  ctx.fetch = () => new Promise(resolve => { resolveFetch = resolve; });
+  const pending = ctx.logout();
+  if (cleared) throw new Error("logout cleared session before server revocation");
+  resolveFetch({ ok: true });
+  await pending;
+  if (!cleared) throw new Error("successful logout did not clear session");
+  cleared = false;
+  ctx.fetch = async () => ({ ok: false, status: 500 });
+  await ctx.logout();
+  if (cleared) throw new Error("failed server revocation silently logged out locally");
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        r = subprocess.run(
+            [node, "-e", script], input=logout, capture_output=True, text=True
+        )
+        assert r.returncode == 0, r.stderr
 
 
 class TestModalJs:

@@ -17,6 +17,7 @@ upsert 语义是「+=」，重试安全的含义随**失败点**而变（REVIEW 
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from datetime import date, datetime
@@ -86,10 +87,9 @@ class StatsCollector:
         body = (text or "").strip()
         if not body:
             return
-        moment = _day_of(ts)
-        hour = datetime.fromtimestamp(
-            time.time() if ts is None else ts, tz.zoneinfo()
-        ).hour
+        now_ts = time.time() if ts is None else ts
+        moment = _day_of(now_ts)
+        hour = datetime.fromtimestamp(now_ts, tz.zoneinfo()).hour
         key = (gid, uid, moment)
         row = self._daily.get(key)
         if row is None:
@@ -121,6 +121,7 @@ class StatsCollector:
         daily 已提交，只能合并 words（A1，见模块 docstring）。
         """
         if not self._daily and not self._words:
+            await self._maybe_retention()
             return
         daily_rows = list(self._daily.values())
         word_rows = [
@@ -132,6 +133,10 @@ class StatsCollector:
         self._words = {}
         try:
             await self.store.upsert_daily(daily_rows)
+        except asyncio.CancelledError:
+            # scheduler shutdown 会取消在途 job；daily 尚未返回即按未提交处理。
+            self._merge_back(daily_rows, word_rows)
+            raise
         except Exception:
             # 本批一行都没进库：两批都合并回去
             self._merge_back(daily_rows, word_rows)
@@ -139,6 +144,10 @@ class StatsCollector:
             return
         try:
             await self.store.upsert_words(word_rows)
+        except asyncio.CancelledError:
+            # daily 已提交：只回并 words，避免重试时 daily 二次累计。
+            self._merge_back([], word_rows)
+            raise
         except Exception:
             # daily 已提交：只合并 words，否则重试时 daily 二次 upsert 双计
             self._merge_back([], word_rows)

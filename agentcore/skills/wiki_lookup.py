@@ -76,7 +76,11 @@ _CACHE_MAX = 256
 
 # wikitext 渲染前的硬上限：MediaWiki 正文页远小于此；防御性限制输入规模，
 # 避免异常大输入拖垮 to_thread（AGENTS.md §5：静态安全计算必须限制输入规模）
-_MAX_WIKITEXT_CHARS = 2_000_000
+_MAX_WIKITEXT_CHARS = 200_000
+_MAX_TEMPLATE_PASSES = 20
+_MAX_TEMPLATE_SCAN = 500
+_MAX_TEMPLATE_EXPANSIONS = 2000
+_RENDER_TIME_BUDGET = 2.0
 
 
 def skill_name(site: str) -> str:
@@ -334,8 +338,14 @@ def _render_one(t, title: str) -> str:
     return f"【{name}】" if len(name) <= 12 else name
 
 
-def _render_template_str(src: str, title: str) -> str:
-    """迭代渲染最内层模板，直到没有 {{ }} 模板为止。CPU 密集：调用方须 to_thread。"""
+def _render_template_str(
+    src: str,
+    title: str,
+    *,
+    time_budget: float = _RENDER_TIME_BUDGET,
+) -> str:
+    """迭代渲染最内层模板；轮数、规模与 wall-clock 预算均有界。"""
+    deadline = time.monotonic() + max(0.0, time_budget)
     if wtp is None:
         # 降级：正则剥最内层模板（丢内容但不崩）；pyproject 已 pin，正常不走到这
         for _ in range(5):
@@ -344,13 +354,17 @@ def _render_template_str(src: str, title: str) -> str:
                 break
             src = new
         return src
-    for _ in range(80):
+    expansions = 0
+    for _ in range(_MAX_TEMPLATE_PASSES):
+        if time.monotonic() >= deadline:
+            logger.warning("wiki 模板渲染超时，停止展开（title=%s）", title)
+            break
         code = wtp.parse(src)
         tpls = code.templates
         if not tpls:
             break
-        spans = [(t.span, t) for t in tpls]
-        # 最内层：span 不包含其他模板的 span
+        spans = [(t.span, t) for t in tpls[:_MAX_TEMPLATE_SCAN]]
+        # 最内层：span 不包含其他模板的 span；扫描规模有上限，避免 O(n²) 失控。
         innermost = []
         for (s, e), t in spans:
             if any(s2 > s and e2 < e for (s2, e2), _ in spans):
@@ -360,7 +374,14 @@ def _render_template_str(src: str, title: str) -> str:
             innermost = spans
         # 从后往前替换，保持前面的 span 有效
         for (s, e), t in sorted(innermost, key=lambda x: -x[0][0]):
+            if expansions >= _MAX_TEMPLATE_EXPANSIONS or time.monotonic() >= deadline:
+                logger.warning("wiki 模板展开达预算上限，停止展开（title=%s）", title)
+                break
             src = src[:s] + _render_one(t, title) + src[e:]
+            expansions += 1
+        else:
+            continue
+        break
     # 兜底：清掉残余大括号
     for _ in range(5):
         new = re.sub(r"\{\{([^{}]*)\}\}", r"\1", src)
@@ -370,7 +391,9 @@ def _render_template_str(src: str, title: str) -> str:
     return src
 
 
-def render_wikitext(text: str, title: str) -> str:
+def render_wikitext(
+    text: str, title: str, *, time_budget: float = _RENDER_TIME_BUDGET
+) -> str:
     """wikitext → Markdown（同步、CPU 密集；调用方须 asyncio.to_thread 包装）。"""
     if not text:
         return ""
@@ -381,7 +404,7 @@ def render_wikitext(text: str, title: str) -> str:
     text = re.sub(r"<section [^>]*>", "", text)
     text = re.sub(r"<references[^>]*/?>", "", text)
     text = text.replace("{{FULLPAGENAME}}", title or "")
-    text = _render_template_str(text, title)
+    text = _render_template_str(text, title, time_budget=time_budget)
 
     # 链接 [[target|label]]（含后缀粘连，如 [[阿米娅]]s）
     def link_sub(m: re.Match) -> str:

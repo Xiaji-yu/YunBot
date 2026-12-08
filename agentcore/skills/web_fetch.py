@@ -25,18 +25,34 @@ import urllib.parse as up
 
 import httpx
 
+from agentcore.logging_setup import log_text
 from agentcore.safety import fence_untrusted, ip_in_forbidden_range
 
 logger = logging.getLogger(__name__)
 
 _ALLOWED_SCHEMES = {"http", "https"}
 # 透明代理 / fake-IP 模式（Clash 等）会把外网域名解析到 198.18.0.0/15 保留段。
-# 这类地址只在本机代理内可路由，不构成对内网的访问，因此默认放行；置空则严格模式。
-_DEFAULT_ALLOW_RANGES = "198.18.0.0/15"
+# 默认严格拒绝；只有部署者显式配置 AGENT_FETCH_ALLOW_RANGES 才放行代理段。
+_DEFAULT_ALLOW_RANGES = ""
 _TIMEOUT = httpx.Timeout(15.0, connect=8.0)
 _MAX_BYTES = 2 * 1024 * 1024
 _MAX_REDIRECTS = 3
 _MAX_OUTPUT_CHARS = 4000
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_fake_ip_warning_emitted = False
+
+
+def _warn_fake_ip_strict_mode_once(ip: str) -> None:
+    global _fake_ip_warning_emitted
+    if _fake_ip_warning_emitted:
+        return
+    _fake_ip_warning_emitted = True
+    logger.warning(
+        "fetch_url 目标 %s 解析到 fake-IP/保留地址，AGENT_FETCH_ALLOW_RANGES 未放行该段；"
+        "1.2.0 起默认不再放行 198.18.0.0/15。若使用 Clash 等透明代理，"
+        "请显式配置 AGENT_FETCH_ALLOW_RANGES=198.18.0.0/15 并评估内网转发风险",
+        ip,
+    )
 
 
 def _proxy_networks() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
@@ -64,6 +80,8 @@ def _ip_is_reachable(ip: str) -> bool:
     for net in _proxy_networks():
         if addr.version == net.version and addr in net:
             return True
+    if addr in _FAKE_IP_NET:
+        _warn_fake_ip_strict_mode_once(ip)
     # 禁段判定收敛到 agentcore.safety（与沙箱/图片/音乐同一份清单）
     return not ip_in_forbidden_range(addr)
 
@@ -99,7 +117,7 @@ async def fetch_page_raw(url: str) -> tuple[str | None, str]:
     """抓取并抽取正文，返回 (正文, 最终URL)；失败返回 (None, 原因说明)。"""
     reason = await url_rejection_reason(url)
     if reason:
-        logger.warning("fetch_url rejected: %s (%s)", url[:120], reason)
+        logger.warning("fetch_url rejected: %s (%s)", log_text(url, 120), reason)
         return None, f"拒绝抓取：{reason}"
 
     import trafilatura
@@ -135,6 +153,7 @@ async def fetch_page_raw(url: str) -> tuple[str | None, str]:
             else:
                 return None, "抓取失败：重定向次数过多"
     except httpx.HTTPError as e:
+        logger.warning("fetch_url failed: %s", log_text(str(e), 300))
         return None, f"抓取失败：{type(e).__name__} {e}"
 
     try:

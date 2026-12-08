@@ -19,11 +19,31 @@ class TestFileSender:
     def test_safe_filename_basic(self):
         assert _safe_filename("report.md") == "report.md"
 
-    def test_safe_filename_strips_path(self):
-        assert _safe_filename("../../etc/passwd") == "passwd"
+    @pytest.mark.parametrize(
+        "name", ["my report.md", "会议 纪要.md", "two  spaces.txt"]
+    )
+    def test_safe_filename_allows_internal_ordinary_spaces(self, name):
+        assert _safe_filename(name) == name
 
-    def test_safe_filename_empty(self):
-        assert _safe_filename("") == "report.md"
+    def test_safe_filename_rejects_paths_and_unsafe_names(self):
+        for bad in (
+            "../../etc/passwd",
+            ".",
+            "..",
+            " report.md",
+            "report.md ",
+            "line\nbreak",
+            "tab\tname",
+            "non\u00a0breaking",
+            "nul\x00name",
+        ):
+            with pytest.raises(ValueError):
+                _safe_filename(bad)
+
+    @pytest.mark.parametrize("name", ["", "   ", "\t", "\n"])
+    def test_safe_filename_rejects_empty_or_whitespace_only(self, name):
+        with pytest.raises(ValueError):
+            _safe_filename(name)
 
     def test_safe_user_id_valid(self):
         assert _safe_user_id("123456") == 123456
@@ -240,6 +260,37 @@ class TestFileSender:
         assert "群文件上传受限" in result
 
     @pytest.mark.asyncio
+    async def test_napcat_non_json_success_is_uncertain(self, monkeypatch):
+        """HTTP 200 已发出但响应无法解析时绝不能回落 OneBot 重发。"""
+        import agentcore.skills.file_sender as fs
+
+        class FakeResponse:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                raise ValueError("not json")
+
+        class FakeClient:
+            def __init__(self, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def post(self, *args, **kwargs):
+                return FakeResponse()
+
+        monkeypatch.setattr(fs.httpx, "AsyncClient", FakeClient)
+        monkeypatch.setattr(fs, "NAPCAT_HTTP_URL", "http://127.0.0.1:3000")
+        result = await fs.send_markdown_file("123", "secret", "report.md")
+        assert result.startswith(fs.FILE_SEND_UNCERTAIN_PREFIX), result
+        assert "不重发" in result
+
+    @pytest.mark.asyncio
     async def test_napcat_upload_registers_outbound_file(self, monkeypatch):
         """2026-11-06/07 线上：协议端把自己经 ``upload_private_file`` 发出的文件
         回传成入站 ``file`` 段消息（user_id 是对方），适配层必须靠这里的登记
@@ -318,6 +369,59 @@ class TestFileSender:
 
         result = await fs.send_markdown_file("10001", "# hi", "a.md")
         assert result.startswith(fs.FILE_SEND_OK_PREFIX), result
+
+    @pytest.mark.asyncio
+    async def test_send_does_not_create_cache_files(self, monkeypatch, tmp_path):
+        """REVIEW-full-4aa677a M3：无消费方的本地缓存必须彻底移除。"""
+        from nonebot.adapters.onebot.v11 import MessageSegment
+
+        import agentcore.skills.file_sender as fs
+
+        class FakeBot:
+            async def send_private_msg(self, user_id=0, message=None):
+                return None
+
+        class FakeDriver:
+            def __init__(self):
+                self.bots = {"bot": FakeBot()}
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(fs, "get_driver", lambda: FakeDriver())
+        monkeypatch.setattr(fs, "MessageSegment", MessageSegment)
+
+        result = await fs.send_markdown_file("123", "secret", "report.md")
+
+        assert result.startswith(fs.FILE_SEND_OK_PREFIX), result
+        assert not (tmp_path / "data").exists(), "发送路径不得创建 data/cache"
+
+    @pytest.mark.asyncio
+    async def test_binary_bytes_are_sent_without_utf8_reencoding(self, monkeypatch):
+        from nonebot.adapters.onebot.v11 import MessageSegment
+
+        import agentcore.skills.file_sender as fs
+
+        data = b"\x00\xff\xfeRAW\r\n"
+
+        class FakeBot:
+            def __init__(self):
+                self.last_msg = None
+
+            async def send_private_msg(self, user_id=0, message=None):
+                self.last_msg = message
+
+        class FakeDriver:
+            def __init__(self):
+                self.bots = {"bot": FakeBot()}
+
+        driver = FakeDriver()
+        monkeypatch.setattr(fs, "get_driver", lambda: driver)
+        monkeypatch.setattr(fs, "MessageSegment", MessageSegment)
+
+        result = await fs.send_markdown_file("123", data, "blob.bin")
+
+        assert result.startswith(fs.FILE_SEND_OK_PREFIX), result
+        seg = driver.bots["bot"].last_msg
+        assert base64.b64decode(seg.data["file"].removeprefix("base64://")) == data
 
     def test_uncertain_predicate_covers_timeout_and_disconnect(self):
         from agentcore.skills.file_sender import is_uncertain_send_error
@@ -630,6 +734,55 @@ class TestGroupFile:
 # ---------------------------------------------------------------- H5 停机顺序
 
 
+class TestRawWorkspaceFileRead:
+    """REVIEW-full-4aa677a H3：path 分支必须读原始字节，不能走 fs_read 截断。"""
+
+    @pytest.fixture
+    def ws(self, monkeypatch, tmp_path):
+        root = tmp_path / "ws"
+        root.mkdir()
+        monkeypatch.setenv("WORKSPACE_DIR", str(root))
+        return root
+
+    @pytest.mark.asyncio
+    async def test_text_over_2mib_is_not_truncated(self, ws):
+        from agentcore.skills.file_sender import read_workspace_file
+
+        data = b"x" * (2 * 1024 * 1024 + 37) + b"TAIL"
+        (ws / "big.txt").write_bytes(data)
+
+        content, name, err = await read_workspace_file("big.txt")
+
+        assert err is None
+        assert name == "big.txt"
+        assert content == data.decode("utf-8")
+
+    @pytest.mark.asyncio
+    async def test_binary_is_returned_as_bytes(self, ws):
+        from agentcore.skills.file_sender import read_workspace_file
+
+        data = b"\x00\x01\x02RAW\r\n"
+        (ws / "blob.bin").write_bytes(data)
+
+        content, name, err = await read_workspace_file("blob.bin")
+
+        assert err is None
+        assert name == "blob.bin"
+        assert content == data
+
+    @pytest.mark.asyncio
+    async def test_over_send_limit_is_explicitly_rejected(self, ws, monkeypatch):
+        import agentcore.skills.file_sender as fs
+
+        monkeypatch.setattr(fs, "_SEND_MAX_BYTES", 32, raising=False)
+        (ws / "too-big.txt").write_bytes(b"x" * 33)
+
+        content, _name, err = await fs.read_workspace_file("too-big.txt")
+
+        assert content == ""
+        assert err is not None and "上限" in err
+
+
 class TestSendMarkdownFilePathBranch:
     """`send_markdown_file` 的 path 分支：模型说「把工作区那个文件发我」时的入口。
 
@@ -676,6 +829,34 @@ class TestSendMarkdownFilePathBranch:
         assert sent["filename"] == "nudge-mvp.md", "文件名默认取原文件"
         assert len(sent["content"]) > 6000, "path 分支不得被 fs_read 的 6000 字截断"
         assert sent["content"].startswith("# 标题")
+
+    @pytest.mark.asyncio
+    async def test_empty_path_file_is_sent(self, reg, monkeypatch, tmp_path):
+        (tmp_path / "ws" / "empty.bin").write_bytes(b"")
+        sent = {}
+
+        async def fake_send(user_id, content, filename, *, group_id=None, bot=None):
+            sent.update(content=content, filename=filename)
+            return "文件已发送"
+
+        import agentcore.skills.file_sender as fs
+
+        monkeypatch.setattr(fs, "send_markdown_file", fake_send)
+        out = await self._call(reg, path="empty.bin")
+        assert "文件已发送" in out, out
+        assert sent == {"content": "", "filename": "empty.bin"}
+
+    @pytest.mark.asyncio
+    async def test_missing_content_does_not_touch_driver_memory(self, reg, monkeypatch):
+        """REVIEW-full-4aa677a L2：死代码回退不得再访问 driver memory。"""
+        import agentcore.skills.file_sender as fs
+
+        def boom():
+            raise AssertionError("空 content/path 不应访问 driver memory")
+
+        monkeypatch.setattr(fs, "get_driver", boom)
+        out = await self._call(reg)
+        assert "既没有 content 也没有 path" in out
 
     @pytest.mark.asyncio
     async def test_content_branch_still_works(self, reg, monkeypatch):

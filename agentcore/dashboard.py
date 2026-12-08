@@ -27,6 +27,7 @@ env（``load_from_env``）：
 from __future__ import annotations
 
 import logging
+import math
 import os
 from dataclasses import dataclass, field
 from typing import Any
@@ -57,9 +58,9 @@ def _parse_timeout(raw: str | None, default: float = DEFAULT_TIMEOUT) -> float:
     except ValueError:
         logger.warning("AGENT_DASHBOARD_TIMEOUT=%r 不是数字，回退 %.0fs", raw, default)
         return default
-    if value <= 0:
+    if not math.isfinite(value) or value <= 0:
         logger.warning(
-            "AGENT_DASHBOARD_TIMEOUT=%r 非法（须 > 0），回退 %.0fs", raw, default
+            "AGENT_DASHBOARD_TIMEOUT=%r 非法（须为有限正数），回退 %.0fs", raw, default
         )
         return default
     return value

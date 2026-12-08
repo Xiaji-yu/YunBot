@@ -43,6 +43,12 @@ _REJECT_CASES = [
     "SELECT /**/1;DELETE FROM t",  # 块注释藏多语句
     "SELECT pg_sleep(10)",  # 危险函数（纵深黑名单）
     "SELECT pg_read_file('/etc/passwd')",
+    "SELECT pg_terminate_backend(1)",
+    "SELECT pg_cancel_backend(1)",
+    "SELECT pg_reload_conf()",
+    "SELECT pg_switch_wal()",
+    "SELECT pg_file_write('/tmp/x', 'x')",
+    "SELECT lo_unlink(1)",
 ]
 
 

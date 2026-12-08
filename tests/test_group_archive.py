@@ -5,6 +5,7 @@ PG 独有面（DDL/索引查询/JSON 往返）在 TEST_DATABASE_URL 存在时执
 隔离。AC §D（点评增强）在 test_group_stats_review.py / route 测试里。
 """
 
+import asyncio
 import datetime as dt
 import os
 
@@ -237,6 +238,48 @@ class TestBuffer:
         await buf.flush()  # 重试成功
         assert buf.pending() == 0
         assert [r["message_id"] for r in store.rows] == ["m1", "m2"]
+
+    @pytest.mark.asyncio
+    async def test_flush_cancelled_during_word_count_restores_rows(self, monkeypatch):
+        import threading
+
+        from agentcore.groupstats import raw as raw_mod
+
+        store = _FakeStore()
+        buf = RawArchiveBuffer(store, allowed_groups={"456"})
+        long_text = "长" * 2500  # >2000 才保留 _word_text，进入 to_thread 切词
+        _rec(buf, message_id="m1", text=long_text)
+        _rec(buf, message_id="m2", text=long_text)
+        assert buf.pending() == 2
+        assert all("_word_text" in row for row in buf._rows)
+
+        entered = threading.Event()
+        release = threading.Event()
+        done = threading.Event()
+
+        def _blocking(rows, stopwords):
+            # 故意不调用真切词：让被取消的批次仍带着 _word_text 原样归队。
+            entered.set()
+            release.wait(5)
+            done.set()
+
+        monkeypatch.setattr(raw_mod, "_prepare_word_counts", _blocking)
+        task = asyncio.create_task(buf.flush())
+        await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert buf.pending() == 2
+        assert [r["message_id"] for r in buf._rows] == ["m1", "m2"]
+        assert store.rows == []
+
+        release.set()
+        await asyncio.to_thread(done.wait, 5)  # 等 worker 收尾，避免与二次 flush 竞态
+        monkeypatch.undo()
+        await buf.flush()
+        assert buf.pending() == 0
+        assert [r["message_id"] for r in store.rows] == ["m1", "m2"]  # 不双写
 
     @pytest.mark.asyncio
     async def test_prune_runs_once_per_day(self):

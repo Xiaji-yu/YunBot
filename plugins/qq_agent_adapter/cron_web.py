@@ -17,6 +17,7 @@ import re
 from typing import Any
 
 from agentcore import tz
+from agentcore.boolenv import env_flag
 
 logger = logging.getLogger(__name__)
 
@@ -192,7 +193,7 @@ def normalize_payload(payload: dict, superusers: set[str]) -> dict:
         raise CronWebError(f"任务内容最多 {limit} 字")
 
     target = validate_target(payload.get("target"))
-    trusted = bool(payload.get("trusted"))
+    trusted = env_flag("cron_web.trusted", payload.get("trusted"), False)
     owner = str(payload.get("owner") or "").strip()
     if trusted:
         if not owner or owner not in superusers:
@@ -221,7 +222,8 @@ def normalize_payload(payload: dict, superusers: set[str]) -> dict:
         # 默认启用。前端也会按这个规则初始化开关。
         if enabled is None:
             enabled = not trusted
-        enabled = bool(enabled)
+        else:
+            enabled = env_flag("cron_web.enabled", enabled, False)
 
     return {
         "id": str(payload.get("id") or "").strip(),
@@ -241,6 +243,9 @@ def normalize_payload(payload: dict, superusers: set[str]) -> dict:
         "delete_after_run": schedule["delete_after_run"],
         # JSON 里不塞 datetime（前端/confirm 绑定都要可序列化）
         "next_run_ts": schedule["next_run"].timestamp(),
+        "once_at_ms": int(schedule["next_run"].timestamp() * 1000)
+        if schedule["delete_after_run"]
+        else 0,
         "next_run_text": tz.fmt_ts(schedule["next_run"].timestamp(), "%m-%d %H:%M"),
     }
 
@@ -311,6 +316,7 @@ def save_agent_turn(item: dict) -> str:
                 created_at_ms=0,
                 owner=item["owner"],
                 trusted=item["trusted"],
+                once_at_ms=item.get("once_at_ms", 0),
             )
             jobs.append(hit)
         else:
@@ -323,6 +329,7 @@ def save_agent_turn(item: dict) -> str:
             hit.delete_after_run = item["delete_after_run"]
             hit.owner = item["owner"]
             hit.trusted = item["trusted"]
+            hit.once_at_ms = item.get("once_at_ms", 0)
         jobs_mod.save(jobs, path)
         # 显式写下次时间：否则 sidecar 里没有该 id 时 nextRunAtMs=0，tick 会把
         # "从未跑过"当"立即跑一次"（现有 /cron add 的已知行为；Web 表单不该

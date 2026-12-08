@@ -825,5 +825,9 @@ def create_search_skill():
             },
         ],
         permission="public",
+        # 搜索满足访客四标准（结果已过围栏，M4）：install() 的 sessions 收窄
+        # 要求显式 guest 才保留群聊面，否则群聊搜索静默失效
+        # （M-1，REVIEW-4aa677a..7553fa1）。
+        guest=True,
     )
     return manifest, search_web

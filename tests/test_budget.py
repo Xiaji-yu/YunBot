@@ -2,6 +2,7 @@
 
 import json
 import logging
+import multiprocessing
 from datetime import date
 
 import httpx
@@ -17,6 +18,41 @@ from agentcore.memory.store import InMemoryMemoryStore
 from agentcore.rag.service import KnowledgeBase
 
 
+def _budget_writer(root, barrier, records):
+    budget = CostBudget(root=root)
+    budget.today()  # 先缓存旧快照，复现多进程各持一份 _days 的竞争前提
+    barrier.wait(timeout=15)
+    for _ in range(records):
+        budget.record("chat", prompt_tokens=2, completion_tokens=3)
+
+
+class TestPlatformFallback:
+    def test_import_and_record_without_fcntl(self, tmp_path, monkeypatch, caplog):
+        import builtins
+        import importlib.util
+
+        real_import = builtins.__import__
+
+        def without_fcntl(name, *args, **kwargs):
+            if name == "fcntl":
+                raise ImportError("simulated Windows without fcntl")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", without_fcntl)
+        spec = importlib.util.spec_from_file_location(
+            "budget_without_fcntl", budget_mod.__file__
+        )
+        module = importlib.util.module_from_spec(spec)
+        with caplog.at_level(logging.WARNING, logger="budget_without_fcntl"):
+            spec.loader.exec_module(module)
+            assert module._fcntl is None
+            budget = module.CostBudget(root=tmp_path)
+            budget.record("chat", prompt_tokens=3, completion_tokens=2)
+            budget.record("chat", prompt_tokens=1)
+        assert budget.today()["total"] == 6
+        assert caplog.text.count("process-local lock") == 1
+
+
 class TestCostBudgetLogic:
     def test_record_accumulates_and_persists(self, tmp_path):
         b1 = CostBudget(root=tmp_path)
@@ -29,6 +65,32 @@ class TestCostBudgetLogic:
         # 新实例读同一目录：重启不丢
         b2 = CostBudget(root=tmp_path)
         assert b2.today()["total"] == 65
+
+    def test_multiple_processes_do_not_lose_usage(self, tmp_path):
+        ctx = multiprocessing.get_context("fork")
+        workers = 4
+        records = 20
+        barrier = ctx.Barrier(workers + 1)
+        processes = [
+            ctx.Process(target=_budget_writer, args=(tmp_path, barrier, records))
+            for _ in range(workers)
+        ]
+        try:
+            for process in processes:
+                process.start()
+            barrier.wait(timeout=15)
+            for process in processes:
+                process.join(timeout=30)
+            assert all(process.exitcode == 0 for process in processes)
+        finally:
+            for process in processes:
+                if process.is_alive():
+                    process.terminate()
+                    process.join(timeout=5)
+        day = CostBudget(root=tmp_path).today()
+        assert day["chat_requests"] == workers * records
+        assert day["prompt"] == workers * records * 2
+        assert day["completion"] == workers * records * 3
 
     def test_soft_vs_hard_gate(self, tmp_path):
         soft = CostBudget(root=tmp_path / "s", daily_tokens=100, enforce=False)

@@ -166,6 +166,16 @@ def _unique_chunk_indices(
     return fresh
 
 
+def _validate_chunk_embeddings(
+    chunks: list[str], embeddings: list[list[float]]
+) -> None:
+    """embedding 必须与 chunk 一一对应；缺项不能在内存侧静默写空向量。"""
+    if len(embeddings) != len(chunks):
+        raise ValueError(
+            f"embedding count mismatch: {len(embeddings)} vectors for {len(chunks)} chunks"
+        )
+
+
 def _nebula_quotas(
     totals: list[int], per_source_limit: int, max_chunks: int
 ) -> list[int]:
@@ -236,6 +246,11 @@ class BaseMemoryStore(ABC):
         tool_call_id: str | None = None,
     ) -> int:
         """写入一条消息，返回其消息 id（供归档与水位线共用同一 id 空间）。"""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def reset_session(self, session_id: str) -> None:
+        """清空会话消息与滚动摘要，保留 session 身份及长期事实。"""
         raise NotImplementedError
 
     @abstractmethod
@@ -443,6 +458,23 @@ class BaseMemoryStore(ABC):
         self, name: str, kind: str, location: str = "", meta: dict | None = None
     ) -> str:
         """新建一个知识来源，返回其 id。kind 例如 manual/distill/file。"""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def kb_add_source_with_chunks(
+        self,
+        name: str,
+        kind: str,
+        location: str,
+        meta: dict | None,
+        chunks: list[str],
+        embeddings: list[list[float]],
+    ) -> tuple[str, int]:
+        """原子创建来源并写入块，返回 ``(source_id, 实际写入块数)``。
+
+        PG 在同一事务内完成；内存实现先校验再一次性变更。调用方不得再拆成
+        ``kb_add_source`` + ``kb_add_chunks``，否则崩溃会留下带新水位的 0-chunk 来源。
+        """
         raise NotImplementedError
 
     @abstractmethod
@@ -689,6 +721,10 @@ class InMemoryMemoryStore(BaseMemoryStore):
         )
         self._next_msg_id += 1
         return msg_id
+
+    async def reset_session(self, session_id: str) -> None:
+        self.messages.pop(str(session_id), None)
+        self.session_summaries.pop(str(session_id), None)
 
     async def resolve_session(self, user_id: str, group_id: str | None) -> str:
         # M（REVIEW-a604023..679c9b3）：原 key 为 "user:private"，与 group_id 字面量
@@ -1004,9 +1040,28 @@ class InMemoryMemoryStore(BaseMemoryStore):
         }
         return sid
 
+    async def kb_add_source_with_chunks(
+        self,
+        name: str,
+        kind: str,
+        location: str,
+        meta: dict | None,
+        chunks: list[str],
+        embeddings: list[list[float]],
+    ) -> tuple[str, int]:
+        _validate_chunk_embeddings(chunks, embeddings)
+        sid = await self.kb_add_source(name, kind, location, meta)
+        try:
+            written = await self.kb_add_chunks(sid, chunks, embeddings) if chunks else 0
+        except BaseException:
+            await self.kb_delete_source(sid)
+            raise
+        return sid, written
+
     async def kb_add_chunks(
         self, source_id: str, chunks: list[str], embeddings: list[list[float]]
     ) -> int:
+        _validate_chunk_embeddings(chunks, embeddings)
         # 线4-L2（REVIEW-6867995..e079b8d）：与 PG 同口径——PG 写入即
         # int(source_id)（非数字抛 ValueError、"007" 归一为 "7"），内存侧此前
         # 原样存字符串：脏 sid 要到 nebula_inventory 的 sorted(key=int) 读侧才炸
@@ -1210,6 +1265,7 @@ class InMemoryMemoryStore(BaseMemoryStore):
                 "scope": sid_to_scope.get(sid, "private"),
             }
             for sid, msgs in sorted(self.messages.items(), key=lambda kv: int(kv[0]))
+            if msgs
         ]
 
         return {
@@ -1460,6 +1516,13 @@ class PgMemoryStore(BaseMemoryStore):
                 "schema repair: sessions unique index unavailable; "
                 "concurrency protection is degraded"
             )
+        if not repaired.get("facts_unique_index_ok", True) and not repaired.get(
+            "skipped"
+        ):
+            logger.warning(
+                "schema repair: facts unique index unavailable; "
+                "save_fact concurrency protection is degraded"
+            )
 
     async def resolve_session(self, user_id: str, group_id: str | None) -> str:
         scope = "group" if group_id else "private"
@@ -1665,6 +1728,16 @@ class PgMemoryStore(BaseMemoryStore):
                 )
             )
 
+    async def reset_session(self, session_id: str) -> None:
+        sid = self._wid(session_id)
+        async with self._pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("DELETE FROM messages WHERE session_id=$1", sid)
+                await conn.execute(
+                    "UPDATE sessions SET summary=NULL, summary_upto_id=NULL WHERE id=$1",
+                    sid,
+                )
+
     # ---------- M4 长期记忆（pgvector 实现） ----------
     async def save_fact(
         self,
@@ -1677,8 +1750,8 @@ class PgMemoryStore(BaseMemoryStore):
         created_at: float | None = None,
     ) -> bool:
         async with self._pool.acquire() as conn:
-            # L3：单语句「判定 + 插入」，消除 check-then-insert 两个 await 之间的竞态
-            # 窗口（并发同内容不再重复入库）；命中已存在时 SELECT 无行 → 返回 None → False
+            # WHERE NOT EXISTS 处理常见重复；唯一索引 + ON CONFLICT 兜住并发同时插入，
+            # 后者返回无行 → False，而不是把唯一冲突抛给调用方。
             sid = self._wid(session_id) if session_id else None
             inserted = await conn.fetchval(
                 "INSERT INTO facts(user_id, session_id, content, embedding, source, "
@@ -1687,7 +1760,7 @@ class PgMemoryStore(BaseMemoryStore):
                 "WHERE NOT EXISTS ("
                 "  SELECT 1 FROM facts WHERE user_id=$1 AND content=$3 "
                 "  AND session_id IS NOT DISTINCT FROM $2::int"
-                ") RETURNING id",
+                ") ON CONFLICT DO NOTHING RETURNING id",
                 user_id,
                 sid,
                 content,
@@ -1952,9 +2025,47 @@ class PgMemoryStore(BaseMemoryStore):
             )
         return str(sid)
 
+    async def kb_add_source_with_chunks(
+        self,
+        name: str,
+        kind: str,
+        location: str,
+        meta: dict | None,
+        chunks: list[str],
+        embeddings: list[list[float]],
+    ) -> tuple[str, int]:
+        _validate_chunk_embeddings(chunks, embeddings)
+        async with self._pool.acquire() as conn:
+            async with conn.transaction():
+                sid = await conn.fetchval(
+                    "INSERT INTO kb_sources(name, kind, location, meta) "
+                    "VALUES($1,$2,$3,$4::jsonb) RETURNING id",
+                    name,
+                    kind,
+                    location or "",
+                    json.dumps(meta or {}),
+                )
+                fresh = _unique_chunk_indices(chunks, set())
+                if fresh:
+                    await conn.executemany(
+                        "INSERT INTO kb_chunks(source_id, chunk, embedding, chunk_idx) "
+                        "VALUES($1,$2,$3::vector,$4)",
+                        [
+                            (
+                                int(sid),
+                                chunk,
+                                _fmt_vector(embeddings[idx]),
+                                idx,
+                            )
+                            for idx, chunk in fresh
+                        ],
+                    )
+        return str(sid), len(fresh)
+
     async def kb_add_chunks(
         self, source_id: str, chunks: list[str], embeddings: list[list[float]]
     ) -> int:
+        _validate_chunk_embeddings(chunks, embeddings)
         async with self._pool.acquire() as conn:
             # L10：同 source 下内容完全相同的 chunk 跳过（先查后插 + 批内去重）——
             # 水位线回退/手动重发不会把同一段内容翻倍入库；返回实际插入数
@@ -2121,7 +2232,7 @@ class PgMemoryStore(BaseMemoryStore):
             )
             session_rows = await conn.fetch(
                 "SELECT s.id, s.scope, count(m.id) AS n FROM sessions s "
-                "LEFT JOIN messages m ON m.session_id = s.id "
+                "JOIN messages m ON m.session_id = s.id "
                 "GROUP BY s.id, s.scope ORDER BY s.id"
             )
             messages_total = int(await conn.fetchval("SELECT count(*) FROM messages"))

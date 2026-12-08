@@ -4,6 +4,7 @@
 "改坏实现 → 用例必须失败"的变异复核（见 TestSettingsWrite 与本文件尾注）。
 """
 
+import os
 import stat
 
 import pytest
@@ -315,3 +316,22 @@ class TestSingletonBackedKeysReportBoot:
             spec, normalized, file_text = cw.validate_value(key, "1")
             assert spec.live is False, key
             assert cw.apply_runtime(spec, normalized, file_text) == "boot", key
+
+
+def test_config_backup_copy_has_no_copy2_window(tmp_path, monkeypatch):
+    """REVIEW-full-4aa677a：含凭据备份不得先按 umask 落 0644。"""
+    src = tmp_path / ".env"
+    src.write_text("LLM_API_KEY=sk-secret\n", encoding="utf-8")
+    src.chmod(0o644)
+
+    real_copy = cw.shutil.copy2
+
+    def checked(_src, dst):
+        assert stat.S_IMODE(dst.stat().st_mode) == 0o600
+        return real_copy(_src, dst)
+
+    monkeypatch.setattr(cw.shutil, "copy2", checked)
+    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+    backup = cw.backup_file(src, tmp_path / "backups")
+    assert stat.S_IMODE(backup.stat().st_mode) == 0o600
+    assert backup.read_text(encoding="utf-8") == src.read_text(encoding="utf-8")

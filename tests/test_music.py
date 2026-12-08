@@ -690,6 +690,44 @@ class TestSendGroupVoice:
         )
 
     @pytest.mark.asyncio
+    async def test_voice_send_acquires_shared_outbound_throttle(
+        self, monkeypatch, ob_env
+    ):
+        import agentcore.music.sender as sender
+
+        self._client(monkeypatch, {"status": "ok", "message_id": 1})
+        order = []
+
+        class Throttle:
+            async def acquire(self, target):
+                order.append(f"acquire:{target}")
+                return 0.0
+
+        original_post = sender.httpx.AsyncClient
+
+        class RecordingClient:
+            def __init__(self, **kwargs):
+                self.inner = original_post(**kwargs)
+
+            async def __aenter__(self):
+                await self.inner.__aenter__()
+                return self
+
+            async def __aexit__(self, *args):
+                return await self.inner.__aexit__(*args)
+
+            async def post(self, *args, **kwargs):
+                order.append("send")
+                return await self.inner.post(*args, **kwargs)
+
+        monkeypatch.setattr(sender.httpx, "AsyncClient", RecordingClient)
+        assert (
+            await sender.send_group_voice(456, b"x", throttle=Throttle())
+            == sender.SEND_OK
+        )
+        assert order == ["acquire:group:456", "send"]
+
+    @pytest.mark.asyncio
     async def test_sends_bearer_token_header(self, monkeypatch, ob_env):
         import agentcore.music.sender as sender
 

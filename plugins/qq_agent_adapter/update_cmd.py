@@ -17,6 +17,7 @@ crash loop，而脚本会在 90 秒内等到 boot marker 或把代码回滚。
 from __future__ import annotations
 
 import asyncio
+import errno
 import fcntl
 import json
 import logging
@@ -24,12 +25,15 @@ import os
 import subprocess
 import sys
 import time
+from asyncio import to_thread as _to_thread
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from nonebot import get_bot, get_driver, on_command
 from nonebot.adapters.onebot.v11 import MessageEvent
 
 from agentcore import tz
+from agentcore.boolenv import env_bool
 from agentcore.diagnostics import record as _diag_record
 from agentcore.workspace.utils import is_superuser
 
@@ -53,6 +57,7 @@ _TERMINAL_WAIT = 1500.0
 _NOTIFY_POLL = 1.0
 # 超过这个窗口的旧结果不再重播：一次几小时前的失败不该在每次重启后又弹一遍
 _STALE_WINDOW = 600.0
+_WATCHER_TASKS: set[asyncio.Task] = set()
 
 update_cmd = on_command("update", priority=5, block=True, rule=_not_self_message)
 
@@ -192,15 +197,27 @@ def _update_lock_held() -> bool:
     lock_path = STATE_DIR / "update.lock"
     try:
         handle = lock_path.open("a+")
-    except OSError:
+    except OSError as exc:
         # 连锁文件都打不开：证明不了脚本活着。放行——重启是恢复手段，
-        # 不能被「测不出」的状态挡住。
+        # 不能被「测不出」的状态挡住，但必须留痕供运维处理。
+        logger.warning(
+            "update: 无法打开更新锁文件（%s），按锁空闲处理，放行重启",
+            type(exc).__name__,
+            exc_info=True,
+        )
         return False
     try:
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return True
+            logger.warning(
+                "update: 探测更新锁失败（%s），按锁空闲处理，放行重启",
+                type(exc).__name__,
+                exc_info=True,
+            )
+            return False
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         except OSError:
@@ -208,6 +225,32 @@ def _update_lock_held() -> bool:
         return False
     finally:
         handle.close()
+
+
+def try_acquire_update_lock():
+    """非阻塞取得更新锁并持有到调用方关闭；供 reboot 跨停机编排互锁。
+
+    只有 ``flock`` 的 ``EAGAIN/EWOULDBLOCK`` 表示更新正占用并返回 ``None``；
+    建目录、开文件、磁盘满、权限或 I/O 错误必须原样抛出，供调用方告警并
+    选择明确退路，不能被误报成「更新正在进行中」而关死重启恢复通道。
+    """
+    lock_path = STATE_DIR / "update.lock"
+    handle = None
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        handle = lock_path.open("a+")
+    except OSError:
+        if handle is not None:
+            handle.close()
+        raise
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            return None
+        raise
+    return handle
 
 
 def update_in_progress() -> str:
@@ -263,9 +306,17 @@ def _spawn_update(notify_to: str) -> tuple[bool, str]:
         f"--working-directory={ROOT}",
         sys.executable,
         str(ROOT / "scripts" / "self_update.py"),
-        "--notify-to",
-        notify_to,
     ]
+    # CI 门禁逃生门（M6）：`/update` 原本无法传 `--skip-ci-check`——它只是脚本的
+    # CLI 参数，而命令面拼 argv 时根本不传，于是 gh 未登录或 api.github.com 不可达
+    # （国内服务器常见）的存量部署一律被 fail-closed 拒绝，等于 1.2.0 起更新不可用。
+    # 开关沿用 AGENT_UPDATE_OK 的口径：由生产 systemd unit 以 Environment= 注入，
+    # **不写进 .env**（写进 .env 就成了随手可关的门禁开关）。
+    # 必须走 argv 而不是 --setenv：systemd-run --user 的 unit 不继承 bot unit 的
+    # Environment=，与上面 AGENT_UPDATE_OK 同一个坑。
+    if env_bool("AGENT_UPDATE_SKIP_CI_CHECK", False):
+        argv.append("--skip-ci-check")
+    argv += ["--notify-to", notify_to]
     env = dict(os.environ)
     env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     try:
@@ -296,8 +347,27 @@ async def _send(target: str, text: str) -> bool:
 
 
 def _start_watcher(target: str) -> None:
-    """挂后台回执任务；抽成函数便于测试替换（不把 asyncio 细节漏进用例）。"""
-    asyncio.create_task(_watch_result(target))
+    """挂后台回执任务并持强引用，避免任务被 GC 中途回收。"""
+    task = asyncio.create_task(_watch_result(target))
+    _WATCHER_TASKS.add(task)
+    task.add_done_callback(_WATCHER_TASKS.discard)
+
+
+@asynccontextmanager
+async def _notice_guard():
+    """串行化“检查未通知→发送→置 notified”，防多 bot/多进程重复回执。"""
+    path = UPDATE_STATE.with_name(UPDATE_STATE.name + ".notice.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        await _to_thread(fcntl.flock, fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            await _to_thread(fcntl.flock, fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 async def _watch_result(target: str) -> None:
@@ -310,9 +380,15 @@ async def _watch_result(target: str) -> None:
         if status in {"restarting", "rolling_back"}:
             return  # 交给新进程的 on_bot_connect
         if status in _TERMINAL and not data.get("notified"):
-            if await _send(target, format_notice(data)):
-                data["notified"] = True
-                _write(data)
+            async with _notice_guard():
+                data = _read(UPDATE_STATE)
+                if str(data.get("status") or "") not in _TERMINAL or data.get(
+                    "notified"
+                ):
+                    return
+                if await _send(target, format_notice(data)):
+                    data["notified"] = True
+                    _write(data)
             return
 
 
@@ -327,31 +403,33 @@ async def _notify_after_boot(bot) -> None:
         # 脚本还在等 boot marker（最坏 90s）。别把「restarting」当结果发出去；
         # 下一次连接会再来看，回滚成功也还有一次连接。
         return
-    if is_stale_notice(data, _read(BOOT_STATE).get("started_at")):
-        logger.info("update notice skipped (stale result)")
-        return
-    if not data or data.get("notified"):
-        return
-    target = str(data.get("notify_to") or "")
-    if not target:
-        return
-    try:
-        kind, _, ident = target.partition(":")
-        if kind == "group" and ident.isdigit():
-            await bot.call_api(
-                "send_group_msg", group_id=int(ident), message=format_notice(data)
-            )
-        elif kind == "private" and ident.isdigit():
-            await bot.call_api(
-                "send_private_msg", user_id=int(ident), message=format_notice(data)
-            )
-        else:
+    async with _notice_guard():
+        data = _read(UPDATE_STATE)
+        if is_stale_notice(data, _read(BOOT_STATE).get("started_at")):
+            logger.info("update notice skipped (stale result)")
             return
-    except Exception:
-        logger.warning("update notice send failed", exc_info=True)
-        return
-    data["notified"] = True
-    _write(data)
+        if not data or data.get("notified"):
+            return
+        target = str(data.get("notify_to") or "")
+        if not target:
+            return
+        try:
+            kind, _, ident = target.partition(":")
+            if kind == "group" and ident.isdigit():
+                await bot.call_api(
+                    "send_group_msg", group_id=int(ident), message=format_notice(data)
+                )
+            elif kind == "private" and ident.isdigit():
+                await bot.call_api(
+                    "send_private_msg", user_id=int(ident), message=format_notice(data)
+                )
+            else:
+                return
+        except Exception:
+            logger.warning("update notice send failed", exc_info=True)
+            return
+        data["notified"] = True
+        _write(data)
 
 
 get_driver().on_bot_connect(_notify_after_boot)

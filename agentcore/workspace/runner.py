@@ -6,11 +6,11 @@
 - find 仅允许搜索类动作（拒绝 -exec/-execdir/-ok/-okdir/-delete/-fls/-fprint* 等）
 - git 仅只读子命令 + 安全 flag（拒绝 -c/--ext-diff/--textconv/--output 等一切
   可写文件或执行外部程序的选项）
-- curl 收敛为 GET-only 参数集（无 -o/-T/-d/-F/-H/-L 等）；URL host 为 IP 字面量
+- curl 收敛为 GET-only 参数集（无 -o/-T/-d/-F/-H/-L 等），拒绝 URL glob 并强制
+  ``--globoff``；URL host 为 IP 字面量
   （含 inet_aton 数字形态：2130706433 / 0177.0.0.1 / 0x7f000001 / 127.1）或
-  本机/内网主机名（localhost / *.local / *.internal 等）时直接拒绝（与
-  web_fetch 的出网防护对称）。**已披露残留**：其余域名形态的 host 不做 DNS
-  解析，DNS rebinding 风险与 web_fetch 相同
+  本机/内网主机名（localhost / *.local / *.internal 等）时直接拒绝；域名形态在
+  spawn 前解析并拒绝 fake-IP/内网（与 web_fetch 的出网防护对称）
 - 压缩/解压不再走外部 zip/unzip/tar（REVIEW-6745556..d730827 H1 决策方案 B）：
   历轮 4 个 H 全部出生在「Python 预扫描 vs 外部工具真实行为」的语义鸿沟
   （-T/-TT 命令注入、扫描超限告警放行、展平 flag 与通配符 archive 名的条目表
@@ -19,7 +19,7 @@
   不再有任何压缩工具
 - 子进程使用最小化环境变量（不继承 LLM API key 等），输出流式截断
 - 审计日志带操作者 uid
-- 只读运维命令（ps/top/free/df/du/uptime/uname/nproc/whoami/id/ss/netstat/lscpu）
+- 只读运维命令（ps/top/free/df/uptime/uname/nproc/whoami/id/ss/netstat/lscpu）
   免参数白名单：这些程序没有任何写文件或执行代码的选项，输入面已由全局四道闸
   （shell 元字符 / ``..`` / 路径遏制 / 超时截断）全覆盖；``top`` 额外要求 ``-b``
   批量模式（拒绝交互态，防 ``k``/``r``/``W`` 按键动作）
@@ -51,24 +51,28 @@
    ``.gitattributes``、``.gitmodules``（读不受限）——配置注入进不来，守卫只是兜底
 
 已知残留风险：git 的配置驱动执行面较宽，第 3 层为「拒绝已知形态」而非完备证明；
-沙箱 curl 对域名形态 host 不做 DNS 解析（rebinding 残留与 web_fetch 相同，已披露）。
-根治方案仍是容器/独立低权用户，待运维落地；在此之前以本文件为安全边界。
+DNS 校验与连接仍存在 TOCTOU 窗口。根治方案仍是容器/独立低权用户，待运维落地；
+在此之前以本文件为安全边界。
 """
 
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import os
 import re
 import shutil
 import signal
+import socket
+import stat
 import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from agentcore.logging_setup import log_text
 from agentcore.runtime_env import host_only_hint, in_container, is_host_only_command
-from agentcore.safety import ip_literal_is_safe
+from agentcore.safety import ip_in_forbidden_range, ip_literal_is_safe
 
 logger = logging.getLogger(__name__)
 
@@ -143,7 +147,6 @@ _NUM_SHORT_RE = re.compile(r"^-\d+$")
 _FIND_SAFE_OPTIONS = {
     "--version",
     "-H",
-    "-L",
     "-P",
     "-name",
     "-iname",
@@ -161,7 +164,6 @@ _FIND_SAFE_OPTIONS = {
     "-print",
     "-print0",
     "-depth",
-    "-follow",
     "-and",
     "-or",
     "-not",
@@ -219,8 +221,9 @@ _CURL_SAFE_FLAG_KEYS = {"--max-time", "--connect-timeout", "--max-filesize"}
 # REVIEW-1e0f5ae..a0a6bb4 H1；上限由 archive_skills 的 AGENT_EXTRACT_MAX_ENTRIES 管）
 
 # 只读运维命令：无参数白名单（全局四道闸已覆盖其全部输入）。
-# 共同点：没有任何写文件/执行代码/删数据的选项——ps 只是列进程，df/du 只读
-# /proc 与目录 inode，netstat 只读 socket 表。top 单独走 -b 批量白名单
+# 共同点：没有任何写文件/执行代码/删数据的选项——ps 只是列进程，df 只读
+# /proc 与目录 inode，netstat 只读 socket 表。du 单独走 --files0-from 拒绝门。
+# top 单独走 -b 批量白名单
 # （交互态有 k 杀进程 / r renice / W 写 ~/.toprc 三个写向）。
 # **ss 不在此表**：iproute2 ss 有 -K/--kill（按过滤器批量强断 socket，破坏性
 # 不可回退，REVIEW-3ce6e0a..de09478 H1 实锤），单独走展示 flag 白名单。
@@ -228,7 +231,6 @@ _READONLY_OPS = {
     "ps",
     "free",
     "df",
-    "du",
     "uptime",
     "uname",
     "nproc",
@@ -459,20 +461,20 @@ _GIT_EXEC_CONFIG_KEY_RE = re.compile(
     r"^(?:filter\..+\.(?:clean|smudge|process)"
     r"|diff\..+\.(?:command|textconv)"
     r"|core\.(?:fsmonitor|pager|editor|sshcommand|hookspath|gitproxy|alternatesrefscommand)"
+    r"|gpg\.program|log\.showsignature"
     r"|sequence\.editor|credential\.helper|include\.path|includeif\..+\.path)$"
 )
 _GIT_EXEC_ATTR_RE = re.compile(r"(?:^|\s)(?:filter|diff)=", re.IGNORECASE)
-_CFG_SECTION_RE = re.compile(r'^\s*\[\s*([A-Za-z0-9._-]+)\s*(?:"(.*?)")?\s*\]\s*$')
+_CFG_SECTION_RE = re.compile(
+    r'^\s*\[\s*([A-Za-z0-9._-]+)\s*(?:"(.*?)")?\s*\]\s*(?:[#;].*)?$'
+)
 _CFG_KV_RE = re.compile(r"^\s*([A-Za-z0-9._-]+)\s*=\s*(.*)$")
 _MAX_ATTR_SCAN = 2000
 
 
-def _parse_git_config_keys(text: str) -> set[str]:
-    """粗略解析 git config 文本，返回小写的 ``section[.subsection].key`` 集合。
-
-    只用于识别危险键，不求完整实现（不处理 include 展开与多行续行）。
-    """
-    keys: set[str] = set()
+def _parse_git_config_entries(text: str) -> list[tuple[str, str]]:
+    """粗略解析 git config，返回小写键与原始值；不展开 include/多行续行。"""
+    entries: list[tuple[str, str]] = []
     section = ""
     for raw in text.splitlines():
         line = raw.strip()
@@ -486,25 +488,77 @@ def _parse_git_config_keys(text: str) -> set[str]:
             continue
         m = _CFG_KV_RE.match(line)
         if m and section:
-            keys.add(f"{section}.{m.group(1).lower()}")
-    return keys
+            entries.append((f"{section}.{m.group(1).lower()}", m.group(2).strip()))
+    return entries
+
+
+def _parse_git_config_keys(text: str) -> set[str]:
+    """返回 git config 中的小写 ``section[.subsection].key`` 集合。"""
+    return {key for key, _value in _parse_git_config_entries(text)}
+
+
+def _git_config_path_value(raw: str) -> str:
+    """取 core.attributesFile 的路径值，去引号并剥掉行尾注释。"""
+    value = raw.strip()
+    if not value:
+        return ""
+    quoted = value.startswith('"')
+    escaped = False
+    end = len(value)
+    chars = value[1:] if quoted else value
+    for i, ch in enumerate(chars, 1 if quoted else 0):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if quoted and ch == '"':
+            end = i + 1
+            break
+        if not quoted and ch in "#;":
+            end = i
+            break
+    value = value[:end].strip()
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        value = value[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    return value
 
 
 def _resolve_gitdir(root: Path) -> Path | None:
-    """定位仓库的 git 目录：``.git`` 目录，或 worktree/submodule 的 ``gitdir:`` 指针。"""
+    """定位工作区内的 git 目录；拒绝 ``.git`` symlink 与越界 ``gitdir:`` 指针。"""
+    root = root.resolve()
     dotgit = root / ".git"
-    if dotgit.is_dir():
+    try:
+        mode = dotgit.lstat().st_mode
+    except OSError:
+        return None
+    if stat.S_ISLNK(mode):
+        return None
+    if stat.S_ISDIR(mode):
         return dotgit
-    if dotgit.is_file():
-        try:
-            line = dotgit.read_text(errors="replace").strip()
-        except OSError:
-            return None
-        if line.lower().startswith("gitdir:"):
-            target = line.split(":", 1)[1].strip()
-            p = Path(target)
-            return p if p.is_absolute() else (root / p).resolve()
-    return None
+    if not stat.S_ISREG(mode):
+        return None
+    try:
+        line = dotgit.read_text(errors="replace").strip()
+    except OSError:
+        return None
+    if not line.lower().startswith("gitdir:"):
+        return None
+    target = line.split(":", 1)[1].strip()
+    if not target:
+        return None
+    try:
+        p = Path(target)
+        resolved = (p if p.is_absolute() else root / p).resolve(strict=True)
+        target_mode = resolved.lstat().st_mode
+    except (OSError, RuntimeError):
+        return None
+    if resolved != root and root not in resolved.parents:
+        return None
+    if stat.S_ISLNK(target_mode) or not stat.S_ISDIR(target_mode):
+        return None
+    return resolved
 
 
 def _find_attributes_files(root: Path, gitdir: Path | None) -> list[Path]:
@@ -537,23 +591,32 @@ def _git_exec_guard(root: Path) -> str:
     的捷径，但配置解析是近似的（不展开 include、不覆盖全部语法），「本地没看到驱动
     定义」不等于「运行时不存在驱动」——只要 attributes 出现 ``filter=``/``diff=``，
     无论配置命中与否，一律拒绝（递归扫描有上限，避免超大工作区拖慢）。
+    ``core.attributesFile`` 指向的属性文件也必须扫描，否则配置可把驱动属性藏到
+    未被遍历的文件里（REVIEW-full-4aa677a H2）。
     """
     gitdir = _resolve_gitdir(root)
     if gitdir is None:
-        return ""  # 非仓库：git 自身会报错，无需守卫
+        return "工作区未发现 .git，拒绝执行 git（禁止向上发现父仓库）"
     hits: list[str] = []
+    attr_paths: list[Path] = [gitdir / "info" / "attributes"]
     for name in ("config", "config.worktree"):
         cfg = gitdir / name
         if not cfg.is_file():
             continue
         try:
-            keys = _parse_git_config_keys(cfg.read_text(errors="replace"))
+            entries = _parse_git_config_entries(cfg.read_text(errors="replace"))
         except OSError:
             return "仓库配置无法读取，已拒绝执行 git（fail-closed）"
-        for k in sorted(keys):
-            if _GIT_EXEC_CONFIG_KEY_RE.match(k):
-                hits.append(f"{name}: {k}")
-    for p in [gitdir / "info" / "attributes", *_find_attributes_files(root, gitdir)]:
+        for key, raw_value in entries:
+            if _GIT_EXEC_CONFIG_KEY_RE.match(key):
+                hits.append(f"{name}: {key}")
+            if key == "core.attributesfile":
+                value = _git_config_path_value(raw_value)
+                if value:
+                    p = Path(os.path.expanduser(value))
+                    attr_paths.append(p if p.is_absolute() else root / p)
+    attr_paths.extend(_find_attributes_files(root, gitdir))
+    for p in dict.fromkeys(attr_paths):
         if not p.is_file():
             continue
         try:
@@ -570,6 +633,47 @@ def _git_exec_guard(root: Path) -> str:
             "沙箱拒绝在此仓库执行 git：" + "；".join(hits[:5])
         )
     return ""
+
+
+def _git_branch_ok(args: list[str]) -> tuple[bool, str]:
+    """branch 仅允许列表/查询形态；任何位置参数都可能创建/删除/重命名分支。"""
+    allowed = {
+        "--list",
+        "-l",
+        "--all",
+        "-a",
+        "--remotes",
+        "-r",
+        "--verbose",
+        "-v",
+        "-vv",
+        "--show-current",
+        "--no-color",
+        "--column",
+        "--no-column",
+    }
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in allowed:
+            i += 1
+            continue
+        if (
+            a.startswith("--format=")
+            or a.startswith("--sort=")
+            or a.startswith("--list=")
+        ):
+            i += 1
+            continue
+        if a in {"--format", "--sort"}:
+            if i + 1 >= len(args):
+                return False, f"git branch 选项缺少取值：{a!r}"
+            i += 2
+            continue
+        if not a.startswith("-") and ":" in a:
+            return False, "git 不允许 rev:path 形式的参数"
+        return False, "git branch 仅允许列表/查询（不允许创建、删除、重命名分支）"
+    return True, ""
 
 
 def _denied_for_shell(args: list[str]) -> str | None:
@@ -655,6 +759,91 @@ def _url_host(u: str) -> str | None:
         return urlsplit(u).hostname
     except ValueError:
         return None
+
+
+def _curl_glob_reason(u: str) -> str | None:
+    """拒绝 curl URL glob；唯一允许的方括号形态是 IPv6 host。"""
+    if "{" in u or "}" in u:
+        return "curl URL 不允许花括号 glob"
+    if "[" not in u and "]" not in u:
+        return None
+    try:
+        parts = urlsplit(u)
+    except ValueError:
+        return "curl URL 中的方括号不是合法 IPv6 host"
+    if not re.fullmatch(r"\[[0-9A-Fa-f:.%]+\](?::[0-9]+)?", parts.netloc):
+        return "curl URL 不允许方括号 glob（仅 IPv6 host 可用方括号）"
+    prefix = f"{parts.scheme}://{parts.netloc}"
+    rest = u[len(prefix) :] if u.startswith(prefix) else u
+    if "[" in rest or "]" in rest:
+        return "curl URL 路径/查询不允许方括号 glob"
+    return None
+
+
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_fake_ip_warning_emitted = False
+
+
+def _warn_fake_ip_strict_mode_once(ip: str) -> None:
+    global _fake_ip_warning_emitted
+    if _fake_ip_warning_emitted:
+        return
+    _fake_ip_warning_emitted = True
+    logger.warning(
+        "curl 目标 %s 解析到 fake-IP/保留地址，AGENT_FETCH_ALLOW_RANGES 未放行该段；"
+        "1.2.0 起默认不再放行 198.18.0.0/15。若使用 Clash 等透明代理，"
+        "请显式配置 AGENT_FETCH_ALLOW_RANGES=198.18.0.0/15 并评估内网转发风险",
+        ip,
+    )
+
+
+def _curl_ip_reachable(ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    raw = (os.getenv("AGENT_FETCH_ALLOW_RANGES") or "").strip()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            net = ipaddress.ip_network(part, strict=False)
+        except ValueError:
+            continue
+        if addr.version == net.version and addr in net:
+            return True
+    if addr in _FAKE_IP_NET:
+        _warn_fake_ip_strict_mode_once(ip)
+    return not ip_in_forbidden_range(addr)
+
+
+async def _curl_domain_rejection(args: list[str]) -> str | None:
+    """域名形态 URL 在 spawn 前解析并拒 fake-IP/内网；IP 字面量已由 permitted 处理。"""
+    for u in (a for a in args if not a.startswith("-")):
+        host = _url_host(u)
+        if not host or ip_literal_is_safe(host) is not None:
+            continue
+        try:
+            port = urlsplit(u).port or 443
+        except ValueError:
+            # 非法端口（超出 0-65535 或非数字）会让 urlsplit().port 直接抛 ValueError，
+            # 逃出后被 handler 兜底吞成「执行失败」，LLM 只会换参数重试。
+            return f"curl URL 端口非法：{u!r}"
+        try:
+            infos = await asyncio.to_thread(
+                socket.getaddrinfo,
+                host,
+                port,
+                proto=socket.IPPROTO_TCP,
+            )
+        except socket.gaierror:
+            return f"curl 域名解析失败：{host!r}"
+        ips = {str(info[4][0]) for info in infos}
+        bad = sorted(ip for ip in ips if not _curl_ip_reachable(ip))
+        if bad:
+            return f"curl 拒绝访问内网/保留地址（{', '.join(bad)}）：{u!r}"
+    return None
 
 
 def _whitelist_flags(
@@ -923,6 +1112,49 @@ def _hostname_ok(args: list[str]) -> tuple[bool, str]:
     return True, ""
 
 
+def _ls_ok(args: list[str]) -> tuple[bool, str]:
+    """ls 的 -L 会跟随递归遍历中遇到的 symlink，突破工作区读取边界。"""
+    for a in args:
+        if a.startswith("-") and not a.startswith("--") and "L" in a[1:]:
+            return False, "ls 不允许 -L/--dereference（会跟随 symlink 越界读取）"
+        key = a.split("=", 1)[0]
+        if key.startswith("--") and len(key) >= 3 and "--dereference".startswith(key):
+            return False, "ls 不允许 -L/--dereference（会跟随 symlink 越界读取）"
+    return True, ""
+
+
+def _grep_ok(args: list[str]) -> tuple[bool, str]:
+    """grep 仅拒绝递归解引用；``-r`` 不跟随递归发现的 symlink。"""
+    for a in args:
+        if a.startswith("-") and not a.startswith("--") and "R" in a[1:]:
+            return (
+                False,
+                "grep 不允许 -R/--dereference-recursive（会跟随 symlink 越界读取）",
+            )
+        key = a.split("=", 1)[0]
+        if (
+            key.startswith("--")
+            and len(key) >= 3
+            and "--dereference-recursive".startswith(key)
+        ):
+            return (
+                False,
+                "grep 不允许 --dereference-recursive（会跟随 symlink 越界读取）",
+            )
+    return True, ""
+
+
+def _files0_from_ok(args: list[str]) -> tuple[bool, str]:
+    """列表文件内容不受全局路径遏制，wc/du 一律拒绝该输入面。"""
+    for a in args:
+        key = a.split("=", 1)[0]
+        if key == "--files0-from" or (
+            key.startswith("--") and len(key) >= 3 and "--files0-from".startswith(key)
+        ):
+            return False, "wc/du 不允许 --files0-from（列表文件可列出工作区外路径）"
+    return True, ""
+
+
 def permitted(
     executable: str,
     args: list[str],
@@ -968,10 +1200,16 @@ def permitted(
     if exe == "git":
         if not args:
             return False, "git 需要子命令"
+        if root_path and _resolve_gitdir(root_path) is None:
+            return False, "工作区未发现 .git，拒绝执行 git（禁止向上发现父仓库）"
         if args[0] not in _GIT_READONLY:
             return False, f"git 仅允许只读子命令：{sorted(_GIT_READONLY)}"
+        if args[0] == "branch":
+            return _git_branch_ok(args[1:])
         for a in args[1:]:
             if not a.startswith("-"):
+                if ":" in a:
+                    return False, "git 不允许 rev:path 形式的参数"
                 continue
             if a in _GIT_SAFE_FLAGS or _NUM_SHORT_RE.match(a):
                 continue
@@ -979,7 +1217,13 @@ def permitted(
                 continue
             return False, f"git 不允许该选项（仅白名单内安全选项）：{a!r}"
         return True, ""
-    if exe in {"grep", "cat", "ls", "head", "tail", "wc", "pwd"}:
+    if exe == "grep":
+        return _grep_ok(args)
+    if exe == "ls":
+        return _ls_ok(args)
+    if exe in {"wc", "du"}:
+        return _files0_from_ok(args)
+    if exe in {"cat", "head", "tail", "pwd"}:
         # 纯读命令：无执行/落盘选项，全局路径遏制已覆盖
         return True, ""
     if exe in _READONLY_OPS:
@@ -1020,6 +1264,10 @@ def permitted(
         candidates = [a for a in args if not a.startswith("-")]
         if not candidates:
             return False, "curl 需要 https URL"
+        for u in candidates:
+            glob_reason = _curl_glob_reason(u)
+            if glob_reason:
+                return False, glob_reason
         for u in candidates:
             if not u.startswith("https://"):
                 return False, (
@@ -1089,6 +1337,8 @@ def _minimal_env(root: Path) -> dict:
         "TMPDIR": str(home),
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
+        # 只允许当前工作区仓库，禁止 git 向上发现并操作父仓库。
+        "GIT_CEILING_DIRECTORIES": str(root.parent.resolve()),
     }
     env.update(_GIT_ENV_HARDENING)
     for k in ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE"):
@@ -1128,6 +1378,10 @@ class CommandRunner:
         if not ok:
             return f"{MSG_REFUSED}：{reason}"
         self.root.mkdir(parents=True, exist_ok=True)
+        if executable == "curl":
+            domain_reason = await _curl_domain_rejection(args)
+            if domain_reason:
+                return f"{MSG_REFUSED}：{domain_reason}"
 
         argv = list(args)
         if executable == "git":
@@ -1135,7 +1389,9 @@ class CommandRunner:
             blocked = _git_exec_guard(self.root)
             if blocked:
                 logger.warning(
-                    "workspace git refused by exec guard: uid=%s %s", uid, blocked
+                    "workspace git refused by exec guard: uid=%s %s",
+                    uid,
+                    log_text(blocked, 300),
                 )
                 return f"{MSG_REFUSED}：{blocked}"
             # 命令层：-c 覆盖 + diff 禁用外部 diff 驱动
@@ -1144,15 +1400,19 @@ class CommandRunner:
             else:
                 argv = [*_GIT_HARDENING, *args]
         elif executable == "curl":
-            # -q 必须是首个参数：禁止读取 $HOME/.curlrc 等配置文件
-            argv = ["-q", *args]
+            # -q 必须是首个参数；--globoff 在 URL 校验之外再封一层 glob 展开。
+            argv = ["-q", "--globoff", *args]
 
         exe_path = shutil.which(executable)
         if exe_path is None:
             logger.warning("workspace cmd: executable not found: %s", executable)
             return "(执行失败，请稍后再试)"
         logger.info(
-            "workspace cmd: uid=%s cwd=%s cmd=%s %s", uid, self.root, executable, argv
+            "workspace cmd: uid=%s cwd=%s cmd=%s args=%s",
+            uid,
+            self.root,
+            executable,
+            log_text(repr(argv), None),
         )
         try:
             proc = await asyncio.create_subprocess_exec(
