@@ -10,7 +10,7 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 authors = [{ name = "Xiaji-yu", email = "variant305@gmail.com" }]
-keywords = ["nonebot", "qq", "agent", "llm"]
+keywords = ["nonebot", "qq", "agent", "llm", "cloud", "self-hosted", "memory", "devops"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "License :: OSI Approved :: MIT License",
