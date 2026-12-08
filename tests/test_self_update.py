@@ -254,12 +254,75 @@ class TestChecksGate:
         )
         assert update.ci_checks_passed("a" * 40, "owner/repo")[0] is False
 
+    def test_paginates_until_last_page(self, monkeypatch):
+        """L（线5）：check-runs 默认只回 30 条，不翻页会让第 2 页的 failure 漏检。"""
+        page1 = [
+            {"name": f"job{i}", "status": "completed", "conclusion": "success"}
+            for i in range(update._CHECKS_PER_PAGE)
+        ]
+        page2 = [{"name": "late", "status": "completed", "conclusion": "failure"}]
+        calls = []
+
+        def fake_run(argv, **_k):
+            calls.append(argv)
+            return _proc(stdout=self._checks(page1 if len(calls) == 1 else page2))
+
+        monkeypatch.setattr(update, "_run", fake_run)
+        ok, reason = update.ci_checks_passed("a" * 40, "owner/repo")
+        assert ok is False and "failure" in reason
+        assert len(calls) == 2
+        assert f"per_page={update._CHECKS_PER_PAGE}" in calls[0][-1]
+        assert "page=1" in calls[0][-1] and "page=2" in calls[1][-1]
+
+    def test_page_cap_fails_closed(self, monkeypatch):
+        """每页都满 = 无法确认是否还有失败项，按上限 fail-closed（且不能死循环）。"""
+        full = [
+            {"name": "CI", "status": "completed", "conclusion": "success"}
+        ] * update._CHECKS_PER_PAGE
+        calls = []
+
+        def fake_run(argv, **_k):
+            calls.append(argv)
+            return _proc(stdout=self._checks(full))
+
+        monkeypatch.setattr(update, "_run", fake_run)
+        ok, reason = update.ci_checks_passed("a" * 40, "owner/repo")
+        assert ok is False and "分页超过" in reason
+        assert len(calls) == update._CHECKS_MAX_PAGES
+
     def test_gh_or_api_failure_fails_closed(self, monkeypatch):
         monkeypatch.setattr(
             update, "_run", lambda *_a, **_k: _proc(127, stderr="gh not found")
         )
         ok, reason = update.ci_checks_passed("a" * 40, "owner/repo")
         assert ok is False and "--skip-ci-check" in reason
+
+    def test_gh_missing_names_cause_and_both_escape_hatches(self, monkeypatch):
+        """M6：gh 缺失时不能只丢一句被截断的报错。
+
+        存量 systemd 部署升级到 1.2.0 后 `/update` 才开始要求 gh——国内服务器
+        api.github.com 常不可达，首次遇到只看到一行 gh 报错无从下手。文案必须
+        点明原因与两条处置（CLI flag / unit Environment=）。
+        """
+        monkeypatch.setattr(
+            update,
+            "_run",
+            lambda *_a, **_k: _proc(127, stderr="FileNotFoundError: gh"),
+        )
+        ok, reason = update.ci_checks_passed("a" * 40, "owner/repo")
+        assert ok is False
+        assert "找不到 gh" in reason
+        assert "--skip-ci-check" in reason
+        assert "AGENT_UPDATE_SKIP_CI_CHECK" in reason
+
+    def test_unauthenticated_or_unreachable_names_cause(self, monkeypatch):
+        monkeypatch.setattr(
+            update, "_run", lambda *_a, **_k: _proc(1, stderr="gh: not logged in")
+        )
+        ok, reason = update.ci_checks_passed("a" * 40, "owner/repo")
+        assert ok is False
+        assert "未登录" in reason
+        assert "AGENT_UPDATE_SKIP_CI_CHECK" in reason
 
     @staticmethod
     def _patch_main(monkeypatch, tmp_path, *, ci_ok):
@@ -307,6 +370,13 @@ class TestChecksGate:
         monkeypatch.setattr(update, "ci_checks_passed", forbidden)
         assert update.main(["--skip-ci-check"]) == 1  # 后续 fake merge 按预期失败
         assert any(args[:2] == ("merge", "--ff-only") for args in calls)
+
+    def test_skip_flag_leaves_audit_trail(self, monkeypatch, tmp_path):
+        """跳过 CI 门禁必须留痕：否则「更新了没跑过 CI 的提交」与正常更新无从区分。"""
+        self._patch_main(monkeypatch, tmp_path, ci_ok=False)
+        assert update.main(["--skip-ci-check"]) == 1
+        text = (tmp_path / "update.log").read_text(encoding="utf-8")
+        assert "跳过 GitHub CI/Checks 门禁" in text
 
 
 class TestBootReady:

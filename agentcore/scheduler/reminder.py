@@ -53,7 +53,8 @@ _PERIOD_HINT = {
 }
 
 _TIME_RE = re.compile(
-    r"(凌晨|早上|上午|中午|下午|傍晚|晚上|夜里)?\s*(\d{1,2})\s*(?:[点:：时])\s*(\d{1,2})?\s*分?"
+    r"(半夜|凌晨|早上|上午|中午|下午|傍晚|晚上|夜里)?"
+    r"\s*(\d{1,2})\s*(?:[点:：时])\s*(\d{1,2})?\s*分?"
 )
 _OFFSET_RE = re.compile(r"(\d+)\s*(秒|分钟|分|小时|钟头|天|日)\s*(?:后|之后|以后)")
 _COMPOUND_OFFSET_RE = re.compile(
@@ -77,7 +78,7 @@ def _time_fields(
     if not m.group(3) and "半" in (text or "")[m.end() : m.end() + 2]:
         mm = 30
     bump = 0
-    if hh == 12 and hint in ("晚上", "夜里", "凌晨"):
+    if hh == 12 and hint in ("晚上", "夜里", "半夜", "凌晨"):
         hh = 0
         if hint != "凌晨":
             bump = 1

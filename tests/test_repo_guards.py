@@ -30,6 +30,10 @@ ENV_DOC_EXEMPTIONS = {
     # .env**——写进去就等于给了一个人工关闭更新闸门的开关，而这层闸门的作用正是
     # 阻止「在 dev 目录 / 手工前台启动的实例里执行生产更新」。见 docs/operations.md。
     "AGENT_UPDATE_OK",
+    # /update 的 CI 门禁逃生门：与 AGENT_UPDATE_OK 同口径，由生产 systemd unit 以
+    # Environment= 注入，**刻意不写进 .env**——写进去就等于给了一个随手关掉 CI
+    # 门禁的开关（门禁的作用正是拦下没跑过 CI 的提交）。见 docs/operations.md。
+    "AGENT_UPDATE_SKIP_CI_CHECK",
     # sudo 注入的标准调用者环境变量，仅用于 systemd unit 选择非 root 运行用户；
     # 不是应用配置，也不应写进 .env.example / settings_spec。
     "SUDO_USER",
@@ -688,3 +692,17 @@ class TestDocumentationDriftGuards:
         assert "默认屏显臻宋" in messaging
         assert "（文泉驿中文字体）" not in messaging
         assert "即时下载与文本抽取**不计入该配额**" in messaging
+
+    def test_release_tag_flow_targets_main_not_release_branch(self):
+        """REVIEW-4aa677a..7553fa1 G5：tag 必须打在合入 main 的提交上。"""
+        text = (REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+        assert "git push origin release/<version> --follow-tags" not in text
+        ordered = (
+            "经 PR 合入 `main`",
+            "git switch main",
+            "git pull --ff-only origin main",
+            "git tag -a v<version>",
+            "git push origin v<version>",
+        )
+        positions = [text.index(fragment) for fragment in ordered]
+        assert positions == sorted(positions), "发版命令必须先在 main 快进，再打 tag"

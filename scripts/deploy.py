@@ -241,20 +241,33 @@ def _have(exe: str) -> bool:
 
 
 def is_placeholder(value: str) -> bool:
-    """模板占位值判定：空、``...``、``xxx``、``your…`` 都算没填。
+    """模板占位值判定：空、``...``、``xxx``、``your…``、``CHANGE_ME``、``<…>`` 都算没填。
 
-    单独提出来是为了让 ``check``（放行门）与 ``docker``（自举提醒）共用同一口径——
-    两份实现迟早对不上：一边放行、另一边告警，运维会以为自己填对了。
+    裸域名也按 host 判定（``example.com`` 与带 scheme 的 URL 同口径），但真实
+    域名不因缺少 scheme 就被误判为占位。单独提出来是为了让 ``check``（放行门）
+    与 ``docker``（自举提醒）共用同一口径——两份实现迟早对不上：一边放行、
+    另一边告警，运维会以为自己填对了。
     """
     v = value.strip()
-    if not v or v in {"...", "xxx"} or v.lower().startswith("your"):
+    low = v.lower()
+    if (
+        not v
+        or v in {"...", "xxx"}
+        or low.startswith("your")
+        or low == "change_me"
+        or (v.startswith("<") and v.endswith(">"))
+    ):
         return True
-    host = (urllib.parse.urlsplit(v).hostname or "").lower()
+    # urlsplit 对裸域名会当成 path；补 network-path 前缀后才能取到 hostname。
+    candidate = v if "://" in v or v.startswith("//") else f"//{v}"
+    try:
+        host = (urllib.parse.urlsplit(candidate).hostname or "").lower()
+    except ValueError:
+        host = ""
     if host in {"example.com", "example.net", "example.org"} or host.endswith(
         ".example.com"
     ):
         return True
-    low = v.lower()
     return low.startswith("sk-") and bool(low[3:]) and set(low[3:]) <= {".", "x"}
 
 

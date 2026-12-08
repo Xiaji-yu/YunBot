@@ -45,6 +45,9 @@ UNIT = "yunbot"
 UNIT_CANDIDATES = (UNIT, "agent-demo")
 BOOT_TIMEOUT = 90.0
 POLL_INTERVAL = 1.0
+# GitHub check-runs 默认只回 30 条；不翻页会让「第 31 条起的失败」漏检。
+_CHECKS_PER_PAGE = 100
+_CHECKS_MAX_PAGES = 20
 MIN_FREE_BYTES = 2 * 1024**3
 _ROLLBACK_TAIL = 800
 # 运行态目录：bot 会往里写（`SkillInstaller` 装技能、渲染产物、日志…），
@@ -318,19 +321,43 @@ def ci_checks_passed(target_sha: str, repo_slug: str | None = None) -> tuple[boo
     slug = repo_slug or _repo_slug()
     if not slug:
         return False, "无法解析 origin 仓库名，拒绝跳过 CI 门禁"
-    proc = _run(
-        ["gh", "api", f"repos/{slug}/commits/{target_sha}/check-runs"],
-        timeout=30,
-    )
-    if proc.returncode != 0:
-        return False, (
-            "GitHub CI/Checks 查询失败（需要已登录 gh 与 API 权限）；"
-            f"修复后重试，或显式 --skip-ci-check：{(proc.stderr or proc.stdout)[:200]}"
+    runs: list[dict] = []
+    for page in range(1, _CHECKS_MAX_PAGES + 1):
+        proc = _run(
+            [
+                "gh",
+                "api",
+                f"repos/{slug}/commits/{target_sha}/check-runs"
+                f"?per_page={_CHECKS_PER_PAGE}&page={page}",
+            ],
+            timeout=30,
         )
-    try:
-        runs = json.loads(proc.stdout).get("check_runs") or []
-    except (ValueError, AttributeError) as exc:
-        return False, f"GitHub Checks 响应无法解析：{type(exc).__name__}"
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()[:200]
+            if proc.returncode == 127 or "FileNotFoundError" in detail:
+                cause = "找不到 gh 命令（CI 门禁靠它查 GitHub Checks）"
+            else:
+                cause = "gh 未登录或 api.github.com 不可达（国内服务器常见）"
+            return False, (
+                f"GitHub CI/Checks 查询失败：{cause}。"
+                "处置：① 装好并登录 gh（gh auth login）后重试；"
+                "② 明确接受「更新的是未经 CI 验证的提交」后跳过门禁——"
+                "脚本加 --skip-ci-check，或给 /update 所在的 systemd unit 加 "
+                "Environment=AGENT_UPDATE_SKIP_CI_CHECK=1。"
+                f"原始报错：{detail}"
+            )
+        try:
+            batch = json.loads(proc.stdout).get("check_runs") or []
+        except (ValueError, AttributeError) as exc:
+            return False, f"GitHub Checks 响应无法解析：{type(exc).__name__}"
+        runs.extend(batch)
+        if len(batch) < _CHECKS_PER_PAGE:
+            break
+    else:
+        return False, (
+            f"GitHub Checks 分页超过 {_CHECKS_MAX_PAGES} 页上限，"
+            "无法确认全部检查结果，拒绝更新"
+        )
     if not runs:
         return False, "目标 SHA 没有任何 GitHub Checks，拒绝更新"
     bad = [
@@ -568,7 +595,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    if not args.skip_ci_check:
+    if args.skip_ci_check:
+        # 门禁被显式跳过必须留痕：否则「更新了没跑过 CI 的提交」在 update.log 里
+        # 与正常更新长得一样，事后无从判断这次到底验没验。
+        log(
+            "已按 --skip-ci-check 跳过 GitHub CI/Checks 门禁：本次更新不校验上游 CI 状态"
+        )
+    else:
         ci_ok, ci_reason = ci_checks_passed(target)
         if not ci_ok:
             log(f"拒绝更新：{ci_reason}")

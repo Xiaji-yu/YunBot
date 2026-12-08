@@ -109,6 +109,31 @@ class TestWorkspaceFS:
         assert len(out) < 200
 
     @pytest.mark.asyncio
+    async def test_list_symlink_does_not_leak_target_size(
+        self, fs, tmp_path, symlinks_supported
+    ):
+        """L（线1）：WorkspaceFS.list 本身不得跟随子项 symlink 或泄漏目标大小。"""
+        sub = fs.root / "sub"
+        sub.mkdir()
+        (sub / "normal.txt").write_bytes(b"abc")
+        (sub / "folder").mkdir()
+        outside = tmp_path / "outside-secret.bin"
+        outside.write_bytes(b"x" * 4321)
+        (sub / "leak").symlink_to(outside)
+        (sub / "dir-link").symlink_to(fs.root, target_is_directory=True)
+
+        out = await fs.list("sub")
+
+        rows = {
+            parts[-1]: parts for line in out.splitlines() if (parts := line.split())
+        }
+        assert rows["normal.txt"][:2] == ["FILE", "3"]
+        assert rows["folder"][:2] == ["DIR", "0"]
+        assert rows["leak"][:2] == ["LINK", "0"]
+        assert rows["dir-link"][:2] == ["LINK", "0"]
+        assert "4321" not in out
+
+    @pytest.mark.asyncio
     async def test_delete_file_and_empty_dir(self, fs):
         await fs.write("f.txt", "x")
         assert "已删除文件" in await fs.delete("f.txt")

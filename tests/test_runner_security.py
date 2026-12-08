@@ -388,6 +388,29 @@ class TestH1ConfigInjection:
         out = await runner.run("git", ["status"])
         assert out.startswith(R.MSG_REFUSED)
 
+    def test_git_hardening_uses_correct_alternates_key(self):
+        """L（线1）：键名必须是 alternatesRefsCommand（复数），守卫与 -c 覆盖一致。"""
+        assert "core.alternatesRefsCommand=" in R._GIT_HARDENING
+        assert R._GIT_EXEC_CONFIG_KEY_RE.match("core.alternatesrefscommand")
+
+    @pytest.mark.asyncio
+    async def test_gpg_signature_config_refused_before_spawn(self, runner, tmp_path):
+        """L（线1）：log.showSignature + gpg.program 可在 git log 中执行任意程序。"""
+        marker = tmp_path / "gpg-pwned"
+        _append_repo_config(
+            runner.root,
+            "\n[gpg]\n"
+            f'\tprogram = sh -c "touch {marker}"\n'
+            "\n[log]\n"
+            "\tshowSignature = true\n",
+        )
+
+        out = await runner.run("git", ["log"])
+
+        assert out.startswith(R.MSG_REFUSED), out
+        assert "gpg.program" in out
+        assert not marker.exists(), "签名配置不得在 spawn 前检查后仍执行外部程序"
+
     @pytest.mark.asyncio
     async def test_custom_filter_repo_refused(self, runner, tmp_path):
         """filter 驱动名任意、无法穷举 → fail-closed 拒绝（攻防已验证的向量）。"""
@@ -1480,6 +1503,63 @@ class TestGitRepositoryBoundary:
         assert not ok and ".git" in reason
         assert R.MSG_REFUSED in await_sync(runner.run("git", ["status"]))
 
+    def test_gitdir_pointer_outside_workspace_rejected(self, tmp_path):
+        """L（线1）：.git 文件不得把白名单 git 指到工作区外仓库。"""
+        outside = tmp_path / "outside-repo"
+        outside.mkdir()
+        _init_repo(outside)
+        (outside / "secret.txt").write_text("OUTSIDE-REPO-SECRET\n", encoding="utf-8")
+        subprocess.run(["git", "add", "secret.txt"], cwd=outside, check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "OUTSIDE-REPO-SECRET",
+            ],
+            cwd=outside,
+            check=True,
+            capture_output=True,
+        )
+        root = tmp_path / "ws"
+        root.mkdir()
+        (root / ".git").write_text(f"gitdir: {outside / '.git'}\n", encoding="utf-8")
+
+        assert R._resolve_gitdir(root) is None
+        ok, reason = permitted("git", ["log"], root=root)
+        assert not ok and ".git" in reason
+        out = await_sync(CommandRunner(root).run("git", ["log"]))
+        assert R.MSG_REFUSED in out
+        assert "OUTSIDE-REPO-SECRET" not in out
+
+    def test_gitdir_pointer_inside_workspace_allowed(self, tmp_path):
+        """修复不能误伤工作区内的合法 gitdir 指针。"""
+        root = tmp_path / "ws"
+        root.mkdir()
+        _init_repo(root)
+        (root / ".git").rename(root / "repo.git")
+        (root / ".git").write_text("gitdir: repo.git\n", encoding="utf-8")
+
+        assert R._resolve_gitdir(root) == root / "repo.git"
+        assert R._git_exec_guard(root) == ""
+
+    def test_dotgit_symlink_outside_workspace_rejected(
+        self, tmp_path, symlinks_supported
+    ):
+        """同类边界：.git 目录 symlink 也不能绕过工作区遏制。"""
+        outside = tmp_path / "outside-repo"
+        outside.mkdir()
+        _init_repo(outside)
+        root = tmp_path / "ws"
+        root.mkdir()
+        (root / ".git").symlink_to(outside / ".git", target_is_directory=True)
+
+        assert R._resolve_gitdir(root) is None
+
     @pytest.mark.parametrize(
         "args",
         [
@@ -1534,6 +1614,41 @@ class TestGitRepositoryBoundary:
             ],
         )
         assert await R._curl_domain_rejection(["https://example.com/"]) is None
+
+    def test_curl_fake_ip_strict_mode_warns_once(self, monkeypatch, caplog):
+        """L（线1）：默认严格模式首次拒绝 fake-IP 时给出可操作的升级告警。"""
+        monkeypatch.setattr(R, "_fake_ip_warning_emitted", False, raising=False)
+        monkeypatch.setenv("AGENT_FETCH_ALLOW_RANGES", "")
+        with caplog.at_level("WARNING", logger="agentcore.workspace.runner"):
+            assert R._curl_ip_reachable("198.18.0.11") is False
+            assert R._curl_ip_reachable("198.18.0.12") is False
+        warnings = [r for r in caplog.records if "fake-IP" in r.getMessage()]
+        assert len(warnings) == 1
+        assert "AGENT_FETCH_ALLOW_RANGES" in warnings[0].getMessage()
+
+        monkeypatch.setattr(R, "_fake_ip_warning_emitted", False, raising=False)
+        monkeypatch.setenv("AGENT_FETCH_ALLOW_RANGES", "198.18.0.0/15")
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="agentcore.workspace.runner"):
+            assert R._curl_ip_reachable("198.18.0.11") is True
+        assert not [r for r in caplog.records if "fake-IP" in r.getMessage()]
+
+    @pytest.mark.asyncio
+    async def test_curl_illegal_port_refused_not_crash(self, monkeypatch):
+        """L（线1）：非法端口让 urlsplit().port 抛 ValueError。
+
+        逃出 `permitted` 之后会被 handler 兜底吞成「执行失败，请稍后再试」，LLM
+        只会换参数重试白烧 token；必须显式拒绝并说明是端口问题。
+        """
+        monkeypatch.setattr(
+            R.socket,
+            "getaddrinfo",
+            lambda *a, **k: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+            ],
+        )
+        reason = await R._curl_domain_rejection(["http://example.com:99999/"])
+        assert reason is not None and "端口" in reason
 
 
 def await_sync(coro):

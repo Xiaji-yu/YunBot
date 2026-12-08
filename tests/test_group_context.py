@@ -1,7 +1,11 @@
+import pytest
+
 from agentcore.tz import day_key, fmt_ts
 from agentcore.tz import now as tz_now
 from plugins.qq_agent_adapter.group_context import (
+    TTL_DEFAULT,
     GroupContextBuffer,
+    _ttl,
     context_enabled,
     context_lines,
 )
@@ -199,3 +203,26 @@ class TestContextConfig:
         monkeypatch.setenv("AGENT_GROUP_CONTEXT_TTL", "0.5")
         assert [r["text"] for r in buf.snapshot("g", now=101.0)] == ["m2"]
         assert buf.snapshot("g", now=102.0) == []
+
+
+class TestContextTtl:
+    """AGENT_GROUP_CONTEXT_TTL 的解析边界（REVIEW-4aa677a..7553fa1 线2）。
+
+    非有限值（inf/nan）会让 `cur - ts <= ttl` 恒真 → 群上下文**永不过期**，
+    缓冲只受行数上限约束，闲置群的历史片段被无限期带进 prompt。
+    """
+
+    @pytest.mark.parametrize("raw", ["inf", "-inf", "nan", "Infinity", "bad"])
+    def test_non_finite_ttl_falls_back_to_default(self, monkeypatch, raw):
+        monkeypatch.setenv("AGENT_GROUP_CONTEXT_TTL", raw)
+        assert _ttl() == TTL_DEFAULT
+
+    def test_finite_ttl_is_kept(self, monkeypatch):
+        monkeypatch.setenv("AGENT_GROUP_CONTEXT_TTL", "60")
+        assert _ttl() == 60.0
+
+    def test_infinite_ttl_does_not_pin_messages_forever(self, monkeypatch):
+        monkeypatch.setenv("AGENT_GROUP_CONTEXT_TTL", "inf")
+        buf = GroupContextBuffer()
+        buf.record("g", "u", "m", now=100.0)
+        assert buf.snapshot("g", now=100.0 + TTL_DEFAULT + 1) == []

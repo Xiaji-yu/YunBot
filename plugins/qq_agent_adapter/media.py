@@ -765,6 +765,17 @@ def _as_dict(obj) -> dict:
     return {}
 
 
+def _forward_child_group_ids(payload) -> list[str]:
+    """合并转发子消息里显式带发源群号的节点（M-3）。"""
+    out: list[str] = []
+    for item in _messages_of_forward(payload):
+        child = _as_dict(item)
+        gid = str(child.get("group_id") or "")
+        if gid:
+            out.append(gid)
+    return out
+
+
 def _session_mismatch(data, *, group_id=None, user_id=None, message_type=None) -> str:
     """校验回捞结果归属；响应未提供的字段保持兼容，显式不一致即拒绝。"""
     payload = _as_dict(data)
@@ -776,6 +787,13 @@ def _session_mismatch(data, *, group_id=None, user_id=None, message_type=None) -
         actual_group = str(payload.get("group_id") or "")
         if actual_group and actual_group != str(group_id):
             return f"group_id={actual_group}!={group_id}"
+        # M-3（REVIEW-4aa677a..7553fa1）：标准 OneBot 11 的 get_forward_msg 顶层
+        # 只有 messages、不带归属字段——旧实现只看顶层，对转发通道恒过。顶层缺失
+        # 时退到子消息的发源群号（合并转发节点通常带）；任一节点不一致即拒绝。
+        # 子消息的 user_id 是**发送者**语义，不拿它比对私聊预期，避免误拒。
+        for child_group in _forward_child_group_ids(payload):
+            if child_group != str(group_id):
+                return f"group_id={child_group}!={group_id}"
     elif user_id:
         actual_user = str(payload.get("user_id") or "")
         if actual_user and actual_user != str(user_id):

@@ -387,14 +387,12 @@ class LLMClient:
     async def _chat_providers(self, providers, messages, tools, max_tokens) -> dict:
         entered_degraded = self._using_fallback
         # 恢复通知要报「刚停用的那个备用模型」：成功路径会覆盖 _last_served_provider，
-        # 所以进入时先快照；快照缺失或已指向链首（并发下别的请求先恢复过）时留空，
-        # 交由 _notify_fallback 按链推断。
+        # 所以进入时先快照。即使它与链首同名也可能是另一端点上的实际服务者，
+        # 不能按模型名过滤；快照缺失时留空，恢复通知不得拿链次模型冒充。
         served_before = self._last_served_provider
         degraded_model = (
             served_before.model
-            if entered_degraded
-            and served_before is not None
-            and served_before.model != providers[0].model
+            if entered_degraded and served_before is not None
             else ""
         )
         last_err: Exception | None = None
@@ -641,6 +639,9 @@ class LLMClient:
 
         ``to_model`` = 实际切到的那个模型（池内候选可能不是 _CFG.fallback_model）；
         ``degraded_model`` = 恢复前真正在服务的那个备用模型（recovered 用）。
+        只有 ``switched`` 在调用方未给实际模型时才按链推断缺省备用；
+        单 provider 链没有链次，缺省备用保持空串。``recovered`` 缺快照时也
+        必须保留空值，不能把链次模型当成已停用模型。
         事件键名保持 ``primary_model`` / ``fallback_model`` 不变——插件层的通知
         文案读这两个键，改键名会让线上通知静默失真。
 
@@ -668,7 +669,9 @@ class LLMClient:
         event = {
             "kind": kind,
             "primary_model": primary,
-            "fallback_model": to_model or degraded_model or default_fallback,
+            "fallback_model": (
+                degraded_model if kind == "recovered" else to_model or default_fallback
+            ),
             "cooldown": self._notify_cooldown,
             "error": error,
         }
@@ -704,6 +707,12 @@ class LLMClient:
         # 进入时快照：并发下其它请求的降级不能让「我这个主路径成功」误发
         # 「已恢复」并提前清标志（恢复通知只发给亲历降级窗口的请求）
         entered_degraded = self._using_fallback
+        # 主路径成功会覆盖 _last_served，恢复通知需要在入口保留实际服务快照。
+        degraded_model = (
+            self._last_served.model
+            if entered_degraded and self._last_served is not None
+            else ""
+        )
         data: dict | None = None
         last_err: Exception | None = None
         for idx, cfg in enumerate(candidates):
@@ -739,7 +748,9 @@ class LLMClient:
                     )
                 elif entered_degraded and self._using_fallback:
                     self._using_fallback = False
-                    await self._notify_fallback("recovered")
+                    await self._notify_fallback(
+                        "recovered", degraded_model=degraded_model
+                    )
                 return data
             logger.warning(
                 "LLM candidate failed (%s: %s), model=%s",

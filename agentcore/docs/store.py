@@ -212,19 +212,28 @@ def _entry_size(entry: DocEntry) -> int:
     return total
 
 
-def _remove_entry(entry: DocEntry) -> None:
+def _remove_entry(entry: DocEntry) -> bool:
+    """删除条目的全部落盘文件；**全部成功才返回 True**。
+
+    被路径遏制拒删（``_entry_files`` 抛 ValueError）或任一 ``unlink`` 失败
+    （OSError）时返回 False：调用方靠返回值决定是否计入「已删除」，否则
+    purge/prune 的计数与日志会虚报（磁盘上文件其实还在）。
+    """
     try:
         paths = _entry_files(entry)
     except ValueError:
         logger.warning(
             "doc remove rejected unsafe entry: %s", log_text(entry.file_name)
         )
-        return
+        return False
+    ok = True
     for path in paths:
         try:
             path.unlink(missing_ok=True)
         except OSError:
             logger.warning("doc remove failed: %s", log_text(str(path)), exc_info=True)
+            ok = False
+    return ok
 
 
 def _iter_entries(root: Path):
@@ -242,8 +251,8 @@ def purge_expired(now: float | None = None) -> int:
     removed = 0
     for entry in list(_iter_entries(doc_root())):
         if entry.expires_at <= now:
-            _remove_entry(entry)
-            removed += 1
+            if _remove_entry(entry):
+                removed += 1
     if removed:
         logger.info("doc cache purged: %d expired entries", removed)
     return removed
@@ -281,12 +290,12 @@ def _prune_for_incoming(incoming: int, scope: str) -> None:
             continue
         total -= _entry_size(entry)
         removed.add(entry.id)
-        _remove_entry(entry)
-        logger.info(
-            "doc quota prune: removed %s (%s)",
-            log_text(entry.file_name),
-            entry.scope,
-        )
+        if _remove_entry(entry):
+            logger.info(
+                "doc quota prune: removed %s (%s)",
+                log_text(entry.file_name),
+                entry.scope,
+            )
 
 
 def add_entry(

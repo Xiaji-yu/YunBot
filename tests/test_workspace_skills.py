@@ -99,6 +99,32 @@ class TestExecutionACL:
         assert ws_skills.MSG_REJECTED in out
 
     @pytest.mark.asyncio
+    async def test_fs_list_symlink_does_not_leak_target_size(
+        self, registry, tmp_path, symlinks_supported
+    ):
+        """L（线1）：子目录 symlink 只显示链接本身，不 stat 目标文件。"""
+        ws = tmp_path / "ws"
+        sub = ws / "sub"
+        sub.mkdir(parents=True)
+        (sub / "normal.txt").write_bytes(b"abc")
+        (sub / "folder").mkdir()
+        outside = tmp_path / "outside-secret.bin"
+        outside.write_bytes(b"x" * 4321)
+        (sub / "leak").symlink_to(outside)
+        (sub / "dir-link").symlink_to(ws, target_is_directory=True)
+
+        out = await registry.execute("fs_list", user_id="10000", path="sub")
+
+        rows = {
+            parts[-1]: parts for line in out.splitlines() if (parts := line.split())
+        }
+        assert rows["normal.txt"][:2] == ["FILE", "3"]
+        assert rows["folder"][:2] == ["DIR", "0"]
+        assert rows["leak"][:2] == ["LINK", "0"]
+        assert rows["dir-link"][:2] == ["LINK", "0"]
+        assert "4321" not in out
+
+    @pytest.mark.asyncio
     async def test_admin_run_command_rejects_escape(self, registry):
         out = await registry.execute(
             "run_command", user_id="10000", executable="find", args=[".", "-delete"]

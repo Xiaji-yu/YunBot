@@ -65,6 +65,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -460,6 +461,7 @@ _GIT_EXEC_CONFIG_KEY_RE = re.compile(
     r"^(?:filter\..+\.(?:clean|smudge|process)"
     r"|diff\..+\.(?:command|textconv)"
     r"|core\.(?:fsmonitor|pager|editor|sshcommand|hookspath|gitproxy|alternatesrefscommand)"
+    r"|gpg\.program|log\.showsignature"
     r"|sequence\.editor|credential\.helper|include\.path|includeif\..+\.path)$"
 )
 _GIT_EXEC_ATTR_RE = re.compile(r"(?:^|\s)(?:filter|diff)=", re.IGNORECASE)
@@ -524,20 +526,39 @@ def _git_config_path_value(raw: str) -> str:
 
 
 def _resolve_gitdir(root: Path) -> Path | None:
-    """定位仓库的 git 目录：``.git`` 目录，或 worktree/submodule 的 ``gitdir:`` 指针。"""
+    """定位工作区内的 git 目录；拒绝 ``.git`` symlink 与越界 ``gitdir:`` 指针。"""
+    root = root.resolve()
     dotgit = root / ".git"
-    if dotgit.is_dir():
+    try:
+        mode = dotgit.lstat().st_mode
+    except OSError:
+        return None
+    if stat.S_ISLNK(mode):
+        return None
+    if stat.S_ISDIR(mode):
         return dotgit
-    if dotgit.is_file():
-        try:
-            line = dotgit.read_text(errors="replace").strip()
-        except OSError:
-            return None
-        if line.lower().startswith("gitdir:"):
-            target = line.split(":", 1)[1].strip()
-            p = Path(target)
-            return p if p.is_absolute() else (root / p).resolve()
-    return None
+    if not stat.S_ISREG(mode):
+        return None
+    try:
+        line = dotgit.read_text(errors="replace").strip()
+    except OSError:
+        return None
+    if not line.lower().startswith("gitdir:"):
+        return None
+    target = line.split(":", 1)[1].strip()
+    if not target:
+        return None
+    try:
+        p = Path(target)
+        resolved = (p if p.is_absolute() else root / p).resolve(strict=True)
+        target_mode = resolved.lstat().st_mode
+    except (OSError, RuntimeError):
+        return None
+    if resolved != root and root not in resolved.parents:
+        return None
+    if stat.S_ISLNK(target_mode) or not stat.S_ISDIR(target_mode):
+        return None
+    return resolved
 
 
 def _find_attributes_files(root: Path, gitdir: Path | None) -> list[Path]:
@@ -759,6 +780,23 @@ def _curl_glob_reason(u: str) -> str | None:
     return None
 
 
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_fake_ip_warning_emitted = False
+
+
+def _warn_fake_ip_strict_mode_once(ip: str) -> None:
+    global _fake_ip_warning_emitted
+    if _fake_ip_warning_emitted:
+        return
+    _fake_ip_warning_emitted = True
+    logger.warning(
+        "curl 目标 %s 解析到 fake-IP/保留地址，AGENT_FETCH_ALLOW_RANGES 未放行该段；"
+        "1.2.0 起默认不再放行 198.18.0.0/15。若使用 Clash 等透明代理，"
+        "请显式配置 AGENT_FETCH_ALLOW_RANGES=198.18.0.0/15 并评估内网转发风险",
+        ip,
+    )
+
+
 def _curl_ip_reachable(ip: str) -> bool:
     try:
         addr = ipaddress.ip_address(ip)
@@ -775,6 +813,8 @@ def _curl_ip_reachable(ip: str) -> bool:
             continue
         if addr.version == net.version and addr in net:
             return True
+    if addr in _FAKE_IP_NET:
+        _warn_fake_ip_strict_mode_once(ip)
     return not ip_in_forbidden_range(addr)
 
 
@@ -785,10 +825,16 @@ async def _curl_domain_rejection(args: list[str]) -> str | None:
         if not host or ip_literal_is_safe(host) is not None:
             continue
         try:
+            port = urlsplit(u).port or 443
+        except ValueError:
+            # 非法端口（超出 0-65535 或非数字）会让 urlsplit().port 直接抛 ValueError，
+            # 逃出后被 handler 兜底吞成「执行失败」，LLM 只会换参数重试。
+            return f"curl URL 端口非法：{u!r}"
+        try:
             infos = await asyncio.to_thread(
                 socket.getaddrinfo,
                 host,
-                urlsplit(u).port or 443,
+                port,
                 proto=socket.IPPROTO_TCP,
             )
         except socket.gaierror:

@@ -210,11 +210,14 @@ async def evaluate(expr: str) -> str:
         return "Error: 计算超时"
     except Exception as e:
         return f"Error: {e}"
-    if isinstance(value, float):
-        if value.is_integer():
-            return str(int(value))
-        return f"{value:.10g}"
-    return str(value)
+    try:
+        if isinstance(value, float):
+            if value.is_integer():
+                return str(int(value))
+            return f"{value:.10g}"
+        return str(value)
+    except ValueError:
+        return "Error: 计算结果过大，无法安全转换为十进制字符串（请简化表达式）"
 
 
 async def get_weather_text(city: str, days: int = 0) -> str:

@@ -221,6 +221,40 @@ class TestFallbackNotify:
         )
 
     @pytest.mark.asyncio
+    async def test_recovery_reports_actual_pool_candidate_not_configured_fallback(
+        self, monkeypatch
+    ):
+        """legacy 池降到第三候选时，恢复通知不能回落 env 的独立备用线。"""
+        client, lc = _pool(
+            monkeypatch,
+            models="primary-model,pool-second,pool-third",
+            model="primary-model",
+            fallback=True,
+        )
+        events: list = []
+
+        async def on_fallback(ev):
+            events.append(ev)
+
+        client.on_fallback = on_fallback
+
+        async def first_three_down(self, cfg, payload):
+            if cfg.model != "pool-third":
+                raise httpx.ReadTimeout("down")
+            return {"choices": [{"message": {"content": "ok"}}]}
+
+        monkeypatch.setattr(lc.LLMClient, "_post", first_three_down)
+        await client.chat(_MSG)
+        assert events[0]["fallback_model"] == "pool-third"
+
+        monkeypatch.setattr(lc.LLMClient, "_post", _OkPost())
+        await client.chat(_MSG)
+        assert [e["kind"] for e in events] == ["switched", "recovered"]
+        assert events[1]["fallback_model"] == "pool-third"
+        assert client._using_fallback is False
+        assert client.model_status()["line"] == "primary"
+
+    @pytest.mark.asyncio
     async def test_recovery_not_blocked_by_switch_cooldown(self, monkeypatch):
         """恢复通知不能被「切换」的冷却压掉——两类事件各自记冷却。"""
         now = [1000.0]
@@ -1141,12 +1175,81 @@ class TestProviderFallbackNotify:
 
     @pytest.mark.asyncio
     async def test_direct_notify_defaults_to_chain(self, monkeypatch):
-        """调用方没给模型名时按链推断（与 model_status 的 provider 分支同口径）。"""
+        """switched 的调用方没给模型名时按链推断（与 model_status 的 provider 分支同口径）。"""
         client, events = self._client(monkeypatch)
         await client._notify_fallback("switched", error="ReadTimeout")
         ev = events[0]
         assert ev["primary_model"] == "deepseek-flash"
         assert ev["fallback_model"] == "step-5-preview"
+
+    @pytest.mark.asyncio
+    async def test_recovered_without_snapshot_does_not_invent_chain_fallback(
+        self, monkeypatch
+    ):
+        """恢复事件没有实际停用模型快照时必须留空，不能拿链次冒充。"""
+        client, events = self._client(monkeypatch)
+        await client._notify_fallback("recovered")
+        assert events[0]["kind"] == "recovered"
+        assert events[0]["primary_model"] == "deepseek-flash"
+        assert events[0]["fallback_model"] == ""
+
+    @pytest.mark.asyncio
+    async def test_single_provider_chain_has_empty_default_fallback(self, monkeypatch):
+        """单 provider 链没有备用：空值语义必须是 ``""``，不能回落链首。"""
+        from agentcore.llm.providers import Provider
+
+        client, events = self._client(
+            monkeypatch,
+            active="only",
+            providers=[
+                Provider(
+                    "only", "Only", "openai", "http://only", "only-model", "k-only"
+                )
+            ],
+        )
+        await client._notify_fallback("switched", error="ReadTimeout")
+        assert events[0]["primary_model"] == "only-model"
+        assert events[0]["fallback_model"] == ""
+
+    @pytest.mark.asyncio
+    async def test_recovered_keeps_actual_model_when_primary_shares_its_name(
+        self, monkeypatch
+    ):
+        """同模型名不同端点也在链上：实际服务模型不能被“与链首同名”过滤掉。"""
+        from agentcore.llm.providers import Provider
+
+        client, events = self._client(
+            monkeypatch,
+            providers=[
+                Provider(
+                    "ds", "DeepSeek", "openai", "http://ds", "shared-model", "k-ds"
+                ),
+                Provider("st", "Step", "openai", "http://st", "other-model", "k-st"),
+                Provider(
+                    "s37", "Step37", "openai", "http://s37", "shared-model", "k-s37"
+                ),
+            ],
+        )
+
+        async def first_two_down(self, url, headers, payload, client=None):
+            if url.startswith(("http://ds", "http://st")):
+                raise httpx.ReadTimeout("down")
+            return {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+
+        monkeypatch.setattr(client.__class__, "_post_raw", first_two_down)
+        await client.chat(_MSG)
+        assert events[0]["fallback_model"] == "shared-model"
+
+        async def all_ok(self, url, headers, payload, client=None):
+            return {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+
+        monkeypatch.setattr(client.__class__, "_post_raw", all_ok)
+        await client.chat(_MSG)
+        assert [e["kind"] for e in events] == ["switched", "recovered"]
+        assert events[1]["fallback_model"] == "shared-model", (
+            "恢复通知必须保留实际服务快照，不能因与链首同名而改报链次 other-model"
+        )
+        assert client._using_fallback is False
 
     @pytest.mark.asyncio
     async def test_recovered_names_the_model_that_actually_served(self, monkeypatch):

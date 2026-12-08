@@ -10,9 +10,11 @@ curl 共用的 IP 字面量判定），保持各出网入口的防护对称。
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 import re
 import socket
+import sys
 import unicodedata
 
 # 围栏靠「----- 标题开始…-----」/「----- 标题结束 -----」两行划分信任边界。
@@ -20,8 +22,27 @@ import unicodedata
 # （那是系统提示的位置）——这是与 H2 同类的注入面，故在唯一入口处统一打散。
 _FENCE_LOOKALIKE_RE = re.compile(r"^\s*-{5,}.*-{5,}\s*$")
 _HYPHEN_RUN_RE = re.compile(r"-{5,}")
-# 全角破折号、en/em dash 等在视觉上都是围栏分隔符；匹配前统一成 ASCII hyphen。
-_DASH_TRANSLATION = str.maketrans({char: "-" for char in "‐‑‒–—―−－﹘﹣⁃⸺⸻"})
+# 视觉上就是一条横线、但不属于 Pd（dash punctuation）的字符：数学减号 U+2212
+# （Sm）、连字符点 U+2043（Po）、片假名长音符 U+30FC（Lm，中日文输入法直接
+# 可打，NFKC 后仍是它自己）与方框绘图的横线族（So）。Pd 全类别另有 26 个字符，
+# 旧实现只列了其中 11 个的白名单必然漏（REVIEW-4aa677a..7553fa1 H1）。
+_NON_PD_DASH_LIKE = (
+    "\u2212\u2043\u30fc"
+    "\u2500\u2501\u2504\u2505\u2508\u2509\u254c\u254d\u2550\u2574\u2576\u2578\u257a"
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _dash_translation() -> dict[int, str]:
+    """Pd 全类别 + 视觉同形的非 Pd 字符 → ASCII hyphen（首次调用枚举一次）。"""
+    table: dict[int, str] = {
+        cp: "-"
+        for cp in range(sys.maxunicode + 1)
+        if unicodedata.category(chr(cp)) == "Pd"
+    }
+    table.update({ord(char): "-" for char in _NON_PD_DASH_LIKE})
+    return table
+
 
 # RFC6598 共享地址空间（100.64.0.0/10）：不属于 private/reserved，需显式拒绝
 _CGNAT_SHARED = ipaddress.ip_network("100.64.0.0/10")
@@ -36,13 +57,13 @@ def _strip_fence_controls(line: str) -> str:
 
 
 def _normalize_fence_line(line: str) -> str:
-    """匹配行去除控制字符并归一破折号；tab 保留，避免把缩进误拼成连续横线。"""
+    """匹配行去除控制字符（含 tab）并归一破折号，防止下游删 tab 后拼出伪围栏。"""
     normalized = unicodedata.normalize("NFKC", line)
     normalized = "".join(
-        char if char == "\t" or unicodedata.category(char) not in {"Cc", "Cf"} else ""
+        char if unicodedata.category(char) not in {"Cc", "Cf"} else ""
         for char in normalized
     )
-    return normalized.translate(_DASH_TRANSLATION)
+    return normalized.translate(_dash_translation())
 
 
 def _neutralize_fence_lookalikes(content: str) -> str:

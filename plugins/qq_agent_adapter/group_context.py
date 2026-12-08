@@ -27,6 +27,7 @@ reply 或 forward 段时不附——被引/转发内容本身就是最强语境�
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 
@@ -77,9 +78,19 @@ def context_lines() -> int:
 
 def _ttl() -> float:
     try:
-        return max(1.0, float(os.getenv("AGENT_GROUP_CONTEXT_TTL", "900")))
+        ttl = float(os.getenv("AGENT_GROUP_CONTEXT_TTL", "900"))
     except ValueError:
         return TTL_DEFAULT
+    if not math.isfinite(ttl):
+        # inf 让「超龄即丢弃」判定恒真（消息永驻缓冲、内存只增不减）；nan 在
+        # max() 下会静默变成 1 秒。两者都是误配，退回默认并留痕。
+        logger.warning(
+            "AGENT_GROUP_CONTEXT_TTL 非有限值（%s），回退默认 %s 秒",
+            os.getenv("AGENT_GROUP_CONTEXT_TTL", ""),
+            TTL_DEFAULT,
+        )
+        return TTL_DEFAULT
+    return max(1.0, ttl)
 
 
 class GroupContextBuffer:

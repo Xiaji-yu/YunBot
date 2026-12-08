@@ -89,7 +89,12 @@ class AgentScheduler:
         )
 
     async def drain(self, timeout: float = 30.0) -> None:
-        """停止新触发，等待在飞任务到 deadline；超时后取消并收尾。"""
+        """停止新触发，等待在飞任务到 deadline；超时后取消并收尾。
+
+        ``timeout=0`` = **不限时**：不设 deadline，等全部在飞任务自然结束（与
+        ``AGENT_SHUTDOWN_FLUSH_TIMEOUT`` 的「0=不限」同口径）。非有限值或负值
+        回退 30s。超时才会取消在飞任务并打 ERROR。
+        """
         self._draining = True
         if self._started:
             self._scheduler.pause()

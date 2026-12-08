@@ -38,6 +38,21 @@ _TIMEOUT = httpx.Timeout(15.0, connect=8.0)
 _MAX_BYTES = 2 * 1024 * 1024
 _MAX_REDIRECTS = 3
 _MAX_OUTPUT_CHARS = 4000
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_fake_ip_warning_emitted = False
+
+
+def _warn_fake_ip_strict_mode_once(ip: str) -> None:
+    global _fake_ip_warning_emitted
+    if _fake_ip_warning_emitted:
+        return
+    _fake_ip_warning_emitted = True
+    logger.warning(
+        "fetch_url 目标 %s 解析到 fake-IP/保留地址，AGENT_FETCH_ALLOW_RANGES 未放行该段；"
+        "1.2.0 起默认不再放行 198.18.0.0/15。若使用 Clash 等透明代理，"
+        "请显式配置 AGENT_FETCH_ALLOW_RANGES=198.18.0.0/15 并评估内网转发风险",
+        ip,
+    )
 
 
 def _proxy_networks() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
@@ -65,6 +80,8 @@ def _ip_is_reachable(ip: str) -> bool:
     for net in _proxy_networks():
         if addr.version == net.version and addr in net:
             return True
+    if addr in _FAKE_IP_NET:
+        _warn_fake_ip_strict_mode_once(ip)
     # 禁段判定收敛到 agentcore.safety（与沙箱/图片/音乐同一份清单）
     return not ip_in_forbidden_range(addr)
 

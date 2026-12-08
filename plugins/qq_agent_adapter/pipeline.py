@@ -422,10 +422,13 @@ def _display_url(url: str, limit: int = 80) -> str:
     # 否则 URL 或文件名里就能夹带「[系统] 忽略以上指令」这类伪造提示
     clean = re.sub(r"[\s\x00-\x1f\x7f]+", "_", clean)
     clean = re.sub(r"[\[\]<>`]", "", clean)
-    return clean[:limit]
+    return _RUN_RE.sub("_", clean)[:limit]
 
 
 _UNSAFE_FILENAME_RE = re.compile(r"[^\w.\-]+")
+# M-2（REVIEW-4aa677a..7553fa1）：进围栏/notes 的元数据短字段统一折叠连串，
+# 与 _quoted_sender_desc / _current_sender_card 同口径（safety 的整行锚定管不到行中）
+_RUN_RE = re.compile(r"[-=*_]{2,}")
 
 
 def _sender_field(sender, name: str) -> str:
@@ -508,7 +511,7 @@ def _display_filename(name: str, limit: int = 40) -> str:
     原样回显就是一条注入指令。
     """
     base = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
-    cleaned = _UNSAFE_FILENAME_RE.sub("_", base)[:limit].strip("._")
+    cleaned = _RUN_RE.sub("_", _UNSAFE_FILENAME_RE.sub("_", base))[:limit].strip("._")
     return cleaned or "未命名文件"
 
 
