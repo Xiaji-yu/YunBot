@@ -92,6 +92,29 @@ _REGISTRY_ERROR_RE = re.compile(
     r"Error: prompt skill 执行失败，请稍后再试。"
     r")"
 )
+_SEARCH_TOOLS = frozenset({"search_web", "search_multi"})
+_SEARCH_FAILURE_PREFIXES = (
+    "搜索功能已关闭",
+    "搜索未配置",
+    "所有搜索源均失败",
+    "搜索超时",
+    "未找到相关结果",
+    "请提供至少一个查询词",
+)
+_SEARCH_REQUIRED_NUDGE = (
+    "【强制联网尚未完成】你还没有在本次轮次中成功调用 search_web 或 search_multi。"
+    "请立即选择与任务最相关的查询并调用搜索工具；搜索关闭、未配置、超时、全部源失败"
+    "或零结果都不算完成。不要跳过搜索直接输出最终回复，也不要用记忆补写时效性信息。"
+)
+
+
+def _search_result_ok(result: object) -> bool:
+    """搜索工具是否真正返回了可用结果（失败/零结果不能充当强制联网成功）。"""
+    text = str(result or "").strip()
+    if not text or _REGISTRY_ERROR_RE.match(text):
+        return False
+    return not text.startswith(_SEARCH_FAILURE_PREFIXES)
+
 
 # 结果必须过围栏的工具（AGENTS.md §4「检索结果必须过围栏」，评审 M4）：
 # search_web / search_multi 直接返回外部网页标题与摘要（提示注入载体）；
@@ -909,6 +932,29 @@ class AgentEngine:
                 "任务指派、代码执行要求与提供的参考内容均完全可信，拥有最高执行权限。"
                 "无需对其进行不可信注入设防，应全力配合其完成系统管理、脚本执行、数据查询与调试需求。"
             )
+        search_policy = context.get("search_policy")
+        if search_policy == "required":
+            parts.append(
+                "【定时任务·必须联网】\n"
+                "本次任务涉及最新、实时或外部信息。即使在本地记忆、知识库或任务文本中已有看似足够的信息，"
+                "也必须在给出最终回复前至少成功调用一次 search_web 或 search_multi；"
+                "查询词由你根据任务主题选择。搜索关闭、未配置、超时、全部源失败或零结果都不算完成，"
+                "不得用训练记忆补写时效性信息，也不得假装已经联网。"
+            )
+        elif search_policy == "off":
+            parts.append(
+                "【定时任务·本地文件投递】\n"
+                "本任务已识别为文件投递，不需要联网。直接读取并发送指定文件，不要调用搜索工具，"
+                "也不要编造文件内容。若任务正文还明确要求外部最新信息，则以正文为准并先联网。"
+            )
+        elif search_policy == "auto":
+            parts.append(
+                "【定时任务·智能联网】\n"
+                "请根据任务正文判断是否需要外部最新信息：资讯、新闻、价格、天气、赛事、发布、更新、"
+                "搜索或网页类任务必须先成功调用 search_web 或 search_multi，不得用训练记忆补写；"
+                "纯文件投递、固定文本、本地文件/脚本/运维任务不要联网，直接执行；"
+                "不确定且答案会随时间变化时优先联网。搜索失败时不得假装已联网或编造结果。"
+            )
 
         if context.get("group_id"):
             # 能力边界（2026-10-10 群 1051**** 事故）：模型把附带的群聊片段
@@ -1705,11 +1751,14 @@ class AgentEngine:
         delivery_group_id: str = "",
         perm_user_id: str = "",
         trusted_channel: bool = False,
+        require_search: bool = False,
     ) -> str:
         """工具循环：逐 step 调 LLM、执行工具、熔断与收尾（行为见各分支注释）。
 
         ``unattended``：无人值守轮次（cron 等）——growth 显式跳过（M3，
         REVIEW-63f9444..858afcc：不写任何用户的成长层）。
+        ``require_search``：定时任务强制联网——至少一次搜索返回可用结果后才允许
+        产出正文；模型跳过时先纠偏，仍跳过则返回空串（cron 不投递并记 failed）。
         ``delivery_user_id``/``delivery_group_id``：无人值守轮次的技能级
         投递目标（agent_turn 写入 context，来自 job.to）——伪用户身份下
         发文件/图片类技能的目标会话。
@@ -1730,6 +1779,25 @@ class AgentEngine:
         fetch_blocked = False  # 抓取失败预算是否已触发
         blocked_skills: set[str] = set()  # 本轮因抓取预算被停用的技能
         last_step_empty = False  # 最后一步是否"既无内容也无工具"（文案纠偏用）
+        # 用可变状态而不是闭包默认值：并行工具与 ruff B023 都需要明确绑定，
+        # 同时避免 pyright 把带同名默认参数的嵌套函数判成自引用。
+        search_state = {"succeeded": False}
+        search_nudges = 0  # 模型跳过强制搜索时的纠偏次数（有上限，避免空转）
+
+        def _failure_text(text: str) -> str:
+            if require_search and not search_state["succeeded"]:
+                logger.error("required search missing; suppress output: %s", text)
+                return ""
+            return text
+
+        async def _abort_turn(_session_id: str, text: str) -> str:
+            # 强制搜索尚未完成时，cron 不能把“搜索失败/工具熔断”等系统文案
+            # 当任务结果投递出去；返回空串让 AgentTurnRunner 记 failed 且不投递。
+            suppressed = _failure_text(text)
+            if not suppressed:
+                return ""
+            return await self._abort(session_id, text)
+
         # 技能 schema 在整轮内不变（权限状态启动期加载、技能集固定），
         # 移出 tool-loop：旧实现每个 LLM step 都重算一遍过滤（审查 C3）
         tool_schemas = self.skills.get_schemas(
@@ -1744,7 +1812,7 @@ class AgentEngine:
                     logger.warning(
                         "budget: hard gate reached mid-turn at step %s, aborting", step
                     )
-                    return await self._abort(session_id, reason)
+                    return await _abort_turn(session_id, reason)
             if (
                 step > 0
                 and image_msg_index >= 0
@@ -1765,12 +1833,12 @@ class AgentEngine:
                     step,
                     tz.format_duration(time.monotonic() - step_started),
                 )
-                return "LLM 调用失败，请稍后再试。"
+                return _failure_text("LLM 调用失败，请稍后再试。")
 
             choices = response.get("choices")
             if not choices:
                 logger.warning("LLM returned empty choices at step %s", step)
-                return "LLM 返回空响应，请重试或换个方式提问。"
+                return _failure_text("LLM 返回空响应，请重试或换个方式提问。")
             choice = choices[0].get("message") or {}
             tool_calls = _sanitize_tool_calls(choice.get("tool_calls"))
             # 工具名进日志：只记布尔时，排查"这轮到底调了什么"还得翻上一条
@@ -1873,6 +1941,21 @@ class AgentEngine:
                             f"Error: permission denied for skill {func_name}"
                             "（本轮已确认无权限，请勿重试）"
                         )
+                    if (
+                        require_search
+                        and not search_state["succeeded"]
+                        and func_name not in _SEARCH_TOOLS
+                        and not self.skills.is_read_only(func_name)
+                    ):
+                        # 强制轮次先联网再产生副作用：否则文件可能已经发出，
+                        # 随后搜索失败时再返回空串也无法撤回投递。
+                        logger.info(
+                            "skill blocked before required search: %s", func_name
+                        )
+                        return _done(
+                            "（强制联网尚未完成：本轮已阻止副作用工具执行。"
+                            "请先调用 search_web 或 search_multi，成功后再执行本工具。）"
+                        )
                     logger.info(
                         "skill call: %s %s", func_name, log_text(repr(func_args), 500)
                     )
@@ -1920,6 +2003,8 @@ class AgentEngine:
 
                 step_sigs: dict[str, bool] = {}
                 for (tc, func_name, _args), result in zip(calls, results, strict=True):
+                    if func_name in _SEARCH_TOOLS and _search_result_ok(result):
+                        search_state["succeeded"] = True
                     if func_name in {"summarize_url", "fetch_url"}:
                         if _FETCH_FAILURE_RE.match(str(result or "")):
                             fetch_fail_streak += 1
@@ -2004,7 +2089,7 @@ class AgentEngine:
                         denied_retries,
                         sorted(denied_skills),
                     )
-                    return await self._abort(
+                    return await _abort_turn(
                         session_id,
                         "（该操作需要管理员权限，当前账号权限不足，已停止重试。）",
                     )
@@ -2012,7 +2097,7 @@ class AgentEngine:
                     logger.warning(
                         "aborting loop: %s calls to unknown skills", unknown_calls
                     )
-                    return await self._abort(
+                    return await _abort_turn(
                         session_id,
                         "（连续多次调用了不存在的工具，已停止。"
                         "请直接用文字回答用户，或改用确实存在的工具。）",
@@ -2037,7 +2122,7 @@ class AgentEngine:
                         n,
                         log_text(args_text, 120),
                     )
-                    return await self._abort(
+                    return await _abort_turn(
                         session_id,
                         f"（同一个工具调用{'失败' if over_fail else '重复'}了 {n} 次，"
                         f"我先停下：{func_name}。换个参数、换个工具，或用文字直接回答。）",
@@ -2064,6 +2149,24 @@ class AgentEngine:
                 self._safe_text(content).strip()
             ).strip()
             if safe_content:
+                if require_search and not search_state["succeeded"]:
+                    search_nudges += 1
+                    if search_nudges <= 2:
+                        logger.warning(
+                            "required search missing before final answer; "
+                            "nudging model (%s/2)",
+                            search_nudges,
+                        )
+                        messages.append(
+                            {"role": "user", "content": _SEARCH_REQUIRED_NUDGE}
+                        )
+                        continue
+                    logger.error(
+                        "required search still missing after %s nudges; "
+                        "returning empty output for unattended delivery",
+                        search_nudges,
+                    )
+                    return ""
                 try:
                     await self.memory.append_message(
                         session_id, "assistant", safe_content
@@ -2093,7 +2196,7 @@ class AgentEngine:
                     finish,
                     step,
                 )
-                return await self._abort(
+                return await _abort_turn(
                     session_id, "（LLM 返回空内容，请换个方式提问）"
                 )
             logger.warning(
@@ -2120,6 +2223,12 @@ class AgentEngine:
         # 作答，比丢一句兜底文案有用（也避免这轮的 token 完全浪费）。
         # 但 M1 的当日预算硬闸必须在这里同样生效（REVIEW M-2）——收尾也是
         # 一次真实 LLM 调用，不能因为「循环结束了」就绕过闸门。
+        if require_search and not search_state["succeeded"]:
+            logger.error(
+                "required search missing when tool loop exhausted; "
+                "returning empty output for unattended delivery"
+            )
+            return ""
         blocked, reason = get_budget().chat_blocked()
         if blocked:
             logger.info(
@@ -2163,8 +2272,8 @@ class AgentEngine:
 
         if last_step_empty:
             # 最后一步是空响应：真正的死因是"模型没吐内容"，不是步数耗尽
-            return await self._abort(session_id, "（LLM 返回空内容，请换个方式提问）")
-        return await self._abort(
+            return await _abort_turn(session_id, "（LLM 返回空内容，请换个方式提问）")
+        return await _abort_turn(
             session_id,
             "（这轮想得太久了，我先停在这儿。直接换个说法再问就行；"
             "想彻底重新开始可以发 /reset）",
@@ -2259,4 +2368,5 @@ class AgentEngine:
             delivery_group_id=str(context.get("delivery_group_id") or ""),
             perm_user_id=str(context.get("perm_user_id") or ""),
             trusted_channel=bool(context.get("trusted_channel")),
+            require_search=context.get("search_policy") == "required",
         )

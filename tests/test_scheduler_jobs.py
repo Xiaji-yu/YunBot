@@ -344,6 +344,36 @@ class TestAgentTurn:
         ctx = engine.contexts[0]
         assert ctx["session_override"] == "cron:j1"
         assert ctx["route_override"] == "cron:j1"
+        assert ctx["search_policy"] == "auto", "普通任务由模型按正文判断是否联网"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("message", "expected"),
+        [
+            ("生成每日 AI 与科技资讯摘要", "required"),
+            ("查询今天的天气并给出建议", "required"),
+            ("把 memorandum.md 的完整内容发给我", "off"),
+            ("今天把备忘录文件推送给我", "off"),
+            ("把更新后的备忘录文件发给我", "off"),
+            ("执行本地脚本并把输出发给我", "auto"),
+        ],
+    )
+    async def test_search_policy_from_task_prompt(self, tmp_path, message, expected):
+        """显式时效任务强制联网；纯文件投递不搜；其余交给模型判断。"""
+        p = self._write_job(
+            tmp_path,
+            payload={
+                "kind": "agent_turn",
+                "message": message,
+                "channel": "onebot",
+                "to": "private:123456789",
+            },
+        )
+        engine = _FakeEngine()
+        runner = AgentTurnRunner(engine, _FakeSink(), jobs_path=p)
+        jobs, _ = jobs_mod.load(p)
+        assert await runner.run_job(jobs[0]) == "ok"
+        assert engine.contexts[0]["search_policy"] == expected
 
     @pytest.mark.asyncio
     async def test_m2_identity_pseudo_user_and_unattended_flag(self, tmp_path):
