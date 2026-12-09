@@ -38,45 +38,85 @@ from agentcore.scheduler.notify_budget import get_notify_budget
 
 logger = logging.getLogger(__name__)
 
-# 高置信时效词直接走强制搜索，避免模型把“最新/资讯”类任务当成普通聊天、
-# 用训练记忆补写。其余任务不靠关键词一刀切，交给 engine 的智能联网提示判断。
+# 显式指令优先于关键词：用户说“离线/不要搜索”时不能被正文里的“最新”反转。
+# “搜索本地文件”是本地检索，不算联网；匹配后检查限定语，避免误伤。
+_SEARCH_DISABLE_RE = re.compile(
+    r"(?:不要|无需|不用|禁止|别|不|勿)(?:联网|搜索|上网|查网)|"
+    r"离线|脱机|"
+    r"\b(?:do\s+not|don't|without|no)\s+(?:search|web|internet)\b|\boffline\b",
+    re.IGNORECASE,
+)
+_SEARCH_ENABLE_RE = re.compile(
+    r"联网|搜索|检索|搜一下|搜搜|上网|查网|"
+    r"\bweb\s+search\b|\bsearch\s+the\s+(?:web|internet)\b|\blook\s+up\b",
+    re.IGNORECASE,
+)
+_LOCAL_SEARCH_QUALIFIER_RE = re.compile(r"^(?:本地|文件|记忆|旧)")
+
+# 只把明确指向外部时效信息的词设为 required。发布/更新/网页/链接等词既可能
+# 指本地操作，也可能指外部内容，交给 auto 提示判断，不能再一刀切升级。
 _SEARCH_REQUIRED_RE = re.compile(
-    r"最新|时效|新闻|资讯|实时|快讯|播报|早报|晚报|周报|月报|年报|简报|"
-    r"价格|股价|汇率|天气|赛事|比分|热搜|趋势|搜索|联网|"
+    r"最新|时效|实时|快讯|新闻|资讯|播报|早报|晚报|周报|月报|年报|简报|"
+    r"价格|股价|股票|股市|行情|汇率|油价|金价|基金|币价|比特币|加密货币|"
+    r"天气|气温|降雨|降水|预报|空气质量|"
+    r"赛事|比分|赛程|热搜|趋势|头条|热点|时事|"
     r"科技动态|行业动态|市场动态|"
-    r"latest|news|weather|stock|price|search|web",
+    r"最近(?:发生|有|出了|有什么)|近期(?:发生|新闻|动态)|"
+    r"\b(?:latest|news|weather|stock|price)\b",
     re.IGNORECASE,
 )
-_SEARCH_MAYBE_RE = re.compile(
-    r"发布|上线|更新|来源|网页|网站|链接|url|release|update",
+_FILE_ACTION_RE = re.compile(
+    r"发送|投递|推送|发出|发一下|发给我|发我|发到|分享|给我发|发文件|发附件|给我|"
+    r"\b(?:send|deliver|share|attach)\b",
     re.IGNORECASE,
 )
-_FILE_DELIVERY_RE = re.compile(
-    r"(?:发送|投递|推送|发出|发一下|发给我|发我|发到|分享).{0,24}"
-    r"(?:文件|附件|\.(?:md|txt|pdf|docx?|xlsx?|csv|zip|png|jpe?g))|"
-    r"(?:文件|附件|\.(?:md|txt|pdf|docx?|xlsx?|csv|zip|png|jpe?g)).{0,24}"
-    r"(?:发送|投递|推送|发出|发一下|发给我|发我|发到|分享)|"
-    r"send\s+(?:the\s+)?file|send\s+.{0,24}\.(?:md|txt|pdf|docx?|xlsx?|csv|zip)",
+_FILE_OBJECT_RE = re.compile(
+    r"文件|附件|文档|报告|备忘录|表格|压缩包|日志|产物|"
+    r"\.(?:md|txt|pdf|docx?|xlsx?|csv|json|log|py|zip|png|jpe?g)\b|\bfile\b",
     re.IGNORECASE,
 )
+_FILE_GENERATION_RE = re.compile(
+    r"整理|生成(?!的)|制作|汇总|撰写|编写|导出|保存为|另存为|输出为|写成|写入|产出|"
+    r"收集|搜集|检索|搜索|查询|总结|摘要|分析|写(?:一份|一个|一篇|份|篇)",
+)
+
+
+def _has_search_directive(text: str, pattern: re.Pattern[str]) -> bool:
+    """识别全局联网指令，排除“搜索本地文件/本地日志”这类本地检索。"""
+    for match in pattern.finditer(text):
+        if not _LOCAL_SEARCH_QUALIFIER_RE.match(text[match.end() :]):
+            return True
+    return False
+
+
+def _is_file_delivery(text: str) -> bool:
+    """是否只是把已有文件/产物交给用户，而不是先搜集或生成内容。"""
+    if _FILE_GENERATION_RE.search(text):
+        return False
+    actions = list(_FILE_ACTION_RE.finditer(text))
+    objects = list(_FILE_OBJECT_RE.finditer(text))
+    return any(abs(a.start() - o.start()) <= 40 for a in actions for o in objects)
+
+
+def _classify_search_task(message: str) -> tuple[str, str]:
+    """返回 cron 联网策略与固定理由，供 engine 一并注入 prompt。"""
+    text = (message or "").strip()
+    if not text:
+        return "auto", "任务为空，由模型根据上下文判断"
+    if _has_search_directive(text, _SEARCH_DISABLE_RE):
+        return "off", "任务明确要求离线或禁止搜索"
+    if _has_search_directive(text, _SEARCH_ENABLE_RE):
+        return "required", "任务明确要求联网或搜索"
+    if _is_file_delivery(text):
+        return "off", "任务只投递已有文件，不要求搜集或生成新内容"
+    if _SEARCH_REQUIRED_RE.search(text):
+        return "required", "任务涉及最新或外部时效信息"
+    return "auto", "未发现明确联网要求，由模型根据正文判断"
 
 
 def _search_policy_for_task(message: str) -> str:
-    """cron 联网策略：required（强制）/ off（本地文件投递）/ auto（模型判断）。
-
-    只把明确时效词设为 required；文件投递且不含时效词设为 off；其余留给
-    engine 的智能联网提示，避免“今天发送备忘录文件”被“今天”误伤成必须搜网。
-    """
-    text = (message or "").strip()
-    if not text:
-        return "auto"
-    if _SEARCH_REQUIRED_RE.search(text):
-        return "required"
-    if _FILE_DELIVERY_RE.search(text):
-        return "off"
-    if _SEARCH_MAYBE_RE.search(text):
-        return "required"
-    return "auto"
+    """cron 联网策略：required（强制）/ off（本地或文件）/ auto（模型判断）。"""
+    return _classify_search_task(message)[0]
 
 
 def _zone_for(tz_name: str | None):
@@ -333,9 +373,13 @@ class AgentTurnRunner:
         # 历史、摘要、成本账一概不碰。轮次身份用伪用户 cron:<job_id>（非超管），
         # 无人值守轮次一概看不到 superuser 技能（私聊目标也不例外）；
         # unattended 供 engine 跳过 growth（不写任何用户的成长层）。
-        search_policy = _search_policy_for_task(job.message)
+        search_policy, search_policy_reason = _classify_search_task(job.message)
         logger.info(
-            "cron job %s (%s) search policy=%s", job.id, job.name, search_policy
+            "cron job %s (%s) search policy=%s (%s)",
+            job.id,
+            job.name,
+            search_policy,
+            search_policy_reason,
         )
         context = {
             "user_id": f"cron:{job.id}",
@@ -346,6 +390,7 @@ class AgentTurnRunner:
             # required 由 engine 强制成功搜索；off/auto 由任务正文与智能联网
             # 提示决定，纯文件投递不会被强行拖去搜网。
             "search_policy": search_policy,
+            "search_policy_reason": search_policy_reason,
             # 主动投递类技能（发文件/图片）的目标会话：无人值守轮次的轮次
             # 身份是伪用户，直接拿 user_id 当投递目标必然失败——技能级产物
             # 的去处只能是 job.to。只解耦「投给谁」，不改权限轴（伪用户

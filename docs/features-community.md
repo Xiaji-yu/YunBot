@@ -172,8 +172,10 @@ AGENT_GROUP_ARCHIVE_BUFFER_MAX=50000     # 内存缓冲行数上限（超了丢�
   后者写 `schedules` 表。
   自主任务的运行态另写 `data/cron/state.json`（与 `jobs.json` 分离）。**该文件损坏时修 JSON，不要直接
   删除或清空**：state 缺失会让 enabled（含 `trusted`）任务在下一 tick 被视为首次运行并全量立即执行。
-   agent_turn 按任务内容智能联网：明确时效任务强制搜索成功后才投递，纯文件投递不强制联网，
-   其余由模型根据正文判断（详见 `features-interaction.md` 的「定时 tab」）。
+   agent_turn 先识别显式离线/联网指令，再区分纯已有文件投递与搜集/生成信息后投递，
+   最后按外部时效信息决定 `required / off / auto`；分类理由一并交给模型。强制搜索只认内置
+   搜索工具的有效结果，搜索成功后才放行副作用，失败不投递但闭合历史（详见
+   `features-interaction.md` 的「定时 tab」）。
 
 ## 定时内容推送（M7）
 
