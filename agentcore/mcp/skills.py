@@ -117,10 +117,16 @@ def _register_dynamic(
     if name in manager.registry.skills:
         logger.warning("MCP skill name collision: %s", name)
         return None
+    read_only = manager.is_read_only(state.config.id, tool.name)
+    confirmation_hint = (
+        "这是只读工具，可直接执行，无需确认。"
+        if read_only
+        else "每次调用都会先展示摘要，必须由同一用户在同一会话回复“确认”后才执行。"
+    )
     description = (
         f"调用 MCP server「{state.config.name}」的 {tool.name}。"
         f"{tool.description or ''}\n"
-        "每次调用都会先展示摘要，必须由同一用户在同一会话回复“确认”后才执行。"
+        f"{confirmation_hint}"
         "长正文/二进制请使用 *_ref 字段引用工作区文件或 mcp_draft 草稿。"
     )
 
@@ -145,6 +151,9 @@ def _register_dynamic(
                 chat_key=chat_key,
             )
 
+        if read_only:
+            return await execute()
+
         try:
             await manager.gate.offer(
                 user_id=user_id,
@@ -162,7 +171,7 @@ def _register_dynamic(
         description,
         schema,
         permission="superuser",
-        read_only=False,
+        read_only=read_only,
         sessions="all",
     )(handler)
     state.skill_names.add(name)
