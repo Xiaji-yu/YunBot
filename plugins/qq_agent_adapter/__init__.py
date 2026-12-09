@@ -21,6 +21,7 @@ reboot_route = None
 stats_route = None
 memory_route = None
 update_route = None
+mcp_route = None
 
 
 def _get_driver():
@@ -206,12 +207,17 @@ def _merge_music_group_grants(group_skills: dict) -> dict:
 
 def _load_plugin_modules():
     global matcher, admin, music_route, poke_route, reboot_route, stats_route
-    global memory_route, update_route, outbox_notice
+    global memory_route, update_route, outbox_notice, mcp_route
     if matcher is None:
         import importlib
 
         _matcher = importlib.import_module(".matcher", __name__)
         _admin = importlib.import_module(".admin", __name__)
+        # MCP 自然语言确认/取消与 elicitation：模块级 on_message 只在 import 时注册。
+        try:
+            mcp_route = importlib.import_module(".mcp_route", __name__)
+        except Exception:
+            logger.exception("MCP 交互模块加载失败，MCP 技能将不可用")
         # /cron 定时任务管理与 /openclaw 导入（superuser 私聊命令，同口径隔离装载）
         importlib.import_module(".cron_cmd", __name__)
         matcher = _matcher
@@ -1011,6 +1017,57 @@ else:
 
         llm.on_fallback = _llm_fallback_notify
 
+        # 通用 MCP 客户端：配置缺失/损坏时只降级该功能，不阻断 bot。
+        # manager.start() 只拉起后台连接任务，单 server 失败由 supervisor 自处理。
+        mcp_manager = None
+        try:
+            from agentcore.mcp.config import load_config as _load_mcp_config
+            from agentcore.mcp.confirm import ConfirmationGate
+            from agentcore.mcp.drafts import DraftStore
+            from agentcore.mcp.manager import MCPManager
+
+            _mcp_cfg = _load_mcp_config()
+            if _mcp_cfg.enabled():
+                if mcp_route is None:
+                    raise RuntimeError("MCP route module is not loaded")
+                _mcp_gate = ConfirmationGate()
+                _mcp_drafts = DraftStore()
+
+                async def _mcp_sampling(messages, system_prompt, max_tokens):
+                    response = await llm.chat(messages, max_tokens=max_tokens)
+                    choices = response.get("choices") or []
+                    content = (
+                        str((choices[0].get("message") or {}).get("content") or "")
+                        if choices
+                        else ""
+                    )
+                    if not content:
+                        raise RuntimeError("empty sampling response")
+                    model = str(llm.model_status().get("active") or "current")
+                    return content, model
+
+                mcp_manager = MCPManager(
+                    _mcp_cfg.enabled(),
+                    skill_registry,
+                    _mcp_gate,
+                    _mcp_drafts,
+                    sampling_handler=_mcp_sampling,
+                    elicitation_handler=mcp_route.handle_elicitation,
+                )
+                mcp_route.setup(mcp_manager, _mcp_gate)
+                await mcp_manager.start()
+
+                async def _close_mcp():
+                    await mcp_route.shutdown()
+                    await mcp_manager.stop()
+
+                setattr(_driver, "_agent_mcp_manager", mcp_manager)
+                setattr(_driver, "_agent_mcp_aclose", _close_mcp)
+                _diag_record("mcp_started", servers=len(_mcp_cfg.enabled()))
+        except Exception as exc:
+            mcp_manager = None
+            logger.warning("MCP 客户端启动失败，功能降级：%s", type(exc).__name__)
+
         # 当前模型查询 skill：用户问"你用什么模型"时给准信（模型对自己型号的
         # 自我认知不可靠，且主备切换是运行期动态的）。按 reminder_skills 同款
         # 依赖注入模式注册，llm 已就绪。
@@ -1162,5 +1219,6 @@ else:
             archive_flush=archive_buf.flush if archive_buf is not None else None,
             # E4：成长层在飞任务赶在 memory.aclose 之前取消（见上方注释）
             growth_aclose=growth_closer,
+            mcp_aclose=getattr(_driver, "_agent_mcp_aclose", None),
             extra_closers=closers,
         )
