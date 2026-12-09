@@ -3,6 +3,12 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
+## [Unreleased]
+
+### 新增
+
+- **MCP Web 配置页**：`/agent-web` 新增「MCP」标签，支持 server 列表、连接状态、新增/编辑/删除与测试连接；凭据只写不回显，保存走两段确认、审计和改前备份，重启后生效。
+
 ## [1.4.0] - 2026-12-09
 
 ### 新增

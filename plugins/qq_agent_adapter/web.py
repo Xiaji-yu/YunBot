@@ -1546,6 +1546,39 @@ async def build_settings() -> dict:
         out["model_config"] = None
         _fail("model_config", e)
 
+    # MCP 配置页：端点可编辑，token/header/env 值只报是否已设置；运行状态取
+    # 进程内 manager。配置保存后需重启（manager 在启动期装配），页面明确标注。
+    try:
+        from agentcore.mcp.config import load_config as _load_mcp_config
+
+        _mcp_cfg = _load_mcp_config()
+        _mcp_runtime: dict[str, dict] = {}
+        try:
+            from nonebot import get_driver
+
+            _mcp_manager = getattr(get_driver(), "_agent_mcp_manager", None)
+            if _mcp_manager is not None:
+                _mcp_runtime = {
+                    item["id"]: item for item in _mcp_manager.public_status()
+                }
+        except Exception:
+            pass
+        out["mcp"] = {
+            "effective": "boot",
+            "servers": [s.admin_view() for s in _mcp_cfg.servers],
+            "runtime": _mcp_runtime,
+            "degraded": False,
+        }
+    except Exception as e:
+        out["mcp"] = {
+            "effective": "boot",
+            "servers": [],
+            "runtime": {},
+            "degraded": True,
+            "error": type(e).__name__,
+        }
+        _fail("mcp", e)
+
     return out
 
 
@@ -2392,6 +2425,7 @@ input,button{font:inherit;color:inherit}
     <button id="tabOverview" class="tab is-on" onclick="setView('overview')">总览</button>
     <button id="tabSettings" class="tab" onclick="setView('settings')">设置</button>
     <button id="tabModel" class="tab" onclick="setView('model')">模型</button>
+    <button id="tabMcp" class="tab" onclick="setView('mcp')">MCP</button>
     <button id="tabPersona" class="tab" onclick="setView('persona')">人格</button>
     <button id="tabMemory" class="tab" onclick="setView('memory')">记忆</button>
     <button id="tabBackup" class="tab" onclick="setView('backup')">备份</button>
@@ -2411,6 +2445,7 @@ input,button{font:inherit;color:inherit}
   </div>
   <div id="settingsView" hidden></div>
   <div id="modelView" hidden></div>
+  <div id="mcpView" hidden></div>
   <div id="personaView" hidden></div>
   <div id="memoryView" hidden><div id="nebOut"></div></div>
   <div id="backupView" hidden></div>
@@ -2594,7 +2629,7 @@ let lastSettings = null;
 let statsState = { at: 0 };
 function setView(v) {
   view = v;
-  const tabs = [["overview", "Overview", "overviewView"], ["settings", "Settings", "settingsView"], ["model", "Model", "modelView"], ["persona", "Persona", "personaView"], ["memory", "Memory", "memoryView"], ["backup", "Backup", "backupView"], ["stats", "Stats", "statsView"], ["nudge", "Nudge", "nudgeView"], ["cron", "Cron", "cronView"], ["logs", "Logs", "logsView"]];
+  const tabs = [["overview", "Overview", "overviewView"], ["settings", "Settings", "settingsView"], ["model", "Model", "modelView"], ["mcp", "Mcp", "mcpView"], ["persona", "Persona", "personaView"], ["memory", "Memory", "memoryView"], ["backup", "Backup", "backupView"], ["stats", "Stats", "statsView"], ["nudge", "Nudge", "nudgeView"], ["cron", "Cron", "cronView"], ["logs", "Logs", "logsView"]];
   let target = null;
   for (const [key, tab, div] of tabs) {
     document.getElementById("tab" + tab).classList.toggle("is-on", v === key);
@@ -2640,7 +2675,7 @@ async function doLoad() {
   if (view === "stats" && Date.now() - statsState.at < 60000) return;
   let d;
   try {
-    const url = view === "settings" || view === "model" ? "api/settings" : view === "persona" ? "api/personas" : view === "backup" ? "api/backup" : view === "nudge" ? "api/nudge" : view === "cron" ? "api/cron" : view === "logs" ? logUrl() : view === "stats" ? "api/group-stats" : view === "memory" ? "api/memory/nebula" + (nebState.force ? "?refresh=1" : "") : "api/overview";
+    const url = view === "settings" || view === "model" || view === "mcp" ? "api/settings" : view === "persona" ? "api/personas" : view === "backup" ? "api/backup" : view === "nudge" ? "api/nudge" : view === "cron" ? "api/cron" : view === "logs" ? logUrl() : view === "stats" ? "api/group-stats" : view === "memory" ? "api/memory/nebula" + (nebState.force ? "?refresh=1" : "") : "api/overview";
     nebState.force = false;
     const r = await fetch(url, { headers: { "Authorization": "Bearer " + tok() } });
     if (r.status === 401 || r.status === 403) {
@@ -2666,6 +2701,7 @@ async function doLoad() {
   document.getElementById("gateLastCheck").textContent = when.toLocaleTimeString();
   if (view === "settings") { renderSettings(d); return; }
   if (view === "model") { renderModelView(d); return; }
+  if (view === "mcp") { renderMcpView(d); return; }
   if (view === "persona") { renderPersonaView(d); return; }
   if (view === "backup") { renderBackup(d); return; }
   if (view === "logs") { await renderLogs(d); return; }
@@ -3668,6 +3704,201 @@ function renderModelView(d) {
         searchProviderPanel(d)) +
       "</div></section>";
 }
+// 「MCP」标签：server 配置与运行状态。凭据只写不回显；保存后需重启。
+function mcpPanel(d) {
+  const m = d.mcp || {};
+  const ps = m.servers || [];
+  const runtime = m.runtime || {};
+  const degraded = m.degraded
+    ? '<div class="row" style="color:var(--warn)">MCP 配置损坏，请修复 data/state/mcp-servers.json 后重启。</div>'
+    : "";
+  const rows = ps.map((p) => {
+    const pid = esc(p.id);
+    const rt = runtime[p.id] || {};
+    const state = rt.connected
+      ? chip("已连接", "chip--ink")
+      : (p.enabled ? chip("未连接", "chip--alert") : chip("已停用", "chip--muted"));
+    const target = p.transport === "stdio"
+      ? (p.command || "—") + " " + (p.args || []).join(" ")
+      : (p.endpoint || "—");
+    const meta = esc(p.transport) + " · " + esc(target) +
+      (p.token_set ? " · token 已设置" : "") +
+      ((p.header_names || []).length ? " · headers " + (p.header_names || []).length : "") +
+      ((p.env_names || []).length ? " · env " + (p.env_names || []).length : "") +
+      (rt.connected ? " · tools " + num(rt.tools || 0) + " / resources " + num(rt.resources || 0) + " / prompts " + num(rt.prompts || 0) : "");
+    return '<div class="wrow" data-mid="' + pid + '"><span class="wk"><b>' + esc(p.name) + '</b> ' +
+      '<span style="color:var(--muted)">' + pid + '</span> ' + state +
+      '<span style="color:var(--muted);font-size:11px">' + meta + '</span></span>' +
+      '<span style="display:flex;gap:6px;align-items:center">' +
+      '<button type="button" class="btn" data-mcp-action="test" data-mid="' + pid + '"><span>测试</span></button>' +
+      '<button type="button" class="btn" data-mcp-action="edit" data-mid="' + pid + '"><span>编辑</span></button>' +
+      '<button type="button" class="btn" data-mcp-action="delete" data-mid="' + pid + '"><span>删除</span></button>' +
+      "</span></div>";
+  }).join("");
+  return degraded + '<div class="sgrp-h">MCP Servers（' + ps.length + '）</div>' +
+    (rows || '<div class="row row__v--muted">尚未配置 MCP server</div>') +
+    '<div class="wrow"><span class="wk">新增 MCP server' +
+    '<span style="color:var(--muted);font-size:11px">HTTP / SSE / stdio；保存后重启生效</span></span>' +
+    '<button type="button" class="btn btn--solid" data-mcp-action="edit"><span>新增</span></button></div>';
+}
+function renderMcpView(d) {
+  lastSettings = d;
+  const el = document.getElementById("mcpView");
+  if (!el) return;
+  const gate = d.write_enabled ? "" :
+    '<div class="row row__v--muted">受控写入未启用：可查看配置，修改需配置 ' +
+    'AGENT_WEB_ALLOW_CIDRS 且 AGENT_WEB_WRITE=1（改后重启生效）。</div>';
+  el.innerHTML = '<section class="sec">' + secHead("MCP", "服务配置", "SERVERS") +
+    '<div class="sec__grid">' + panel("MCP Servers", (d.mcp || {}).servers.length + " 个",
+      gate + mcpPanel(d)) + "</div></section>";
+}
+function bindMcpPanelActions() {
+  const view = document.getElementById("mcpView");
+  if (!view) return;
+  view.addEventListener("click", (event) => {
+    const btn = event.target.closest("button[data-mcp-action]");
+    if (!btn || !view.contains(btn)) return;
+    const id = btn.getAttribute("data-mid") || "";
+    const action = btn.getAttribute("data-mcp-action");
+    if (action === "test") mcpTest(event, id);
+    else if (action === "edit") mcpEdit(id);
+    else if (action === "delete") mcpAct(event, action, id);
+  });
+}
+async function mcpPost(body) {
+  let res = await doPost("api/settings/mcp/servers", body);
+  if (res.status !== 200) {
+    toast("失败：" + (res.data.detail || JSON.stringify(res.data)), "err");
+    return null;
+  }
+  if (res.data.need_confirm) {
+    const pv = res.data.preview || {};
+    const ok = await confirmDialog(
+      "确认 " + (res.data.action || "MCP 配置") + "？",
+      '<div class="mfield"><span class="mfield__label">' + esc(res.data.action || "MCP 配置") + "</span>" +
+        '<div class="mfield__hint">' + esc(JSON.stringify(pv)) + "</div>" +
+        '<div class="mfield__hint">token / header / env 值不回显；保存后需重启。</div></div>',
+      "确认");
+    if (!ok) return null;
+    res = await doPost("api/settings/mcp/servers", {
+      ...body,
+      confirm_token: res.data.confirm_token,
+      confirm_nonce: res.data.confirm_nonce,
+    });
+    if (res.status !== 200) {
+      toast("失败：" + (res.data.detail || JSON.stringify(res.data)), "err");
+      return null;
+    }
+  }
+  return res.data;
+}
+async function mcpTest(ev, id) {
+  const done = setBusy(ev && ev.target && ev.target.closest("button"), "测试中…");
+  const res = await doPost("api/settings/mcp/servers", { action: "test", id: id });
+  done();
+  if (res.status !== 200) { toast("失败：" + (res.data.detail || JSON.stringify(res.data)), "err"); return; }
+  toast(res.data.ok ? res.data.detail : (res.data.detail || "连接失败"), res.data.ok ? "ok" : "err");
+}
+async function mcpAct(ev, action, id) {
+  const done = setBusy(ev && ev.target && ev.target.closest("button"), "删除中…");
+  const data = await mcpPost({ action: action, id: id });
+  done();
+  if (!data || !data.ok) return;
+  await load();
+  toast("已删除 MCP server：" + id + "（重启后生效）");
+}
+function mcpEdit(id) {
+  const ps = ((lastSettings.mcp || {}).servers) || [];
+  const p = ps.find(x => x.id === id) || {
+    id: "", name: "", transport: "http", endpoint: "", token_set: false,
+    header_names: [], command: "", args: [], env_names: [], cwd: "",
+    connect_timeout: 10, read_timeout: 120, reconnect_initial: 1, reconnect_max: 60,
+    allowed_roots: [], sampling_enabled: true, elicitation_enabled: true, enabled: true,
+  };
+  const sel = (v, want) => (v === want ? " selected" : "");
+  const checked = (v) => v ? " checked" : "";
+  const body =
+    field("ID", '<input id="mvId" class="mfield__input" value="' + esc(p.id || "") + '" placeholder="blog" ' + (id ? "readonly" : "") + '>') +
+    field("展示名", '<input id="mvName" class="mfield__input" value="' + esc(p.name || "") + '" placeholder="Blog">') +
+    field("传输", '<select id="mvTransport" class="mfield__sel">' +
+      '<option value="http"' + sel(p.transport, "http") + ">Streamable HTTP</option>" +
+      '<option value="sse"' + sel(p.transport, "sse") + ">SSE</option>" +
+      '<option value="stdio"' + sel(p.transport, "stdio") + ">stdio</option>" +
+      "</select>") +
+    field("HTTP / SSE 端点", '<input id="mvEndpoint" class="mfield__input" value="' + esc(p.endpoint || "") + '" placeholder="https://blog.xiaji.xin/mcp">') +
+    field("Bearer token", '<input id="mvToken" class="mfield__input" type="password" placeholder="' +
+      (p.token_set ? "已设置；留空 = 保持不变" : "只写不回显；也可填 env:NAME") + '">') +
+    field("清除 token", '<label class="logauto mono"><input id="mvClearToken" type="checkbox"> 清除已设置 token</label>') +
+    field("自定义 headers（JSON）", '<textarea id="mvHeaders" class="mfield__input" rows="3" placeholder="留空 = 保持不变；值支持 env:NAME"></textarea>' +
+      '<div class="mfield__hint">现有 header 名：' + esc((p.header_names || []).join(", ") || "无") + '</div>') +
+    field("清除 headers", '<label class="logauto mono"><input id="mvClearHeaders" type="checkbox"> 清除全部 headers</label>') +
+    field("stdio command", '<input id="mvCommand" class="mfield__input" value="' + esc(p.command || "") + '" placeholder="python">') +
+    field("stdio args（每行一个）", '<textarea id="mvArgs" class="mfield__input" rows="3">' + esc((p.args || []).join("\n")) + "</textarea>") +
+    field("stdio env（JSON）", '<textarea id="mvEnv" class="mfield__input" rows="3" placeholder="留空 = 保持不变；值支持 env:NAME"></textarea>' +
+      '<div class="mfield__hint">现有 env 名：' + esc((p.env_names || []).join(", ") || "无") + '</div>') +
+    field("清除 env", '<label class="logauto mono"><input id="mvClearEnv" type="checkbox"> 清除全部 env</label>') +
+    field("stdio cwd（可选）", '<input id="mvCwd" class="mfield__input" value="' + esc(p.cwd || "") + '">') +
+    field("允许 roots（每行一个）", '<textarea id="mvRoots" class="mfield__input" rows="2">' + esc((p.allowed_roots || []).join("\n")) + "</textarea>") +
+    field("连接超时（秒）", '<input id="mvConnect" class="mfield__input" value="' + esc(p.connect_timeout || 10) + '">') +
+    field("读取超时（秒）", '<input id="mvRead" class="mfield__input" value="' + esc(p.read_timeout || 120) + '">') +
+    field("重连初始退避（秒）", '<input id="mvBackoff" class="mfield__input" value="' + esc(p.reconnect_initial || 1) + '">') +
+    field("重连最大退避（秒）", '<input id="mvBackoffMax" class="mfield__input" value="' + esc(p.reconnect_max || 60) + '">') +
+    field("能力", '<label class="logauto mono"><input id="mvSampling" type="checkbox"' + checked(p.sampling_enabled) + "> sampling</label>" +
+      '<label class="logauto mono"><input id="mvElicitation" type="checkbox"' + checked(p.elicitation_enabled) + "> elicitation</label>" +
+      '<label class="logauto mono"><input id="mvEnabled" type="checkbox"' + checked(p.enabled) + "> enabled</label>");
+  openModal(id ? "编辑 MCP Server · " + p.name : "新增 MCP Server", body, async () => {
+    const server = {
+      id: document.getElementById("mvId").value.trim(),
+      name: document.getElementById("mvName").value.trim(),
+      transport: document.getElementById("mvTransport").value,
+      endpoint: document.getElementById("mvEndpoint").value.trim(),
+      command: document.getElementById("mvCommand").value.trim(),
+      args: document.getElementById("mvArgs").value.split("\n").map(x => x.trim()).filter(Boolean),
+      cwd: document.getElementById("mvCwd").value.trim(),
+      allowed_roots: document.getElementById("mvRoots").value.split("\n").map(x => x.trim()).filter(Boolean),
+      connect_timeout: Number(document.getElementById("mvConnect").value),
+      read_timeout: Number(document.getElementById("mvRead").value),
+      reconnect_initial: Number(document.getElementById("mvBackoff").value),
+      reconnect_max: Number(document.getElementById("mvBackoffMax").value),
+      sampling_enabled: document.getElementById("mvSampling").checked,
+      elicitation_enabled: document.getElementById("mvElicitation").checked,
+      enabled: document.getElementById("mvEnabled").checked,
+    };
+    if (!server.id || !server.name) { toast("ID / 展示名不能为空", "err"); return; }
+    const token = document.getElementById("mvToken").value;
+    if (token) server.token = token;
+    const parseJsonField = (id, label) => {
+      const text = document.getElementById(id).value.trim();
+      if (!text) return null;
+      try {
+        const value = JSON.parse(text);
+        if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("not object");
+        return value;
+      } catch (_e) {
+        toast(label + " 必须是 JSON 对象", "err");
+        return undefined;
+      }
+    };
+    const headers = parseJsonField("mvHeaders", "headers");
+    if (headers === undefined) return;
+    const env = parseJsonField("mvEnv", "env");
+    if (env === undefined) return;
+    if (headers !== null) server.headers = headers;
+    if (env !== null) server.env = env;
+    const payload = { action: "save", server: server };
+    if (document.getElementById("mvClearToken").checked) payload.clear_token = true;
+    if (document.getElementById("mvClearHeaders").checked) payload.clear_headers = true;
+    if (document.getElementById("mvClearEnv").checked) payload.clear_env = true;
+    const data = await mcpPost(payload);
+    if (data && data.ok) {
+      closeModal();
+      await load();
+      toast("已保存 MCP server：" + server.name + "（重启后生效）");
+    }
+  });
+}
+bindMcpPanelActions();
+
 // 「人格」标签：导入 / 编辑 / 删除 persona（写面门禁 + 两段确认，同 provider）。
 // 表单化导入：.md 文件只做前端预填（解析 frontmatter），最终保存走后端
 // render_persona_md 校验——前端解析填错最多填错表单，落盘内容以后端为准。
@@ -6852,6 +7083,229 @@ def _mount_search_provider_routes(app, _auth) -> None:
         )
 
 
+def _mount_mcp_routes(app, _auth) -> None:
+    """MCP server 配置：保存 / 删除 / 测试连接（凭据只写不回显）。"""
+
+    @app.post(
+        f"{PREFIX}/api/settings/mcp/servers",
+        dependencies=[Depends(_auth)],
+    )
+    async def _mcp_servers(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+        except Exception as e:
+            raise HTTPException(status_code=422, detail="invalid json") from e
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="not_an_object")
+        action = str(payload.get("action") or "save").strip().lower()
+        from agentcore.mcp.config import (
+            MCPConfig,
+            MCPConfigError,
+            config_path,
+            load_config,
+            save_config,
+            validate_server,
+        )
+
+        try:
+            cfg = load_config()
+        except MCPConfigError as e:
+            raise HTTPException(status_code=500, detail="mcp_config_invalid") from e
+
+        def _ensure_endpoint_credentials(raw: dict, existing, merged: dict) -> None:
+            if existing is None:
+                return
+            transport = str(merged.get("transport") or existing.transport)
+            endpoint = str(
+                merged.get("url") or merged.get("endpoint") or existing.url
+            ).strip()
+            if transport not in {"http", "sse"} or endpoint == existing.url:
+                return
+            has_credentials = bool(existing.token) or any(
+                key.lower() == "authorization" for key in existing.headers
+            )
+            explicit = bool(str(raw.get("token") or "").strip()) or bool(
+                payload.get("clear_token") or payload.get("clear_headers")
+            )
+            if isinstance(raw.get("headers"), dict) and any(
+                key.lower() == "authorization" for key in raw["headers"]
+            ):
+                explicit = True
+            if has_credentials and not explicit:
+                raise HTTPException(
+                    status_code=409,
+                    detail="mcp_credentials_required_for_endpoint_change",
+                )
+
+        def _merge_secrets(raw: dict, existing) -> dict:
+            merged = dict(raw)
+            if existing is None:
+                return merged
+            if not str(merged.get("token") or "").strip():
+                merged["token"] = "" if payload.get("clear_token") else existing.token
+            if payload.get("clear_headers"):
+                merged["headers"] = {}
+            elif "headers" not in merged:
+                merged["headers"] = dict(existing.headers)
+            elif isinstance(merged.get("headers"), dict):
+                headers = dict(merged["headers"])
+                for key, value in list(headers.items()):
+                    if value == "" and key in existing.headers:
+                        headers[key] = existing.headers[key]
+                merged["headers"] = headers
+            if payload.get("clear_env"):
+                merged["env"] = {}
+            elif "env" not in merged:
+                merged["env"] = dict(existing.env)
+            elif isinstance(merged.get("env"), dict):
+                env = dict(merged["env"])
+                for key, value in list(env.items()):
+                    if value == "" and key in existing.env:
+                        env[key] = existing.env[key]
+                merged["env"] = env
+            return merged
+
+        if action == "test":
+            raw = payload.get("server")
+            if not isinstance(raw, dict):
+                sid = str(payload.get("id") or "")
+                existing = cfg.by_id(sid)
+                if existing is None:
+                    raise HTTPException(status_code=404, detail="mcp_server_not_found")
+                server = existing
+            else:
+                existing = cfg.by_id(str(raw.get("id") or "").strip().lower())
+                merged = _merge_secrets(raw, existing)
+                _ensure_endpoint_credentials(raw, existing, merged)
+                try:
+                    server = validate_server(merged)
+                except MCPConfigError as e:
+                    raise HTTPException(status_code=422, detail=str(e)) from e
+            from agentcore.mcp.confirm import ConfirmationGate
+            from agentcore.mcp.drafts import DraftStore
+            from agentcore.mcp.manager import MCPManager
+            from agentcore.skills.registry import SkillRegistry
+
+            probe = MCPManager(
+                [server],
+                SkillRegistry(),
+                ConfirmationGate(),
+                DraftStore(),
+                output_root=None,
+            )
+            await probe.start()
+            try:
+                await probe.wait_ready(timeout=server.connect_timeout + 5)
+                status = probe.public_status()[0]
+            finally:
+                await probe.stop()
+            ok = bool(status.get("connected"))
+            detail = "连接正常" if ok else "连接失败"
+            if ok:
+                detail += f"（tools={status.get('tools', 0)} resources={status.get('resources', 0)} prompts={status.get('prompts', 0)}）"
+            from agentcore.diagnostics import record as _record
+
+            _record(
+                "config_write",
+                key="mcp:test",
+                new=server.id,
+                mode="mcp-server-test",
+                source_ip=request.client.host if request.client else "",
+            )
+            return JSONResponse({"ok": ok, "detail": detail, "status": status})
+
+        if action == "save":
+            raw = payload.get("server")
+            if not isinstance(raw, dict):
+                raise HTTPException(status_code=422, detail="server_required")
+            existing = cfg.by_id(str(raw.get("id") or "").strip().lower())
+            merged = _merge_secrets(raw, existing)
+            _ensure_endpoint_credentials(raw, existing, merged)
+            try:
+                server = validate_server(merged)
+            except MCPConfigError as e:
+                raise HTTPException(status_code=422, detail=str(e)) from e
+            value_text = json.dumps(server.__dict__, sort_keys=True, ensure_ascii=False)
+            confirm_key = f"mcp:save:{server.id}"
+            preview = server.admin_view()
+        elif action == "delete":
+            sid = str(payload.get("id") or "")
+            if cfg.by_id(sid) is None:
+                raise HTTPException(status_code=404, detail="mcp_server_not_found")
+            value_text = f"delete:{sid}"
+            confirm_key = "mcp:delete"
+            preview = {"id": sid}
+        else:
+            raise HTTPException(status_code=422, detail="unknown_action")
+
+        token = str(payload.get("confirm_token") or "")
+        nonce = str(payload.get("confirm_nonce") or "")
+        if not token or not nonce:
+            nonce = secrets.token_hex(8)
+            return JSONResponse(
+                {
+                    "need_confirm": True,
+                    "confirm_token": _confirm_token(nonce, confirm_key, value_text),
+                    "confirm_nonce": nonce,
+                    "expires_in": _WRITE_WINDOW,
+                    "action": action,
+                    "preview": preview,
+                }
+            )
+        err = _consume_confirm(nonce, token, confirm_key, value_text)
+        if err:
+            raise HTTPException(status_code=400, detail=err)
+
+        async with _write_lock:
+            path = config_path()
+            backup = None
+            try:
+                if path.exists():
+                    bdir = Path(os.getenv("AGENT_WEB_BACKUP_DIR", "data/backups"))
+                    bdir.mkdir(parents=True, exist_ok=True)
+                    stamp = time.strftime("%Y%m%d-%H%M%S")
+                    backup = bdir / f"mcp-servers-{stamp}.json"
+                    _atomic_copy_0600(path, backup)
+                    olds = sorted(
+                        bdir.glob("mcp-servers-*.json"),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )[10:]
+                    for old in olds:
+                        old.unlink(missing_ok=True)
+                if action == "save":
+                    servers = [s for s in cfg.servers if s.id != server.id]
+                    servers.append(server)
+                    cfg = MCPConfig(servers=tuple(servers), version=1)
+                else:
+                    cfg = MCPConfig(
+                        servers=tuple(s for s in cfg.servers if s.id != sid),
+                        version=1,
+                    )
+                save_config(cfg, path)
+            except OSError as e:
+                raise _write_os_error(e) from e
+        from agentcore.diagnostics import record as _record
+
+        _record(
+            "config_write",
+            key=confirm_key,
+            new=json.dumps(preview, ensure_ascii=False)[:200],
+            mode="mcp-server",
+            source_ip=request.client.host if request.client else "",
+            confirm_nonce=nonce,
+        )
+        return JSONResponse(
+            {
+                "ok": True,
+                "action": action,
+                "backup": backup.name if backup else None,
+                "restart_required": True,
+                "servers": [s.admin_view() for s in cfg.servers],
+            }
+        )
+
+
 def _mount_nudge_write_routes(app, _auth) -> None:
     """主动联系写面：配置保存 / 立即试发。"""
 
@@ -7356,6 +7810,7 @@ def mount_web(app=None) -> bool:
             _mount_settings_write_routes(app, _auth)
             _mount_llm_provider_routes(app, _auth)
             _mount_search_provider_routes(app, _auth)
+            _mount_mcp_routes(app, _auth)
             _mount_nudge_write_routes(app, _auth)
             _mount_persona_write_routes(app, _auth)
             _mount_reboot_routes(app, _auth)

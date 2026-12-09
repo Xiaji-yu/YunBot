@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-from agentcore.mcp.config import MCPConfig, MCPServerConfig, load_config, save_config
+from agentcore.mcp.config import (
+    MCPConfig,
+    MCPServerConfig,
+    load_config,
+    save_config,
+    validate_server,
+)
 from agentcore.mcp.confirm import ConfirmationGate, PendingAction
 from agentcore.mcp.drafts import DraftStore
 
@@ -11,6 +17,7 @@ __all__ = [
     "MCPServerConfig",
     "load_config",
     "save_config",
+    "validate_server",
     "ConfirmationGate",
     "PendingAction",
     "DraftStore",
