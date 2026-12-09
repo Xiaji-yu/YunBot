@@ -26,15 +26,16 @@ from __future__ import annotations
 import io
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from PIL import Image, ImageDraw
 
 from agentcore import tz
+from agentcore.render import markdown as md
 from agentcore.render.branding import draw_brand_label
 from agentcore.render.fonts import ensure_font_probed, font_for
 from agentcore.render.fonts import font as _font
-from agentcore.render.style import INK, INK_SOFT, MUTED, PAPER, hatch
+from agentcore.render.style import INK, INK_SOFT, MUTED, PAPER, PAPER_2, hatch
 from agentcore.render.table import (
     _SEP_LINE,
     _TABLE_LINE,
@@ -67,6 +68,12 @@ BODY_PAD_Y = 22
 FOOT_SIZE = 13
 FOOT_LINE_H = 18
 TABLE_GAP = 10
+LIST_INDENT = 18
+CODE_SIZE = 16
+CODE_LINE_H = 26
+QUOTE_PAD = 10
+CALLOUT_TITLE_H = BODY_LINE_H
+CALLOUT_PAD = 8
 _MAX_PLAIN_COLS = 8
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0e-\x1f\x7f]")
@@ -78,6 +85,45 @@ _HEADING_RE = re.compile(r"^#{1,6}\s+(.*)$")
 @dataclass(frozen=True)
 class HeadingBlock:
     text: str
+
+
+@dataclass(frozen=True)
+class StyledLine:
+    """一行带样式的文字；prefix 只画在第一行（列表/任务项）。"""
+
+    spans: tuple[md.Span, ...]
+    indent: int = 0
+    prefix: str = ""
+    kind: str = "text"
+    size: int = BODY_SIZE
+    line_h: int = BODY_LINE_H
+
+
+@dataclass(frozen=True)
+class StyledBlock:
+    """段落、列表、引用、代码块或 callout。"""
+
+    kind: str
+    lines: tuple[StyledLine, ...]
+    title: str = ""
+
+    @property
+    def height(self) -> int:
+        if self.kind == "code":
+            return len(self.lines) * CODE_LINE_H + 16
+        if self.kind == "quote":
+            return len(self.lines) * BODY_LINE_H + QUOTE_PAD
+        if self.kind == "callout":
+            title_h = CALLOUT_TITLE_H if self.title else 0
+            return title_h + len(self.lines) * BODY_LINE_H + CALLOUT_PAD * 2
+        return len(self.lines) * BODY_LINE_H
+
+
+@dataclass(frozen=True)
+class RuleBlock:
+    @property
+    def height(self) -> int:
+        return 16
 
 
 @dataclass(frozen=True)
@@ -262,25 +308,308 @@ def _table_image(markdown: str, max_w: int, max_h: int) -> Image.Image | None:
     return img
 
 
-def _body_blocks(
-    text: str, f_body, max_w: int, max_table_h: int
-) -> list[list[str] | Image.Image | HeadingBlock]:
-    """正文分块：标题、段落与内嵌表格分别排成统一卡片块。"""
-    lines = text.split("\n")
-    blocks: list[list[str] | Image.Image | HeadingBlock] = []
-    prose: list[str] = []
+def _merge_spans(items: list[md.Span]) -> list[md.Span]:
+    out: list[md.Span] = []
+    for item in items:
+        if not item.text:
+            continue
+        if out and (
+            out[-1].bold == item.bold
+            and out[-1].italic == item.italic
+            and out[-1].code == item.code
+            and out[-1].strike == item.strike
+            and out[-1].highlight == item.highlight
+            and out[-1].link == item.link
+            and out[-1].tag == item.tag
+        ):
+            prev = out[-1]
+            out[-1] = md.Span(
+                prev.text + item.text,
+                bold=prev.bold,
+                italic=prev.italic,
+                code=prev.code,
+                strike=prev.strike,
+                highlight=prev.highlight,
+                link=prev.link,
+                tag=prev.tag,
+            )
+        else:
+            out.append(item)
+    return out or [md.Span("")]
 
-    def flush_prose() -> None:
-        if prose:
-            blocks.append(
-                _wrap(
-                    ImageDraw.Draw(Image.new("RGB", (8, 8))),
-                    "\n".join(prose),
-                    f_body,
-                    max_w,
+
+def _layout_spans(
+    draw: ImageDraw.ImageDraw,
+    spans: tuple[md.Span, ...],
+    max_w: int,
+    *,
+    indent: int = 0,
+    prefix: str = "",
+    kind: str = "text",
+    size: int = BODY_SIZE,
+    line_h: int = BODY_LINE_H,
+    cont_indent: int = 0,
+) -> list[StyledLine]:
+    """把带样式的行按字符宽度折行；prefix 只出现在第一行。"""
+    out: list[StyledLine] = []
+    current: list[md.Span] = []
+    width = 0.0
+    first = True
+    prefix_w = draw.textlength(prefix, font=font_for(prefix, size)) if prefix else 0
+    avail = max(1.0, max_w - indent - prefix_w)
+
+    def push() -> None:
+        nonlocal current, width, first, avail
+        out.append(
+            StyledLine(
+                tuple(_merge_spans(current)),
+                indent=indent if first else indent + cont_indent,
+                prefix=prefix if first else "",
+                kind=kind,
+                size=size,
+                line_h=line_h,
+            )
+        )
+        current = []
+        width = 0.0
+        first = False
+        avail = max(1.0, max_w - indent - cont_indent)
+
+    for span in spans:
+        if not span.text:
+            continue
+        font = font_for(span.text, size, bold=span.bold)
+        for ch in span.text:
+            cw = draw.textlength(ch, font=font)
+            if current and width + cw > avail:
+                push()
+            current.append(
+                md.Span(
+                    ch,
+                    bold=span.bold,
+                    italic=span.italic,
+                    code=span.code,
+                    strike=span.strike,
+                    highlight=span.highlight,
+                    link=span.link,
+                    tag=span.tag,
                 )
             )
+            width += cw
+    if current or not out:
+        push()
+    return out
+
+
+def _list_block(
+    lines: list[str], start: int, draw: ImageDraw.ImageDraw, max_w: int
+) -> tuple[StyledBlock, int]:
+    out: list[StyledLine] = []
+    i = start
+    while i < len(lines):
+        item = md.parse_list_item(lines[i])
+        if item is None:
+            break
+        level, marker, checked, content = item
+        if checked is True:
+            prefix = "☑ "
+        elif checked is False:
+            prefix = "☐ "
+        elif marker in "-*+":
+            prefix = "• "
+        else:
+            prefix = f"{marker} "
+        spans = md.parse_inline(content)
+        if not spans:
+            spans = (md.Span(""),)
+        out.extend(
+            _layout_spans(
+                draw,
+                spans,
+                max_w,
+                indent=level * LIST_INDENT,
+                prefix=prefix,
+                kind="list",
+                cont_indent=LIST_INDENT,
+            )
+        )
+        i += 1
+    return StyledBlock("list", tuple(out)), i
+
+
+def _strip_quote(line: str) -> str:
+    text = line.lstrip()
+    if text.startswith(">"):
+        text = text[1:]
+    return text[1:] if text.startswith(" ") else text
+
+
+def _quote_block(
+    lines: list[str], start: int, draw: ImageDraw.ImageDraw, max_w: int
+) -> tuple[StyledBlock, int]:
+    raw: list[str] = []
+    i = start
+    while i < len(lines) and lines[i].lstrip().startswith(">"):
+        raw.append(_strip_quote(lines[i]))
+        i += 1
+    header = md.parse_callout_header(raw[0]) if raw else None
+    if header:
+        kind, title = header
+        out: list[StyledLine] = []
+        for text in raw[1:]:
+            if not text.strip():
+                out.append(StyledLine((), indent=14, kind="callout"))
+                continue
+            out.extend(
+                _layout_spans(
+                    draw,
+                    md.parse_inline(text),
+                    max_w,
+                    indent=14,
+                    kind="callout",
+                    cont_indent=14,
+                )
+            )
+        return (
+            StyledBlock(
+                "callout",
+                tuple(out),
+                title=md.strip_markdown(title) or kind.capitalize(),
+            ),
+            i,
+        )
+    out = []
+    for text in raw:
+        if not text.strip():
+            out.append(StyledLine((), indent=12, kind="quote"))
+            continue
+        out.extend(
+            _layout_spans(
+                draw,
+                md.parse_inline(text),
+                max_w,
+                indent=12,
+                kind="quote",
+                cont_indent=12,
+            )
+        )
+    return StyledBlock("quote", tuple(out)), i
+
+
+def _code_block(
+    lines: list[str], start: int, draw: ImageDraw.ImageDraw, max_w: int
+) -> tuple[StyledBlock, int]:
+    marker, _lang = md.is_fence(lines[start]) or ("```", "")
+    body: list[str] = []
+    i = start + 1
+    while i < len(lines):
+        fence = md.is_fence(lines[i])
+        if fence and fence[0][0] == marker[0] and len(fence[0]) >= len(marker):
+            i += 1
+            break
+        body.append(lines[i])
+        i += 1
+    if not body:
+        body = [""]
+    out: list[StyledLine] = []
+    for text in body:
+        if not text:
+            out.append(StyledLine((), kind="code", size=CODE_SIZE, line_h=CODE_LINE_H))
+            continue
+        out.extend(
+            _layout_spans(
+                draw,
+                (md.Span(text, code=True),),
+                max_w,
+                indent=8,
+                kind="code",
+                size=CODE_SIZE,
+                line_h=CODE_LINE_H,
+            )
+        )
+    return StyledBlock("code", tuple(out)), i
+
+
+def _draw_styled_line(
+    draw: ImageDraw.ImageDraw,
+    line: StyledLine,
+    x0: int,
+    y: int,
+    max_w: int,
+) -> None:
+    x = x0 + line.indent
+    if line.prefix:
+        f_prefix = font_for(line.prefix, line.size)
+        draw.text((x, y), line.prefix, font=f_prefix, fill=INK, anchor="la")
+        x += draw.textlength(line.prefix, font=f_prefix)
+    for span in line.spans:
+        if not span.text:
+            continue
+        font = font_for(span.text, line.size, bold=span.bold)
+        width = draw.textlength(span.text, font=font)
+        if span.highlight:
+            draw.rectangle(
+                (x, y + 2, min(x + width, x0 + max_w), y + line.line_h - 4),
+                fill=PAPER_2,
+            )
+        if span.code:
+            draw.rectangle(
+                (x - 2, y + 2, min(x + width + 2, x0 + max_w), y + line.line_h - 4),
+                fill=PAPER_2,
+            )
+        if line.kind == "quote":
+            fill = MUTED
+        elif span.link or span.tag or span.code:
+            fill = INK
+        else:
+            fill = INK_SOFT
+        draw.text((x, y), span.text, font=font, fill=fill, anchor="la")
+        if span.link:
+            draw.line(
+                (x, y + line.size + 4, x + width, y + line.size + 4),
+                fill=INK_SOFT,
+                width=1,
+            )
+        if span.strike:
+            draw.line(
+                (x, y + line.size // 2 + 3, x + width, y + line.size // 2 + 3),
+                fill=MUTED,
+                width=1,
+            )
+        x += width
+
+
+def _body_blocks(
+    text: str, f_body, max_w: int, max_table_h: int
+) -> list[list[str] | Image.Image | HeadingBlock | StyledBlock | RuleBlock]:
+    """正文分块：标题、段落、列表、引用、代码、表格与分隔线。"""
+    lines = md.preprocess(text).split("\n")
+    blocks: list[list[str] | Image.Image | HeadingBlock | StyledBlock | RuleBlock] = []
+    prose: list[str] = []
+    probe = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+
+    def flush_prose() -> None:
+        if not prose:
+            return
+        if (
+            blocks
+            and not isinstance(blocks[-1], list)
+            and all(not line.strip() for line in prose)
+        ):
             prose.clear()
+            return
+        parsed = [md.parse_inline(line) for line in prose]
+        if any(md.has_style(spans) for spans in parsed):
+            rich: list[StyledLine] = []
+            for spans in parsed:
+                if not spans:
+                    rich.append(StyledLine((), kind="paragraph"))
+                else:
+                    rich.extend(_layout_spans(probe, spans, max_w, kind="paragraph"))
+            blocks.append(StyledBlock("paragraph", tuple(rich)))
+        else:
+            blocks.append(_wrap(probe, "\n".join(prose), f_body, max_w))
+        prose.clear()
 
     i = 0
     while i < len(lines):
@@ -289,11 +618,36 @@ def _body_blocks(
             while prose and not prose[-1].strip():
                 prose.pop()
             flush_prose()
-            blocks.append(HeadingBlock(heading.group(1).strip()))
+            blocks.append(HeadingBlock(md.strip_markdown(heading.group(1).strip())))
             i += 1
             while i < len(lines) and not lines[i].strip():
                 i += 1
             continue
+
+        if md.is_fence(lines[i]):
+            flush_prose()
+            block, i = _code_block(lines, i, probe, max_w)
+            blocks.append(block)
+            continue
+
+        if lines[i].lstrip().startswith(">"):
+            flush_prose()
+            block, i = _quote_block(lines, i, probe, max_w)
+            blocks.append(block)
+            continue
+
+        if md.parse_list_item(lines[i]) is not None:
+            flush_prose()
+            block, i = _list_block(lines, i, probe, max_w)
+            blocks.append(block)
+            continue
+
+        if md.is_rule(lines[i].strip()):
+            flush_prose()
+            blocks.append(RuleBlock())
+            i += 1
+            continue
+
         markdown = _markdown_table_at(lines, i)
         plain = _plain_table_at(lines, i) if markdown is None else None
         if markdown is None and plain is None:
@@ -361,7 +715,7 @@ def _render(
     body_budget = MAX_IMAGE_HEIGHT - fixed
     blocks = _body_blocks(text, f_body, body_w, body_budget - 2 * TABLE_GAP)
 
-    kept: list[list[str] | Image.Image | HeadingBlock] = []
+    kept: list[list[str] | Image.Image | HeadingBlock | StyledBlock | RuleBlock] = []
     content_h = 0
     cut_by_height = False
     for block in blocks:
@@ -382,6 +736,31 @@ def _render(
             if available:
                 kept.append(block[:available])
                 content_h += available * BODY_LINE_H
+            cut_by_height = True
+            break
+        if isinstance(block, (StyledBlock, RuleBlock)):
+            block_h = block.height
+            if content_h + block_h <= body_budget:
+                kept.append(block)
+                content_h += block_h
+                continue
+            if isinstance(block, StyledBlock) and block.kind in (
+                "paragraph",
+                "list",
+                "quote",
+                "code",
+            ):
+                line_h = CODE_LINE_H if block.kind == "code" else BODY_LINE_H
+                pad = (
+                    QUOTE_PAD
+                    if block.kind == "quote"
+                    else (16 if block.kind == "code" else 0)
+                )
+                available = max(0, (body_budget - content_h - pad) // line_h)
+                if available:
+                    partial = replace(block, lines=block.lines[:available])
+                    kept.append(partial)
+                    content_h += partial.height
             cut_by_height = True
             break
         block_h = block.height + 2 * TABLE_GAP
@@ -459,6 +838,41 @@ def _render(
                     anchor="la",
                 )
                 cy += BODY_LINE_H
+        elif isinstance(block, StyledBlock):
+            x0 = PAD + BODY_PAD_X
+            if block.kind == "quote":
+                draw.rectangle((x0, cy, x0 + 3, cy + block.height - 4), fill=INK_SOFT)
+            elif block.kind == "callout":
+                draw.rectangle(
+                    (x0 - 6, cy - 2, x0 + body_w + 6, cy + block.height - 2),
+                    outline=INK_SOFT,
+                    width=1,
+                )
+                if block.title:
+                    f_title = font_for(block.title, BODY_SIZE, bold=True)
+                    draw.text(
+                        (x0 + 2, cy + CALLOUT_PAD - 2),
+                        _fit(probe, block.title, f_title, body_w - 4),
+                        font=f_title,
+                        fill=INK,
+                        anchor="la",
+                    )
+                    cy += CALLOUT_TITLE_H
+            elif block.kind == "code":
+                draw.rectangle(
+                    (x0 - 4, cy - 2, x0 + body_w + 4, cy + block.height - 2),
+                    fill=PAPER_2,
+                )
+            for line in block.lines:
+                _draw_styled_line(draw, line, x0, cy, body_w)
+                cy += line.line_h
+        elif isinstance(block, RuleBlock):
+            draw.line(
+                (PAD + BODY_PAD_X, cy + 8, PAD + BODY_PAD_X + body_w, cy + 8),
+                fill=INK_SOFT,
+                width=1,
+            )
+            cy += block.height
         else:
             img.paste(block, (PAD + BODY_PAD_X, cy + TABLE_GAP))
             cy += block.height + 2 * TABLE_GAP
