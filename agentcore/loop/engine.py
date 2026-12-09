@@ -1,11 +1,13 @@
 import asyncio
+import copy
+import hashlib
 import json
 import logging
 import math
 import re
 import time
 from collections import Counter
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from agentcore import tz
 from agentcore.boolenv import env_bool
@@ -175,11 +177,17 @@ _TRUSTED_LOCAL_TOOLS = frozenset(
 # MediaWiki 在线直查技能（wiki_prts / wiki_blhx…）按站点动态注册，不在上面的
 # 静态名单里；wiki 正文同样是提示注入载体，经站点表精确判定（前缀防误伤）。
 _WIKI_SKILL_PREFIX = "wiki_"
+_MCP_SKILL_PREFIX = "mcp_"
+_LOCAL_MCP_TOOLS = frozenset({"mcp_draft", "mcp_status"})
+_MCP_INLINE_LIMIT = 2000
 
 
 def _result_needs_fence(func_name: str) -> bool:
     if func_name in _UNTRUSTED_TOOL_RESULTS:
         return True
+    if func_name.startswith(_MCP_SKILL_PREFIX):
+        # 本地草稿/状态不是服务端返回；其余 MCP 内容始终不可信。
+        return func_name not in _LOCAL_MCP_TOOLS
     if func_name.startswith(_WIKI_SKILL_PREFIX):
         from agentcore.skills.wiki_lookup import is_wiki_skill_name
 
@@ -214,9 +222,58 @@ _FENCE_SOURCE_DESC: dict[str, str] = {
 def _fence_source_desc(func_name: str) -> str:
     if func_name in _FENCE_SOURCE_DESC:
         return _FENCE_SOURCE_DESC[func_name]
+    if func_name.startswith(_MCP_SKILL_PREFIX):
+        return "MCP 服务端返回"
     if func_name.startswith(_WIKI_SKILL_PREFIX):
         return "社区 wiki 正文"
     return "工具输出"
+
+
+def _redact_mcp_args(func_name: str, args: Any) -> Any:
+    """MCP 长正文/编码值不进历史与日志；草稿正文永远只留长度与摘要。"""
+    if not func_name.startswith(_MCP_SKILL_PREFIX) or not isinstance(args, dict):
+        return args
+    redacted = dict(args)
+    for key, value in list(redacted.items()):
+        if not isinstance(value, str):
+            continue
+        if func_name == "mcp_draft" and key == "content":
+            digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+            redacted[key] = f"<draft {len(value)} chars sha256={digest}>"
+        elif (
+            key in {"content", "text", "body", "data", "bytes"}
+            and len(value) > _MCP_INLINE_LIMIT
+        ):
+            redacted[key] = f"<inline {len(value)} chars>"
+    return redacted
+
+
+def _history_tool_calls(tool_calls: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    for raw in tool_calls:
+        tc = copy.deepcopy(raw)
+        func = tc.get("function")
+        if not isinstance(func, dict):
+            out.append(tc)
+            continue
+        name = str(func.get("name") or "")
+        if not name.startswith(_MCP_SKILL_PREFIX):
+            out.append(tc)
+            continue
+        try:
+            args = json.loads(func.get("arguments") or "{}")
+        except Exception:
+            out.append(tc)
+            continue
+        redacted = _redact_mcp_args(name, args)
+        func["arguments"] = json.dumps(redacted, ensure_ascii=False, default=str)
+        out.append(tc)
+    return out
+
+
+def _tool_args_for_log(func_name: str, args: dict) -> str:
+    redacted = _redact_mcp_args(func_name, args)
+    return repr(redacted)
 
 
 def _valid_image_ref(image) -> bool:
@@ -1835,6 +1892,15 @@ class AgentEngine:
         tool_schemas = self.skills.get_schemas(
             user_id, group_id, perm_user_id=perm_user_id or None
         )
+        if unattended:
+            # MCP 每次调用都要自然语言确认；无人值守轮次不能偷偷获得该能力。
+            tool_schemas = [
+                schema
+                for schema in tool_schemas
+                if not str(schema.get("function", {}).get("name") or "").startswith(
+                    _MCP_SKILL_PREFIX
+                )
+            ]
         active_schemas = tool_schemas  # 抓取熔断后收窄（见下方 budget 分支）
         for step in range(self.max_iterations):
             if step > 0:
@@ -1896,9 +1962,10 @@ class AgentEngine:
                 # 不投递），用户视角是「这一轮白跑」。写在这里是为保证 tool
                 # 结果不成孤儿；继续执行同样安全——_sanitize_history 会
                 # 丢掉没有配对 assistant 的孤儿 tool 消息。
+                history_calls = _history_tool_calls(tool_calls)
                 try:
                     await self.memory.append_message(
-                        session_id, "assistant", "", tool_calls=tool_calls
+                        session_id, "assistant", "", tool_calls=history_calls
                     )
                 except Exception:
                     logger.exception("memory append failed for assistant tool_calls")
@@ -1906,7 +1973,7 @@ class AgentEngine:
                     {
                         "role": "assistant",
                         "content": "",
-                        "tool_calls": tool_calls,
+                        "tool_calls": history_calls,
                     }
                 )
                 calls: list[tuple[dict, str, dict]] = []
@@ -1957,6 +2024,8 @@ class AgentEngine:
 
                     if not func_name:
                         return _done("Error: tool call 缺少函数名，无法执行")
+                    if unattended and func_name.startswith(_MCP_SKILL_PREFIX):
+                        return _done("Error: MCP 技能在无人值守轮次中不可用")
                     if func_name in blocked_skills:
                         logger.info(
                             "skill blocked (fetch failure budget): %s", func_name
@@ -1989,7 +2058,9 @@ class AgentEngine:
                             "请先调用 search_web 或 search_multi，成功后再执行本工具。）"
                         )
                     logger.info(
-                        "skill call: %s %s", func_name, log_text(repr(func_args), 500)
+                        "skill call: %s %s",
+                        func_name,
+                        log_text(_tool_args_for_log(func_name, func_args), 500),
                     )
                     try:
                         return _done(

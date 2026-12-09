@@ -55,6 +55,8 @@
 | 工作区 | `fs_list/read/write/mkdir/delete`、`send_workspace_file`、`run_command` | **superuser** | 沙箱工作区（low 档只有读与只读命令子集，见「权限级别」一节） |
 | 远程 | `ssh_run` | **superuser** | SSH 登录 `.env` 登记的内网主机执行写死的只读诊断（见「SSH 远程只读诊断」一节） |
 | 家居 | `ha_state` / `ha_control` | **superuser** | Home Assistant 状态查询与设备控制：实体白名单登记、动作按 domain 枚举、敏感域两段确认（见「Home Assistant 智能家居」一节） |
+| MCP | `mcp_<server>_<tool>` / `mcp_resources_*` / `mcp_prompts_*` / `mcp_complete` | **superuser** | 通用 MCP 客户端：动态工具 + 资源/提示/补全 + 订阅/采样/roots/elicitation；每次远端调用需同一 user+chat 自然语言确认（见 [features-mcp.md](features-mcp.md)） |
+| MCP 本地辅助 | `mcp_draft` / `mcp_status` | **superuser** | 长正文一次性草稿句柄 / 连接与能力状态；草稿正文不进历史与日志 |
 | Shell | `run_shell` | **superuser** | `bash -c` 任意命令，**high 级专属**（见「run_shell」一节） |
 
 **`fetch_url` 的安全边界**：只允许 http/https；解析后的所有 IP 必须是公网地址，

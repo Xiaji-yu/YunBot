@@ -32,6 +32,8 @@ async def shutdown_agent(
     # E4（REVIEW 2026-11-02）：人格成长层的在飞任务取消。必须在 memory.aclose
     # **之前**（它写 PG 池），与 stats/archive flush 同槽位。
     growth_aclose: Callable[[], Awaitable[None]] | None = None,
+    # MCP 必须活到 debounce flush 之后、memory 关闭之前；确认中的工具调用可能仍在飞。
+    mcp_aclose: Callable[[], Awaitable[None]] | None = None,
     extra_closers: Iterable[Callable[[], Awaitable[None]]] = (),
 ) -> None:
     """停机收尾：停调度 → flush 防抖 → **flush 群统计 → flush 原文归档** → 关 memory 池 → 关闭共享连接。
@@ -45,6 +47,7 @@ async def shutdown_agent(
     """
     await _drain_scheduler(scheduler)
     await _flush_debouncer(debouncer)
+    await _run_closer(mcp_aclose, "mcp")
     await _run_flush(stats_flush)
     await _run_flush(archive_flush)
     await _run_growth_aclose(growth_aclose)
@@ -54,6 +57,15 @@ async def shutdown_agent(
             await closer()
         except Exception:
             logger.exception("shutdown closer failed: %r", closer)
+
+
+async def _run_closer(closer: Callable[[], Awaitable[None]] | None, label: str) -> None:
+    if closer is None:
+        return
+    try:
+        await closer()
+    except Exception:
+        logger.exception("shutdown closer failed: %s", label)
 
 
 async def _run_flush(flush: Callable[[], Awaitable[None]] | None) -> None:
