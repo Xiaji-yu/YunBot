@@ -73,6 +73,29 @@ async def test_dynamic_tool_requires_confirmation_then_executes(tmp_path, monkey
 
 
 @pytest.mark.asyncio
+async def test_read_only_dynamic_tool_executes_without_confirmation(tmp_path, monkeypatch):
+    tool = types.Tool(
+        name="list_posts",
+        description="List post summaries",
+        inputSchema={
+            "type": "object",
+            "properties": {"page": {"type": "integer"}},
+        },
+        annotations=types.ToolAnnotations(readOnlyHint=True),
+    )
+    manager, registry, gate, state, client = _manager(
+        tmp_path, monkeypatch, tools={"list_posts": tool}
+    )
+    register_server_tools(manager, state)
+    assert registry.skills["mcp_blog_list_posts"].read_only is True
+
+    result = await registry.execute("mcp_blog_list_posts", user_id="u1", page=1)
+    assert result == "ok"
+    assert client.calls == [("list_posts", {"page": 1})]
+    assert await gate.get(user_id="u1", chat_key="p:u1") is None
+
+
+@pytest.mark.asyncio
 async def test_dynamic_tool_permission_and_cron_denied(tmp_path, monkeypatch):
     tool = types.Tool(name="echo", inputSchema={"type": "object", "properties": {}})
     manager, registry, _gate, state, client = _manager(
