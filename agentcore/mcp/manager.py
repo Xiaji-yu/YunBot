@@ -101,14 +101,24 @@ class MCPManager:
         self.elicitation_handler = elicitation_handler
         self.states: dict[str, ServerState] = {}
         self._started = False
+        self._lifecycle_lock = asyncio.Lock()
 
     async def start(self) -> None:
+        async with self._lifecycle_lock:
+            await self._start_locked()
+
+    async def _start_locked(self) -> None:
         if self._started:
             return
         self._started = True
+        from agentcore.mcp.admin_skills import register_admin_skills
         from agentcore.mcp.skills import register_meta_skills
 
         register_meta_skills(self)
+        register_admin_skills(self)
+        self._spawn_states()
+
+    def _spawn_states(self) -> None:
         for config in self.configs:
             if not config.enabled:
                 continue
@@ -118,8 +128,7 @@ class MCPManager:
                 self._supervise(state), name=f"mcp-supervise:{config.id}"
             )
 
-    async def stop(self) -> None:
-        self._started = False
+    async def _stop_states(self) -> None:
         states = list(self.states.values())
         for state in states:
             state.stop.set()
@@ -133,7 +142,22 @@ class MCPManager:
             await self._disconnect(state)
             self._unregister_server(state)
         self.states.clear()
-        await self.drafts.cleanup()
+
+    async def reload(self, configs: Sequence[MCPServerConfig]) -> None:
+        """热替换 server 配置；保留 meta/admin 技能与草稿。"""
+        async with self._lifecycle_lock:
+            self.configs = tuple(configs)
+            if not self._started:
+                await self._start_locked()
+                return
+            await self._stop_states()
+            self._spawn_states()
+
+    async def stop(self) -> None:
+        async with self._lifecycle_lock:
+            self._started = False
+            await self._stop_states()
+            await self.drafts.cleanup()
 
     async def wait_ready(self, timeout: float = 15.0) -> None:
         if not self.states:

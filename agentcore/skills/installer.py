@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 from agentcore.skills.manifest import RE_NAME, SkillManifest
@@ -41,6 +42,7 @@ class SkillInstaller:
         manifest.validate()
         target = self.skills_dir / f"{manifest.name}.yaml"
         target.write_text(manifest.to_yaml(), encoding="utf-8")
+        os.chmod(target, 0o600)
         self._cache[manifest.name] = manifest
         logger.info("Installed skill: %s -> %s", manifest.name, target)
 

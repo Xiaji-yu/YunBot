@@ -53,7 +53,24 @@
 }
 ```
 
-配置损坏或单个 server 连接失败只降级 MCP 功能，不阻断 bot 启动。修改配置后需重启进程。
+配置损坏或单个 server 连接失败只降级 MCP 功能，不阻断 bot 启动。手工修改文件后可用超管技能 `mcp_config_reload` 热重载，失败时再重启进程。
+
+## 聊天内配置（超管私聊）
+
+超管私聊可以直接用自然语言让 bot 增删改 MCP server，不需要登录服务器：
+
+| 技能 | 作用 |
+|---|---|
+| `mcp_config_list` | 列出已配置 server（不含 token/header 值） |
+| `mcp_config_show` | 查看单个 server 的端点与启用状态 |
+| `mcp_config_save` | 新增或更新 HTTP/SSE server（token 省略保留、空串清除） |
+| `mcp_config_remove` | 删除 server |
+| `mcp_config_enable` | 启用/停用 server |
+| `mcp_config_reload` | 从磁盘重载并重连 |
+
+写操作和远端 MCP 调用一样先展示摘要，回复“确认”才落盘；落盘使用原子写 0600，随后热重载，不需要重启。聊天内只开放 HTTP/SSE，stdio（等于任意命令执行）仍需 SSH 改配置并重启。URL 会做内网/保留地址检查，命中时在确认摘要里明确警告，但不会阻止有意的内网部署。
+
+> token 不会回显，但通过聊天发送的 token 会出现在本轮模型上下文中；优先使用 `env:NAME` 引用 `.env`，避免把长期凭据直接贴在聊天里。
 
 ## 权限与确认
 

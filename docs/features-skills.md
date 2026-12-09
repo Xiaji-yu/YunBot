@@ -57,6 +57,8 @@
 | 家居 | `ha_state` / `ha_control` | **superuser** | Home Assistant 状态查询与设备控制：实体白名单登记、动作按 domain 枚举、敏感域两段确认（见「Home Assistant 智能家居」一节） |
 | MCP | `mcp_<server>_<tool>` / `mcp_resources_*` / `mcp_prompts_*` / `mcp_complete` | **superuser** | 通用 MCP 客户端：动态工具 + 资源/提示/补全 + 订阅/采样/roots/elicitation；每次远端调用需同一 user+chat 自然语言确认（见 [features-mcp.md](features-mcp.md)） |
 | MCP 本地辅助 | `mcp_draft` / `mcp_status` | **superuser** | 长正文一次性草稿句柄 / 连接与能力状态；草稿正文不进历史与日志 |
+| MCP 配置 | `mcp_config_list` / `mcp_config_show` / `mcp_config_save` / `mcp_config_remove` / `mcp_config_enable` / `mcp_config_reload` | **superuser** | 超管私聊聊天内管理 MCP server；写操作二次确认，保存后热重载；仅 HTTP/SSE，stdio 仍走 SSH |
+| Skill 配置 | `skill_config_list` / `skill_config_get` / `skill_config_create` / `skill_config_update` / `skill_config_delete` | **superuser** | 超管私聊创建/修改/删除 **prompt 型** YAML 技能，写盘 0600 并热加载；tool 型代码技能仍走 SSH 审核 |
 | Shell | `run_shell` | **superuser** | `bash -c` 任意命令，**high 级专属**（见「run_shell」一节） |
 
 **`fetch_url` 的安全边界**：只允许 http/https；解析后的所有 IP 必须是公网地址，
@@ -342,6 +344,17 @@ WARNING 跳过，不阻断启动；④ 默认 `read_only=False`（引擎据此�
 > 想分享给别人的「能力」可以跟踪入库（opt-in 形态与内置技能一致），
 > 自家设备表 / 后台 action 表这类**数据**留在本地 `.py` + `.env`。
 
+
+## 聊天内配置（超管私聊）
+
+除下面的确定性命令外，超管也可以直接用自然语言让 bot 管理 **prompt 型**技能：说“帮我建一个每日总结技能，提示词是……”，模型会调用 `skill_config_create`；修改/删除同理。落盘位置仍是 `AGENT_SKILLS_DIR` 下的 `*.yaml`（0600），提交后立即热加载。
+
+安全边界：
+
+- 只允许 `type=prompt`，不接受聊天内容写 `data/skills/*.py`（那等于任意代码执行）。
+- `permission` 只允许 `public` / `superuser`；`guest=true` 只能用于 `public`。
+- 名字按 `RE_NAME` 校验，描述 ≤500 字、提示词 ≤20000 字；不能覆盖代码注册的内置工具。
+- 仍不支持「发链接自动安装」：prompt 正文会进 system prompt，必须由超管主动要求写入。
 
 ## 技能管理命令
 
