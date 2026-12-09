@@ -73,7 +73,9 @@ async def test_dynamic_tool_requires_confirmation_then_executes(tmp_path, monkey
 
 
 @pytest.mark.asyncio
-async def test_read_only_dynamic_tool_executes_without_confirmation(tmp_path, monkeypatch):
+async def test_read_only_dynamic_tool_executes_without_confirmation(
+    tmp_path, monkeypatch
+):
     tool = types.Tool(
         name="list_posts",
         description="List post summaries",
