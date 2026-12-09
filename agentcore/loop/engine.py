@@ -488,6 +488,9 @@ _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]")
 _PER_MESSAGE_OVERHEAD_TOKENS = 4
 # 摘要器单次输入的行数上限；超出的更早行留待下轮续摘（H1，见 _summarize_messages）
 _SUMMARY_MAX_LINES = 200
+# 单条消息进摘要 prompt 的字符上限：长引用/转发/长回复不截断会把摘要 prompt
+# 撑到几十万字符（摘要 max_tokens 固定，输入越界只会让上游 400 或费用失控）
+_SUMMARY_LINE_MAX_CHARS = 1000
 # 摘要关闭时保留旧 get_history() 的 20 条窗口；summary_fetch_limit 只服务于摘要抓取，
 # 复用它会绕过 history_token_budget 并把单轮历史放大到 200 条。
 _SUMMARY_DISABLED_HISTORY_LIMIT = 20
@@ -503,6 +506,15 @@ def _estimate_tokens(text: str) -> int:
         return 0
     cjk = len(_CJK_RE.findall(text))
     return cjk + (len(text) - cjk) // 4
+
+
+def _should_extract_facts(message: str) -> bool:
+    """廉价预筛：纯空白/纯符号消息不进入事实抽取。
+
+    只做确定性判断，避免把“你好”这类短寒暄也跳过——历史用例与用户预期
+    都依赖它仍触发一次抽取；真正省调用要靠后台化或按会话采样。
+    """
+    return any(ch.isalnum() for ch in (message or ""))
 
 
 # 历史时间前缀的 token 津贴（M10，见 _message_tokens）：取跨日最长形态
@@ -1164,6 +1176,8 @@ class AgentEngine:
     ) -> None:
         if self.embedding is None or not self.extract_facts:
             return
+        if not _should_extract_facts(message):
+            return
         try:
             from agentcore.memory.facts import extract_facts_from_message
 
@@ -1351,6 +1365,8 @@ class AgentEngine:
             content = (m.get("content") or "").strip()
             if mid is None or not role or not content:
                 continue  # tool 过程性消息（或无 id）不进摘要
+            if len(content) > _SUMMARY_LINE_MAX_CHARS:
+                content = content[: _SUMMARY_LINE_MAX_CHARS - 1] + "…"
             lines.append((int(mid), f"{role}：{content}"))
         if not lines:
             return None, None
@@ -1434,6 +1450,10 @@ class AgentEngine:
                 "summary fetch failed; treating as no summary", exc_info=True
             )
             old_summary, wm = "", 0
+        # 水位已到保留窗口起点（或越过）时，开区间内不可能再有消息；跳过
+        # 这次必然为空的区间查询（默认每轮都发一条 DB 往返）。
+        if int(wm or 0) >= int(kept_first_id) - 1:
+            return _format_summary(old_summary)
         try:
             to_summarize = await self.memory.get_session_messages_between(
                 session_id, after_id=wm or 0, before_id=int(kept_first_id)
@@ -1705,22 +1725,34 @@ class AgentEngine:
         # _recall_facts 与 KB 检索会各自回退再嵌一次（单轮最多 3 次尝试），
         # 仅故障时多一轮重试延迟，换取两处独立降级语义不变；端点恢复即回单次。
         query_embedding: list[float] | None = None
-        if has_text and self.embedding is not None:
-            try:
-                query_embedding = await self.embedding.embed(user_message)
-            except Exception:
-                logger.exception("query embedding failed")
-                query_embedding = None
         if has_text:
+
+            async def _embed_query() -> list[float] | None:
+                if self.embedding is None:
+                    return None
+                try:
+                    return await self.embedding.embed(user_message)
+                except Exception:
+                    logger.exception("query embedding failed")
+                    return None
+
+            # 查询向量与事实抽取互不依赖：embedding 是远程/本地计算，事实抽取是
+            # 一次 LLM 生成，串行等待等于白送一个 RTT。_remember_facts 只做写入，
+            # 等两者都完成后再召回，仍保持「同一轮可见」语义。
+            tasks = [_embed_query()]
             if (extract_source or "").strip():
-                await self._remember_facts(
-                    user_id,
-                    session_id,
-                    _AT_PLACEHOLDER_RE.sub("", extract_source),
+                tasks.append(
+                    self._remember_facts(
+                        user_id,
+                        session_id,
+                        _AT_PLACEHOLDER_RE.sub("", extract_source),
+                    )
                 )
+            results = await asyncio.gather(*tasks)
+            query_embedding = results[0]
             # 前奏读取相互独立（facts 召回 / 人格文件 / 成长记录 / KB 检索都是纯读），
-            # 并发收集省掉串行 RTT；facts 的「写→读」依赖（_remember_facts）已在上面
-            # await 完成，故可与其余纯读一起并发
+            # 并发收集省掉串行 RTT；facts 的「写→读」依赖（_remember_facts）已在上方
+            # gather 完成，故可与其余纯读一起并发
             long_term, persona_text, growth_raw, knowledge_block = await asyncio.gather(
                 self._recall_facts(
                     user_id,

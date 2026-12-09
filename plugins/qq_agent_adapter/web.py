@@ -90,6 +90,20 @@ _GROUP_STATS_WORDS = 30
 _HISTORY_TTL = 60.0
 _history_cache: dict[str, Any] = {"at": 0.0, "value": None}
 
+# 群统计每个窗口要按群跑多条聚合查询，5s 轮询下按 TTL 复用；缓存绑定
+# store 对象身份，测试/重启换 store 时不会串到旧数据。
+_GROUP_STATS_TTL = 60.0
+_group_stats_cache: dict[str, Any] = {
+    "at": 0.0,
+    "store": None,
+    "key": None,
+    "value": None,
+}
+
+# 知识库总量是两条 COUNT，overview 每 5s 拉一次没必要重复算
+_KB_STATS_TTL = 60.0
+_kb_stats_cache: dict[str, Any] = {"at": 0.0, "kb": None, "value": None}
+
 # ---------- 受控写入（D2-1）+ 登录会话 ----------
 # 门禁定稿（BACKLOG D 组）：AGENT_WEB_ALLOW_CIDRS 已配置 **且** AGENT_WEB_WRITE=1，
 # 缺一写路由整体不挂载（比读面更严的 fail-closed）。
@@ -526,7 +540,16 @@ async def build_overview() -> dict:
         if kb is None:
             out["kb"] = None
         else:
-            out["kb"] = {"stats": await kb.stats(), "describe": kb.describe()}
+            now = time.monotonic()
+            if (
+                _kb_stats_cache["kb"] is kb
+                and now - _kb_stats_cache["at"] < _KB_STATS_TTL
+            ):
+                stats = _kb_stats_cache["value"]
+            else:
+                stats = await kb.stats()
+                _kb_stats_cache.update(at=now, kb=kb, value=stats)
+            out["kb"] = {"stats": stats, "describe": kb.describe()}
     except Exception as e:
         out["kb"] = None
         _fail("kb", e)
@@ -985,11 +1008,30 @@ async def build_group_stats() -> dict:
         store = getattr(get_driver(), "_agent_group_stats_store", None)
         if store is None:
             return out  # 功能开着但 store 没装配（启动降级）：空 groups
+        cache_key = (
+            last_start.isoformat(),
+            last_end.isoformat(),
+            cur_start.isoformat(),
+            cur_end.isoformat(),
+        )
+        now = time.monotonic()
+        if (
+            _group_stats_cache["store"] is store
+            and _group_stats_cache["key"] == cache_key
+            and now - _group_stats_cache["at"] < _GROUP_STATS_TTL
+        ):
+            cached = _group_stats_cache["value"]
+            out["groups"] = cached["groups"]
+            out["windows"][0]["groups"] = cached["windows"][0]["groups"]
+            out["windows"][1]["groups"] = cached["windows"][1]["groups"]
+            out["generated_at"] = time.time()
+            return out
         last_groups = await _collect_group_stats(store, last_start, last_end)
         current_groups = await _collect_group_stats(store, cur_start, cur_end)
         out["groups"] = last_groups
         out["windows"][0]["groups"] = last_groups
         out["windows"][1]["groups"] = current_groups
+        _group_stats_cache.update(at=now, store=store, key=cache_key, value=out)
     except Exception as e:
         # 取数失败不拖垮整个面：带上错误标记，页面其余部分照常渲染
         out["error"] = type(e).__name__
@@ -2549,6 +2591,7 @@ function stat(k, v, x) {
 
 let view = "overview";
 let lastSettings = null;
+let statsState = { at: 0 };
 function setView(v) {
   view = v;
   const tabs = [["overview", "Overview", "overviewView"], ["settings", "Settings", "settingsView"], ["model", "Model", "modelView"], ["persona", "Persona", "personaView"], ["memory", "Memory", "memoryView"], ["backup", "Backup", "backupView"], ["stats", "Stats", "statsView"], ["nudge", "Nudge", "nudgeView"], ["cron", "Cron", "cronView"], ["logs", "Logs", "logsView"]];
@@ -2567,6 +2610,7 @@ function setView(v) {
   }
   if (v === "logs") logState.dirty = true; // 进入日志视图强制首刷
   if (v === "memory") nebState.dirty = true; // 星云只在进入/手刷时取数
+  if (v === "stats") statsState.at = 0; // 进入统计视图强制首刷
   load();
 }
 
@@ -2592,6 +2636,8 @@ async function doLoad() {
   // 记忆星云同理：只在进入视图/手动刷新时取数，不跟 5s 轮询（它是观赏图，不是状态面）
   if (view === "memory" && !nebState.dirty) return;
   nebState.dirty = false;
+  // 统计页聚合查询重：5s 轮询只当刷新心跳，实际取数按 60s 节流
+  if (view === "stats" && Date.now() - statsState.at < 60000) return;
   let d;
   try {
     const url = view === "settings" || view === "model" ? "api/settings" : view === "persona" ? "api/personas" : view === "backup" ? "api/backup" : view === "nudge" ? "api/nudge" : view === "cron" ? "api/cron" : view === "logs" ? logUrl() : view === "stats" ? "api/group-stats" : view === "memory" ? "api/memory/nebula" + (nebState.force ? "?refresh=1" : "") : "api/overview";
@@ -2623,7 +2669,7 @@ async function doLoad() {
   if (view === "persona") { renderPersonaView(d); return; }
   if (view === "backup") { renderBackup(d); return; }
   if (view === "logs") { await renderLogs(d); return; }
-  if (view === "stats") { renderStats(d); return; }
+  if (view === "stats") { statsState.at = Date.now(); renderStats(d); return; }
   if (view === "nudge") { renderNudge(d); return; }
   if (view === "cron") { renderCron(d); return; }
   if (view === "memory") { renderMemory(d); return; }

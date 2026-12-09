@@ -275,8 +275,15 @@ async def handle_group_record(event: MessageEvent):
         # **合并转发整条不采集**——转发内容是别人的历史发言，计到转发者头上
         # 会同时扭曲榜单与词云（产品需求明确排除）。引用（reply）照常计入：
         # _plain_text 只取 text 段，被引内容本来就不在 plain 里。
-        if groupstats.enabled() and extract_forward_id(segs) is None:
-            groupstats.record(
+        stats_on = groupstats.enabled()
+        archive_on = groupstats.archive_enabled()
+        # 同一条消息只扫一次段；统计与归档共用这个结果。
+        forward_id = extract_forward_id(segs) if (stats_on or archive_on) else None
+        if stats_on and forward_id is None:
+            # jieba 分词是纯 CPU 同步操作（实测 35 字约 2.4ms、202 字约 10.7ms），
+            # 留在事件循环里会逐条阻塞其它会话；放线程池，record 内部用锁保护聚合。
+            await asyncio.to_thread(
+                groupstats.record,
                 str(event.group_id),
                 str(event.get_user_id()),
                 who,
@@ -285,7 +292,7 @@ async def handle_group_record(event: MessageEvent):
         # 群消息原文归档（独立开关 opt-in）：合并转发**照常归档一行**——
         # 不展开转发内容（要调协议端 API 且是他人历史发言），只记 forward_id；
         # 点评用「转发次数」这个数字维度表达习惯，不碰内容。
-        if groupstats.archive_enabled():
+        if archive_on:
             groupstats.record_raw(
                 group_id=str(event.group_id),
                 user_id=str(event.get_user_id()),
@@ -294,7 +301,7 @@ async def handle_group_record(event: MessageEvent):
                 text=plain,
                 ts=time.time(),
                 has_image=has_image,
-                forward_id=extract_forward_id(segs) or "",
+                forward_id=forward_id or "",
                 reply_to=groupstats.reply_to_of(segs),
             )
     except Exception:
