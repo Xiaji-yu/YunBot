@@ -3,11 +3,16 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
-## [Unreleased]
+## [1.5.0] - 2026-12-09
 
 ### 新增
 
+- **Markdown / Obsidian 文字卡片渲染**：`render_text_image` 支持粗体、斜体、粗斜体、删除线、高亮、行内代码、链接、wiki 链接、标签、无序/有序/任务列表、引用、代码围栏、Obsidian callout 与分隔线；YAML frontmatter 与 `%%注释%%` 不渲染，`![[图片]]` 只显示文件名占位、不读取本地文件，HTML 不执行。表格仍走 `render_table_png`，原有字数与画布高度限制不变。
 - **MCP Web 配置页**：`/agent-web` 新增「MCP」标签，支持 server 列表、连接状态、新增/编辑/删除与测试连接；凭据只写不回显，保存走两段确认、审计和改前备份，重启后生效。
+
+### 安全
+
+- Markdown 渲染只做纯文本绘制，不联网、不加载本地图片、不执行 HTML；仍受 6000 字软上限、12000 字硬上限与 4000px 画布高度约束。
 
 ## [1.4.0] - 2026-12-09
 
