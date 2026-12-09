@@ -1,9 +1,9 @@
 """采集器：群消息 → 内存聚合 → 定期 flush 到 store。
 
 为什么中间要一层内存聚合：每条群消息直接写库会把 PG 连接池打满（活跃群
-秒级十几条）。采集在**事件循环里同步完成**（纯 dict 累加，无 await 无 IO，
-单事件循环下天然原子——与 group_context 环形缓冲同款论证），flush 按周期
-（默认 30s）批量 upsert，一次几百行。
+秒级十几条）。采集是纯 dict 累加、无 await 无 IO；调用方可用
+``asyncio.to_thread`` 把 jieba 分词移出事件循环，聚合本身用 RLock 与 flush
+互斥，flush 按周期（默认 30s）批量 upsert，一次几百行。
 
 flush 失败不丢数据：先换出待写批次再写，失败后合并回内存，与下一批一起重试。
 upsert 语义是「+=」，重试安全的含义随**失败点**而变（REVIEW 2026-11-02 A1）：
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from datetime import date, datetime
 
@@ -38,7 +39,7 @@ def _day_of(ts: float | None) -> date:
 
 
 class StatsCollector:
-    """进程内聚合器。record() 同步、O(1)；flush() 异步、可失败重试。"""
+    """进程内聚合器。record() 同步、O(1)（可在线程池调用）；flush() 异步、可失败重试。"""
 
     def __init__(
         self,
@@ -57,6 +58,9 @@ class StatsCollector:
         self._daily: dict[tuple[str, str, date], dict] = {}
         self._words: dict[tuple[str, date, str], int] = {}
         self._last_retention_day: date | None = None
+        # record 现在可能跑在 asyncio.to_thread 里（jieba 分词移出事件循环），
+        # 与 flush 的快照/换出、失败合并回内存共享同一份聚合，必须显式互斥。
+        self._lock = threading.RLock()
 
     # ----------------------------------------------------------- 采集（同步）
 
@@ -74,6 +78,17 @@ class StatsCollector:
         不采集**（fail-closed，与 acl「空集合表示没有群允许」一致）——旧实现
         空集放行等于全量采集所有群消息，与同键的聊天面语义相反。
         """
+        with self._lock:
+            self._record_locked(group_id, user_id, nickname, text, ts)
+
+    def _record_locked(
+        self,
+        group_id: str,
+        user_id: str,
+        nickname: str,
+        text: str,
+        ts: float | None = None,
+    ) -> None:
         gid = str(group_id or "")
         uid = str(user_id or "")
         if not gid or not uid:
@@ -120,17 +135,18 @@ class StatsCollector:
         两个 upsert 分开 try：PG 侧各自开事务，daily 成功后 words 失败时
         daily 已提交，只能合并 words（A1，见模块 docstring）。
         """
-        if not self._daily and not self._words:
+        with self._lock:
+            daily_rows = list(self._daily.values())
+            word_rows = [
+                {"group_id": gid, "day": day, "word": word, "count": count}
+                for (gid, day, word), count in self._words.items()
+            ]
+            # 先换出再写：await 期间新到的消息进新批次，不与本批混淆
+            self._daily = {}
+            self._words = {}
+        if not daily_rows and not word_rows:
             await self._maybe_retention()
             return
-        daily_rows = list(self._daily.values())
-        word_rows = [
-            {"group_id": gid, "day": day, "word": word, "count": count}
-            for (gid, day, word), count in self._words.items()
-        ]
-        # 先换出再写：await 期间新到的消息进新批次，不与本批混淆
-        self._daily = {}
-        self._words = {}
         try:
             await self.store.upsert_daily(daily_rows)
         except asyncio.CancelledError:
@@ -156,29 +172,30 @@ class StatsCollector:
         await self._maybe_retention()
 
     def _merge_back(self, daily_rows: list[dict], word_rows: list[dict]) -> None:
-        for r in daily_rows:
-            key = (r["group_id"], r["user_id"], r["day"])
-            cur = self._daily.setdefault(
-                key,
-                {
-                    "group_id": key[0],
-                    "user_id": key[1],
-                    "day": key[2],
-                    "nickname": "",
-                    "msgs": 0,
-                    "chars": 0,
-                    "hours": {},
-                },
-            )
-            if r.get("nickname"):
-                cur["nickname"] = r["nickname"]
-            cur["msgs"] += r["msgs"]
-            cur["chars"] += r["chars"]
-            for h, n in (r.get("hours") or {}).items():
-                cur["hours"][h] = cur["hours"].get(h, 0) + n
-        for r in word_rows:
-            key = (r["group_id"], r["day"], r["word"])
-            self._words[key] = self._words.get(key, 0) + r["count"]
+        with self._lock:
+            for r in daily_rows:
+                key = (r["group_id"], r["user_id"], r["day"])
+                cur = self._daily.setdefault(
+                    key,
+                    {
+                        "group_id": key[0],
+                        "user_id": key[1],
+                        "day": key[2],
+                        "nickname": "",
+                        "msgs": 0,
+                        "chars": 0,
+                        "hours": {},
+                    },
+                )
+                if r.get("nickname"):
+                    cur["nickname"] = r["nickname"]
+                cur["msgs"] += r["msgs"]
+                cur["chars"] += r["chars"]
+                for h, n in (r.get("hours") or {}).items():
+                    cur["hours"][h] = cur["hours"].get(h, 0) + n
+            for r in word_rows:
+                key = (r["group_id"], r["day"], r["word"])
+                self._words[key] = self._words.get(key, 0) + r["count"]
 
     async def _maybe_retention(self) -> None:
         """retention 清理：**每天最多一次**（DELETE 虽走 day 索引也别 30s 一次）。
@@ -187,9 +204,10 @@ class StatsCollector:
         （不合并回内存——那是写入批次的事，清理失败下个自然日自然重试）。
         """
         today = tz.today_date()
-        if self._last_retention_day == today:
-            return
-        self._last_retention_day = today
+        with self._lock:
+            if self._last_retention_day == today:
+                return
+            self._last_retention_day = today
         # A4（REVIEW 2026-11-02）：delete_before 删 day < cutoff ⇒ 保留
         # [today-N+1, today] 共 N 天（少这个 +1 会留 N+1 天）。
         cutoff = date.fromordinal(today.toordinal() - self._retention_days + 1)
@@ -202,4 +220,5 @@ class StatsCollector:
 
     def pending(self) -> tuple[int, int]:
         """待落库的 (daily 行数, 词条数)——测试与 /status 诊断用。"""
-        return len(self._daily), len(self._words)
+        with self._lock:
+            return len(self._daily), len(self._words)

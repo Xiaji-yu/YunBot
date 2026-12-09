@@ -826,6 +826,21 @@ async def _process_images(
     for j, _m in enumerate(unusable, len(ordered) + 1):
         notes.append(f"[图片{j} 无可用图片数据（url 缺失或不在白名单），已忽略]")
 
+    async def _load(item: MediaItem):
+        """抓取单张图并保留失败类型；异常延迟到按序处理时再抛，保证 note 顺序。"""
+        if not item.url:
+            return None
+        try:
+            return "ok", await fetch_image_bytes(item.url)
+        except ImageTooLargeError as exc:
+            return "too_large", exc
+        except Exception as exc:
+            return "error", exc
+
+    # 前 N 张并发抓取：网络 RTT 是串行的主要成本；上限 3 张，内存/配额可控。
+    # 后续仍按原顺序处理（预算、data URL、落盘），语义与串行版一致。
+    prefetched = await asyncio.gather(*[_load(m) for m in ordered[:MAX_PER_MESSAGE]])
+
     extra_images: list[str] = []
     max_one = _vision_max_image_bytes()
     total_budget = _vision_total_bytes()
@@ -836,16 +851,21 @@ async def _process_images(
             break
         raw: bytes | None = None
         ctype = ""
-        if item.url:
-            try:
-                fetched = await fetch_image_bytes(item.url)
-            except ImageTooLargeError:
+        loaded = prefetched[i - 1] if i <= len(prefetched) else None
+        if loaded is None and i > len(prefetched):
+            loaded = await _load(item)
+        if loaded is not None:
+            kind, payload = loaded
+            if kind == "error":
+                raise payload
+            if kind == "too_large":
                 # F2（REVIEW 2026-11-02）：超限必须丢弃，**不能**落 URL 直传
                 # 兜底——否则 AGENT_VISION_MAX_* 识图预算被完全架空（provider
                 # 会去拉任意大的原图），而下方预算守卫只在 raw 非空时生效。
                 # base64 路径超预算的对应文案见下一分支。
                 notes.append(f"[图片{i} 超过识图大小上限，已忽略]")
                 continue
+            fetched = payload
             if fetched is not None:
                 raw, ctype = fetched
         if raw is None and item.file.startswith("base64://"):
