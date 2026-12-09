@@ -1,7 +1,8 @@
 """cron 定时任务（jobs.json / agent_turn）——出沙箱落点、state 拆 sidecar、
 投递白名单（M1）、会话隔离（M2）、崩溃窗口不重投（L3）。
 
-来源：AC-group-guest-mode.md D2/D4（P2 批，骨架移植自 UGREEN a7e221b 并改造）。
+来源：AC-group-guest-mode.md D2/D4（P2 批，骨架移植自 UGREEN a7e221b 并改造）；
+cron 联网意图分类回归来自 33a453c 审查。
 """
 
 from __future__ import annotations
@@ -15,7 +16,11 @@ from pathlib import Path
 import pytest
 
 from agentcore.scheduler import jobs as jobs_mod
-from agentcore.scheduler.agent_turn import AgentTurnRunner, _target_allowed
+from agentcore.scheduler.agent_turn import (
+    AgentTurnRunner,
+    _classify_search_task,
+    _target_allowed,
+)
 
 
 def _job_raw(**over) -> dict:
@@ -346,20 +351,56 @@ class TestAgentTurn:
         assert ctx["route_override"] == "cron:j1"
         assert ctx["search_policy"] == "auto", "普通任务由模型按正文判断是否联网"
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("message", "expected"),
         [
             ("生成每日 AI 与科技资讯摘要", "required"),
             ("查询今天的天气并给出建议", "required"),
+            ("总结今天油价", "required"),
+            ("生成今日头条摘要", "required"),
+            ("查询当前气温", "required"),
+            ("最近发生了什么", "required"),
+            ("查询今天股市行情并给出建议", "required"),
+            ("将今日头条整理成文件发送", "required"),
+            ("把今天油价整理成文件发给我", "required"),
+            ("不要联网，把备忘录文件发给我", "off"),
+            ("不联网，发送 report.md", "off"),
+            ("无需搜索，直接发送文件", "off"),
+            ("离线执行，不要搜索，把报告发给我", "off"),
+            ("不要搜索本地文件，联网查最新新闻", "required"),
             ("把 memorandum.md 的完整内容发给我", "off"),
             ("今天把备忘录文件推送给我", "off"),
             ("把更新后的备忘录文件发给我", "off"),
+            ("把最新的备忘录文件发给我", "off"),
+            ("把周报.pdf 推送给我", "off"),
+            ("发送价格表.xlsx", "off"),
+            ("把 search.log 发给我", "off"),
+            ("发送最新生成的 report.md", "off"),
+            ("把写好的 report.md 发我", "off"),
+            ("给我发文件", "off"),
+            ("把文件给我", "off"),
+            ("send me the file", "off"),
             ("执行本地脚本并把输出发给我", "auto"),
+            ("执行本地脚本更新配置并发送结果", "auto"),
+            ("用 curl 检查本地服务并发送结果", "auto"),
+            ("更新 webhook 配置", "auto"),
+            ("更新本地依赖", "auto"),
+            ("读取这个网页并保存到本地", "auto"),
+            ("打开链接并总结内容", "auto"),
+            ("发布本地脚本", "auto"),
+            ("把更新后的 data.json 发给我", "off"),
         ],
     )
-    async def test_search_policy_from_task_prompt(self, tmp_path, message, expected):
-        """显式时效任务强制联网；纯文件投递不搜；其余交给模型判断。"""
+    def test_search_policy_classification(self, message, expected):
+        """显式指令、纯文件投递、本地任务与时效信息必须分开识别。"""
+        policy, reason = _classify_search_task(message)
+        assert policy == expected
+        assert reason, "分类理由要能解释给 LLM，不能只返回一个标签"
+
+    @pytest.mark.asyncio
+    async def test_search_policy_and_reason_from_task_prompt(self, tmp_path):
+        """run_job 把策略与理由一并交给 engine，供 prompt 解释真实意图。"""
+        message = "不要联网，把备忘录文件发给我"
         p = self._write_job(
             tmp_path,
             payload={
@@ -373,7 +414,8 @@ class TestAgentTurn:
         runner = AgentTurnRunner(engine, _FakeSink(), jobs_path=p)
         jobs, _ = jobs_mod.load(p)
         assert await runner.run_job(jobs[0]) == "ok"
-        assert engine.contexts[0]["search_policy"] == expected
+        assert engine.contexts[0]["search_policy"] == "off"
+        assert "离线" in engine.contexts[0]["search_policy_reason"]
 
     @pytest.mark.asyncio
     async def test_m2_identity_pseudo_user_and_unattended_flag(self, tmp_path):
