@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from pathlib import Path
 
@@ -36,6 +37,46 @@ from agentcore.scheduler.jobs import CronJob, parse_target, update_state
 from agentcore.scheduler.notify_budget import get_notify_budget
 
 logger = logging.getLogger(__name__)
+
+# 高置信时效词直接走强制搜索，避免模型把“最新/资讯”类任务当成普通聊天、
+# 用训练记忆补写。其余任务不靠关键词一刀切，交给 engine 的智能联网提示判断。
+_SEARCH_REQUIRED_RE = re.compile(
+    r"最新|时效|新闻|资讯|实时|快讯|播报|早报|晚报|周报|月报|年报|简报|"
+    r"价格|股价|汇率|天气|赛事|比分|热搜|趋势|搜索|联网|"
+    r"科技动态|行业动态|市场动态|"
+    r"latest|news|weather|stock|price|search|web",
+    re.IGNORECASE,
+)
+_SEARCH_MAYBE_RE = re.compile(
+    r"发布|上线|更新|来源|网页|网站|链接|url|release|update",
+    re.IGNORECASE,
+)
+_FILE_DELIVERY_RE = re.compile(
+    r"(?:发送|投递|推送|发出|发一下|发给我|发我|发到|分享).{0,24}"
+    r"(?:文件|附件|\.(?:md|txt|pdf|docx?|xlsx?|csv|zip|png|jpe?g))|"
+    r"(?:文件|附件|\.(?:md|txt|pdf|docx?|xlsx?|csv|zip|png|jpe?g)).{0,24}"
+    r"(?:发送|投递|推送|发出|发一下|发给我|发我|发到|分享)|"
+    r"send\s+(?:the\s+)?file|send\s+.{0,24}\.(?:md|txt|pdf|docx?|xlsx?|csv|zip)",
+    re.IGNORECASE,
+)
+
+
+def _search_policy_for_task(message: str) -> str:
+    """cron 联网策略：required（强制）/ off（本地文件投递）/ auto（模型判断）。
+
+    只把明确时效词设为 required；文件投递且不含时效词设为 off；其余留给
+    engine 的智能联网提示，避免“今天发送备忘录文件”被“今天”误伤成必须搜网。
+    """
+    text = (message or "").strip()
+    if not text:
+        return "auto"
+    if _SEARCH_REQUIRED_RE.search(text):
+        return "required"
+    if _FILE_DELIVERY_RE.search(text):
+        return "off"
+    if _SEARCH_MAYBE_RE.search(text):
+        return "required"
+    return "auto"
 
 
 def _zone_for(tz_name: str | None):
@@ -292,12 +333,19 @@ class AgentTurnRunner:
         # 历史、摘要、成本账一概不碰。轮次身份用伪用户 cron:<job_id>（非超管），
         # 无人值守轮次一概看不到 superuser 技能（私聊目标也不例外）；
         # unattended 供 engine 跳过 growth（不写任何用户的成长层）。
+        search_policy = _search_policy_for_task(job.message)
+        logger.info(
+            "cron job %s (%s) search policy=%s", job.id, job.name, search_policy
+        )
         context = {
             "user_id": f"cron:{job.id}",
             "group_id": str(ident) if kind == "group" else "",
             "session_override": f"cron:{job.id}",
             "route_override": f"cron:{job.id}",
             "unattended": True,
+            # required 由 engine 强制成功搜索；off/auto 由任务正文与智能联网
+            # 提示决定，纯文件投递不会被强行拖去搜网。
+            "search_policy": search_policy,
             # 主动投递类技能（发文件/图片）的目标会话：无人值守轮次的轮次
             # 身份是伪用户，直接拿 user_id 当投递目标必然失败——技能级产物
             # 的去处只能是 job.to。只解耦「投给谁」，不改权限轴（伪用户
