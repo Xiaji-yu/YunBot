@@ -91,6 +91,7 @@ async def _close_agent():
     await shutdown_agent(
         debouncer=deb,
         memory=getattr(driver, "_agent_memory", None),
+        mcp_aclose=getattr(driver, "_agent_mcp_aclose", None),
         extra_closers=(_close_shared_llm, _close_search, _close_wiki),
     )
 

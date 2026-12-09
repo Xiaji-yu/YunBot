@@ -3,6 +3,15 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
+## [1.3.0] - 2026-12-09
+
+### 新增
+
+- **通用 MCP 客户端**：支持 Streamable HTTP / SSE / stdio 多 server，动态注册 `mcp_<server>_<tool>`；覆盖 tools、resources、prompts、completions、资源订阅，以及 sampling、roots、elicitation 回调。
+- **MCP 安全交互**：仅超级管理员私聊/群聊可用，每次远端调用按 user+chat 自然语言确认；cron/unattended 拒绝，MCP 返回统一围栏，读调用可重试、写调用结果不确定绝不重发。
+- **长正文与二进制引用**：新增一次性草稿句柄与工作区文件引用，长正文/base64 不进入工具参数、历史和日志；超长结果与图片/音频落工作区并返回路径。
+- **配置与文档**：新增 `data/state/mcp-servers.json`（0600）与 `AGENT_MCP_CONFIG_FILE`，提供配置示例和 `docs/features-mcp.md`；首版不含 OAuth 与 Web 管理面板。
+
 ## [1.2.2] - 2026-12-09
 
 ### 修复

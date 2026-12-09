@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "yunbot"
-version = "1.2.2"
+version = "1.3.0"
 description = "YunBot：模块化、可自托管的 QQ 智能体，NoneBot2 薄适配层 + 平台无关 agentcore"
 readme = "README.md"
 license = "MIT"
@@ -40,6 +40,7 @@ dependencies = [
     # 缺失时点歌功能自动不注册（plugins/qq_agent_adapter/music_route.py），不影响核心
     "silk-python>=0.2.6",
     "pypdf>=5.0",
+    "mcp>=2.3.0,<3",
 ]
 
 [project.optional-dependencies]

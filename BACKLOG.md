@@ -2,7 +2,7 @@
 
 > **基线**：`main @ ba0b33f`（A2 已提交）+ DDL 笔误修复；M0–M5 已落地；M6 仍为空壳；
 > **M7 已全部落地**（调度面五个 job + 成本预算 + 日志归档 + 定时内容推送）
-> **规模**：<!-- DOCS-STATS:BEGIN（机器生成勿手改：scripts/check_review_docs.py --write-stats 维护 / --check-stats 核对） -->测试 111 个文件（**4835 收集：4745 通过 + 90 跳过**——`pytest -q` 实测 2026-12-09）<!-- DOCS-STATS:END -->；上一基线 2026-10-07 REVIEW-de09478..workdir 全量修复
+> **规模**：<!-- DOCS-STATS:BEGIN（机器生成勿手改：scripts/check_review_docs.py --write-stats 维护 / --check-stats 核对） -->测试 121 个文件（**4877 收集：4787 通过 + 90 跳过**——`pytest -q` 实测 2026-12-09）<!-- DOCS-STATS:END -->；上一基线 2026-10-07 REVIEW-de09478..workdir 全量修复
 > （本机 Windows 同套件实测收集 3896 条：3700 通过 + 105 跳过 + 91 条 Windows 存量环境失败〔须 `PYTHONUTF8=1`
 > + O_NOFOLLOW/fcntl shim 才测得：`os.O_NOFOLLOW` 缺失、GBK locale 读 UTF-8、缺 docker/systemctl/cat/ps/df、
 > WinError1314、st_mode 无 POSIX 权限位、负时间戳 OSError〕；本机 105 条跳过里 28 条是 Windows 专属（POSIX
@@ -299,6 +299,7 @@ key-value override，动 store 双实现契约）；"动 .env" 触碰"全部 env
 | **M5 RAG** | ✅ 完成（含注入防护与脱敏） |
 | **M6 多 Agent** | ⬜ **空壳**（`agentcore/multiagent/__init__.py`）—— 见 §5，**建议缓做** |
 | **M7 调度 / 预算 / 归档 / 定时内容推送** | ✅ 全部完成：调度（`kb_digest`、`archive_prune`、`db_backup`、`reminders`、`push` 五个 job）、成本预算（`be13897`）、日志归档、定时内容推送（`agentcore/scheduler/push.py`） |
+| **M8 通用 MCP 客户端** | ✅ 完成：HTTP/SSE/stdio、动态工具、资源/提示/补全、订阅、sampling/roots/elicitation、自然语言确认、草稿与文件引用；见 `docs/features-mcp.md` |
 
 ---
 
@@ -321,7 +322,6 @@ key-value override，动 store 双实现契约）；"动 .env" 触碰"全部 env
 | 项 | 理由 |
 |---|---|
 | **M6 多 Agent** | 现有 30+ 工具 + 单 loop 已够跑通场景；多 Agent 会先抬高三样**当前正好看不见**的东西：延迟、成本、调试复杂度。建议先把 §1 A1 的账和 §1 C 组的稳定做掉 |
-| MCP 客户端 | 能力扩张项，前提同上 |
 | 语音 ASR/TTS、文生图 | 感知强但纯增量，且引入新的媒体下载/存储面（`media.py` 那套 SSRF 防护要再来一遍） |
 | 点歌语音的"真送达"确认 | SnowLuma issue #422：语音 highway 上传失败时协议端误报 ok + message_id，上层拿不到真失败。MVP 接受该风险：发送成功只记 message_id 与载荷大小（排查"用户说没收到"的唯一线索），且**绝不重发**；真失败需带外确认。见 `agentcore/music/sender.py` 与 `review/AC-music-playback.md` C4 |
 | 点歌语音的多账号串号 | HTTP 发送用哪个账号由 `NAPCAT_HTTP_URL` 指向的协议端决定，无法指定"触发事件的 bot"。单账号部署无影响，记为已知取舍不修。见 `agentcore/music/sender.py` C5 |

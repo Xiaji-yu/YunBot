@@ -422,7 +422,7 @@ Web 导入条目）——
   未装配时，确认框会说「立即生效」而实际要等重启。属已知取舍（preview 是纯读
   路径，不为此起一次运行态探测），不是文案错误。
 - **全部设置的单一事实源**是 `plugins/qq_agent_adapter/settings_spec.py`：
-  `.env` 的 177 个键逐个带 `kind/group/label/description/live/writable/secret/cluster`，
+  `.env` 的 178 个键逐个带 `kind/group/label/description/live/writable/secret/cluster`，
   设置页由 API 返回的 schema 动态渲染（不再前后端各手抄一份白名单）
 - `config.yaml` 另有 36 个标量项（`agent` / `archive` / `backup` / `rag` / `push`），
   同样由 `config_yaml.py` 的 `YAML_SPECS` 驱动；`push.jobs` 这类列表只展示、不可逐键编辑
