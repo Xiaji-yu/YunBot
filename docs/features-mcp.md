@@ -11,7 +11,7 @@
 - 稳定元工具：`mcp_resources_list`、`mcp_resource_templates_list`、`mcp_resource_read`、`mcp_resource_subscribe`、`mcp_resource_unsubscribe`、`mcp_prompts_list`、`mcp_prompts_get`、`mcp_complete`。
 - 本地辅助：`mcp_draft`（长正文一次性草稿）、`mcp_status`（连接与能力状态）。
 
-首版不包含 OAuth，也不提供 Web 管理面板。
+首版不包含 OAuth；Web 控制台提供独立的「MCP」配置页。
 
 ## 配置
 
@@ -92,6 +92,17 @@ LLM 直接内联的 `content` / `text` / `body` 上限 2000 字符，超过时�
 图片或其它二进制使用工作区文件引用，例如 `data_ref` / `file_ref`。handler 在工作区根约束内读取 bytes，base64 只在 MCP 调用内部出现，不进入工具参数、历史或日志。
 
 MCP 返回的超长文本会保存到工作区 `mcp-output/`，工具结果只保留预览与路径；图片/音频资源同样落盘并返回路径，后续可用文件发送技能投递。
+
+## Web 配置页
+
+`/agent-web` 的「MCP」标签展示 server 列表与运行状态（连接、工具/资源/提示数量）。开启受控写入面后支持：
+
+- 新增 / 编辑 / 删除 MCP server；
+- HTTP / SSE / stdio 传输与超时、重连、roots、sampling/elicitation 开关；
+- 测试连接（使用当前保存的配置）；
+- Bearer token、自定义 header、stdio env 的只写不回显编辑。
+
+保存走登录会话 + 两段确认 + 审计，并在修改前自动备份旧配置。MCP manager 在启动期装配，**保存后需重启 bot** 生效；测试连接不会修改配置文件。
 
 ## 安全与可靠性
 

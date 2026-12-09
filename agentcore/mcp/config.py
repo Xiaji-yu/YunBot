@@ -89,6 +89,29 @@ class MCPServerConfig:
             )
         return data
 
+    def admin_view(self) -> dict[str, Any]:
+        """Web 管理面视图：端点可编辑，但凭据值仍只报是否已设置。"""
+        return {
+            "id": self.id,
+            "name": self.name,
+            "transport": self.transport,
+            "enabled": self.enabled,
+            "endpoint": self.url,
+            "header_names": sorted(self.headers),
+            "token_set": bool(self.token),
+            "command": self.command,
+            "args": list(self.args),
+            "env_names": sorted(self.env),
+            "cwd": self.cwd,
+            "connect_timeout": self.connect_timeout,
+            "read_timeout": self.read_timeout,
+            "reconnect_initial": self.reconnect_initial,
+            "reconnect_max": self.reconnect_max,
+            "allowed_roots": list(self.allowed_roots),
+            "sampling_enabled": self.sampling_enabled,
+            "elicitation_enabled": self.elicitation_enabled,
+        }
+
 
 @dataclass(frozen=True)
 class MCPConfig:
@@ -260,6 +283,11 @@ def _server_from_dict(raw: Any, *, index: int) -> MCPServerConfig:
             default=True,
         ),
     )
+
+
+def validate_server(raw: Any, *, index: int = 0) -> MCPServerConfig:
+    """校验单个 server 配置（Web 写面复用同一 schema）。"""
+    return _server_from_dict(raw, index=index)
 
 
 def parse_config(data: Any) -> MCPConfig:

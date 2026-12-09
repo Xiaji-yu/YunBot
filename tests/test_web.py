@@ -144,6 +144,7 @@ class TestRouteInventory:
         ("POST", "/agent-web/api/settings/write"),
         ("POST", "/agent-web/api/settings/llm/providers"),
         ("POST", "/agent-web/api/settings/search/providers"),
+        ("POST", "/agent-web/api/settings/mcp/servers"),
         ("POST", "/agent-web/api/nudge/save"),
         ("POST", "/agent-web/api/nudge/run"),
         ("POST", "/agent-web/api/personas/save"),
