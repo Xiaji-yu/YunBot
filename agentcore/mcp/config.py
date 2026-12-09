@@ -63,6 +63,32 @@ class MCPServerConfig:
             "elicitation_enabled": self.elicitation_enabled,
         }
 
+    def to_dict(self) -> dict[str, Any]:
+        """完整配置（含凭据），仅供配置管理面读写磁盘时使用。"""
+        data: dict[str, Any] = {
+            "id": self.id,
+            "name": self.name,
+            "transport": self.transport,
+            "enabled": self.enabled,
+            "connect_timeout": self.connect_timeout,
+            "read_timeout": self.read_timeout,
+            "reconnect_initial": self.reconnect_initial,
+            "reconnect_max": self.reconnect_max,
+            "allowed_roots": list(self.allowed_roots),
+            "sampling_enabled": self.sampling_enabled,
+            "elicitation_enabled": self.elicitation_enabled,
+        }
+        if self.transport in {"http", "sse"}:
+            data.update(url=self.url, headers=dict(self.headers), token=self.token)
+        else:
+            data.update(
+                command=self.command,
+                args=list(self.args),
+                env=dict(self.env),
+                cwd=self.cwd,
+            )
+        return data
+
 
 @dataclass(frozen=True)
 class MCPConfig:
@@ -277,37 +303,7 @@ def save_config(config: MCPConfig, path: str | Path | None = None) -> None:
     p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     payload = {
         "version": 1,
-        "servers": [
-            {
-                "id": s.id,
-                "name": s.name,
-                "transport": s.transport,
-                "enabled": s.enabled,
-                **(
-                    {"url": s.url, "headers": s.headers, "token": s.token}
-                    if s.transport in {"http", "sse"}
-                    else {}
-                ),
-                **(
-                    {
-                        "command": s.command,
-                        "args": list(s.args),
-                        "env": s.env,
-                        "cwd": s.cwd,
-                    }
-                    if s.transport == "stdio"
-                    else {}
-                ),
-                "connect_timeout": s.connect_timeout,
-                "read_timeout": s.read_timeout,
-                "reconnect_initial": s.reconnect_initial,
-                "reconnect_max": s.reconnect_max,
-                "allowed_roots": list(s.allowed_roots),
-                "sampling_enabled": s.sampling_enabled,
-                "elicitation_enabled": s.elicitation_enabled,
-            }
-            for s in config.servers
-        ],
+        "servers": [s.to_dict() for s in config.servers],
     }
     fd, tmp_name = tempfile.mkstemp(prefix=f".{p.name}.", suffix=".part", dir=p.parent)
     tmp = Path(tmp_name)

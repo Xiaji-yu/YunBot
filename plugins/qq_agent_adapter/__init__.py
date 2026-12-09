@@ -469,6 +469,11 @@ def _build_skill_registry(CONFIG: dict):
             # 不让它在每次启动反复炸掉 wiring：跳过并告警，等管理员清理
             logger.warning("跳过无法安装的 skill %s：%s", manifest.name, e)
 
+    # 聊天内 prompt skill 管理（超管私聊）：只操作安装器目录，不碰代码型技能。
+    from agentcore.skills.admin_skills import register_skill_admin_skills
+
+    register_skill_admin_skills(skill_registry, installer)
+
     # 本地自定义工具型技能（data/skills/*.py，部署者代码，opt-in）：在 prompt
     # 型 manifest 之后加载，两种介质同名都按「先到先得」处理（后者被拒+WARNING）。
     # 信任模型=部署者自担；安全边界（拒同名覆盖 / 目录不落 fs 可写工作区 /
@@ -1027,9 +1032,9 @@ else:
             from agentcore.mcp.manager import MCPManager
 
             _mcp_cfg = _load_mcp_config()
-            if _mcp_cfg.enabled():
-                if mcp_route is None:
-                    raise RuntimeError("MCP route module is not loaded")
+            # 即使配置为空也启动 manager：聊天内管理面本身要能创建第一个
+            # server；真正的连接任务只对 enabled server 创建。
+            if mcp_route is not None:
                 _mcp_gate = ConfirmationGate()
                 _mcp_drafts = DraftStore()
 
@@ -1047,7 +1052,7 @@ else:
                     return content, model
 
                 mcp_manager = MCPManager(
-                    _mcp_cfg.enabled(),
+                    _mcp_cfg.servers,
                     skill_registry,
                     _mcp_gate,
                     _mcp_drafts,
