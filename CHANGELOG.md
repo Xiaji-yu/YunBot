@@ -3,6 +3,26 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
+## [1.4.0] - 2026-12-09
+
+### 新增
+
+- **聊天内 MCP 配置**：超级管理员私聊可直接新增、修改、删除、启停 HTTP/SSE MCP server，支持 token/header 只写不回显、URL 内网风险提示、写操作二次确认与保存后热重载；配置为空时也能在聊天内添加第一个 server。stdio 不在聊天内开放，仍走服务器终端配置。
+- **聊天内提示词 Skill 配置**：超级管理员私聊可创建、修改、删除 prompt 型 YAML 技能，支持名称/长度校验、内置工具同名保护、写盘失败回滚与热加载；tool 型 Python 技能仍要求 SSH/人工审核。
+- **配置管理技能**：新增 `mcp_config_*` 与 `skill_config_*` 共 11 个 superuser-only 技能，写操作统一二次确认并记录审计。
+
+### 优化
+
+- **回复路径**：query embedding 与事实抽取改为并发，事实抽取增加纯符号预筛；摘要水位已追上时跳过空区间查询，单条摘要输入截断到 1000 字。
+- **群统计**：jieba 分词移出事件循环，collector 加锁保护 flush；群记录复用 forward id，减少重复 segment 扫描。
+- **Web**：群统计聚合与 KB 计数增加 60s 缓存，统计页轮询降频；预算账本按文件签名复用解析结果。
+- **图片管线**：最多 3 张图片并发预取，按原顺序处理并保持原异常语义。
+
+### 安全
+
+- MCP/Skill 配置技能仅 SUPERUSERS 私聊可用，cron/unattended 不可见；MCP 配置写操作沿用 ConfirmationGate，摘要不显示 token/header 值。
+- MCP URL 继续使用 SSRF/内网校验提示；stdio 编辑在聊天内拒绝，避免把任意命令执行入口开放给聊天内容。
+
 ## [1.3.0] - 2026-12-09
 
 ### 新增
