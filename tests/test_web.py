@@ -2807,6 +2807,43 @@ class TestGroupStatsView:
         assert "789" in cur and "789" not in last, "只在本周出现的群也要显示"
         assert "本周" in wins["current"]["label"]
 
+    def test_endpoint_caches_aggregates_for_ttl(self, monkeypatch):
+        """5s 轮询不应每轮重跑每群多条聚合；TTL 内复用，过期后才重算。"""
+        app = FastAPI()
+        _mount(monkeypatch)
+        assert web.mount_web(app) is True
+        monkeypatch.setenv("AGENT_GROUP_STATS", "1")
+        store = self._seed()
+        import types
+
+        monkeypatch.setattr(
+            "nonebot.get_driver",
+            lambda: types.SimpleNamespace(_agent_group_stats_store=store),
+        )
+        calls = 0
+        orig = store.group_totals
+
+        async def counted(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return await orig(*args, **kwargs)
+
+        monkeypatch.setattr(store, "group_totals", counted)
+        c, _ = _client(app)
+        r1 = c.get(f"{web.PREFIX}/api/group-stats")
+        assert r1.status_code == 200
+        assert calls == 2  # 上周 + 本周各一次
+
+        r2 = c.get(f"{web.PREFIX}/api/group-stats")
+        assert r2.status_code == 200
+        assert calls == 2, "TTL 内必须命中缓存"
+        assert r2.json()["generated_at"] >= r1.json()["generated_at"]
+
+        web._group_stats_cache["at"] -= web._GROUP_STATS_TTL + 1
+        r3 = c.get(f"{web.PREFIX}/api/group-stats")
+        assert r3.status_code == 200
+        assert calls == 4, "TTL 过期后必须重新聚合"
+
     def test_response_has_no_secrets_or_message_text(self, monkeypatch):
         """web 面不变量：响应体不得含 api_key/base_url/消息正文。"""
         app = FastAPI()

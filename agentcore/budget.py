@@ -184,6 +184,7 @@ class CostBudget:
             else _env_float("AGENT_PRICE_COMPLETION_PER_M")
         )
         self._loaded_month: str | None = None
+        self._loaded_sig: tuple[int, int, int] | None = None
         self._days: dict[str, dict] = {}
 
     # ---------- 持久化（按月一个 JSON，.part + os.replace 原子写） ----------
@@ -226,11 +227,23 @@ class CostBudget:
         此前 `json.loads(...).get("days", {})` 只挡 JSON 语法错：`{"days": null}` 会让
         `chat_blocked()` 抛 AttributeError（engine.run 顶部未捕获 → 对话静默降级为 echo，
         且闸门失效）；日条目缺键则 KeyError。现在只接受形状正确的日条目。
-        每次读取都重载：同目录可能同时有多个 bot 进程，缓存快照会丢用量。
+        多进程一致性靠文件签名：同目录可能同时有多个 bot 进程，别的进程写入后
+        inode/mtime/size 必变，下一次查询会重载；只有签名未变才复用内存快照。
         """
         path = self._month_file(month)
+        try:
+            st = path.stat()
+            sig: tuple[int, int, int] | None = (
+                st.st_ino,
+                st.st_mtime_ns,
+                st.st_size,
+            )
+        except OSError:
+            sig = None
+        if self._loaded_month == month and self._loaded_sig == sig:
+            return
         days: dict = {}
-        if path.is_file():
+        if sig is not None:
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
                 candidate = raw.get("days") if isinstance(raw, dict) else None
@@ -248,6 +261,7 @@ class CostBudget:
                 logger.warning("budget: corrupt usage file %s, starting fresh", path)
         self._days = days
         self._loaded_month = month
+        self._loaded_sig = sig
 
     def _save(self, month: str) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -262,6 +276,9 @@ class CostBudget:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(json.dumps({"days": self._days}, ensure_ascii=False))
             os.replace(tmp, path)
+            # 落盘后作废签名：下一次查询重新 stat/读取，避免别的进程在本进程
+            # replace 之后写入时，把旧快照当成最新。
+            self._loaded_sig = None
         except Exception:
             tmp.unlink(missing_ok=True)
             raise

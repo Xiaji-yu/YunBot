@@ -66,6 +66,34 @@ class TestCostBudgetLogic:
         b2 = CostBudget(root=tmp_path)
         assert b2.today()["total"] == 65
 
+    def test_unchanged_file_reuses_loaded_snapshot(self, tmp_path, monkeypatch):
+        """签名未变时不再读盘；其它进程写入后 inode/mtime/size 变化必须重载。"""
+        from pathlib import Path
+
+        b = CostBudget(root=tmp_path)
+        b.record("chat", prompt_tokens=5, completion_tokens=5)
+        path = next(tmp_path.glob("usage-*.json"))
+        reads = 0
+        orig_read_text = Path.read_text
+
+        def counted(self, *args, **kwargs):
+            nonlocal reads
+            if self == path:
+                reads += 1
+            return orig_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", counted)
+        assert b.today()["total"] == 10
+        assert reads == 1
+        assert b.today()["total"] == 10
+        assert reads == 1, "文件签名未变时不应重复读盘"
+
+        other = CostBudget(root=tmp_path)
+        other.record("chat", prompt_tokens=2, completion_tokens=3)
+        reads = 0  # other 自己的读盘不计入 b 的缓存行为
+        assert b.today()["total"] == 15, "其它进程写入后必须重载，不能丢用量"
+        assert reads == 1
+
     def test_multiple_processes_do_not_lose_usage(self, tmp_path):
         ctx = multiprocessing.get_context("fork")
         workers = 4

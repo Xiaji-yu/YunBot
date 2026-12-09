@@ -1896,11 +1896,25 @@ class TestRollingSummary:
         sid = await memory.resolve_session("u1", None)
         for _ in range(6):
             await memory.append_message(sid, "user", "长" * 120)
+        between_calls = 0
+        orig_between = memory.get_session_messages_between
+
+        async def counted_between(*args, **kwargs):
+            nonlocal between_calls
+            between_calls += 1
+            return await orig_between(*args, **kwargs)
+
+        memory.get_session_messages_between = counted_between  # type: ignore[method-assign]
         await engine.run({"user_id": "u1"}, "第一条")
         assert len(engine.llm.calls) == 2  # 摘要 + 主回复
+        first_between_calls = between_calls
+        assert first_between_calls == 1
         await engine.run({"user_id": "u1"}, "第二条")
         assert len(engine.llm.calls) == 3, (
             "水位已当前：第二轮不重算摘要（只多一次主回复）"
+        )
+        assert between_calls == first_between_calls, (
+            "水位已当前时不应再发必然为空的区间查询"
         )
 
     @pytest.mark.asyncio
