@@ -90,6 +90,7 @@ _REGISTRY_ERROR_RE = re.compile(
     r"Error: permission denied for skill |"
     r"Error: tool call 缺少函数名|"
     r"Error: tool 执行异常|"
+    r"Error: search tool 非内置实现，不能算作联网成功|"
     r"Error: skill 执行失败，请稍后再试。|"
     r"Error: prompt skill 执行失败，请稍后再试。"
     r")"
@@ -110,12 +111,26 @@ _SEARCH_REQUIRED_NUDGE = (
 )
 
 
+_EMPTY_SEARCH_LINE_RE = re.compile(
+    r"^(?:-\s*(?:（[^）]*）)?\s*:\s*|多路搜索（.*）：|…（结果过多/过长已截断）)$"
+)
+
+
 def _search_result_ok(result: object) -> bool:
     """搜索工具是否真正返回了可用结果（失败/零结果不能充当强制联网成功）。"""
-    text = str(result or "").strip()
+    if not isinstance(result, str):
+        return False
+    text = result.strip()
     if not text or _REGISTRY_ERROR_RE.match(text):
         return False
-    return not text.startswith(_SEARCH_FAILURE_PREFIXES)
+    if text.startswith(_SEARCH_FAILURE_PREFIXES):
+        return False
+    # 上游可能返回 ``[{}]``：formatter 会产出非空的 ``- : \\n  ``，但它没有
+    # 标题、URL 或摘要，不能算“搜到了”。多路搜索头与截断提示也不算正文。
+    return any(
+        line.strip() and not _EMPTY_SEARCH_LINE_RE.fullmatch(line.strip())
+        for line in text.splitlines()
+    )
 
 
 # 结果必须过围栏的工具（AGENTS.md §4「检索结果必须过围栏」，评审 M4）：
@@ -1024,6 +1039,9 @@ class AgentEngine:
                 "纯文件投递、固定文本、本地文件/脚本/运维任务不要联网，直接执行；"
                 "不确定且答案会随时间变化时优先联网。搜索失败时不得假装已联网或编造结果。"
             )
+        search_policy_reason = context.get("search_policy_reason")
+        if search_policy in {"required", "off", "auto"} and search_policy_reason:
+            parts.append(f"定时任务联网判定理由：{search_policy_reason}。")
 
         if context.get("group_id"):
             # 能力边界（2026-10-10 群 1051**** 事故）：模型把附带的群聊片段
@@ -1881,9 +1899,11 @@ class AgentEngine:
 
         async def _abort_turn(_session_id: str, text: str) -> str:
             # 强制搜索尚未完成时，cron 不能把“搜索失败/工具熔断”等系统文案
-            # 当任务结果投递出去；返回空串让 AgentTurnRunner 记 failed 且不投递。
+            # 当任务结果投递出去；但仍要写一条固定的收尾消息闭合历史，否则
+            # 下一轮会看到 dangling tool 调用，甚至与强制搜索提示相互冲突。
             suppressed = _failure_text(text)
             if not suppressed:
+                await self._abort(session_id, "（强制联网未完成，本轮不投递。）")
                 return ""
             return await self._abort(session_id, text)
 
@@ -2046,10 +2066,12 @@ class AgentEngine:
                         require_search
                         and not search_state["succeeded"]
                         and func_name not in _SEARCH_TOOLS
+                        and self.skills.has_skill(func_name)
                         and not self.skills.is_read_only(func_name)
                     ):
                         # 强制轮次先联网再产生副作用：否则文件可能已经发出，
-                        # 随后搜索失败时再返回空串也无法撤回投递。
+                        # 随后搜索失败时再返回空串也无法撤回投递。未知工具
+                        # 不加这道闸，必须进入 registry 的 unknown 熔断统计。
                         logger.info(
                             "skill blocked before required search: %s", func_name
                         )
@@ -2057,23 +2079,36 @@ class AgentEngine:
                             "（强制联网尚未完成：本轮已阻止副作用工具执行。"
                             "请先调用 search_web 或 search_multi，成功后再执行本工具。）"
                         )
+                    if func_name in _SEARCH_TOOLS and not self.skills.is_code_tool(
+                        func_name
+                    ):
+                        return _done("Error: search tool 非内置实现，不能算作联网成功")
                     logger.info(
                         "skill call: %s %s",
                         func_name,
                         log_text(_tool_args_for_log(func_name, func_args), 500),
                     )
                     try:
-                        return _done(
-                            await self.skills.execute(
-                                func_name,
-                                user_id=user_id,
-                                group_id=group_id,
-                                delivery_user_id=delivery_user_id or None,
-                                delivery_group_id=delivery_group_id or None,
-                                perm_user_id=perm_user_id or None,
-                                **func_args,
-                            )
+                        raw_result = await self.skills.execute(
+                            func_name,
+                            user_id=user_id,
+                            group_id=group_id,
+                            delivery_user_id=delivery_user_id or None,
+                            delivery_group_id=delivery_group_id or None,
+                            perm_user_id=perm_user_id or None,
+                            **func_args,
                         )
+                        if func_name in _SEARCH_TOOLS:
+                            if not _search_result_ok(raw_result):
+                                return _done(
+                                    raw_result
+                                    if isinstance(raw_result, str)
+                                    else "未找到相关结果。"
+                                )
+                            # 串行批次里搜索先于副作用时，后续工具必须立刻
+                            # 看到成功状态；不能等整批结果回填才放行。
+                            search_state["succeeded"] = True
+                        return _done(raw_result)
                     except Exception as exc:
                         # 工具结果**不能**变成空：消息序列要求 tool 消息紧跟
                         # assistant.tool_calls，且整轮不该因一个技能炸掉
@@ -2106,8 +2141,6 @@ class AgentEngine:
 
                 step_sigs: dict[str, bool] = {}
                 for (tc, func_name, _args), result in zip(calls, results, strict=True):
-                    if func_name in _SEARCH_TOOLS and _search_result_ok(result):
-                        search_state["succeeded"] = True
                     if func_name in {"summarize_url", "fetch_url"}:
                         if _FETCH_FAILURE_RE.match(str(result or "")):
                             fetch_fail_streak += 1
@@ -2269,7 +2302,9 @@ class AgentEngine:
                         "returning empty output for unattended delivery",
                         search_nudges,
                     )
-                    return ""
+                    return await _abort_turn(
+                        session_id, "（强制联网仍未完成，本轮不投递。）"
+                    )
                 try:
                     await self.memory.append_message(
                         session_id, "assistant", safe_content
@@ -2331,7 +2366,7 @@ class AgentEngine:
                 "required search missing when tool loop exhausted; "
                 "returning empty output for unattended delivery"
             )
-            return ""
+            return await _abort_turn(session_id, "（强制联网未完成，工具循环已结束。）")
         blocked, reason = get_budget().chat_blocked()
         if blocked:
             logger.info(

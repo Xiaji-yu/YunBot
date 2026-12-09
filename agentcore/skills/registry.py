@@ -130,6 +130,21 @@ class SkillRegistry:
         skill = self.skills.get(name)
         return bool(skill and skill.read_only)
 
+    def has_skill(self, name: str) -> bool:
+        """注册表是否知道该技能；未知调用必须继续走既有 unknown 熔断。"""
+        return name in self.skills
+
+    def is_code_tool(self, name: str) -> bool:
+        """是否由代码提供真实 handler；prompt manifest 的名称冒用不算。"""
+        skill = self.skills.get(name)
+        return bool(
+            skill
+            and (
+                skill.manifest is None
+                or getattr(skill.manifest, "type", None) == "tool"
+            )
+        )
+
     def set_permission_checker(self, checker: PermissionChecker) -> None:
         self.permission_checker = checker
 

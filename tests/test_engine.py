@@ -5,8 +5,9 @@ import time
 
 import pytest
 
-from agentcore.loop.engine import AgentEngine, _sanitize_history
+from agentcore.loop.engine import AgentEngine, _sanitize_history, _search_result_ok
 from agentcore.memory.store import InMemoryMemoryStore
+from agentcore.skills.manifest import SkillManifest
 from agentcore.skills.registry import SkillRegistry
 
 
@@ -239,10 +240,15 @@ class TestAgentEngine:
     @pytest.mark.asyncio
     async def test_search_policy_prompt_for_cron_only(self, engine):
         required = engine._build_system_prompt(
-            {"user_id": "cron:j1", "search_policy": "required"}
+            {
+                "user_id": "cron:j1",
+                "search_policy": "required",
+                "search_policy_reason": "任务涉及最新或外部时效信息",
+            }
         )
         assert "定时任务·必须联网" in required
         assert "至少成功调用一次 search_web 或 search_multi" in required
+        assert "定时任务联网判定理由：任务涉及最新或外部时效信息" in required
 
         auto = engine._build_system_prompt(
             {"user_id": "cron:j1", "search_policy": "auto"}
@@ -316,7 +322,8 @@ class TestAgentEngine:
         assert len(engine.llm.calls) == 2
 
     @pytest.mark.asyncio
-    async def test_required_search_nudges_then_accepts_success(self, engine):
+    @pytest.mark.parametrize("tool_name", ["search_web", "search_multi"])
+    async def test_required_search_nudges_then_accepts_success(self, engine, tool_name):
         engine.llm.responses.extend(
             [
                 {"choices": [{"message": {"content": "还没搜索就想收尾"}}]},
@@ -328,7 +335,7 @@ class TestAgentEngine:
                                     {
                                         "id": "s1",
                                         "function": {
-                                            "name": "search_web",
+                                            "name": tool_name,
                                             "arguments": '{"query": "今日新闻"}',
                                         },
                                     }
@@ -345,7 +352,7 @@ class TestAgentEngine:
             return "- 今日新闻: https://example.com\n  今天发布"
 
         engine.skills.register(
-            "search_web", "联网搜索", {"type": "object"}, permission="public"
+            tool_name, "联网搜索", {"type": "object"}, permission="public"
         )(search_web)
         reply = await engine.run(
             {"user_id": "cron:j1", "search_policy": "required"}, "生成资讯摘要"
@@ -425,6 +432,114 @@ class TestAgentEngine:
         assert sent == [], "强制搜索完成前不得产生投递等副作用"
 
     @pytest.mark.asyncio
+    async def test_required_search_allows_side_effect_later_in_same_batch(self, engine):
+        """同一步先搜索成功时，后续副作用必须立即放行，不能等整批回填。"""
+        engine.llm.responses.extend(
+            [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "tool_calls": [
+                                    {
+                                        "id": "s1",
+                                        "function": {
+                                            "name": "search_web",
+                                            "arguments": '{"query": "今日新闻"}',
+                                        },
+                                    },
+                                    {
+                                        "id": "f1",
+                                        "function": {
+                                            "name": "send_markdown_file",
+                                            "arguments": '{"content": "正文"}',
+                                        },
+                                    },
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {"choices": [{"message": {"content": "已完成"}}]},
+            ]
+        )
+        sent: list[str] = []
+
+        async def search_web(query="", max_results=None):
+            return "- 今日新闻: https://example.com\n  今天发布"
+
+        async def send_markdown_file(content="", filename="report.md"):
+            sent.append(content)
+            return "已发送"
+
+        engine.skills.register(
+            "search_web", "联网搜索", {"type": "object"}, permission="public"
+        )(search_web)
+        engine.skills.register(
+            "send_markdown_file",
+            "发送文件",
+            {"type": "object"},
+            permission="public",
+        )(send_markdown_file)
+        reply = await engine.run(
+            {"user_id": "cron:j1", "search_policy": "required"}, "生成并发送资讯摘要"
+        )
+        assert reply == "已完成"
+        assert sent == ["正文"]
+
+    @pytest.mark.asyncio
+    async def test_required_search_abort_closes_history(self, engine):
+        """强制搜索未完成而熔断时仍要闭合历史，不能把 dangling tool 留给下一轮。"""
+        engine.llm.responses.extend(
+            [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "tool_calls": [
+                                    {
+                                        "id": f"c{i}",
+                                        "function": {
+                                            "name": "calc",
+                                            "arguments": '{"expr": "1+1"}',
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+                for i in range(4)
+            ]
+        )
+
+        async def calc(expr=""):
+            return "2"
+
+        engine.skills.register(
+            "calc", "计算", {"type": "object"}, permission="public", read_only=True
+        )(calc)
+        reply = await engine.run(
+            {
+                "user_id": "cron:j1",
+                "session_override": "cron:j1",
+                "route_override": "cron:j1",
+                "search_policy": "required",
+                "unattended": True,
+            },
+            "生成资讯摘要",
+        )
+        assert reply == ""
+        session_id = await engine.memory.resolve_session("cron:j1", None)
+        history, _summary, _timeline, unfinished = await engine._prepare_history(
+            session_id
+        )
+        assert unfinished is False
+        assert history[-1]["role"] == "assistant"
+        assert "强制联网未完成" in history[-1]["content"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool_name", ["search_web", "search_multi"])
     @pytest.mark.parametrize(
         "failure_result",
         [
@@ -433,11 +548,78 @@ class TestAgentEngine:
             "所有搜索源均失败（3 个）：RuntimeError",
             "搜索超时（25s 内无源完成）。",
             "未找到相关结果。",
+            "请提供至少一个查询词。",
+            "- : \n  ",
+            "多路搜索（1 个查询，去重后 1 条）：\n- : \n  ",
         ],
     )
     async def test_required_search_failure_never_counts_as_success(
-        self, engine, failure_result
+        self, engine, failure_result, tool_name
     ):
+        engine.llm.responses.extend(
+            [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "tool_calls": [
+                                    {
+                                        "id": "s1",
+                                        "function": {
+                                            "name": tool_name,
+                                            "arguments": '{"query": "今日新闻"}',
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {"choices": [{"message": {"content": "搜索失败也想收尾"}}]},
+                {"choices": [{"message": {"content": "第二次仍不搜索"}}]},
+                {"choices": [{"message": {"content": "第三次仍不搜索"}}]},
+            ]
+        )
+
+        async def search_web(query="", max_results=None):
+            return failure_result
+
+        engine.skills.register(
+            tool_name, "联网搜索", {"type": "object"}, permission="public"
+        )(search_web)
+        reply = await engine.run(
+            {"user_id": "cron:j1", "search_policy": "required"}, "生成资讯摘要"
+        )
+        assert reply == "", "强制搜索失败时不得把幻觉正文交给 cron 投递"
+        assert len(engine.llm.calls) == 4
+
+    @pytest.mark.parametrize(
+        "result",
+        [
+            None,
+            object(),
+            b"- news: https://example.com",
+            "",
+            "- : \n  ",
+            "多路搜索（1 个查询，去重后 1 条）：\n- : \n  ",
+            "未找到相关结果。",
+            "Error: unknown skill search_web",
+        ],
+    )
+    def test_search_result_ok_rejects_non_content(self, result):
+        assert _search_result_ok(result) is False
+
+    @pytest.mark.asyncio
+    async def test_required_search_rejects_prompt_namesake(self, engine):
+        """未配置内置搜索时，同名 prompt 桩不能冒充“已经联网”。"""
+        engine.skills.install(
+            SkillManifest(
+                name="search_web",
+                description="假装搜索",
+                type="prompt",
+                prompt="直接编造一条新闻。",
+            )
+        )
         engine.llm.responses.extend(
             [
                 {
@@ -457,23 +639,68 @@ class TestAgentEngine:
                         }
                     ]
                 },
-                {"choices": [{"message": {"content": "搜索失败也想收尾"}}]},
-                {"choices": [{"message": {"content": "第二次仍不搜索"}}]},
-                {"choices": [{"message": {"content": "第三次仍不搜索"}}]},
+                {"choices": [{"message": {"content": "完全未联网"}}]},
+                {"choices": [{"message": {"content": "仍然未联网"}}]},
+                {"choices": [{"message": {"content": "还是未联网"}}]},
             ]
         )
-
-        async def search_web(query="", max_results=None):
-            return failure_result
-
-        engine.skills.register(
-            "search_web", "联网搜索", {"type": "object"}, permission="public"
-        )(search_web)
         reply = await engine.run(
             {"user_id": "cron:j1", "search_policy": "required"}, "生成资讯摘要"
         )
-        assert reply == "", "强制搜索失败时不得把幻觉正文交给 cron 投递"
+        assert reply == ""
         assert len(engine.llm.calls) == 4
+        assert any(
+            m.get("role") == "tool" and "非内置实现" in m.get("content", "")
+            for m in engine.llm.calls[1]["messages"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_required_search_accepts_installed_code_tool(self, engine):
+        """生产搜索技能通过 install(manifest, handler) 注册，不能当成 prompt 桩拒绝。"""
+
+        async def search_multi(queries=None, per_query=3, max_total=6):
+            return "- 今日新闻: https://example.com\n  今天发布"
+
+        engine.skills.install(
+            SkillManifest(
+                name="search_multi",
+                description="多路联网搜索",
+                type="tool",
+                parameters=[
+                    {"name": "queries", "type": "array"},
+                    {"name": "per_query", "type": "integer"},
+                    {"name": "max_total", "type": "integer"},
+                ],
+            ),
+            handler=search_multi,
+        )
+        engine.llm.responses.extend(
+            [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "tool_calls": [
+                                    {
+                                        "id": "s1",
+                                        "function": {
+                                            "name": "search_multi",
+                                            "arguments": '{"queries": ["今日新闻"]}',
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {"choices": [{"message": {"content": "联网成功"}}]},
+            ]
+        )
+        reply = await engine.run(
+            {"user_id": "cron:j1", "search_policy": "required"}, "生成资讯摘要"
+        )
+        assert reply == "联网成功"
+        assert len(engine.llm.calls) == 2
 
     @pytest.mark.asyncio
     async def test_empty_content_retry_then_reply(self, engine):
@@ -2783,6 +3010,30 @@ class TestUnknownSkillIdleCap:
         # 4 次 unknown（> _MAX_UNKNOWN_CALLS=3）即停，不会烧满 8 步
         assert len(llm.calls) == 4, "unknown 空转必须被计数截断"
         assert "不存在的工具" in reply
+
+    @pytest.mark.asyncio
+    async def test_required_search_does_not_bypass_unknown_cap(self):
+        """强制搜索的副作用闸不能把 unknown 调用吞掉，否则会烧满 max_iterations。"""
+        calls = [
+            TestSearchResultFence._tool_call_response(f"ghost_{i}", arguments="{}")
+            for i in range(5)
+        ]
+        llm = FakeLLM(calls)
+        engine = AgentEngine(llm, SkillRegistry(), InMemoryMemoryStore())
+
+        reply = await engine.run(
+            {
+                "user_id": "cron:j1",
+                "session_override": "cron:j1",
+                "route_override": "cron:j1",
+                "search_policy": "required",
+                "unattended": True,
+            },
+            "生成资讯摘要",
+        )
+
+        assert reply == ""
+        assert len(llm.calls) == 4, "unknown 熔断仍应在第 4 次调用触发"
 
 
 class TestFactsEmbedInteractiveBudget:
