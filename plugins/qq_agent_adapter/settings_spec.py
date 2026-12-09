@@ -2212,6 +2212,16 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         cluster="search",
     ),
     EnvSpec(
+        "AGENT_MCP_CONFIG_FILE",
+        "str",
+        "高级（只读）",
+        "MCP server 配置文件",
+        "独立 JSON（0600）；留空 = data/state/mcp-servers.json；支持 HTTP/SSE/stdio",
+        "",
+        writable=False,
+        cluster="advanced",
+    ),
+    EnvSpec(
         "AGENT_2FA_SECRET_FILE",
         "str",
         "高级（只读）",

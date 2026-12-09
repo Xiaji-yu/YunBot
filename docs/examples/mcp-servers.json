@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "servers": [
+    {
+      "id": "blog",
+      "name": "Blog",
+      "transport": "http",
+      "url": "https://blog.xiaji.xin/mcp",
+      "headers": {
+        "Authorization": "env:BLOG_MCP_TOKEN"
+      },
+      "enabled": true,
+      "connect_timeout": 10,
+      "read_timeout": 120,
+      "reconnect_initial": 1,
+      "reconnect_max": 60,
+      "allowed_roots": [],
+      "sampling_enabled": true,
+      "elicitation_enabled": true
+    },
+    {
+      "id": "local",
+      "name": "Local MCP",
+      "transport": "stdio",
+      "command": "python",
+      "args": ["-m", "my_mcp_server"],
+      "env": {
+        "MY_SETTING": "value"
+      },
+      "enabled": false
+    }
+  ]
+}
