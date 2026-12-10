@@ -3,14 +3,19 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
+## [1.6.0] - 2026-12-10
+
+### 新增
+
+- **TTS 云 MVP 与独立语音页**：新增 provider 无关的 `text_to_speech` 技能与「语音」Web 标签；默认关闭，私聊仅超管、群聊独立白名单，支持 SILK_V3 语音投递、限额、临时文件清理与凭据/正文日志脱敏。语音页复用现有设置 schema 与两段确认写入，状态摘要不回端点或凭据。
+- **自动语音概率与 QQ 命令**：普通聊天回复可按 0–100% 概率自动改发语音；superuser 可通过 `/tts on|off|N`（兼容 `温度 N` / `temp N`）即时修改并持久化。显式 TTS 与自动语音按轮次去重；确定失败回落文字，结果不确定时不补发、不重发，并以 `TTS_SEND_UNCERTAIN` WARNING 显式标记发送失败。
+
 ## [1.5.0] - 2026-12-09
 
 ### 新增
 
 - **Markdown / Obsidian 文字卡片渲染**：`render_text_image` 支持粗体、斜体、粗斜体、删除线、高亮、行内代码、链接、wiki 链接、标签、无序/有序/任务列表、引用、代码围栏、Obsidian callout 与分隔线；YAML frontmatter 与 `%%注释%%` 不渲染，`![[图片]]` 只显示文件名占位、不读取本地文件，HTML 不执行。表格仍走 `render_table_png`，原有字数与画布高度限制不变。
 - **MCP Web 配置页**：`/agent-web` 新增「MCP」标签，支持 server 列表、连接状态、新增/编辑/删除与测试连接；凭据只写不回显，保存走两段确认、审计和改前备份，重启后生效。
-- **TTS 云 MVP 与语音配置页**：新增 provider 无关的 `text_to_speech`、独立「语音」Web 标签，以及 superuser `/tts on|off|N` 命令；普通聊天回复可按 0–100% 概率自动改发语音，失败按确定/不确定语义回落或熔断。
-- **TTS 云 MVP 与语音 Web 配置页**：新增 `text_to_speech` 技能与独立「语音」标签；默认关闭，私聊仅超管、群聊独立白名单，支持 SILK_V3 语音投递、限额与 uncertain 本轮熔断。语音页复用现有设置 schema 与两段确认写入，状态摘要不回端点或凭据。
 
 ### 安全
 
