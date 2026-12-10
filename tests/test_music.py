@@ -752,16 +752,19 @@ class TestSendGroupVoice:
 
         import agentcore.music.sender as sender
 
-        self._client(monkeypatch, httpx.TimeoutException("timed out"))
+        client = self._client(monkeypatch, httpx.TimeoutException("timed out"))
         status = await sender.send_group_voice(456, b"x")
         assert status == sender.SEND_UNCERTAIN
+        assert len(client.calls) == 1, "结果不确定时不得重发"
 
     @pytest.mark.asyncio
     async def test_uncertain_reuses_repo_wide_criterion(self, monkeypatch, ob_env):
-        """C4 的判据必须复用 file_sender.is_uncertain_send_error，不能另起炉灶。"""
+        """C4 的判据必须复用 outbound_errors 的唯一实现，不能另起炉灶。"""
 
         import agentcore.music.sender as sender
+        from agentcore.outbound_errors import is_uncertain_send_error
 
+        assert sender.is_uncertain_send_error is is_uncertain_send_error
         self._client(monkeypatch, TimeoutError())
         assert await sender.send_group_voice(456, b"x") == sender.SEND_UNCERTAIN
 
@@ -827,6 +830,150 @@ class TestSendGroupVoice:
         await sender.send_group_voice("456", b"x")
         assert client.calls[0]["json"]["group_id"] == 456
         assert isinstance(client.calls[0]["json"]["group_id"], int)
+
+
+class TestSendPrivateVoice:
+    def _client(self, monkeypatch, script):
+        import agentcore.music.sender as sender
+
+        client = _FakeHttpPostClient(script)
+        monkeypatch.setattr(sender.httpx, "AsyncClient", lambda **kw: client)
+        return client
+
+    @pytest.mark.asyncio
+    async def test_sends_private_record_with_base64_uri(self, monkeypatch, ob_env):
+        import base64
+
+        import agentcore.music.sender as sender
+
+        silk = b"\x02#!SILK_V3private-payload"
+        client = self._client(monkeypatch, {"status": "ok", "message_id": 99})
+        status = await sender.send_private_voice("123", silk)
+
+        assert status == sender.SEND_OK
+        assert len(client.calls) == 1
+        call = client.calls[0]
+        assert call["url"] == "http://127.0.0.1:3000/send_private_msg"
+        assert call["json"]["user_id"] == 123
+        assert isinstance(call["json"]["user_id"], int)
+        assert "group_id" not in call["json"]
+        (segment,) = call["json"]["message"]
+        assert segment["type"] == "record"
+        file_value = segment["data"]["file"]
+        assert file_value.startswith("base64://")
+        assert base64.b64decode(file_value[len("base64://") :]) == silk
+
+    @pytest.mark.asyncio
+    async def test_sends_bearer_token_header(self, monkeypatch, ob_env):
+        import agentcore.music.sender as sender
+
+        client = self._client(monkeypatch, {"status": "ok", "message_id": 1})
+        await sender.send_private_voice(123, b"x")
+        assert client.calls[0]["headers"]["Authorization"] == "Bearer secret-token"
+
+    @pytest.mark.asyncio
+    async def test_private_voice_uses_private_throttle_key(self, monkeypatch, ob_env):
+        import agentcore.music.sender as sender
+
+        self._client(monkeypatch, {"status": "ok", "message_id": 1})
+        acquired = []
+
+        class Throttle:
+            async def acquire(self, target):
+                acquired.append(target)
+                return 0.0
+
+        assert (
+            await sender.send_private_voice("123", b"x", throttle=Throttle())
+            == sender.SEND_OK
+        )
+        assert acquired == ["private:123"]
+
+    @pytest.mark.asyncio
+    async def test_uncertain_error_returns_uncertain_without_retry(
+        self, monkeypatch, ob_env
+    ):
+        import httpx
+
+        import agentcore.music.sender as sender
+
+        client = self._client(monkeypatch, httpx.ReadTimeout("timed out"))
+        status = await sender.send_private_voice(123, b"x")
+        assert status == sender.SEND_UNCERTAIN
+        assert len(client.calls) == 1, "结果不确定时不得重发"
+
+    @pytest.mark.asyncio
+    async def test_logs_exclude_voice_label_and_response_body(
+        self, monkeypatch, ob_env, caplog
+    ):
+        import base64
+        import logging
+
+        import agentcore.music.sender as sender
+
+        silk = b"voice-body-secret"
+        encoded = base64.b64encode(silk).decode("ascii")
+        self._client(
+            monkeypatch,
+            {"status": "failed", "wording": "response-body-secret"},
+        )
+        with caplog.at_level(logging.INFO, logger=sender.__name__):
+            assert (
+                await sender.send_private_voice(123, silk, label="label-secret")
+                == sender.SEND_FAILED
+            )
+        for secret in (silk.decode(), encoded, "label-secret", "response-body-secret"):
+            assert secret not in caplog.text
+
+
+class TestVoiceTargetValidation:
+    @pytest.mark.parametrize("private", [False, True], ids=["group", "private"])
+    @pytest.mark.parametrize("bad_id", ["", "１２３", "123x", " 123", None])
+    @pytest.mark.asyncio
+    async def test_invalid_target_fails_without_http_or_throttle(
+        self, monkeypatch, ob_env, private, bad_id
+    ):
+        import agentcore.music.sender as sender
+
+        client = _FakeHttpPostClient({"status": "ok", "message_id": 1})
+        monkeypatch.setattr(sender.httpx, "AsyncClient", lambda **kw: client)
+
+        class Throttle:
+            async def acquire(self, target):
+                raise AssertionError("非法会话号不应进入节流队列")
+
+        if private:
+            status = await sender.send_private_voice(bad_id, b"x", throttle=Throttle())
+        else:
+            status = await sender.send_group_voice(bad_id, b"x", throttle=Throttle())
+        assert status == sender.SEND_FAILED
+        assert client.calls == []
+
+
+class TestSharedOutboundErrors:
+    def test_file_sender_reexports_shared_predicate(self):
+        from agentcore.outbound_errors import is_uncertain_send_error
+        from agentcore.skills import file_sender
+
+        assert file_sender.is_uncertain_send_error is is_uncertain_send_error
+
+    def test_music_sender_does_not_import_skills(self):
+        import ast
+        from pathlib import Path
+
+        from agentcore.music import sender
+
+        tree = ast.parse(Path(sender.__file__).read_text(encoding="utf-8"))
+        imported_modules = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported_modules.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imported_modules.append(node.module or "")
+        assert not any(
+            module == "agentcore.skills" or module.startswith("agentcore.skills.")
+            for module in imported_modules
+        )
 
 
 # ---------- E2 依赖探测 ----------

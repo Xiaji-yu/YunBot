@@ -31,7 +31,7 @@
 | 记忆与知识库 | `EMBEDDING_*` · `AGENT_KB_*` · `AGENT_WIKI_*` · `SEARCH_*` | [features-memory-and-kb.md](features-memory-and-kb.md) |
 | 群组与社区 | `AGENT_GROUP_STATS*` · `AGENT_GROUP_ARCHIVE*` · `AGENT_PUSH_*` · `AGENT_REMINDER_TICK` | [features-community.md](features-community.md) |
 | 工具与权限 | `AGENT_PERMISSION_LEVEL` · `WORKSPACE_DIR` · `AGENT_SSH_*` · `AGENT_DB_*` · `AGENT_LOG_ALLOWLIST` | [features-skills.md](features-skills.md) |
-| 人格 / 语音 / 总览 | `AGENT_PERSONA_GROWTH_*` · `AGENT_MUSIC_*` · `AGENT_DASHBOARD_*` · `AGENT_POKE_*` | [features-interaction.md](features-interaction.md) |
+| 人格 / 语音 / 总览 | `AGENT_PERSONA_GROWTH_*` · `AGENT_MUSIC_*` · `AGENT_TTS_*` · `AGENT_DASHBOARD_*` · `AGENT_POKE_*` | [features-interaction.md](features-interaction.md) |
 | 运维与预算 | `AGENT_LOG_*` · `AGENT_ARCHIVE_*` · `AGENT_BACKUP_*` · `AGENT_BUDGET_*` · `AGENT_SHUTDOWN_FLUSH_TIMEOUT` | [operations.md](operations.md) |
 
 > `.env.example` 是**唯一事实源**：每个键一行注释、给出默认值与「值内出现 `#` 需加引号」的写法约定。

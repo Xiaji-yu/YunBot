@@ -195,6 +195,11 @@ _WIKI_SKILL_PREFIX = "wiki_"
 _MCP_SKILL_PREFIX = "mcp_"
 _LOCAL_MCP_TOOLS = frozenset({"mcp_draft", "mcp_status"})
 _MCP_INLINE_LIMIT = 2000
+_TTS_SKILL_NAME = "text_to_speech"
+_TTS_UNCERTAIN_NUDGE = (
+    "语音发送结果不确定，本轮已禁止再次调用语音合成；"
+    "不要声称已经发送，也不要重发，先用文字说明情况。"
+)
 
 
 def _result_needs_fence(func_name: str) -> bool:
@@ -244,8 +249,24 @@ def _fence_source_desc(func_name: str) -> str:
     return "工具输出"
 
 
+def _canonical_args_text(args: Any) -> str:
+    """仅用于摘要/熔断签名；序列化失败时也不把原对象写进日志。"""
+    try:
+        return json.dumps(
+            args, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str
+        )
+    except Exception:
+        return repr(args)
+
+
 def _redact_mcp_args(func_name: str, args: Any) -> Any:
-    """MCP 长正文/编码值不进历史与日志；草稿正文永远只留长度与摘要。"""
+    """MCP 长正文/编码值与 TTS 正文不进历史与日志。"""
+    if func_name == _TTS_SKILL_NAME:
+        # TTS 的入参整体都是敏感正文。不能只替换 text 键：模型可能改名、
+        # 嵌套或直接给数组/字符串，那些形状也必须零原文进入历史与日志。
+        raw = _canonical_args_text(args)
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+        return {"text": f"<tts text {len(raw)} chars sha256={digest}>"}
     if not func_name.startswith(_MCP_SKILL_PREFIX) or not isinstance(args, dict):
         return args
     redacted = dict(args)
@@ -272,12 +293,24 @@ def _history_tool_calls(tool_calls: list[dict]) -> list[dict]:
             out.append(tc)
             continue
         name = str(func.get("name") or "")
-        if not name.startswith(_MCP_SKILL_PREFIX):
+        if not name.startswith(_MCP_SKILL_PREFIX) and name != _TTS_SKILL_NAME:
             out.append(tc)
             continue
         try:
             args = json.loads(func.get("arguments") or "{}")
         except Exception:
+            if name == _TTS_SKILL_NAME:
+                raw = str(func.get("arguments") or "")
+                digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+                func["arguments"] = json.dumps(
+                    {
+                        "text": (
+                            f"<tts arguments unparseable {len(raw)} chars "
+                            f"sha256={digest}>"
+                        )
+                    },
+                    ensure_ascii=False,
+                )
             out.append(tc)
             continue
         redacted = _redact_mcp_args(name, args)
@@ -286,7 +319,7 @@ def _history_tool_calls(tool_calls: list[dict]) -> list[dict]:
     return out
 
 
-def _tool_args_for_log(func_name: str, args: dict) -> str:
+def _tool_args_for_log(func_name: str, args: Any) -> str:
     redacted = _redact_mcp_args(func_name, args)
     return repr(redacted)
 
@@ -1885,6 +1918,9 @@ class AgentEngine:
         fetch_fail_streak = 0  # summarize_url/fetch_url 连续失败次数
         fetch_blocked = False  # 抓取失败预算是否已触发
         blocked_skills: set[str] = set()  # 本轮因抓取预算被停用的技能
+        uncertain_skills: set[str] = set()  # 本轮结果不确定、禁止重试的技能
+        tts_exec_lock = asyncio.Lock()  # 同一步多个 TTS 调用也必须串行判定
+        tts_uncertain_nudged = False
         last_step_empty = False  # 最后一步是否"既无内容也无工具"（文案纠偏用）
         # 用可变状态而不是闭包默认值：并行工具与 ruff B023 都需要明确绑定，
         # 同时避免 pyright 把带同名默认参数的嵌套函数判成自引用。
@@ -1913,12 +1949,17 @@ class AgentEngine:
             user_id, group_id, perm_user_id=perm_user_id or None
         )
         if unattended:
-            # MCP 每次调用都要自然语言确认；无人值守轮次不能偷偷获得该能力。
+            # MCP 每次调用都要自然语言确认；TTS 会主动发声。无人值守轮次
+            # 两者都不可见，且执行层还有硬闸（防模型幻觉调用）。
             tool_schemas = [
                 schema
                 for schema in tool_schemas
-                if not str(schema.get("function", {}).get("name") or "").startswith(
-                    _MCP_SKILL_PREFIX
+                if not (
+                    str(schema.get("function", {}).get("name") or "").startswith(
+                        _MCP_SKILL_PREFIX
+                    )
+                    or str(schema.get("function", {}).get("name") or "")
+                    == _TTS_SKILL_NAME
                 )
             ]
         active_schemas = tool_schemas  # 抓取熔断后收窄（见下方 budget 分支）
@@ -2021,6 +2062,7 @@ class AgentEngine:
                     calls.append((tc, func_name, func_args))
 
                 async def _exec_tool(func_name: str, func_args: dict) -> str:
+                    nonlocal active_schemas
                     # 耗时统计放在这里：串行与并行两条路径都经过它，天然全覆盖。
                     # 结束行（skill done）与开始行（skill call / skill denied）
                     # 成对——工具卡住时至少能看到"已经发出去了"
@@ -2028,7 +2070,11 @@ class AgentEngine:
 
                     def _done(raw) -> str:
                         text = str(raw if raw is not None else "")
-                        if _REGISTRY_ERROR_RE.match(text):
+                        if func_name == _TTS_SKILL_NAME:
+                            # TTS 返回值是固定状态；只记状态，不记任何正文。
+                            status = text.split(":", 1)[0] if ":" in text else "unknown"
+                            outcome = f"status={status[:40]}"
+                        elif _REGISTRY_ERROR_RE.match(text):
                             # 调用层错误（固定模板，见 _REGISTRY_ERROR_RE 注）：
                             # 折叠空白避免多行结果把日志拆行
                             outcome = f"error: {' '.join(text.split())[:120]}"
@@ -2046,6 +2092,16 @@ class AgentEngine:
                         return _done("Error: tool call 缺少函数名，无法执行")
                     if unattended and func_name.startswith(_MCP_SKILL_PREFIX):
                         return _done("Error: MCP 技能在无人值守轮次中不可用")
+                    if unattended and func_name == _TTS_SKILL_NAME:
+                        return _done(
+                            "Error: permission denied for skill text_to_speech"
+                            "（无人值守轮次不可用）"
+                        )
+                    if func_name in uncertain_skills:
+                        logger.info("skill uncertain (skip re-exec): %s", func_name)
+                        return _done(
+                            f"uncertain: {func_name} 结果不确定，本轮不再重试。"
+                        )
                     if func_name in blocked_skills:
                         logger.info(
                             "skill blocked (fetch failure budget): %s", func_name
@@ -2088,8 +2144,9 @@ class AgentEngine:
                         func_name,
                         log_text(_tool_args_for_log(func_name, func_args), 500),
                     )
-                    try:
-                        raw_result = await self.skills.execute(
+
+                    async def _execute_skill():
+                        return await self.skills.execute(
                             func_name,
                             user_id=user_id,
                             group_id=group_id,
@@ -2098,6 +2155,28 @@ class AgentEngine:
                             perm_user_id=perm_user_id or None,
                             **func_args,
                         )
+
+                    try:
+                        if func_name == _TTS_SKILL_NAME:
+                            async with tts_exec_lock:
+                                # 并行路径下第二个调用会等到第一个结果落账；一旦
+                                # 结果不确定，同一步后续调用也在这里被硬拦。
+                                if func_name in uncertain_skills:
+                                    return _done(
+                                        f"uncertain: {func_name} 结果不确定，"
+                                        "本轮不再重试。"
+                                    )
+                                raw_result = await _execute_skill()
+                                if str(raw_result or "").startswith("uncertain:"):
+                                    uncertain_skills.add(func_name)
+                                    active_schemas = [
+                                        schema
+                                        for schema in active_schemas
+                                        if (schema.get("function") or {}).get("name")
+                                        != func_name
+                                    ]
+                        else:
+                            raw_result = await _execute_skill()
                         if func_name in _SEARCH_TOOLS:
                             if not _search_result_ok(raw_result):
                                 return _done(
@@ -2198,19 +2277,27 @@ class AgentEngine:
                     # 各有自己的阈值与文案，不进这套熔断（否则会抢在它们前面用一句
                     # 更模糊的话中止）。抓取停用回包同理：它是我们自己的引导提示，
                     # 不计入失败/重复（REVIEW 线2-L7）。
-                    if func_name in blocked_skills:
+                    if func_name in blocked_skills or func_name in uncertain_skills:
                         continue
                     if _is_permission_denied(result) or str(result or "").startswith(
                         "Error: unknown skill"
                     ):
                         continue
-                    try:
-                        sig = (
-                            f"{func_name}\x00"
-                            f"{json.dumps(_args, sort_keys=True, ensure_ascii=False)}"
-                        )
-                    except Exception:
-                        sig = f"{func_name}\x00?"
+                    if func_name == _TTS_SKILL_NAME:
+                        # 熔断签名只存摘要：既保留同调用判定，又让重复调用
+                        # 告警日志永远拿不到正文。
+                        args_digest = hashlib.sha256(
+                            _canonical_args_text(_args).encode("utf-8")
+                        ).hexdigest()
+                        sig = f"{func_name}\x00sha256={args_digest}"
+                    else:
+                        try:
+                            sig = (
+                                f"{func_name}\x00"
+                                f"{json.dumps(_args, sort_keys=True, ensure_ascii=False)}"
+                            )
+                        except Exception:
+                            sig = f"{func_name}\x00?"
                     failed = bool(_REGISTRY_ERROR_RE.match(str(result or "")))
                     step_sigs[sig] = step_sigs.get(sig, False) or failed
                 for sig, failed in step_sigs.items():
@@ -2256,7 +2343,9 @@ class AgentEngine:
                         func_name,
                         "failed" if over_fail else "repeated",
                         n,
-                        log_text(args_text, 120),
+                        "<redacted>"
+                        if func_name == _TTS_SKILL_NAME
+                        else log_text(args_text, 120),
                     )
                     return await _abort_turn(
                         session_id,
@@ -2278,6 +2367,9 @@ class AgentEngine:
                         "disabling summarize_url/fetch_url for this turn",
                         fetch_fail_streak,
                     )
+                if uncertain_skills and not tts_uncertain_nudged:
+                    messages.append({"role": "user", "content": _TTS_UNCERTAIN_NUDGE})
+                    tts_uncertain_nudged = True
                 continue
 
             content = choice.get("content") or ""

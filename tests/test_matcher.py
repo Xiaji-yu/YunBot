@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 import logging
 import re
 import time
@@ -456,6 +457,56 @@ class TestGroupRecorderImageContext:
 
 class TestAnswerWiring:
     """_answer 必须把长回复交给 outbound.deliver_reply（分层 + 节流都在那里）。"""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "text_sent"),
+        [("ok", False), ("uncertain", False), ("failed", True), ("rejected", True)],
+    )
+    async def test_auto_tts_delivery_semantics(
+        self, monkeypatch, caplog, status, text_sent
+    ):
+        from agentcore.tts.service import TTSResult
+        from plugins.qq_agent_adapter import matcher
+
+        tr = importlib.import_module("plugins.qq_agent_adapter.tts_route")
+        delivered = []
+
+        async def fake_deliver(bot, **kwargs):
+            delivered.append(kwargs["text"])
+            return "single"
+
+        async def fake_format(payload, text, images, extraction_text=None):
+            return "好的"
+
+        async def fake_tts(payload, reply):
+            return TTSResult(status, "测试状态")
+
+        monkeypatch.setattr(matcher, "deliver_reply", fake_deliver)
+        monkeypatch.setattr(matcher, "_run_and_format", fake_format)
+        monkeypatch.setattr(matcher, "merge_parts", lambda parts: ("hi", []))
+        monkeypatch.setattr(matcher, "get_bot", lambda sid=None: object())
+        import plugins.qq_agent_adapter as pkg
+
+        monkeypatch.setattr(pkg, "tts_route", tr)
+        monkeypatch.setattr(tr, "maybe_speak_reply", fake_tts)
+        with caplog.at_level(logging.WARNING, logger=matcher.__name__):
+            await matcher._answer(
+                [
+                    {
+                        "user_id": "123",
+                        "group_id": None,
+                        "self_id": "",
+                        "chat_target": "private:123",
+                    }
+                ]
+            )
+        assert delivered == (["好的"] if text_sent else [])
+        if status == "uncertain":
+            assert "TTS_SEND_UNCERTAIN" in caplog.text
+            assert "语音发送失败" in caplog.text
+            assert "结果不确定" in caplog.text
+            assert "不补发文字" in caplog.text
 
     @pytest.mark.asyncio
     async def test_group_payload_passes_kind_and_ident(self, monkeypatch):
