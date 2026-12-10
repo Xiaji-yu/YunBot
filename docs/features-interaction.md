@@ -15,6 +15,15 @@
 | `NAPCAT_HTTP_TOKEN` | **必配**（协议端开启 HTTP 鉴权时） | 空 | 协议端 HTTP 令牌 |
 | `AGENT_MUSIC_ALLOWED_GROUPS` | **必配**（启用点歌） | 空 = 全部拒绝 | 点歌群白名单（fail-closed） |
 | `AGENT_MUSIC_AUDIO_HOSTS` / `_MAX_DOWNLOAD_MB` / `_MAX_SECONDS` / `_COOLDOWN` / `_COMMANDS` / `_CACHE_DIR` / `_CACHE_MB` | 选配 | `music.126.net` / `20` / `300` / `15` / `点歌,放歌` / `data/cache/music` / `200` | 域名白名单 / 下载与时长上限 / 冷却 / 意图提示 / 缓存 |
+| `AGENT_TTS_ENABLED` | 选配 | `0` | TTS 总开关；关闭时不注册 `text_to_speech` |
+| `AGENT_TTS_VOICE_PROBABILITY` | 选配 | `0` | 普通聊天回复自动改为语音的概率（0–100）；`/tts on|off|N` 即时修改 |
+| `AGENT_TTS_BASE_URL` / `AGENT_TTS_API_KEY` | 选配（独立 provider 时必配） | 空 = 复用 active OpenAI provider | TTS endpoint / Bearer key；URL 与 key 不进 Web 普通写面 |
+| `AGENT_TTS_MODEL` / `AGENT_TTS_VOICE` | 选配 | `stepaudio-2.5-tts` / `wenrounvsheng` | 模型与默认音色；需服务端支持 |
+| `AGENT_TTS_ALLOWED_GROUPS` | **必配**（启用群聊 TTS） | 空 = 全部拒绝 | 独立群白名单，不继承 `ALLOWED_GROUPS` |
+| `AGENT_TTS_MAX_CHARS` / `_ACCOUNT_COOLDOWN` / `_USER_COOLDOWN` | 选配 | `300` / `10` / `30` | 单次 Unicode 字符上限 / 账号与用户冷却秒数 |
+| `AGENT_TTS_GROUP_DAILY_CHARS` / `_GLOBAL_DAILY_CHARS` | 选配 | `3000` / `10000` | 每群 / 全局每日字符配额；0=不限 |
+| `AGENT_TTS_PROVIDER_TIMEOUT` / `_DEADLINE` / `_MAX_AUDIO_MB` | 选配 | `30` / `60` / `5` | provider 超时 / 总截止时间 / 音频大小上限 |
+| `AGENT_TTS_USAGE_FILE` | 选配 | `data/state/tts-usage.json` | 跨进程用量账本；0600 原子写，损坏 fail-closed |
 | `AGENT_WEB_TOKEN` | **必配**（挂载 Web 总览） | 空 = 整个面不挂载 | 登录口令（与 2FA 码一起在登录页输入换会话凭证，详见下文） |
 | `AGENT_WEB_WRITE` / `AGENT_WEB_ALLOW_CIDRS` | 选配（受控写入面） | 空 | 缺一不可才挂载写面（写面开启时登录需 2FA） |
 | `AGENT_WEB_SESSION_TTL_MIN` | 选配 | `720`（12 小时，下限 5） | 登录会话有效期，过期重新登录；改后重启生效 |
@@ -236,6 +245,50 @@ bot> ♪ 稻香 - Lie + [语音]
 - **技术细节**：ffmpeg 转 PCM → `pysilk` 编 SILK_V3 → OneBot `record` 段以
   `base64://` 上传（`data:` URI 形式会被协议端当本地路径 stat，报 ENAMETOOLONG）
 
+## TTS 文字转语音（云 MVP）
+
+用户明确要求「把这段文字读出来 / 发语音 / 用语音说」时，模型调用 `text_to_speech`。
+skill 只接受 `text`，不暴露模型、音色、语速或风格指令；成功后模型只应简短确认已发送，
+不要复述正文。
+
+普通聊天还可以按概率自动语音：`AGENT_TTS_VOICE_PROBABILITY=0–100`，0=关闭，100=每轮。
+仅 superuser 可用 `/tts` 管理，命令立即生效并持久化：
+
+```text
+/tts             查看状态
+/tts on          开启，概率 100%
+/tts off         关闭，概率 0%
+/tts 35          开启，概率 35%
+/tts 温度 35      同上（也接受 temp）
+```
+
+命中后只发语音，不再重复发文字；确定失败才回落原文字，`uncertain` 绝不补发，并以 WARNING 显式记录 `TTS_SEND_UNCERTAIN 语音发送失败：结果不确定，不补发文字`。
+显式调用 `text_to_speech` 的轮次不会再把确认文字自动读一遍。
+
+```text
+你> 云崽，把这段话读出来：今天也要开心。
+bot> [语音] 已发送。
+```
+
+**启用条件**：`AGENT_TTS_ENABLED=1`、OpenAI 兼容 TTS provider 可用、`NAPCAT_HTTP_URL` 已配置，
+且宿主机有 ffmpeg / pysilk。默认模型 `stepaudio-2.5-tts`、默认音色 `wenrounvsheng`；
+`AGENT_TTS_BASE_URL` / `AGENT_TTS_API_KEY` 均留空时复用当前 active OpenAI provider；
+显式覆盖 `AGENT_TTS_BASE_URL` 时必须同时配置 `AGENT_TTS_API_KEY`，否则 fail-closed，
+绝不会把 LLM 凭据发送到第三方端点。只覆盖 key 时沿用默认 provider 端点。
+
+**权限与成本硬闸**：
+
+- 群聊仅 `AGENT_TTS_ALLOWED_GROUPS` 独立白名单；留空全部拒绝，不继承 `ALLOWED_GROUPS`。
+- 私聊仅 superuser；`cron:` / unattended 一律拒绝，trusted cron 也不豁免。
+- 单次默认 300 字；账号冷却 10s、用户冷却 30s；每群每日 3000 字、全局每日 10000 字。
+- 配额与冷却持久化到 `AGENT_TTS_USAGE_FILE`，跨进程原子预留；损坏时 fail-closed。
+- provider 不跟随重定向、不自动重试；超时/5xx/断连保留配额与冷却。
+- 只有确定未被服务端接受的 4xx 回滚配额；发送 `uncertain` 绝不重发，且引擎在本轮硬禁止再次调用 TTS（含同一步多个调用）。
+
+**隐私与输出**：正文先归一空白并把 ASCII `()` 转为全角 `（）`（StepFun 否则会当指令不朗读）；
+临时 mp3 为 0600 且最终清理；历史与工具日志只保留长度和 SHA-256 摘要；最终统一发
+SILK_V3 `record` 段。实现细节、验证记录与本地模型备选见 [plan-tts.md](plan-tts.md)。
+
 ## Web 总览与全部设置
 
 浏览器里看运行状态，并（在显式开启后）改**全部行为设置**。挂载在 NoneBot 已有的
@@ -270,7 +323,7 @@ fragment 不进服务器日志，页面读到手**预填** token 输入框（2FA
 
 **不接受** `?token=` query 形式（query 会进各类日志）。之后每 5 秒自动刷新：
 （数据面同门槛：页面公开、`/api/*` 强制会话鉴权；页面顶部可在
-「总览 / 设置 / 模型 / MCP / 人格 / 记忆 / 备份 / 群统计 / 主动 / 定时 / 日志」十一个 tab 间切换）
+「总览 / 设置 / 模型 / 语音 / MCP / 人格 / 记忆 / 备份 / 群统计 / 主动 / 定时 / 日志」十二个 tab 间切换）
 
 - **LLM 线路**：当前生效型号、主/备线路（降级中会标红）、主备型号
 - **协议端连接**：reverse-WS 是否连上（`driver.bots` 为空即未连接）
@@ -309,6 +362,15 @@ fragment 不进服务器日志，页面读到手**预填** token 输入框（2FA
   env 单源、启动期装配、**改后重启生效**；搜索多源每次调用**热读** JSON、**保存后即时生效**
   （2026-10-23 勘误：旧文档把两者一并写成「改后重启生效」，与实现不符）。env 单配置（`SEARCH_PROVIDER`/`SEARCH_API_KEY`/`SEARCH_BASE_URL`）
   为回落兼容（文件缺失时作单源）。数据来自 `build_settings()` 的 `model_config` 块
+
+**语音 tab（`/api/settings` 同源，写面）**：TTS 语音合成的独立配置页——
+
+- 展示配置开关、Provider 是否就绪、SILK 编码依赖、当前模型/音色、群白名单数量与单次字数上限；
+  状态块只回安全摘要，**不回端点或凭据**。
+- 可写项仍由 `settings_spec.py` 的「语音合成」簇驱动，保存复用
+  `POST /api/settings/write` 的两段确认、审计与改前备份；不新增写接口。
+- Web 修改启用开关后需重启（技能注册时检查依赖与重名）；QQ `/tts on|off|N` 立即生效并持久化。模型、音色、概率与限额在技能已注册时实时生效。
+- 凭据、端点与群白名单只走 SSH；原设置页的「语音合成」簇只保留「前往语音」跳转，避免双入口漂移。
 
 **定时 tab（`/api/cron`，写面，2026-11-06 新增）**：把 `data/cron/jobs.json`
 的自主任务与 `schedules` 表的提醒做成表单——
@@ -424,20 +486,21 @@ Web 导入条目）——
   未装配时，确认框会说「立即生效」而实际要等重启。属已知取舍（preview 是纯读
   路径，不为此起一次运行态探测），不是文案错误。
 - **全部设置的单一事实源**是 `plugins/qq_agent_adapter/settings_spec.py`：
-  `.env` 的 178 个键逐个带 `kind/group/label/description/live/writable/secret/cluster`，
-  设置页由 API 返回的 schema 动态渲染（不再前后端各手抄一份白名单）
+  `.env` 的 192 个键（总 schema 213 个，secret 21 个）逐个带
+  `kind/group/label/description/live/writable/secret/cluster`，由 API 返回 schema 动态渲染
+  （不再前后端各手抄一份白名单）
 - `config.yaml` 另有 36 个标量项（`agent` / `archive` / `backup` / `rag` / `push`），
   同样由 `config_yaml.py` 的 `YAML_SPECS` 驱动；`push.jobs` 这类列表只展示、不可逐键编辑
-- **凭据与端点/URL 类（19 个）连键名都不进设置页响应体**：页面只显示"另有 N 个走 SSH"。
+- **凭据与端点/URL 类（21 个）连键名都不进设置页响应体**：页面只显示"另有 N 个走 SSH"。
   其中 `SEARCH_API_KEY` / `SEARCH_BASE_URL` / `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY`
   四个改在 **「模型」标签**配置（M3/M4 面板，密码框只写不回显、改后重启生效），
   与 LLM provider 同源；其余只读项（ACL、保留期、结构路径等）可见但不可写。某块取不到置
   `null` 并进 errors，不影响整页
-- **按 19 个设置簇**呈现：顶部簇导航 + 一次只显示一个簇的 `panel`（与 S1/S2 的
+- **按 20 个设置簇**呈现：顶部簇导航 + 一次只显示一个簇的 `panel`（与 S1/S2 的
   「LLM 线路 / 运行开关」同款块），不再是一张长列表；搜索时切换为跨簇结果视图。
-  簇：模型与 LLM、Embedding、消息与交互、图片与视觉、文档读取、长期记忆、历史与摘要、
-  知识库、搜索、点歌、群统计、出站与长回复、聊天记录归档、数据库备份、
-  群原文归档、定时推送、主动联系、人格、高级（只读）
+  簇：模型与 LLM、Embedding 与向量、消息与交互、图片与视觉、文档读取、长期记忆、
+  历史与摘要、知识库、搜索、点歌、语音合成、群统计、出站与长回复、聊天记录归档、
+  数据库备份、群原文归档、定时推送、主动联系、人格、高级（只读）
 - **簇开关**：有总开关的簇把开关排第一；开关关闭时同簇其余项灰置 **且后端拒写**
   （409 `cluster_disabled:<gate>`），直接 POST 绕不过去。gate 值从**文件**读，
   不用进程里的旧 `os.environ`（避免"已存盘待重启的关闭状态"被绕过）
@@ -472,7 +535,7 @@ QQ 侧同名 `/reboot`（superuser 直接执行，无二次确认；web 重启�
 
 - 开启条件**缺一不可**：`AGENT_WEB_ALLOW_CIDRS` 已配置 **且** `AGENT_WEB_WRITE=1`
   （改后重启生效）；任一缺失写路由整体不挂载
-- **可写 113 个 `.env` 键 + 30 个 `config.yaml` 标量项**，按组渲染并支持搜索；
+- **可写 125 个 `.env` 键 + 30 个 `config.yaml` 标量项**，按组渲染并支持搜索；
   每项标「即时 / 重启生效」，保存 boot 项后页面提示需重启（面板底部有重启按钮）
 - **刻意不可写的边界**（仍是 SSH）：
   - 凭据/URL：API key、token、`DATABASE_URL`、`LLM_MODELS`（条目可内联 key）、

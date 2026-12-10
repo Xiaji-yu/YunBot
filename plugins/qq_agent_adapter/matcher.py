@@ -20,6 +20,7 @@ from nonebot.adapters.onebot.v11 import (
 
 from agentcore import groupstats
 from agentcore.logging_setup import log_content_enabled, log_text
+from agentcore.tts.turn import begin_tts_turn, tts_turn_var
 from agentcore.tz import format_duration
 
 from .acl import deny, is_allowed, is_superuser_id
@@ -500,6 +501,8 @@ async def _answer(parts: list) -> None:
     # 超时/异常路径也要有基准：取本轮起点（含等闸门的时间），与旧实现用
     # engine_started 的差别仅是那一小段排队，且只在没有 _recv_monotonic 时可见
     engine_started = time.monotonic()
+    turn_token = tts_turn_var().set(begin_tts_turn())
+    engine_failed = False
     try:
         if timeout > 0:
             reply, engine_elapsed, engine_started = await asyncio.wait_for(
@@ -522,6 +525,7 @@ async def _answer(parts: list) -> None:
         # 把用户的话 echo 回去。
         _log_turn_timeout(payload, timeout)
         reply = "出错啦，请稍后再试"
+        engine_failed = True
     recv_started = payload.get("_recv_monotonic")
     try:
         bot = get_bot(payload.get("self_id") or None)
@@ -530,14 +534,40 @@ async def _answer(parts: list) -> None:
         group_id = payload.get("group_id")
         kind = "group" if group_id else "private"
         ident = int(group_id) if group_id else int(payload["user_id"])
-        mode = await deliver_reply(
-            bot,
-            kind=kind,
-            ident=ident,
-            text=reply,
-            self_id=str(payload.get("self_id") or getattr(bot, "self_id", "") or ""),
-            throttle=default_throttle(),
-        )
+        tts_result = None
+        if not engine_failed:
+            from plugins.qq_agent_adapter import tts_route as _tts_route
+
+            if _tts_route is not None:
+                tts_result = await _tts_route.maybe_speak_reply(payload, reply)
+                if tts_result is not None:
+                    if tts_result.status == "uncertain":
+                        logger.warning(
+                            "TTS_SEND_UNCERTAIN 语音发送失败：结果不确定，不补发文字 "
+                            "| session=%s",
+                            payload.get("chat_target", "?"),
+                        )
+                        return
+                    if tts_result.status == "ok":
+                        mode = "tts-voice"
+                        reply = ""
+                    else:
+                        logger.info(
+                            "[reply] %s | mode=tts-fallback | status=%s",
+                            payload.get("chat_target", "?"),
+                            tts_result.status,
+                        )
+        if not (tts_result is not None and tts_result.status == "ok"):
+            mode = await deliver_reply(
+                bot,
+                kind=kind,
+                ident=ident,
+                text=reply,
+                self_id=str(
+                    payload.get("self_id") or getattr(bot, "self_id", "") or ""
+                ),
+                throttle=default_throttle(),
+            )
         logger.info(
             "[reply] %s | mode=%s | engine=%s | total=%s | text=%s",
             payload.get("chat_target", "?"),
@@ -569,6 +599,8 @@ async def _answer(parts: list) -> None:
             await _send_reply(payload, "出错啦，请稍后再试")
         except Exception:
             logger.exception("final send failed")
+    finally:
+        tts_turn_var().reset(turn_token)
 
 
 async def _run_turn_locked(

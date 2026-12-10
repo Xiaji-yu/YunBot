@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 matcher = None
 admin = None
 music_route = None
+tts_route = None
 poke_route = None
 reboot_route = None
 stats_route = None
@@ -205,8 +206,48 @@ def _merge_music_group_grants(group_skills: dict) -> dict:
     return merged
 
 
+def _tts_env_ready() -> bool:
+    """TTS 是默认关闭的增量功能；未开启或未配 OneBot HTTP 时不导入。"""
+    return env_bool("AGENT_TTS_ENABLED", False) and bool(
+        (os.getenv("NAPCAT_HTTP_URL") or "").strip()
+    )
+
+
+def _merge_tts_group_grants(group_skills: dict) -> dict:
+    """把 TTS 独立群白名单合并进 skill 授权表；空名单不授予任何群。"""
+    merged = {k: set(v) for k, v in (group_skills or {}).items()}
+    try:
+        from agentcore.tts import load_config
+
+        config = load_config()
+        if not config.enabled:
+            return merged
+        for group_id in config.allowed_groups:
+            merged.setdefault(group_id, set()).add("text_to_speech")
+    except Exception:  # pragma: no cover - 配置损坏不能拖垮启动
+        logger.warning("TTS 白名单合并失败（skill 授权可能不完整）", exc_info=True)
+    return merged
+
+
+def _register_tts_with_group_grants(skill_registry, checker) -> bool:
+    """只有内置 TTS 真正注册成功时，才把独立群白名单授予该技能。"""
+    if tts_route is None:
+        return False
+    registered = tts_route.register_tts_skill(skill_registry)
+    if registered:
+        checker.group_skills = _merge_tts_group_grants(checker.group_skills)
+    return bool(registered)
+
+
+def _revoke_tts_group_grants(checker) -> None:
+    merged = {key: set(value) for key, value in checker.group_skills.items()}
+    for skills in merged.values():
+        skills.discard("text_to_speech")
+    checker.group_skills = merged
+
+
 def _load_plugin_modules():
-    global matcher, admin, music_route, poke_route, reboot_route, stats_route
+    global matcher, admin, music_route, tts_route, poke_route, reboot_route, stats_route
     global memory_route, update_route, outbox_notice, mcp_route
     if matcher is None:
         import importlib
@@ -220,6 +261,10 @@ def _load_plugin_modules():
             logger.exception("MCP 交互模块加载失败，MCP 技能将不可用")
         # /cron 定时任务管理与 /openclaw 导入（superuser 私聊命令，同口径隔离装载）
         importlib.import_module(".cron_cmd", __name__)
+        try:
+            importlib.import_module(".tts_cmd", __name__)
+        except Exception:
+            logger.exception("TTS 命令模块加载失败，/tts 不可用（聊天不受影响）")
         matcher = _matcher
         admin = _admin
         # 群发言榜/词云命令（/发言榜、/词云）：与 reboot 同口径隔离装载——
@@ -277,6 +322,14 @@ def _load_plugin_modules():
         except Exception:
             # 与上面的 poke 同口径：纯增量模块 import 期坏了不能拖垮整个插件
             logger.exception("点歌模块加载失败，该功能不可用（其余功能不受影响）")
+
+    if tts_route is None and _tts_env_ready():
+        try:
+            import importlib
+
+            tts_route = importlib.import_module(".tts_route", __name__)
+        except Exception:
+            logger.exception("TTS 模块加载失败，该功能不可用（其余功能不受影响）")
 
 
 def _reminder_tick_seconds() -> int:
@@ -497,6 +550,7 @@ def _build_skill_registry(CONFIG: dict):
     # 跳过，skill 不出现，消息照常走普通聊天，对核心零影响。
     if music_route is not None:
         music_route.register_music_skill(skill_registry)
+    _register_tts_with_group_grants(skill_registry, checker)
     return skill_registry
 
 

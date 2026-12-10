@@ -252,6 +252,7 @@ class TestSuperuserGatedReverseLock:
         "/nudge",
         "/growth",
         "/model",
+        "/tts",
         "/reboot",
         "/reset",
         "/update",

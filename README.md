@@ -28,7 +28,8 @@
 | [docs/features-community.md](docs/features-community.md) | 群发言榜与词云、群消息原文归档、定时提醒、定时内容推送、主动联系 |
 | [docs/features-skills.md](docs/features-skills.md) | 工具集（skills）、LLM 沙箱工作区、SSH 只读诊断、权限级别与管理员动作、run_shell、db_query、自定义 *.py 工具技能 |
 | [docs/features-mcp.md](docs/features-mcp.md) | 通用 MCP 客户端：HTTP/SSE/stdio、动态工具、资源/提示/补全、订阅、sampling/roots/elicitation、自然语言确认、Web 配置页 |
-| [docs/features-interaction.md](docs/features-interaction.md) | 人格系统与成长层、点歌/放歌、Web 总览与全部设置、本机概览（戳一戳） |
+| [docs/features-interaction.md](docs/features-interaction.md) | 人格系统与成长层、点歌/放歌、TTS 文字转语音、Web 总览与全部设置、本机概览（戳一戳） |
+| [docs/plan-tts.md](docs/plan-tts.md) | TTS 云 MVP 实施记录、配置/权限/验收与本地模型备选 |
 | [docs/operations.md](docs/operations.md) | 日志归档与耗时排查（`LLM step` / `skill done` / `[reply]` 三层耗时）、记录保全（归档 + 备份 + 恢复）、性能/内存基线 |
 | [docs/deploy-nas.md](docs/deploy-nas.md) | NAS 容器部署实操版（DX4600 实测：端口规划、一条命令自举、绿联 Docker UI 兼容、反向 WS 切换、验收清单） |
 | [docs/memory-and-persona.md](docs/memory-and-persona.md) | 记忆与人格详解（当前状态）：七路数据来源、system prompt 组装顺序即优先级 |
@@ -54,7 +55,7 @@ QQ ──► OneBot v11 协议端 ──► NoneBot2（事件/权限/路由）
 
 - Python >= 3.11
 - **操作系统：Linux 一等公民**（systemd / docker / `/proc` / 文件权限位均为 Linux 语义）；macOS 可跑核心对话、管理面部分降级；**Windows 当前不支持**（已知阻塞项见[平台支持与移植边界](#平台支持与移植边界)）
-- **ffmpeg（宿主机部署必需）**：点歌功能的 silk 语音编码要调它（`agentcore/music/silk.py` 探测 PATH）。**不装不会报错，但点歌技能整体不注册**——属于静默降级，排查成本高。装：`apt install ffmpeg`（Debian/Ubuntu）。走 Docker 部署则镜像内已含，无需单独装
+- **ffmpeg（宿主机部署必需）**：点歌与 TTS 的 silk 语音编码要调它（`agentcore/music/silk.py` 探测 PATH）。**不装不会报错，但对应语音技能整体不注册**——属于静默降级，排查成本高。装：`apt install ffmpeg`（Debian/Ubuntu）。走 Docker 部署则镜像内已含，无需单独装
 - Docker & Docker Compose（可选，用于 PostgreSQL + pgvector）
 - OneBot v11 兼容协议端已运行，并配置为**反向 WebSocket**连到 NoneBot
 
@@ -70,7 +71,7 @@ QQ ──► OneBot v11 协议端 ──► NoneBot2（事件/权限/路由）
 | 备份恢复（pg_dump / JSONL） | ✅ | ✅（无 psql 时走 JSONL / docker） | ⚠ 文件锁降级 + 权限位语义缺失 |
 | 运维技能（端口 / 进程 / systemctl） | ✅（`/proc` + systemd） | ⚠ 无 `/proc` → 端口列举/进程扫描返回空；无 systemctl → 服务控制不可用 | ⚠ 同 macOS |
 | `proc_kill` / `run_shell` | ✅ | ✅（POSIX 信号 / bash 可用） | ❌ 信号语义不同，未适配 |
-| 点歌语音（silk） | ✅（ffmpeg；silk-python 0.2.9 已提供 aarch64 wheel） | ⚠ 依赖已提供 macOS arm64 wheel，但未做真机验证 | ⚠ 同上 |
+| 点歌 / TTS 语音（silk） | ✅（ffmpeg；silk-python 0.2.9 已提供 aarch64 wheel） | ⚠ 依赖已提供 macOS arm64 wheel，但未做真机验证 | ⚠ 同上 |
 | 文件权限不变量（落盘 0600 / 剥执行位） | ✅ | ✅ | ❌ Windows 无权限位语义，两条不变量静默失效 |
 | Web 受控写入（`.env` + `config.yaml` 回写） | ✅ | ✅ | ❌ `os.O_NOFOLLOW` 在 Windows 不存在，保存即 500 |
 
@@ -174,7 +175,7 @@ docker compose up -d db bot         # 首次会构建镜像（构建期即跑 im
 > **大陆 VPS 构建必须加那些参数**：`--network host` 是因为 docker 默认 DNS（8.8.8.8）在大陆被污染，`deb.debian.org` 会解析到 `198.18.x.x` 假 IP，apt 直接失败；`APT_MIRROR` 是因为官方 apt 源慢（实测 ffmpeg 依赖 20+ 分钟）；`PIP_INDEX_URL` 是因为 PyPI 官方源拉不动（腾讯云实测 uv 的 20MB wheel 下载 0 进度直至超时；腾讯云机器可换更快的内网源 `http://mirrors.tencentyun.com/pypi/simple`，http 形态自动设 `PIP_TRUSTED_HOST`——pip 25 对 http 源要求显式信任），它覆盖 builder 的 `pip install uv`（走 index）与两处 `uv sync`（构建层内改写 lock 副本的 wheel URL 指向镜像 + `--frozen`，版本与 hash 仍按 lock 强制）。海外 VPS 用裸 `docker build -t yunbot:local .` 即可。
 
 镜像刻意做进四件容易被忽略的能力（缺任何一件都是**静默降级**，不报错只是功能消失）：
-ffmpeg（点歌 silk 转码）、PG 16 版 `pg_dump`（备份完整保真；Debian 自带的是 15，与服务端 16 不匹配会被拒）、
+ffmpeg（点歌 / TTS silk 转码）、PG 16 版 `pg_dump`（备份完整保真；Debian 自带的是 15，与服务端 16 不匹配会被拒）、
 `tzdata` + `TZ=Asia/Shanghai`（默认 UTC 会让时效锚点差一天）、中文字体
 （`data/fonts/`：默认**屏显臻宋** + 兜底文泉驿正黑，文字卡片/表格/榜单渲染）。
 
@@ -231,7 +232,7 @@ B 步的 `os.execve` 只带启动时抓的出生环境快照，不会重读文�
 按主题分散在各文档的「配置一览」表中（含**必配/选配**标注与默认值），例如：
 `AGENT_WAKE_WORDS`（唤醒词）、`EMBEDDING_*`（语义向量，留空降级本地 hash）、
 `AGENT_PERMISSION_LEVEL`（权限级别）、`AGENT_WEB_TOKEN`（挂载 Web 总览）、
-`AGENT_BACKUP_MIRROR_DIR`（异地镜像，推荐）、`AGENT_MUSIC_API_URL`（点歌）——
+`AGENT_BACKUP_MIRROR_DIR`（异地镜像，推荐）、`AGENT_MUSIC_API_URL`（点歌）、`AGENT_TTS_*`（文字转语音，默认关闭）——
 完整清单见 [docs/configuration.md](docs/configuration.md) 的「选配项去向」。
 
 ## 功能索引
@@ -244,7 +245,7 @@ B 步的 `os.execve` 只带启动时抓的出生环境快照，不会重读文�
 | 记忆与知识库 | 长期事实（按会话作用域） / 历史裁剪与滚动摘要 / 对话时间线警示 / 公共知识库（摄取·蒸馏·检索） / MediaWiki 直查 |
 | 群组与社区 | 群发言榜与词云（opt-in） / 群消息原文归档（opt-in、仅 PG） / 定时提醒 / 定时内容推送 / 主动联系（沉默检测器，默认关闭） |
 | 工具、沙箱与权限 | skills 工具集 / 工作区与命令白名单 / SSH 只读诊断 / 权限级别（low/medium/high）与管理员动作类 / run_shell / db_query / 自定义 *.py 工具技能（data/skills） / 通用 MCP 客户端（含 Web 配置页） |
-| 人格、语音与总览面 | 人格系统与 per-user 成长层 / 群人格（每群独立、群内共享） / 人格 Web 导入（`/agent-web`「人格」标签） / 点歌放歌 / Web 总览与全部设置（`/agent-web`，含「模型」provider 管理 + Embedding/搜索配置标签 + 「记忆」星云视图 + 「定时」cron/提醒表单） / 本机概览（戳一戳出图） |
+| 人格、语音与总览面 | 人格系统与 per-user 成长层 / 群人格（每群独立、群内共享） / 人格 Web 导入（`/agent-web`「人格」标签） / 点歌放歌 / TTS 文字转语音（`text_to_speech` + 0–100% 自动语音概率，`/tts on|off|N`，默认关闭，群独立白名单 + 私聊超管） / Web 总览与全部设置（`/agent-web`，含「模型」provider 管理 + Embedding/搜索配置标签 + 「语音」TTS 配置页 + 「记忆」星云视图 + 「定时」cron/提醒表单） / 本机概览（戳一戳出图） |
 
 ## 运维速查
 

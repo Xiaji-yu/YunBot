@@ -1165,6 +1165,28 @@ def _env_settings_payload() -> dict:
     }
 
 
+def _tts_settings_payload() -> dict:
+    """语音页的安全状态摘要；端点与凭据不离开服务端。"""
+    from agentcore.music.silk import silk_available
+    from agentcore.tts.config import load_config
+
+    cfg = load_config()
+    silk_ready, silk_reason = silk_available()
+    return {
+        # 开关改变注册面，需要重启；其余限额在技能已注册时实时读取
+        "effective": "boot",
+        "enabled": cfg.enabled,
+        "voice_probability": cfg.voice_probability,
+        "provider_ready": cfg.provider_ready,
+        "silk_ready": silk_ready,
+        "silk_reason": "" if silk_ready else silk_reason,
+        "model": cfg.model,
+        "voice": cfg.voice,
+        "allowed_group_count": len(cfg.allowed_groups),
+        "max_chars": cfg.max_chars,
+    }
+
+
 def _search_providers_admin() -> tuple[list, bool]:
     """搜索源列表 + 降级标记（admin_view：含完整 endpoint，不含 key）。
 
@@ -1444,6 +1466,13 @@ async def build_settings() -> dict:
     except Exception as e:
         out["runtime_flags"] = None
         _fail("runtime_flags", e)
+
+    # 语音页：只回安全摘要，完整端点/凭据仍只存在于服务端配置
+    try:
+        out["tts"] = _tts_settings_payload()
+    except Exception as e:
+        out["tts"] = None
+        _fail("tts", e)
 
     # 预算：账本实时值
     try:
@@ -2425,6 +2454,7 @@ input,button{font:inherit;color:inherit}
     <button id="tabOverview" class="tab is-on" onclick="setView('overview')">总览</button>
     <button id="tabSettings" class="tab" onclick="setView('settings')">设置</button>
     <button id="tabModel" class="tab" onclick="setView('model')">模型</button>
+    <button id="tabTts" class="tab" onclick="setView('tts')">语音</button>
     <button id="tabMcp" class="tab" onclick="setView('mcp')">MCP</button>
     <button id="tabPersona" class="tab" onclick="setView('persona')">人格</button>
     <button id="tabMemory" class="tab" onclick="setView('memory')">记忆</button>
@@ -2445,6 +2475,7 @@ input,button{font:inherit;color:inherit}
   </div>
   <div id="settingsView" hidden></div>
   <div id="modelView" hidden></div>
+  <div id="ttsView" hidden></div>
   <div id="mcpView" hidden></div>
   <div id="personaView" hidden></div>
   <div id="memoryView" hidden><div id="nebOut"></div></div>
@@ -2629,7 +2660,7 @@ let lastSettings = null;
 let statsState = { at: 0 };
 function setView(v) {
   view = v;
-  const tabs = [["overview", "Overview", "overviewView"], ["settings", "Settings", "settingsView"], ["model", "Model", "modelView"], ["mcp", "Mcp", "mcpView"], ["persona", "Persona", "personaView"], ["memory", "Memory", "memoryView"], ["backup", "Backup", "backupView"], ["stats", "Stats", "statsView"], ["nudge", "Nudge", "nudgeView"], ["cron", "Cron", "cronView"], ["logs", "Logs", "logsView"]];
+  const tabs = [["overview", "Overview", "overviewView"], ["settings", "Settings", "settingsView"], ["model", "Model", "modelView"], ["tts", "Tts", "ttsView"], ["mcp", "Mcp", "mcpView"], ["persona", "Persona", "personaView"], ["memory", "Memory", "memoryView"], ["backup", "Backup", "backupView"], ["stats", "Stats", "statsView"], ["nudge", "Nudge", "nudgeView"], ["cron", "Cron", "cronView"], ["logs", "Logs", "logsView"]];
   let target = null;
   for (const [key, tab, div] of tabs) {
     document.getElementById("tab" + tab).classList.toggle("is-on", v === key);
@@ -2675,7 +2706,7 @@ async function doLoad() {
   if (view === "stats" && Date.now() - statsState.at < 60000) return;
   let d;
   try {
-    const url = view === "settings" || view === "model" || view === "mcp" ? "api/settings" : view === "persona" ? "api/personas" : view === "backup" ? "api/backup" : view === "nudge" ? "api/nudge" : view === "cron" ? "api/cron" : view === "logs" ? logUrl() : view === "stats" ? "api/group-stats" : view === "memory" ? "api/memory/nebula" + (nebState.force ? "?refresh=1" : "") : "api/overview";
+    const url = view === "settings" || view === "model" || view === "tts" || view === "mcp" ? "api/settings" : view === "persona" ? "api/personas" : view === "backup" ? "api/backup" : view === "nudge" ? "api/nudge" : view === "cron" ? "api/cron" : view === "logs" ? logUrl() : view === "stats" ? "api/group-stats" : view === "memory" ? "api/memory/nebula" + (nebState.force ? "?refresh=1" : "") : "api/overview";
     nebState.force = false;
     const r = await fetch(url, { headers: { "Authorization": "Bearer " + tok() } });
     if (r.status === 401 || r.status === 403) {
@@ -2701,6 +2732,7 @@ async function doLoad() {
   document.getElementById("gateLastCheck").textContent = when.toLocaleTimeString();
   if (view === "settings") { renderSettings(d); return; }
   if (view === "model") { renderModelView(d); return; }
+  if (view === "tts") { renderTtsView(d); return; }
   if (view === "mcp") { renderMcpView(d); return; }
   if (view === "persona") { renderPersonaView(d); return; }
   if (view === "backup") { renderBackup(d); return; }
@@ -2941,8 +2973,8 @@ function settingRow(it, cluster) {
     btn + '</span></div>';
 }
 // 动态键只进转义后的 data 属性，点击统一委托，避免 inline handler 拼接注入。
-function bindSettingRowActions() {
-  const box = document.getElementById("clusterPanel");
+function bindSettingRowActions(id = "clusterPanel") {
+  const box = document.getElementById(id);
   if (!box) return;
   box.addEventListener("click", (event) => {
     const btn = event.target.closest("button[data-setting-key]");
@@ -3442,7 +3474,7 @@ function searchProviderEdit(id) {
     }
   });
 }
-function clusterBody(c) {
+function clusterBody(c, fromSettings = false) {
   const gate = c.gate_key ? c.items.find(it => it.key === c.gate_key) : null;
   const rest = c.items.filter(it => !gate || it.key !== gate.key);
   const groups = new Map();
@@ -3451,6 +3483,11 @@ function clusterBody(c) {
     if (!groups.has(g)) groups.set(g, []);
     groups.get(g).push(it);
   });
+  if (fromSettings && c.id === "tts") {
+    return '<div class="wrow" style="border-bottom:none"><span class="wk">语音合成配置' +
+      '<span style="color:var(--muted);font-size:11px">已移至顶层「语音」标签（数据与接口同源）</span></span>' +
+      '<button class="btn" onclick="setView(\'tts\')"><span>前往语音</span></button></div>';
+  }
   let html = (c.id === "llm"
     ? '<div class="wrow" style="border-bottom:none"><span class="wk">LLM Provider 管理' +
       '<span style="color:var(--muted);font-size:11px">已移至顶层「模型」标签（数据与接口同源）</span></span>' +
@@ -3510,7 +3547,7 @@ function renderClusterPanel() {
   if (!c) { box.innerHTML = ""; return; }
   const meta = num(c.total) + " 项 · 可写 " + num(c.writable) +
     (c.gate_key ? (c.enabled ? " · 已开启" : " · 簇已关闭") : "");
-  box.innerHTML = panel(c.title, meta, clusterBody(c));
+  box.innerHTML = panel(c.title, meta, clusterBody(c, true));
 }
 function selectCluster(id) {
   currentCluster = id;
@@ -4226,6 +4263,57 @@ function renderSettings(d) {
   }
   document.getElementById("settingsView").innerHTML = html;
   initClusters(d);
+  bindSettingRowActions("clusterPanel");
+}
+
+/* ---- 语音页：安全状态摘要 + 同源配置（不新增写接口） ---- */
+function renderTtsView(d) {
+  lastSettings = d;
+  indexSettings(d);
+  const t = d.tts;
+  const c = ((d.clusters || []).find(x => x.id === "tts")) || null;
+  const status = t
+    ? panel("运行状态", t.provider_ready && t.silk_ready ? "READY" : "DEGRADED",
+        boolRow("配置开关", t.enabled) +
+        row("语音回复概率", num(t.voice_probability) + "% · /tts on|off|N") +
+        row("Provider", t.provider_ready ? chip("就绪", "chip--ink") : chip("未就绪", "chip--alert")) +
+        row("SILK 编码", t.silk_ready ? chip("就绪", "chip--ink") : chip(esc(t.silk_reason || "不可用"), "chip--alert")) +
+        row("模型", mono(t.model)) +
+        row("音色", mono(t.voice)) +
+        row("群白名单", num(t.allowed_group_count) + " 个群") +
+        row("单次上限", num(t.max_chars) + " 字"))
+    : panel("运行状态", "UNAVAILABLE", '<div class="row row__v--muted">状态取数失败，请查看设置页错误区。</div>');
+  let config;
+  if (!c) {
+    config = panel("配置", "UNAVAILABLE", '<div class="row row__v--muted">配置 schema 取数失败。</div>');
+  } else if (d.write_enabled) {
+    config = panel("配置", num(c.total) + " 项 · 可写 " + num(c.writable),
+      '<div id="ttsConfigPanel">' + clusterBody(c) + "</div>");
+  } else {
+    const rows = c.items.map(it =>
+      '<div class="wrow srow"><span class="wk"><b>' + esc(it.label || it.key) + '</b> ' +
+      '<span style="color:var(--muted)">' + esc(it.key) + '</span></span>' +
+      '<span class="mono">' + esc(fmtSetting(it)) + "</span></div>").join("");
+    config = panel("配置", "只读", rows +
+      '<div class="row row__v--muted">受控写入未启用；凭据、端点与群白名单仍只走 SSH。</div>');
+  }
+  document.getElementById("ttsView").innerHTML =
+    '<section class="sec">' + secHead("T1", "语音合成", "TTS") +
+      '<div class="sec__grid">' + status + config + "</div></section>" +
+    '<section class="sec">' + secHead("T2", "生效与安全", "NOTES") +
+      '<div class="sec__grid">' +
+      panel("生效说明", null,
+        row("启用开关", "Web 修改后需重启；QQ /tts on|off|N 立即生效并持久化") +
+        row("语音回复概率", "0 = 关闭，100 = 每轮；显式 text_to_speech 不受影响") +
+        row("模型 / 音色 / 限额", "技能已注册时实时生效") +
+        row("凭据 / 端点 / 群白名单", "只写不回显，走 SSH")) +
+      panel("投递边界", null,
+        row("私聊", "仅 SUPERUSERS") +
+        row("群聊", "独立白名单，空名单全拒") +
+        row("cron / unattended", "执行层拒绝") +
+        row("发送不确定", "本轮熔断，绝不重发")) +
+      "</div></section>";
+  bindSettingRowActions("ttsConfigPanel");
 }
 
 /* ---- 日志查看：原始日志不脱敏（管理员决策 D4），同 token 门禁 ---- */
@@ -5527,7 +5615,7 @@ function renderStats(d) {
 }
 // 支持 ?view=settings 深链（tab 名不是机密，放 query 无妨；token 仍只走 #fragment）
 const _initialView = new URLSearchParams(location.search).get("view");
-setView(["overview", "settings", "model", "persona", "backup", "stats", "logs"].includes(_initialView) ? _initialView : "overview");
+setView(["overview", "settings", "model", "tts", "mcp", "persona", "memory", "backup", "stats", "nudge", "cron", "logs"].includes(_initialView) ? _initialView : "overview");
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && document.getElementById("modalMask")) {
     // 有未保存修改的编辑框不随 ESC 关闭（同点蒙层禁用的一致口径：modal 只

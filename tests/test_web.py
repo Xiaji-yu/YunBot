@@ -846,6 +846,7 @@ class TestSettingsView:
             "memory_summary",
             "rag",
             "backup_archive",
+            "tts",
         ):
             assert key in d, f"缺少 {key}"
             if d[key] is not None:
@@ -860,6 +861,30 @@ class TestSettingsView:
         assert f["effective"] == "live"
         assert f["wake_words"] == ["小助手", "云崽"]
         assert set(f) == {"effective", "vision", "group_context", "wake_words"}
+
+    def test_tts_status_block(self, monkeypatch):
+        """独立语音页的状态块只回安全摘要，不回端点或凭据。"""
+        monkeypatch.setenv("AGENT_TTS_ENABLED", "1")
+        monkeypatch.setenv("AGENT_TTS_BASE_URL", "https://tts.example.com/v1")
+        monkeypatch.setenv("AGENT_TTS_API_KEY", "sk-tts-secret")
+        monkeypatch.setenv("AGENT_TTS_MODEL", "stepaudio-2.5-tts")
+        monkeypatch.setenv("AGENT_TTS_VOICE", "wenrounvsheng")
+        monkeypatch.setenv("AGENT_TTS_ALLOWED_GROUPS", "123,456")
+        monkeypatch.setenv("AGENT_TTS_VOICE_PROBABILITY", "35")
+        d = self._get(monkeypatch).json()
+        t = d["tts"]
+        assert t is not None and t["effective"] == "boot"
+        assert t["enabled"] is True
+        assert t["voice_probability"] == 35
+        assert t["provider_ready"] is True
+        assert t["model"] == "stepaudio-2.5-tts"
+        assert t["voice"] == "wenrounvsheng"
+        assert t["allowed_group_count"] == 2
+        assert isinstance(t["silk_ready"], bool)
+        blob = str(d)
+        assert "https://tts.example.com" not in blob
+        assert "sk-tts-secret" not in blob
+        assert "base_url" not in blob.lower() and "api_key" not in blob.lower()
 
     def test_no_secrets_in_payload(self, monkeypatch):
         """密钥/base_url 绝不进响应体：键名与**真实环境变量值**双重断言。"""
@@ -1654,7 +1679,12 @@ class TestSearchProvidersWeb:
 class TestClusters:
     """设置簇：gate 排第一；gate 为关时同簇其余项前后端都拒写。"""
 
-    def _mount(self, monkeypatch, tmp_path, env_text="AGENT_VISION=false\n"):
+    def _mount(
+        self,
+        monkeypatch,
+        tmp_path,
+        env_text="AGENT_VISION=false\nAGENT_TTS_ENABLED=0\n",
+    ):
         envf = tmp_path / ".env"
         envf.write_text(env_text, encoding="utf-8")
         cfg = tmp_path / "config.yaml"
@@ -1672,7 +1702,7 @@ class TestClusters:
         c, _envf, _cfg = self._mount(monkeypatch, tmp_path)
         d = c.get(f"{web.PREFIX}/api/settings").json()
         clusters = {x["id"]: x for x in d["clusters"]}
-        assert len(clusters) == 19
+        assert len(clusters) == 20
         for cid, cl in clusters.items():
             if cl["gate_key"]:
                 assert cl["items"][0]["key"] == cl["gate_key"], (
@@ -1680,6 +1710,34 @@ class TestClusters:
                 )
         assert clusters["vision"]["gate_key"] == "AGENT_VISION"
         assert clusters["vision"]["gate_value"] is False
+        assert clusters["tts"]["title"] == "语音合成"
+        assert clusters["tts"]["gate_key"] == "AGENT_TTS_ENABLED"
+        assert clusters["tts"]["gate_value"] is False
+        assert {i["key"] for i in clusters["tts"]["items"]} == {
+            "AGENT_TTS_ENABLED",
+            "AGENT_TTS_VOICE_PROBABILITY",
+            "AGENT_TTS_MODEL",
+            "AGENT_TTS_VOICE",
+            "AGENT_TTS_ALLOWED_GROUPS",
+            "AGENT_TTS_MAX_CHARS",
+            "AGENT_TTS_ACCOUNT_COOLDOWN",
+            "AGENT_TTS_USER_COOLDOWN",
+            "AGENT_TTS_GROUP_DAILY_CHARS",
+            "AGENT_TTS_GLOBAL_DAILY_CHARS",
+            "AGENT_TTS_PROVIDER_TIMEOUT",
+            "AGENT_TTS_DEADLINE",
+            "AGENT_TTS_MAX_AUDIO_MB",
+            "AGENT_TTS_USAGE_FILE",
+        }
+        tts_items = {i["key"]: i for i in clusters["tts"]["items"]}
+        assert tts_items["AGENT_TTS_VOICE_PROBABILITY"]["min"] == 0
+        assert tts_items["AGENT_TTS_VOICE_PROBABILITY"]["max"] == 100
+        assert tts_items["AGENT_TTS_ACCOUNT_COOLDOWN"]["max"] == 86400
+        assert tts_items["AGENT_TTS_USER_COOLDOWN"]["max"] == 86400
+        assert tts_items["AGENT_TTS_GROUP_DAILY_CHARS"]["max"] == 10_000_000
+        assert tts_items["AGENT_TTS_GLOBAL_DAILY_CHARS"]["max"] == 100_000_000
+        assert tts_items["AGENT_TTS_PROVIDER_TIMEOUT"]["max"] == 300
+        assert tts_items["AGENT_TTS_DEADLINE"]["max"] == 600
         assert clusters["memory"]["gate_key"] == "yaml:agent.extract_facts"
         assert clusters["memory"]["gate_value"] is False
         # 主动联系（nudge）：三个 env 都归到 nudge 簇，gate 是总开关
@@ -2150,6 +2208,13 @@ class TestSettingsWrite:
             "setView(\\'model\\')", 'setView("model")'
         )
         assert '"model", "Model", "modelView"' in web._PAGE
+        # TTS 独立页与设置簇跳转：配置仍由同一 schema / 写接口驱动
+        assert 'id="tabTts"' in web._PAGE and 'id="ttsView"' in web._PAGE
+        assert '"tts", "Tts", "ttsView"' in web._PAGE
+        assert "function renderTtsView" in web._PAGE
+        assert 'bindSettingRowActions("ttsConfigPanel")' in web._PAGE
+        assert 'c.id === "tts"' in web._PAGE and "前往语音" in web._PAGE
+        assert 'view === "tts"' in web._PAGE
         # 未设置时预选默认值（否则温度默认 0.7 会显示成下拉第一项 0）
         assert 'raw !== "" ? raw : String(it.default' in web._PAGE
 
@@ -3909,6 +3974,7 @@ if (!el.innerHTML.includes("data-backup-action=")) throw new Error("missing dele
                 "row",
                 "fmtSetting",
                 "settingRow",
+                "clusterBody",
                 "bindSettingRowActions",
                 "providerPanel",
                 "bindProviderPanelActions",
@@ -3919,7 +3985,7 @@ if (!el.innerHTML.includes("data-backup-action=")) throw new Error("missing dele
 const vm = require("vm");
 const code = require("fs").readFileSync(0, "utf8");
 const views = {};
-for (const id of ["clusterPanel", "modelView"]) {
+for (const id of ["clusterPanel", "ttsConfigPanel", "modelView"]) {
   views[id] = {
     listeners: {},
     addEventListener(type, cb) { this.listeners[type] = cb; },
@@ -3929,7 +3995,8 @@ for (const id of ["clusterPanel", "modelView"]) {
 const ctx = { document: { getElementById: id => views[id] || null } };
 vm.createContext(ctx);
 vm.runInContext(code, ctx);
-ctx.bindSettingRowActions();
+ctx.bindSettingRowActions("clusterPanel");
+ctx.bindSettingRowActions("ttsConfigPanel");
 ctx.bindProviderPanelActions();
 const payload = "p'" + String.fromCharCode(34) + "><img src=x onerror=globalThis.__xss=1>&";
 const settingHtml = ctx.settingRow({ key: payload, label: "L", description: "", value: "v", default: "", writable: true, live: true }, null);
@@ -3941,6 +4008,14 @@ for (const [name, html] of [["setting", settingHtml], ["provider", providerHtml]
   if (html.includes("<img")) throw new Error(name + " escaped id became an attribute");
 }
 if (!settingHtml.includes("data-setting-key=")) throw new Error("missing setting data attribute");
+const ttsCluster = { id: "tts", gate_key: "AGENT_TTS_ENABLED", enabled: true, items: [
+  { key: "AGENT_TTS_ENABLED", label: "启用", description: "", value: "0", default: "0", writable: true, live: false },
+  { key: "AGENT_TTS_MAX_CHARS", label: "字数上限", description: "", value: "300", default: "300", writable: true, live: true },
+] };
+const settingsTts = ctx.clusterBody(ttsCluster, true);
+const dedicatedTts = ctx.clusterBody(ttsCluster, false);
+if (!settingsTts.includes("前往语音") || settingsTts.includes("data-setting-key=")) throw new Error("settings TTS cluster must only link to dedicated view");
+if (!dedicatedTts.includes("data-setting-key=")) throw new Error("dedicated TTS view must render editable schema rows");
 if (!providerHtml.includes("data-provider-action=") || !providerHtml.includes("data-pid=")) throw new Error("missing provider data attributes");
 if (!searchHtml.includes("data-search-action=") || !searchHtml.includes("data-pid=")) throw new Error("missing search data attributes");
 const calls = [];
@@ -3958,6 +4033,7 @@ function click(view, attrs) {
   views[view].listeners.click({ target: { closest: () => btn } });
 }
 click("clusterPanel", { "data-setting-key": payload });
+click("ttsConfigPanel", { "data-setting-key": payload });
 click("modelView", { "data-provider-action": "test", "data-pid": payload });
 click("modelView", { "data-provider-action": "edit", "data-pid": payload });
 click("modelView", { "data-provider-action": "move", "data-pid": payload, "data-dir": "-1" });
@@ -3970,7 +4046,7 @@ click("modelView", { "data-search-action": "move", "data-pid": payload, "data-di
 click("modelView", { "data-search-action": "delete", "data-pid": payload });
 click("modelView", { "data-search-action": "edit" });
 const expected = [
-  ["setting", payload],
+  ["setting", payload], ["setting", payload],
   ["provider-test", payload], ["provider-edit", payload],
   ["provider-move", payload, -1], ["provider-act", "set_active", payload],
   ["provider-act", "delete", payload], ["provider-edit", ""],

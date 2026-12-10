@@ -36,8 +36,8 @@ class EnvSpec:
     live: bool = False
     writable: bool = True
     secret: bool = False
-    min_value: int | None = None
-    max_value: int | None = None
+    min_value: int | float | None = None
+    max_value: int | float | None = None
     max_items: int | None = None
     item_max_len: int | None = None
     max_len: int | None = None
@@ -80,6 +80,9 @@ CLUSTERS: tuple[ClusterSpec, ...] = (
     ClusterSpec("kb", "知识库", "检索、蒸馏与入库上限", "AGENT_KB_ENABLED"),
     ClusterSpec("search", "搜索", "联网搜索的 provider 与条数", "SEARCH_ENABLED"),
     ClusterSpec("music", "点歌", "语音点歌的下载/时长/缓存", "AGENT_MUSIC_ENABLED"),
+    ClusterSpec(
+        "tts", "语音合成", "OpenAI 兼容 TTS、SILK 语音与用量限额", "AGENT_TTS_ENABLED"
+    ),
     ClusterSpec("stats", "群统计", "发言榜、词云与周报", "AGENT_GROUP_STATS"),
     ClusterSpec("outbound", "出站与长回复", "分层投递、节流与表格渲染"),
     ClusterSpec(
@@ -110,6 +113,8 @@ def cluster_of_env(key: str, group: str) -> str:
         return "search"
     if key in {"AGENT_MUSIC_ENABLED"}:
         return "music"
+    if key.startswith("AGENT_TTS_"):
+        return "tts"
     if key in {"AGENT_PERSONA_GROWTH_ENABLED"}:
         return "persona"
     if key.startswith("AGENT_GROUP_ARCHIVE"):
@@ -137,6 +142,7 @@ def cluster_of_env(key: str, group: str) -> str:
         "知识库": "kb",
         "搜索": "search",
         "点歌": "music",
+        "语音合成": "tts",
         "群统计": "stats",
         "出站投递": "outbound",
         "定时推送": "push",
@@ -1968,6 +1974,206 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         "200",
         min_value=0,
         cluster="music",
+    ),
+    EnvSpec(
+        "AGENT_TTS_ENABLED",
+        "bool",
+        "语音合成",
+        "TTS 开关",
+        "TTS 总开关，默认关闭。群聊仅白名单可用（空 = 全部拒绝，且不继承 "
+        "ALLOWED_GROUPS）；私聊仅 superuser；cron/unattended 一律拒绝。",
+        "0",
+        live=False,
+        writable=True,
+        cluster="tts",
+    ),
+    EnvSpec(
+        "AGENT_TTS_VOICE_PROBABILITY",
+        "int",
+        "语音合成",
+        "语音回复概率",
+        "普通聊天回复自动改为语音的百分比（0–100）；0 = 关闭，100 = 每轮。"
+        "显式 text_to_speech 技能不受影响；/tts on|off|N 可即时修改。",
+        "0",
+        live=True,
+        writable=True,
+        min_value=0,
+        max_value=100,
+        cluster="tts",
+    ),
+    EnvSpec(
+        "AGENT_TTS_MODEL",
+        "str",
+        "语音合成",
+        "TTS 模型",
+        "OpenAI 兼容 TTS 模型名，需所选服务端支持。",
+        "stepaudio-2.5-tts",
+        live=True,
+        writable=True,
+        max_len=200,
+        cluster="tts",
+    ),
+    EnvSpec(
+        "AGENT_TTS_VOICE",
+        "str",
+        "语音合成",
+        "TTS 音色",
+        "OpenAI 兼容 TTS 默认音色 ID，需所选服务端支持。",
+        "wenrounvsheng",
+        live=True,
+        writable=True,
+        max_len=200,
+        cluster="tts",
+    ),
+    EnvSpec(
+        "AGENT_TTS_BASE_URL",
+        "str",
+        "语音合成",
+        "TTS 端点",
+        "OpenAI 兼容 TTS API 根地址；留空复用当前 active OpenAI provider 的端点。"
+        "显式覆盖 URL 时必须同时配置 AGENT_TTS_API_KEY，避免把 LLM 凭据发到第三方。"
+        "URL 仅走 SSH 配置，不回显。",
+        "",
+        writable=False,
+        secret=True,
+        cluster="tts",
+    ),
+    EnvSpec(
+        "AGENT_TTS_API_KEY",
+        "str",
+        "语音合成",
+        "TTS key",
+        "TTS Bearer key；与 AGENT_TTS_BASE_URL 均留空时复用 active provider 凭据；"
+        "只覆盖 key 时沿用默认端点。仅走 SSH 配置，不回显。",
+        "",
+        writable=False,
+        secret=True,
+        cluster="tts",
+    ),
+    EnvSpec(
+        "AGENT_TTS_ALLOWED_GROUPS",
+        "csv",
+        "语音合成",
+        "TTS 群白名单",
+        "允许 TTS 的群号（逗号分隔）；留空 = 全部拒绝，且不继承 ALLOWED_GROUPS。"
+        "私聊仅 superuser，cron/unattended 拒绝。",
+        "",
+        writable=False,
+        cluster="tts",
+    ),
+    EnvSpec(
+        "AGENT_TTS_MAX_CHARS",
+        "int",
+        "语音合成",
+        "TTS 字符上限",
+        "单次合成文本字符上限（Unicode 码点）；超限拒绝且不调用 provider。",
+        "300",
+        live=True,
+        writable=True,
+        min_value=1,
+        max_value=2000,
+        cluster="tts",
+    ),
+    EnvSpec(
+        "AGENT_TTS_ACCOUNT_COOLDOWN",
+        "float",
+        "语音合成",
+        "TTS 账号冷却",
+        "账号级 TTS 冷却秒数；0 = 关闭冷却。",
+        "10",
+        live=True,
+        writable=True,
+        min_value=0,
+        max_value=86400,
+        cluster="tts",
+    ),
+    EnvSpec(
+        "AGENT_TTS_USER_COOLDOWN",
+        "float",
+        "语音合成",
+        "TTS 用户冷却",
+        "每用户 TTS 冷却秒数；0 = 关闭冷却。",
+        "30",
+        live=True,
+        writable=True,
+        min_value=0,
+        max_value=86400,
+        cluster="tts",
+    ),
+    EnvSpec(
+        "AGENT_TTS_GROUP_DAILY_CHARS",
+        "int",
+        "语音合成",
+        "TTS 群日配额",
+        "每群每日 TTS 字符配额；0 = 不限。",
+        "3000",
+        live=True,
+        writable=True,
+        min_value=0,
+        max_value=10_000_000,
+        cluster="tts",
+    ),
+    EnvSpec(
+        "AGENT_TTS_GLOBAL_DAILY_CHARS",
+        "int",
+        "语音合成",
+        "TTS 全局日配额",
+        "全局每日 TTS 字符配额；0 = 不限。",
+        "10000",
+        live=True,
+        writable=True,
+        min_value=0,
+        max_value=100_000_000,
+        cluster="tts",
+    ),
+    EnvSpec(
+        "AGENT_TTS_PROVIDER_TIMEOUT",
+        "float",
+        "语音合成",
+        "TTS provider 超时",
+        "TTS provider HTTP 超时秒数；超时按结果不确定处理，不重发。",
+        "30",
+        live=True,
+        writable=True,
+        min_value=0.1,
+        max_value=300,
+        cluster="tts",
+    ),
+    EnvSpec(
+        "AGENT_TTS_DEADLINE",
+        "float",
+        "语音合成",
+        "TTS 总截止时间",
+        "单次 TTS 总截止时间（秒）；超时按结果不确定处理，不重发。",
+        "60",
+        live=True,
+        writable=True,
+        min_value=0.1,
+        max_value=600,
+        cluster="tts",
+    ),
+    EnvSpec(
+        "AGENT_TTS_MAX_AUDIO_MB",
+        "float",
+        "语音合成",
+        "TTS 音频上限",
+        "provider 音频响应大小上限（MB）；流式读取，超限中止。",
+        "5",
+        live=True,
+        writable=True,
+        min_value=0.1,
+        max_value=50,
+        cluster="tts",
+    ),
+    EnvSpec(
+        "AGENT_TTS_USAGE_FILE",
+        "str",
+        "语音合成",
+        "TTS 用量文件",
+        "TTS 用量账本文件；结构路径仅走 SSH 配置。",
+        "data/state/tts-usage.json",
+        writable=False,
+        cluster="tts",
     ),
     EnvSpec(
         "AGENT_GROUP_STATS",
