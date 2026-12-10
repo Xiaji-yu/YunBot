@@ -3,12 +3,19 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
+## [1.6.1] - 2026-12-11
+
+### 修复
+
+- **发布文档**：补齐 1.6.0 新增的 16 个 `AGENT_TTS_*` 配置项，修复 main/tag 的 M16 发布漏记 CI 检查；功能代码无变化。
+
 ## [1.6.0] - 2026-12-10
 
 ### 新增
 
 - **TTS 云 MVP 与独立语音页**：新增 provider 无关的 `text_to_speech` 技能与「语音」Web 标签；默认关闭，私聊仅超管、群聊独立白名单，支持 SILK_V3 语音投递、限额、临时文件清理与凭据/正文日志脱敏。语音页复用现有设置 schema 与两段确认写入，状态摘要不回端点或凭据。
 - **自动语音概率与 QQ 命令**：普通聊天回复可按 0–100% 概率自动改发语音；superuser 可通过 `/tts on|off|N`（兼容 `温度 N` / `temp N`）即时修改并持久化。显式 TTS 与自动语音按轮次去重；确定失败回落文字，结果不确定时不补发、不重发，并以 `TTS_SEND_UNCERTAIN` WARNING 显式标记发送失败。
+- **TTS 配置项**：新增 `AGENT_TTS_ENABLED`、`AGENT_TTS_MODEL`、`AGENT_TTS_VOICE`、`AGENT_TTS_BASE_URL`、`AGENT_TTS_API_KEY`、`AGENT_TTS_ALLOWED_GROUPS`、`AGENT_TTS_VOICE_PROBABILITY`、`AGENT_TTS_MAX_CHARS`、`AGENT_TTS_ACCOUNT_COOLDOWN`、`AGENT_TTS_USER_COOLDOWN`、`AGENT_TTS_GROUP_DAILY_CHARS`、`AGENT_TTS_GLOBAL_DAILY_CHARS`、`AGENT_TTS_PROVIDER_TIMEOUT`、`AGENT_TTS_DEADLINE`、`AGENT_TTS_MAX_AUDIO_MB`、`AGENT_TTS_USAGE_FILE`。
 
 ## [1.5.0] - 2026-12-09
 
