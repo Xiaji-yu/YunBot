@@ -93,9 +93,9 @@ LLM 调用 text_to_speech(text)
 | `AGENT_TTS_VOICE_PROBABILITY` | `0` | 可写，热生效 | 普通聊天回复自动改为语音的百分比；0=关闭，100=每轮；`/tts` 命令即时修改 |
 | `AGENT_TTS_MODEL` | `stepaudio-2.5-tts` | 可写，热生效 | provider 必须支持 |
 | `AGENT_TTS_VOICE` | `wenrounvsheng` | 可写，热生效 | provider 必须支持 |
-| `AGENT_TTS_BASE_URL` | 空 | 不可写 | 留空复用 active OpenAI provider；显式覆盖时必须同时配 `AGENT_TTS_API_KEY` |
-| `AGENT_TTS_API_KEY` | 空 | 不可写、secret | 与 URL 均留空时复用 active provider 凭据；只覆盖 key 时沿用默认端点 |
-| `AGENT_TTS_ALLOWED_GROUPS` | 空 | 不可写 | 独立群白名单；空=全部拒绝，不继承 `ALLOWED_GROUPS` |
+| `AGENT_TTS_BASE_URL` | 空 | 可写、secret（只写不回显） | 留空复用 active OpenAI provider；显式覆盖时必须同时配 `AGENT_TTS_API_KEY` |
+| `AGENT_TTS_API_KEY` | 空 | 可写、secret（只写不回显） | 与 URL 均留空时复用 active provider 凭据；只覆盖 key 时沿用默认端点 |
+| `AGENT_TTS_ALLOWED_GROUPS` | 空 | 可写（危险键，CSV 须 ASCII 数字） | 独立群白名单；空=全部拒绝，不继承 `ALLOWED_GROUPS` |
 | `AGENT_TTS_MAX_CHARS` | `300` | 可写，热生效 | Unicode 码点上限 |
 | `AGENT_TTS_ACCOUNT_COOLDOWN` | `10` | 可写，热生效 | 账号级冷却秒数；0=关闭 |
 | `AGENT_TTS_USER_COOLDOWN` | `30` | 可写，热生效 | 每用户冷却秒数；0=关闭 |
@@ -104,9 +104,9 @@ LLM 调用 text_to_speech(text)
 | `AGENT_TTS_PROVIDER_TIMEOUT` | `30` | 可写，热生效 | provider HTTP 超时秒数 |
 | `AGENT_TTS_DEADLINE` | `60` | 可写，热生效 | 单次总截止时间秒数 |
 | `AGENT_TTS_MAX_AUDIO_MB` | `5` | 可写，热生效 | provider 音频响应上限 |
-| `AGENT_TTS_USAGE_FILE` | `data/state/tts-usage.json` | 不可写 | 跨进程用量账本路径 |
+| `AGENT_TTS_USAGE_FILE` | `data/state/tts-usage.json` | 可写（结构路径，须绝对路径） | 跨进程用量账本路径 |
 
-设置簇「语音合成」已加入 `settings_spec.py`，Web 簇总数 19 → 20；`/agent-web` 另有独立「语音」标签，展示安全状态摘要并复用同源配置与两段确认写入，设置簇只留跳转。URL、key、ACL、结构路径不进普通 Web 写面。
+设置簇「语音合成」已加入 `settings_spec.py`，Web 簇总数 19 → 20；`/agent-web` 另有独立「语音」标签，展示安全状态摘要并复用同源配置与两段确认写入，设置簇只留跳转。2026-12-11 起 URL、key、ACL、结构路径也在写面内（凭据只写不回显，危险键保存前提示影响）。
 
 QQ 命令（仅 superuser，常驻加载）：
 

@@ -624,6 +624,7 @@ class TestDocumentationDriftGuards:
         }
 
     def test_settings_counts_match_schema(self):
+        from plugins.qq_agent_adapter.config_yaml import YAML_SPECS
         from plugins.qq_agent_adapter.settings_spec import CLUSTERS, ENV_SPECS
 
         agents = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
@@ -631,18 +632,30 @@ class TestDocumentationDriftGuards:
             encoding="utf-8"
         )
         secret_count = sum(spec.secret for spec in ENV_SPECS)
-        visible_count = len(ENV_SPECS) - secret_count
-        writable_count = sum(spec.writable for spec in ENV_SPECS)
+        danger_count = sum(1 for spec in ENV_SPECS if spec.risk == "danger")
         assert (
             f"`ENV_SPECS`（`.env`，{len(ENV_SPECS)} 键，{len(CLUSTERS)} 个设置簇）"
             in agents
         )
-        assert f"可写 {writable_count} env + 30 yaml" in agents
-        assert f"`.env` 的 {visible_count} 个键" in interaction
-        assert f"（{secret_count} 个）" in interaction
+        # 2026-12-11 起全部键可写，文档计数必须跟着 schema 走（漂移即红）
+        assert f"{len(ENV_SPECS)} env + {len(YAML_SPECS)} yaml 全部可写" in agents
+        assert (
+            f"**危险键**（{danger_count} 个，`settings_spec._DANGER` 集中映射表）"
+            in agents
+        )
+        assert f"`.env` 的 {len(ENV_SPECS)} 个键" in interaction
+        assert f"（{secret_count} 个 secret）" in interaction
         assert f"按 {len(CLUSTERS)} 个设置簇" in interaction
         assert (
-            f"可写 {writable_count} 个 `.env` 键 + 30 个 `config.yaml` 标量项"
+            f"{len(ENV_SPECS)} 个 env 键 + {len(YAML_SPECS)} 个 yaml 标量项全部可写"
+            in interaction
+        )
+        assert (
+            f"{len(ENV_SPECS)} 个 `.env` 键 + {len(YAML_SPECS)} 个 `config.yaml` "
+            "标量项全部可写" in interaction
+        )
+        assert (
+            f"危险键（{danger_count} 个，`settings_spec._DANGER` 集中映射表）"
             in interaction
         )
 
