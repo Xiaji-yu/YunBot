@@ -65,6 +65,8 @@ LLM_FALLBACK_NOTIFY=1
 LLM_FALLBACK_NOTIFY_COOLDOWN=1800
 
 # Web 总览与全部设置（默认只读；写面需 AGENT_WEB_WRITE=1 + CIDR）。留空 = 整个 web 面不挂载
+# 写面开启后 .env 的 213 个键与 config.yaml 的 36 个标量**全部可编辑**：凭据只写不回显，
+# 危险键（自锁 web / ACL / 数据库 / 结构路径等 73 个）保存前先看影响说明，改错只能经 SSH 改回 .env
 AGENT_WEB_TOKEN=
 AGENT_WEB_ALLOW_CIDRS=
 # 可选：可信反向代理 CIDR/IP（逗号分隔）。仅这些代理的 X-Forwarded-For/X-Real-IP
@@ -88,8 +90,9 @@ AGENT_WEB_SESSION_TTL_MIN=720
 [features-interaction.md](features-interaction.md#运行期切换模型多-provider)），
 支持 OpenAI Chat 与 Anthropic Messages 两种协议。`LLM_MODEL(S)` 与
 `LLM_FALLBACK_*` 只用于首次启动的自动迁移（legacy）：迁移后 `LLM_MODEL` /
-`LLM_FALLBACK_MODEL` 在设置页标为"已迁移"并拒绝写入（409 `legacy_model_key`），
-热切换只走 Providers 面板或 `/model`。降级顺序：active → 刚换下的旧主 →
+`LLM_FALLBACK_MODEL` 在设置页标为"已迁移"，**仍可写入**（2026-12-11 起不再返回 409
+`legacy_model_key`；确认框提示"此处等同直接改 .env，模型页仍是首选"），
+热切换仍建议只走 Providers 面板或 `/model`。降级顺序：active → 刚换下的旧主 →
 其余 enabled provider（数组序）；只有 active 保留 2 次瞬时重试。`LLM_MODEL`（活跃位）可写 `模型[@base_url]` 形态，
 **不接受 key**——key 只属于池条目，因为活跃位的值会进审计日志、web 回包和
 `/model` 回执。改池需要重启（池在进程启动时装配）；运行期只能切活跃位。

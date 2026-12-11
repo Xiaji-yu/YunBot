@@ -1116,9 +1116,10 @@ def _stale_revision(key: str, base_rev: str) -> bool:
 def _env_settings_payload() -> dict:
     """全部 .env 设置项（schema 驱动设置页的数据源）。
 
-    凭据/URL 类只回 ``is_set``，**永不回值**——与 ``model_status`` 的
-    "响应体不含 api_key/base_url" 同一道纪律。``live`` 决定页面标"即时"
-    还是"重启生效"。
+    P3 起**全部键都出**（含凭据/URL 类）：凭据只回键名、说明与 ``is_set``，
+    ``value`` 与 ``default`` 一律不回——默认值里也可能带口令（DATABASE_URL
+    的默认 DSN），回显它等于换一条泄漏路径。``live`` 决定页面标"即时"还是
+    "重启生效"，``risk``/``warning`` 供写入前的确认弹窗展示影响说明。
     """
     from .settings_spec import ENV_SPECS, OPTIONS
 
@@ -1127,10 +1128,7 @@ def _env_settings_payload() -> dict:
     providers_active = _has_providers()
     for s in ENV_SPECS:
         if s.secret:
-            # 凭据/URL 类**连键名都不出**：响应体不得含 api_key/base_url
-            # （AGENTS.md 不变量，键名也算），页面只显示"另有 N 个走 SSH"。
             secret_count += 1
-            continue
         raw = os.getenv(s.key)
         item: dict[str, Any] = {
             "key": s.key,
@@ -1138,10 +1136,12 @@ def _env_settings_payload() -> dict:
             "group": s.group,
             "label": s.label or s.key,
             "description": s.description,
-            "default": s.default,
+            "default": "" if s.secret else s.default,
             "live": s.live,
             "writable": s.writable,
             "secret": s.secret,
+            "risk": s.risk,
+            "warning": s.warning,
             "min": s.min_value,
             "max": s.max_value,
             "max_items": s.max_items,
@@ -1152,13 +1152,18 @@ def _env_settings_payload() -> dict:
             "legacy": providers_active and s.key in LEGACY_MODEL_KEYS,
             # P5 乐观锁：前端编辑时带回，写入前比对落盘值
             "rev": _settings_rev(s.key),
+            # 「清除此值」入口是否提供（写空字符串）；自锁类键不给
+            "can_clear": cw.can_clear(s),
         }
-        # provider 模式下 legacy 模型键的值可能内嵌 endpoint，不回显
-        item["value"] = None if item.get("legacy") else raw
+        if s.secret:
+            item["value"] = None
+        else:
+            # provider 模式下 legacy 模型键的值可能内嵌 endpoint，不回显
+            item["value"] = None if item.get("legacy") else raw
         item["is_set"] = bool(raw)
         groups.setdefault(s.group, []).append(item)
     return {
-        "total": len(ENV_SPECS) - secret_count,
+        "total": len(ENV_SPECS),
         "secret_count": secret_count,
         "writable": sum(1 for s in ENV_SPECS if s.writable),
         "groups": [{"name": name, "items": items} for name, items in groups.items()],
@@ -1272,6 +1277,9 @@ def _yaml_settings_payload() -> dict:
                 "live": s.live,
                 "writable": s.writable,
                 "secret": False,
+                "risk": s.risk,
+                "warning": s.warning,
+                "can_clear": False,
                 "min": s.min_value,
                 "max": s.max_value,
                 "max_len": s.max_len,
@@ -1356,6 +1364,8 @@ def _clusters_payload(env_payload, yaml_payload) -> list[dict]:
                 "enabled": gate_value is not False,
                 "total": len(items),
                 "writable": sum(1 for it in items if it.get("writable")),
+                # P4：簇导航直接显示「可写 N / 危险 M」，不必点开才知道哪簇危险键多
+                "danger": sum(1 for it in items if it.get("risk") == "danger"),
                 "items": items,
             }
         )
@@ -1378,15 +1388,23 @@ def _ensure_cluster_enabled(spec) -> None:
         raise cw.ValueValidationError(f"cluster_disabled:{c.gate_key}")
 
 
-def _validate_write(key: str, raw: object):
+def _validate_write(key: str, raw: object, *, clear: bool = False):
     """按 key 前缀分派校验；返回 ``(scope, spec, normalized, file_text)``。
 
     ``yaml:`` 前缀让 .env 与 config.yaml 共用同一套两段确认/审计/回滚，
     又不必给确认码再加一个 scope 维度（key 本身已经绑定进 HMAC）。
+
+    P3：纯函数护栏（URL/路径/枚举/CIDR/token/CSV 数字）都在
+    ``cw.validate_value`` 里，第一段与第二段都会走到这里；``clear=True``
+    是「清除此值」动作（写空字符串），只对 ``cw.can_clear`` 的键放行。
+    legacy 模型键不再拒写——provider 模式下它们等同直接改 .env，提示改由
+    确认弹窗的 warning 承担。
     """
     from . import config_yaml as cy
 
     if key.startswith(cy.YAML_PREFIX):
+        if clear:
+            raise cw.ValueValidationError("guard_clear_not_allowed")
         try:
             spec, normalized, file_text = cy.validate_value(
                 key[len(cy.YAML_PREFIX) :], raw
@@ -1395,11 +1413,61 @@ def _validate_write(key: str, raw: object):
             raise cw.ValueValidationError(str(e)) from None
         _ensure_cluster_enabled(spec)
         return "yaml", spec, normalized, file_text
-    spec, normalized, file_text = cw.validate_value(key, raw)
-    if key in LEGACY_MODEL_KEYS and _has_providers():
-        raise cw.ValueValidationError("legacy_model_key")
+    spec, normalized, file_text = cw.validate_value(key, raw, allow_empty=clear)
     _ensure_cluster_enabled(spec)
     return "env", spec, normalized, file_text
+
+
+def _write_warning(key: str, scope: str, spec, normalized: object) -> str:
+    """写入前确认弹窗追加的影响说明（spec.warning + 值相关补充）。"""
+    parts: list[str] = []
+    warn = getattr(spec, "warning", "")
+    if warn:
+        parts.append(warn)
+    if (
+        scope == "env"
+        and key == "AGENT_PERMISSION_LEVEL"
+        and str(normalized).lower() == "high"
+    ):
+        parts.append("新值 high 将开放 run_shell（任意命令执行）")
+    if scope == "env" and key in LEGACY_MODEL_KEYS and _has_providers():
+        parts.append(
+            "此键已迁移到「模型」页的 provider 配置；此处写入等同直接改 .env，模型页仍是首选。"
+        )
+    return "；".join(parts)
+
+
+async def _context_guard(key: str, file_text: str, request: Request) -> str | None:
+    """上下文相关护栏（写路由第一段与第二段都跑）；返回错误码或 None。
+
+    与纯函数护栏分开：这两个判据依赖**当前请求**（访问 IP）或**外部服务**
+    （数据库可达性），不能塞进 ``validate_value`` 里做纯函数。
+    """
+    if key == "AGENT_WEB_ALLOW_CIDRS":
+        # 写完就生效的访问白名单：新列表不含当前 IP = 保存后本页立刻进不来
+        client = _client_ip(request)
+        try:
+            addr = ipaddress.ip_address(client)
+            nets = [
+                ipaddress.ip_network(c.strip(), strict=False)
+                for c in file_text.split(",")
+                if c.strip()
+            ]
+        except ValueError:
+            return "guard_cidr_invalid"
+        if not any(addr in n for n in nets):
+            return "guard_current_ip_required"
+    if key == "DATABASE_URL":
+        # 写错 DSN 会让 bot 起不来（记忆与知识库全不可用），先连一次再说
+        try:
+            import asyncpg
+
+            conn = await asyncpg.connect(file_text, timeout=3)
+            await conn.close()
+        except Exception:
+            logger.warning("DATABASE_URL 连通性护栏未通过（写入被拒）")
+            return "guard_database_unreachable"
+    return None
 
 
 async def build_settings() -> dict:
@@ -1785,7 +1853,7 @@ _PAGE = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
@@ -1812,7 +1880,8 @@ input,button{font:inherit;color:inherit}
 .wrap{width:100%;max-width:var(--maxw);margin:0 auto;padding:0 var(--pad)}
 
 /* 页眉 ------------------------------------------------------------------ */
-.hdr{position:sticky;top:0;z-index:10;background:var(--paper);border-bottom:1px solid var(--line)}
+.hdr{position:sticky;top:0;z-index:10;background:var(--paper);border-bottom:1px solid var(--line);
+  padding-top:env(safe-area-inset-top,0px)}
 .hdr__in{display:flex;align-items:center;gap:18px;height:56px}
 .hdr__brand{display:flex;align-items:baseline;gap:12px;min-width:0}
 .hdr__mark{font-size:13px;line-height:1}
@@ -1849,6 +1918,12 @@ input,button{font:inherit;color:inherit}
 .wrow{display:flex;align-items:center;justify-content:space-between;gap:10px;
   padding:7px 0;border-bottom:1px solid var(--paper-2)}
 .wk{display:flex;flex-direction:column;gap:2px;font-size:12px;color:var(--ink)}
+/* 设置行右侧（chips / 值 / 按钮）：桌面一行排开；窄屏由 .wrow--set 改成网格重排 */
+.wrow__side{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.wrow__chips{display:flex;align-items:center;gap:6px}
+.wrow__val{max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wrow__act{display:flex;align-items:center}
+.wrow__warn{display:block;margin-top:2px;color:var(--alert);font-size:11px;line-height:1.45}
 .sel,.inp{font-family:var(--mono);font-size:11px;letter-spacing:.06em;background:var(--white);
   border:1px solid var(--line-soft);color:var(--ink);padding:7px 10px}
 .sel:focus,.inp:focus{border-color:var(--line);outline:none}
@@ -1885,6 +1960,10 @@ input,button{font:inherit;color:inherit}
 .nebcard i{color:#7d7a72;font-style:normal}
 .nebdetail{border:1px solid var(--line);background:var(--white);padding:11px 12px;
   height:min(64vh,520px);min-height:320px;overflow:auto;font-size:12px;line-height:1.65}
+/* 详情区外壳：桌面只是 aside 的容器（折叠条隐藏）；窄屏变可折叠底部区（默认收起） */
+.nebsheet{display:flex;flex-direction:column;min-width:0}
+.nebsheet__bar{display:none}
+.nebsheet__hint{font-style:normal;color:var(--muted)}
 .nebdhd{display:flex;align-items:center;gap:8px;margin:0 0 9px;padding-bottom:7px;
   border-bottom:1px solid var(--line-soft)}
 .nebdhd b{font-size:12px;font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis}
@@ -2215,6 +2294,12 @@ input,button{font:inherit;color:inherit}
 .chip--muted{color:var(--muted);border-color:var(--line-soft)}
 .srow{font-size:12px}
 .ctools{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:4px 0 8px}
+.ctools__search{flex:1;min-width:220px}
+.ctools__filter{flex:0 0 auto}
+.reboot-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;
+  flex-wrap:wrap;margin:0 0 14px;padding:10px 12px;border:1px solid var(--alert);
+  background:var(--white)}
+.reboot-bar__keys{font-size:11px;color:var(--ink);overflow-wrap:anywhere}
 .cnav{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 12px}
 .cbtn{font-family:var(--mono);font-size:10px;letter-spacing:.06em;cursor:pointer;
   background:var(--white);border:1px solid var(--line-soft);color:var(--muted);
@@ -2222,13 +2307,15 @@ input,button{font:inherit;color:inherit}
 .cbtn:hover{color:var(--ink);border-color:var(--line)}
 .cbtn.is-on{background:var(--ink);color:var(--paper);border-color:var(--ink)}
 .cbtn__off{color:var(--alert);margin-left:5px;font-weight:700}
+.cbtn__n{color:var(--muted);margin-left:5px;font-size:9px;letter-spacing:.02em}
+.cbtn.is-on .cbtn__n{color:var(--paper-2)}
 .sgrp-h{font-size:10px;letter-spacing:.1em;color:var(--muted);
   text-transform:uppercase;padding:8px 0 2px}
 .is-locked{opacity:.42;filter:grayscale(1)}
 .view--enter{animation:view-in .24s ease-out}
 @keyframes view-in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
-.toast-wrap{position:fixed;right:18px;bottom:18px;display:flex;flex-direction:column;
-  gap:8px;z-index:99;pointer-events:none}
+.toast-wrap{position:fixed;right:18px;bottom:calc(16px + env(safe-area-inset-bottom,0px));
+  display:flex;flex-direction:column;gap:8px;z-index:99;pointer-events:none}
 .toast{font-family:var(--mono);font-size:11px;letter-spacing:.04em;background:var(--ink);
   color:var(--paper);padding:10px 14px;border:1px solid var(--ink);
   box-shadow:4px 4px 0 var(--line);max-width:min(460px,80vw);
@@ -2244,7 +2331,7 @@ input,button{font:inherit;color:inherit}
 .modal-mask{position:fixed;inset:0;background:rgba(20,20,20,.38);display:flex;
   align-items:center;justify-content:center;z-index:100}
 .modal{background:var(--paper);border:1px solid var(--ink);width:min(560px,92vw);
-  max-height:86vh;display:flex;flex-direction:column;box-shadow:8px 8px 0 var(--line)}
+  max-height:86vh;max-height:86dvh;display:flex;flex-direction:column;box-shadow:8px 8px 0 var(--line)}
 .modal__hd{padding:12px 16px;border-bottom:1px solid var(--line);font-size:11px;
   letter-spacing:.08em}
 .modal__bd{padding:14px 16px;overflow:auto}
@@ -2257,6 +2344,8 @@ input,button{font:inherit;color:inherit}
   padding:8px 10px;border:1px solid var(--line-soft);background:var(--white);
   color:var(--ink);box-sizing:border-box}
 .mfield__hint{color:var(--muted);font-size:11px;margin-top:4px}
+.mfield__hint--warn{color:var(--alert)}
+.mfield__toggle{margin-top:6px;height:32px;padding:0 14px;font-size:11px}
 
 /* 主动联系：两列参数网格 + 多行输入 ------------------------------------- */
 .grid2{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));
@@ -2287,6 +2376,9 @@ input,button{font:inherit;color:inherit}
 .tbl tbody tr:hover{background:rgba(17,17,17,.028)}
 .tbl .num{text-align:right;white-space:nowrap}
 .tbl .kind{font-family:var(--sans);font-size:13px}
+/* 表格外层滚动盒（decorateTables 动态包上）：桌面兜住超宽表；
+   窄屏 ≤6 列改卡片模式（见 @media 640px），>6 列（.tbl--wide）继续靠它横滚 */
+.tbl__wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
 
 /* 事件流 ---------------------------------------------------------------- */
 .ev{color:var(--muted);font-size:11.5px;font-family:var(--mono);
@@ -2310,28 +2402,92 @@ input,button{font:inherit;color:inherit}
   .hdr__brand{gap:8px;flex:0 1 auto}
   .hdr__name{font-size:clamp(11px,3.2vw,12px);letter-spacing:.1em;white-space:nowrap}
   .hdr__right{font-size:clamp(10px,2.9vw,11px);letter-spacing:.02em}
-  #logoutBtn{height:40px;padding:0 12px}
+  #logoutBtn{height:44px;padding:0 12px}
   .sec-head__en{display:none}
   .hero__grid{grid-template-columns:1fr 1fr}
   /* 手机：单列 + 堆叠 + 触摸友好 */
   .sec__grid{grid-template-columns:1fr}
-  .tabs{flex-wrap:wrap;gap:6px}
-  .tab{flex:1 1 auto;text-align:center;padding:11px 10px}
+  /* 导航：单行横向滚动 + 吸顶（12 个 tab 在 360px 下换行会占掉半屏，
+     且换行后的 tab 高度不足 44px 触控目标） */
+  .tabs{flex-wrap:nowrap;gap:6px;overflow-x:auto;scroll-snap-type:x proximity;
+    -webkit-overflow-scrolling:touch;scrollbar-width:none;position:sticky;
+    top:calc(56px + env(safe-area-inset-top,0px));z-index:9;margin:0 0 12px;
+    padding:10px 0;background:var(--paper);border-bottom:1px solid var(--line-soft)}
+  .tabs::-webkit-scrollbar{display:none}
+  /* 右侧还有 tab 没滚到时边缘渐隐提示「可以横滑」；滚到底由 JS 摘掉 tabs--more */
+  .tabs--more{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent);
+    mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent)}
+  .tab{flex:0 0 auto;min-height:44px;padding:12px 14px;scroll-snap-align:start;text-align:center}
   .row{flex-direction:column;align-items:flex-start;gap:3px}
   .row__v{text-align:left;word-break:break-word}
   .wrow{flex-direction:column;align-items:stretch;gap:10px}
+  .srow{display:block}
+  /* 设置行重排：标签 + chips 一行、值单独一行（可换行）、操作按钮全宽一行。
+     .wrow__side 在这里 display:contents，让它的三个子节点直接落进网格 */
+  .wrow--set{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px 10px;align-items:start}
+  .wrow--set .wrow__side{display:contents}
+  .wrow--set .wk{grid-column:1;min-width:0}
+  .wrow--set .wrow__chips{grid-column:2;justify-content:flex-end;flex-wrap:wrap}
+  .wrow--set .wrow__val{grid-column:1 / -1;max-width:100%;white-space:normal;overflow:visible;
+    text-overflow:clip;overflow-wrap:anywhere}
+  .wrow--set .wrow__act{grid-column:1 / -1;flex-direction:column;align-items:stretch;gap:6px}
+  .wrow--set .wrow__act .btn{width:100%}
   .wk{width:100%}
   .panel__hd{flex-wrap:wrap;padding:10px 12px}
-  .modal{width:100%;max-width:100%;max-height:100%;border:0;box-shadow:none}
+  /* 全屏弹窗：只有 .modal__bd 滚动，头尾作为 flex 项常驻（等价 sticky，且不与
+     overflow 嵌套出兼容问题）；底部按钮全宽 + 安全区内边距 */
+  .modal-mask{padding:0;align-items:stretch}
+  .modal{width:100%;max-width:100%;height:100%;max-height:100%;border:0;box-shadow:none}
+  .modal{height:100dvh;max-height:100dvh}
+  .modal__hd{flex:0 0 auto;padding-top:calc(12px + env(safe-area-inset-top,0px))}
   .modal__bd{overflow-y:auto;-webkit-overflow-scrolling:touch;flex:1 1 auto}
-  .modal__ft{flex-wrap:wrap}
-  .wrow>span:last-child{align-self:flex-end}
+  .modal__ft{flex:0 0 auto;flex-direction:column;gap:8px;
+    padding-bottom:calc(12px + env(safe-area-inset-bottom,0px))}
+  .modal__ft .btn{width:100%}
+  /* 16px：iOS Safari 聚焦时会把 <16px 的输入框所在页面整体放大 */
+  .inp,.sel,textarea,.mfield__input,.mfield__sel,.grid2 .ta,.grid2 .fld{font-size:16px}
   .mfield__input,.mfield__sel,.inp{width:100%;min-height:44px;box-sizing:border-box}
-  .toast-wrap{left:12px;right:12px;bottom:12px;align-items:stretch}
+  /* 表格卡片化：≤6 列的表在窄屏改卡片（首列当标题、其余「标签 : 值」）；
+     >6 列（.tbl--wide）不硬塞，继续由 .tbl__wrap 横滚兜底 */
+  .tbl:not(.tbl--wide){display:block}
+  .tbl:not(.tbl--wide) thead{display:none}
+  .tbl:not(.tbl--wide) tbody{display:block}
+  .tbl:not(.tbl--wide) tr{display:grid;grid-template-columns:minmax(0,1fr);
+    border:1px solid var(--line);background:var(--white);padding:8px 12px;margin:0 0 10px}
+  .tbl:not(.tbl--wide) td{display:flex;align-items:baseline;justify-content:space-between;gap:12px;
+    padding:5px 0;border-bottom:1px solid var(--paper-2);text-align:right;
+    white-space:normal;overflow-wrap:anywhere}
+  .tbl:not(.tbl--wide) td:last-child{border-bottom:0}
+  .tbl:not(.tbl--wide) td::before{content:attr(data-label);flex:0 0 auto;text-align:left;
+    color:var(--muted);font-family:var(--mono);font-size:10px;letter-spacing:.1em;text-transform:uppercase}
+  .tbl:not(.tbl--wide) td:first-child{display:block;text-align:left;font-weight:600;
+    padding:0 0 6px;margin-bottom:4px;border-bottom:1px solid var(--line)}
+  .tbl:not(.tbl--wide) td:first-child::before{content:none}
+  .tbl:not(.tbl--wide) td.num{text-align:right;white-space:normal}
+  .toast-wrap{left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom,0px));align-items:stretch}
   .toast{max-width:100%}
   .logbar{flex-direction:column;align-items:stretch}
-  .logbar .inp{width:100%}
+  .logbar .inp,.logbar .sel{width:100%}
+  .logbar .btn{width:100%}
+  .logpre{font-size:12px}
   .ctools{flex-direction:column;align-items:stretch}
+  .ctools__search{flex:none;width:100%;min-width:0}
+  .ctools__filter{width:100%}
+  .reboot-bar{flex-direction:column;align-items:stretch}
+  .reboot-bar .btn{width:100%}
+  /* 簇导航同样横滑：20 个簇换行会占满一屏 */
+  .cnav{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;
+    scroll-snap-type:x proximity}
+  .cnav::-webkit-scrollbar{display:none}
+  .cbtn{flex:0 0 auto;min-height:44px;scroll-snap-align:start}
+  .nebcanvas{height:min(56dvh,480px)}
+  /* 星云详情改可折叠底部区：默认收起（只留 44px 折叠条），点一个点或点条展开 */
+  .nebsheet{position:sticky;bottom:0;z-index:5;background:var(--paper)}
+  .nebsheet__bar{display:flex;align-items:center;justify-content:space-between;gap:10px;
+    width:100%;min-height:44px;padding:8px 12px;background:var(--paper-2);
+    border:1px solid var(--line);color:var(--ink);cursor:pointer;text-align:left}
+  .nebsheet:not(.nebsheet--open) .nebdetail{display:none}
+  .nebsheet--open .nebdetail{height:auto;max-height:46dvh;min-height:0;border-top:0}
 }
 @media (max-width:360px){
   /* 极窄屏（320px）三列仍会互相贴住：状态行让位，页面内「协议端」卡片仍可见在线状态 */
@@ -2654,10 +2810,43 @@ function stat(k, v, x) {
   return '<div class="stat"><div class="mono stat__k">' + k +
     '</div><div class="stat__v">' + v + "</div>" + (x ? '<div class="stat__x">' + x + "</div>" : "") + "</div>";
 }
+/* 表格装饰：外包 .tbl__wrap 滚动盒 + 按表头给每个 td 写 data-label
+   （窄屏 CSS 据此把 ≤6 列的表改成卡片）。每次渲染/轮询后调用，幂等：
+   已包过的不重复包，表头变了会重写 data-label。 */
+function decorateTables(root) {
+  const scope = root || document;
+  if (!scope || !scope.querySelectorAll) return;
+  for (const tb of scope.querySelectorAll("table.tbl")) {
+    const head = tb.querySelector("thead");
+    const labels = head ? Array.from(head.querySelectorAll("th")).map(th => (th.textContent || "").trim()) : [];
+    // >6 列不卡片化：窄屏继续靠 .tbl__wrap 横滚兜底，不硬塞成卡片
+    tb.classList.toggle("tbl--wide", labels.length > 6);
+    for (const tr of tb.querySelectorAll("tbody tr")) {
+      Array.from(tr.children).forEach((td, i) => {
+        if (td.tagName !== "TD") return;
+        td.setAttribute("data-label", labels[i] || "");
+      });
+    }
+    const parent = tb.parentNode;
+    if (parent && parent.classList && parent.classList.contains("tbl__wrap")) continue;
+    const wrap = document.createElement("div");
+    wrap.className = "tbl__wrap";
+    if (parent) {
+      parent.insertBefore(wrap, tb);
+      wrap.appendChild(tb);
+    }
+  }
+}
 
 let view = "overview";
 let lastSettings = null;
 let statsState = { at: 0 };
+/* 窄屏导航是横向滚动条：右侧还有 tab 没滚到时挂 tabs--more（CSS 边缘渐隐提示） */
+function syncTabsHint() {
+  const bar = document.querySelector(".tabs");
+  if (!bar) return;
+  bar.classList.toggle("tabs--more", bar.scrollWidth - bar.clientWidth - bar.scrollLeft > 4);
+}
 function setView(v) {
   view = v;
   const tabs = [["overview", "Overview", "overviewView"], ["settings", "Settings", "settingsView"], ["model", "Model", "modelView"], ["tts", "Tts", "ttsView"], ["mcp", "Mcp", "mcpView"], ["persona", "Persona", "personaView"], ["memory", "Memory", "memoryView"], ["backup", "Backup", "backupView"], ["stats", "Stats", "statsView"], ["nudge", "Nudge", "nudgeView"], ["cron", "Cron", "cronView"], ["logs", "Logs", "logsView"]];
@@ -2668,6 +2857,11 @@ function setView(v) {
     pane.hidden = v !== key;
     if (v === key) target = pane;
   }
+  // 当前 tab 滚进可视区（block:'nearest' 不动页面纵向位置，避免吸顶条把页面拽走）
+  const hit = tabs.find(t => t[0] === v);
+  const onTab = hit ? document.getElementById("tab" + hit[1]) : null;
+  if (onTab && onTab.scrollIntoView) onTab.scrollIntoView({ inline: "center", block: "nearest" });
+  syncTabsHint();
   if (target) {
     target.classList.remove("view--enter");
     void target.offsetWidth; // 重排以重启动画
@@ -2691,6 +2885,8 @@ async function load() {
   }
   try {
     await doLoad();
+    // 每次渲染/轮询后统一装饰表格（包滚动盒 + data-label），各视图不必各自调用
+    decorateTables();
   } finally {
     logInFlight = false;
   }
@@ -2940,6 +3136,8 @@ function indexSettings(d) {
   SETTINGS_INDEX = m;
 }
 function fmtSetting(it) {
+  // 凭据只回「是否已设置」：值永不出后端，页面不显示长度/末位等任何片段
+  if (it.secret) return it.is_set ? "••••••" : "（未设置）";
   const v = it.value;
   if (v === null || v === undefined) return it.default ? "（未设置，默认 " + it.default + "）" : "（未设置）";
   if (Array.isArray(v)) return v.length ? v.join(",") : "（空）";
@@ -2949,28 +3147,35 @@ function fmtSetting(it) {
 function settingRow(it, cluster) {
   const isGate = cluster && cluster.gate_key === it.key;
   const locked = cluster && !cluster.enabled && !isGate;
-  const eff = it.live ? chip("即时", "chip--ink") : chip("重启生效", "chip--hatch");
-  const ro = it.legacy
-    ? chip("已迁移", "chip--muted")
-    : (it.writable ? "" : chip("只读", "chip--muted"));
+  // P4：行状态统一成 可写 / 待重启 / 危险 / 已迁移（一个键可以同时「待重启」+「危险」）。
+  // 旧口径的「只读 / SSH」已随 P3 的全量可写取消，危险由 danger 徽标 + 影响说明承担。
+  const eff = it.live ? chip("可写", "chip--ink") : chip("待重启", "chip--hatch");
+  const danger = it.risk === "danger" ? chip("危险", "chip--alert") : "";
+  const ro = it.legacy ? chip("已迁移", "chip--muted") : "";
+  const legacyHint = it.legacy
+    ? '<span class="row__v--muted" style="font-size:11px">已迁移 → Providers（此处等同改 .env）</span>'
+    : "";
   const btn = locked
     ? '<span class="row__v--muted" style="font-size:11px">簇已关闭</span>'
-    : it.legacy
-      ? '<span class="row__v--muted" style="font-size:11px">已迁移 → Providers</span>'
-      : it.writable
-        ? '<button type="button" class="btn" data-setting-key="' + esc(it.key) + '"><span>编辑</span></button>'
-        : '<span class="row__v--muted" style="font-size:11px">SSH</span>';
+    : '<button type="button" class="btn" data-setting-key="' + esc(it.key) + '"><span>编辑</span></button>';
   const hay = (it.key + " " + (it.label || "") + " " + (it.description || "")).toLowerCase();
+  // 危险键的影响说明与确认弹窗同源（后端 _write_warning），行内先给一行，避免"点了才知道"
+  const warn = it.warning
+    ? '<span class="wrow__warn">' + esc(it.warning) + "</span>"
+    : "";
+  // wrow--set：窄屏下由 CSS 重排成「标签 + chips / 值 / 按钮」三段（见 @media 640px）
   const rowOpen = locked
-    ? '<div class="wrow srow is-locked" data-k="'
-    : '<div class="wrow srow" data-k="';
+    ? '<div class="wrow srow wrow--set is-locked" data-k="'
+    : '<div class="wrow srow wrow--set" data-k="';
   return rowOpen + esc(hay) + '">' +
     '<span class="wk"><b>' + esc(it.label || it.key) + '</b> ' +
     '<span style="color:var(--muted)">' + esc(it.key) + '</span>' +
-    '<span style="color:var(--muted);font-size:11px">' + esc(it.description || "") + '</span></span>' +
-    '<span style="display:flex;gap:6px;align-items:center;flex-shrink:0">' + eff + ro +
-    '<span class="mono" style="max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(fmtSetting(it)) + '</span>' +
-    btn + '</span></div>';
+    '<span style="color:var(--muted);font-size:11px">' + esc(it.description || "") + "</span>" +
+    warn + "</span>" +
+    '<span class="wrow__side">' +
+    '<span class="wrow__chips">' + eff + danger + ro + '</span>' +
+    '<span class="mono wrow__val">' + esc(fmtSetting(it)) + '</span>' +
+    '<span class="wrow__act">' + legacyHint + btn + '</span></span></div>';
 }
 // 动态键只进转义后的 data 属性，点击统一委托，避免 inline handler 拼接注入。
 function bindSettingRowActions(id = "clusterPanel") {
@@ -3176,20 +3381,7 @@ function closeModal() {
   if (r) r(false);
   if (isConfirm) _restoreStashed();
   else { _stashedModal = null; _modalForceDirty = false; }
-  cancelArmed = false;
 }
-function closeModalGuarded() {
-  // 编辑框「取消」按钮：有未保存修改时第一次点只警告，2.5s 内再点才真关。
-  // 误触（点蒙层已禁用、ESC 有脏检查，这里是最后一道）不该丢掉填了一半的表单。
-  if (_modalDirty() && !cancelArmed) {
-    cancelArmed = true;
-    toast("还有未保存的修改：再点一次「取消」将丢弃", "warn");
-    setTimeout(() => { cancelArmed = false; }, 2500);
-    return;
-  }
-  closeModal();
-}
-let cancelArmed = false;
 function _restoreStashed() {
   if (!_stashedModal) return;
   // DOM 节点从内存挂回：事件监听与用户已填的输入值原样保留
@@ -3246,7 +3438,10 @@ function openModal(title, body, onSave) {
       '<div class="modal__hd mono">' + esc(title) + "</div>" +
       '<div class="modal__bd">' + body + "</div>" +
       '<div class="modal__ft">' +
-        '<button class="btn" onclick="closeModalGuarded()"><span>取消</span></button>' +
+        // P2：取消单击即关。旧口径是脏状态要点两次「取消」，把误触成本转嫁给
+        // 填了一半的用户；防误触改由「点蒙层不关 + ESC 脏检查」承担（确认框的
+        // 取消本来就是 closeModal()，两处口径就此统一）。
+        '<button class="btn" onclick="closeModal()"><span>取消</span></button>' +
         '<button class="btn btn--solid" id="modalSave"><span>保存</span></button>' +
       "</div></div></div>");
   // 同上：点蒙层不关闭（modal 必须经按钮关闭）
@@ -3503,8 +3698,15 @@ function clusterBody(c, fromSettings = false) {
 let CLUSTERS = [];
 let currentCluster = "llm";
 let clusterSearch = "";
+// P4：「仅看已设置 / 未设置」过滤（"" / "set" / "unset"），与搜索词叠加
+let clusterFilter = "";
 function itemHay(it) {
   return (it.key + " " + (it.label || "") + " " + (it.description || "")).toLowerCase();
+}
+function itemPassSet(it) {
+  if (clusterFilter === "set") return !!it.is_set;
+  if (clusterFilter === "unset") return !it.is_set;
+  return true;
 }
 function renderClusterNav() {
   const nav = document.getElementById("clusterNav");
@@ -3514,20 +3716,22 @@ function renderClusterNav() {
     const open = on ? '<button class="cbtn is-on"' : '<button class="cbtn"';
     const off = c.gate_key && c.gate_value === false
       ? '<span class="cbtn__off">关</span>' : "";
+    // 可写 N / 危险 M：簇内计数直接放在按钮上，扫一眼就知道哪一簇危险键多
+    const cnt = '<span class="cbtn__n">' + num(c.writable) + "/" + num(c.danger || 0) + "</span>";
     return open + ' onclick="selectCluster(\'' + c.id + '\')">' +
-      esc(c.title) + off + "</button>";
+      esc(c.title) + off + cnt + "</button>";
   }).join("");
 }
 function renderClusterPanel() {
   const box = document.getElementById("clusterPanel");
   if (!box) return;
-  if (clusterSearch) {
+  if (clusterSearch || clusterFilter) {
     const q = clusterSearch.toLowerCase();
     const hits = [];
     CLUSTERS.forEach(c => {
       const clusterHit = (c.title + " " + (c.description || "")).toLowerCase().includes(q);
       c.items.forEach(it => {
-        if (clusterHit || itemHay(it).includes(q)) hits.push([it, c]);
+        if ((clusterHit || itemHay(it).includes(q)) && itemPassSet(it)) hits.push([it, c]);
       });
     });
     const byCluster = new Map();
@@ -3535,7 +3739,9 @@ function renderClusterPanel() {
       if (!byCluster.has(c.id)) byCluster.set(c.id, { c: c, items: [] });
       byCluster.get(c.id).items.push(it);
     });
-    box.innerHTML = panel("搜索结果", num(hits.length) + " 项", hits.length
+    const head = (clusterSearch ? "搜索结果" : "已设置过滤") +
+      (clusterFilter === "set" ? " · 仅已设置" : clusterFilter === "unset" ? " · 仅未设置" : "");
+    box.innerHTML = panel(head, num(hits.length) + " 项", hits.length
       ? Array.from(byCluster.values()).map(({ c, items }) =>
           '<div class="sgrp-h">' + esc(c.title) + "（" + items.length + "）</div>" +
           items.map(it => settingRow(it, c)).join("")
@@ -3545,15 +3751,18 @@ function renderClusterPanel() {
   }
   const c = CLUSTERS.find(x => x.id === currentCluster) || CLUSTERS[0];
   if (!c) { box.innerHTML = ""; return; }
-  const meta = num(c.total) + " 项 · 可写 " + num(c.writable) +
+  const meta = num(c.total) + " 项 · 可写 " + num(c.writable) + " 项 · 危险 " + num(c.danger || 0) + " 项" +
     (c.gate_key ? (c.enabled ? " · 已开启" : " · 簇已关闭") : "");
   box.innerHTML = panel(c.title, meta, clusterBody(c, true));
 }
 function selectCluster(id) {
   currentCluster = id;
   clusterSearch = "";
+  clusterFilter = "";
   const inp = document.getElementById("settingSearch");
   if (inp) inp.value = "";
+  const sel = document.getElementById("settingFilter");
+  if (sel) sel.value = "";
   renderClusterNav();
   renderClusterPanel();
 }
@@ -3564,6 +3773,8 @@ function initClusters(d) {
   }
   const inp = document.getElementById("settingSearch");
   if (inp && inp.value !== clusterSearch) inp.value = clusterSearch;
+  const sel = document.getElementById("settingFilter");
+  if (sel && sel.value !== clusterFilter) sel.value = clusterFilter;
   renderClusterNav();
   renderClusterPanel();
 }
@@ -3571,10 +3782,20 @@ function filterSettings(q) {
   clusterSearch = (q || "").trim();
   renderClusterPanel();
 }
+function setSettingFilter(v) {
+  clusterFilter = v || "";
+  renderClusterPanel();
+}
 function settingEditor(it) {
   const raw = (it.value === null || it.value === undefined) ? "" : String(it.value);
   // 未设置时预选默认值：否则下拉会落到第一项（例如温度默认 0.7 会显示成 0）
   const cur = raw !== "" ? raw : String(it.default == null ? "" : it.default);
+  if (it.secret) {
+    // 凭据永不回显：输入框留空 = 不修改现有值；看不清自己敲了什么用「显示」
+    return '<input id="modalValue" type="password" class="mfield__input" value="" ' +
+      'placeholder="留空表示不修改" autocomplete="new-password">' +
+      '<button type="button" class="btn mfield__toggle" id="modalSecretToggle">显示</button>';
+  }
   if (it.kind === "bool") {
     const on = !["0", "false", "no", "off", ""].includes(cur.trim().toLowerCase());
     return '<select id="modalValue" class="mfield__sel">' +
@@ -3598,6 +3819,14 @@ function toggleCustom(sel) {
   inp.style.display = sel.value === "__custom" ? "" : "none";
   if (sel.value === "__custom") inp.focus();
 }
+function toggleSecret() {
+  const el = document.getElementById("modalValue");
+  if (!el) return;
+  const show = el.type === "password";
+  el.type = show ? "text" : "password";
+  const b = document.getElementById("modalSecretToggle");
+  if (b) b.textContent = show ? "隐藏" : "显示";
+}
 function readSettingValue() {
   const el = document.getElementById("modalValue");
   let v = el ? el.value : "";
@@ -3607,26 +3836,37 @@ function readSettingValue() {
   }
   return v;
 }
-async function writeSetting(key, value, rev) {
+// P4：本次会话写过、但要重启才生效的键；设置页顶部据此显示「待重启」提示条。
+// 存页面内存而不是后端——它描述的是"这个浏览器会话里我改过什么"，重启后页面重载自然清空。
+const PENDING_BOOT = new Set();
+async function writeSetting(key, value, rev, opts) {
   // P5 乐观锁：rev 是打开设置页时看到的版本号，写入时带回；
   // 被别人改过就 409，避免后写静默覆盖前写。
+  const clear = !!(opts && opts.clear);
   const lock = rev ? { base_rev: rev } : {};
-  let res = await doPost("api/settings/write", { key: key, value: value, ...lock });
+  const extra = clear ? { clear: true } : {};
+  let res = await doPost("api/settings/write", { key: key, value: value, ...extra, ...lock });
   if (res.status !== 200) {
     toast("失败：" + (res.data.detail || JSON.stringify(res.data)), "err");
     return false;
   }
   if (res.data.need_confirm) {
     const tail = res.data.effective === "live" ? "保存后立即生效。" : "保存后需重启才生效。";
+    // 凭据的旧值/新值一律不显示（后端只回掩码），只说明动作本身
+    const change = res.data.secret
+      ? (res.data.clear ? "将清除 " + key + " 的现有值。" : "将覆盖 " + key + " 的现有值。")
+      : esc(String(res.data.old ?? "（未设置）")) + " → " + esc(String(res.data.new));
+    const warn = res.data.warning
+      ? '<div class="mfield__hint mfield__hint--warn">' + esc(res.data.warning) + "</div>"
+      : "";
     const ok = await confirmDialog("确认写入",
       '<div class="mfield"><span class="mfield__label">' + esc(key) + "</span>" +
-        '<div class="mfield__hint">' + esc(String(res.data.old ?? "（未设置）")) +
-        " → " + esc(String(res.data.new)) + "</div>" +
-        '<div class="mfield__hint">' + esc(tail) + "</div></div>",
+        '<div class="mfield__hint">' + change + "</div>" +
+        '<div class="mfield__hint">' + esc(tail) + "</div>" + warn + "</div>",
       "确认写入");
     if (!ok) return false;
     res = await doPost("api/settings/write", {
-      key: key, value: value, base_rev: rev || "",
+      key: key, value: value, base_rev: rev || "", ...extra,
       confirm_token: res.data.confirm_token,
       confirm_nonce: res.data.confirm_nonce,
     });
@@ -3637,6 +3877,7 @@ async function writeSetting(key, value, rev) {
     return false;
   }
   if (res.status === 200 && res.data.ok) {
+    if (res.data.effective === "boot") PENDING_BOOT.add(key);
     toast((res.data.effective === "live" ? "已生效：" : "已保存（重启后生效）：") + key);
     load();
     return true;
@@ -3651,16 +3892,40 @@ function editKey(key) {
     field(it.label || it.key,
       '<div class="mfield__hint"><span class="mono">' + esc(it.key) + "</span> · " +
         (it.live ? "即时生效" : "重启生效") + " · 默认 " + esc(it.default || "—") + "</div>" +
-      (it.description ? '<div class="mfield__hint">' + esc(it.description) + "</div>" : ""),
+      (it.description ? '<div class="mfield__hint">' + esc(it.description) + "</div>" : "") +
+      (it.warning ? '<div class="mfield__hint mfield__hint--warn">' + esc(it.warning) + "</div>" : ""),
       "") +
-    field("值", settingEditor(it));
+    field("值", settingEditor(it)) +
+    (it.can_clear
+      ? '<div class="mfield">' +
+        '<button type="button" class="btn mfield__toggle" id="modalClearBtn">清除此值</button>' +
+        '<div class="mfield__hint">把该键写成空字符串（等同删掉这一行）。</div></div>'
+      : "");
   openModal("修改 · " + (it.label || it.key), body, async () => {
     const v = readSettingValue();
-    if (v === "") { toast("值不能为空", "err"); return; }
+    if (v === "" && it.secret) {
+      // 凭据留空 = 不修改（值不回显，用户没法"确认原值"），直接收起不写
+      closeModal();
+      toast("未修改：" + key + "（留空表示不修改现有值）");
+      return;
+    }
+    if (v === "" && !it.can_clear) { toast("值不能为空", "err"); return; }
     // 不先关编辑表单：writeSetting 里的 confirmDialog 会把它暂存，取消确认
     // 自动带原值恢复（旧实现这里关掉，确认一取消填的值就全没了）
     await writeSetting(key, v, it.rev);
   });
+  const tb = document.getElementById("modalSecretToggle");
+  if (tb) tb.onclick = toggleSecret;
+  const cb = document.getElementById("modalClearBtn");
+  if (cb) cb.onclick = async () => {
+    const ok = await confirmDialog("清除此值？",
+      '<div class="mfield"><span class="mfield__label">' + esc(key) + "</span>" +
+      '<div class="mfield__hint">将把该键写成空字符串（等同未设置）。</div></div>',
+      "清除");
+    if (!ok) return;
+    const done = await writeSetting(key, "", it.rev, { clear: true });
+    if (done) closeModal();
+  };
 }
 async function rebootBot() {
   // 原生 confirm 换页内 confirmDialog（弹窗口径统一：2026-10-31 起所有
@@ -4223,6 +4488,12 @@ function renderSettings(d) {
     row("异地镜像", bk.mirror_dir ? mono(bk.mirror_dir) : "未配置", "row__v--muted")));
 
   let html =
+    // P4：本次会话写过 boot 键就置顶提示条（列键名 + 重启按钮），避免"改完了以为生效了"
+    (PENDING_BOOT.size
+      ? '<div class="reboot-bar"><span class="reboot-bar__keys">待重启才生效：' +
+        Array.from(PENDING_BOOT).map(esc).join("、") +
+        '</span><button class="btn btn--solid" onclick="rebootBot()"><span>重启</span></button></div>'
+      : "") +
     '<section class="sec">' + secHead("S1", "即时生效", "LIVE") +
       '<div class="sec__grid">' + live.join("") + "</div></section>" +
     '<section class="sec">' + secHead("S2", "重启生效", "BOOT") +
@@ -4236,15 +4507,18 @@ function renderSettings(d) {
     const tw = (d.settings || {}).total || 0;
     html += '<section class="sec">' + secHead("S3", "全部设置", "WRITE") +
       '<div class="ctools">' +
-        '<input id="settingSearch" class="inp" style="flex:1;min-width:220px" ' +
-          'placeholder="搜索键名 / 说明…（跨簇）" oninput="filterSettings(this.value)">' +
+        '<input id="settingSearch" class="inp ctools__search" ' +
+          'placeholder="搜索键名 / 名称 / 说明…（跨簇）" oninput="filterSettings(this.value)">' +
+        '<select id="settingFilter" class="sel ctools__filter" onchange="setSettingFilter(this.value)">' +
+          '<option value="">全部</option><option value="set">仅已设置</option>' +
+          '<option value="unset">仅未设置</option></select>' +
         '<span class="row__v--muted" style="font-size:11px">' + num(tw) +
-          ' 个环境变量 · ' + num(sc) + ' 个凭据/URL 类走 SSH</span>' +
+          ' 个环境变量 · ' + num(sc) + ' 个凭据/端点（只写不回显）</span>' +
       "</div>" +
       '<div class="cnav" id="clusterNav"></div>' +
       '<div id="clusterPanel"></div>' +
       '<div class="sec__grid" style="margin-top:14px">' +
-        panel("写入与重启", "标“重启生效”的项改完必须重启",
+        panel("写入与重启", "标“待重启”的项改完必须重启",
           '<div class="wrow" style="border-bottom:none"><span class="wk">重启 bot' +
           '<span style="color:var(--muted);font-size:11px">先保存状态（防抖 flush + 归档）再重启</span>' +
           '</span><button class="btn btn--solid" onclick="rebootBot()"><span>重启</span></button></div>') +
@@ -4252,7 +4526,7 @@ function renderSettings(d) {
   } else {
     html += '<section class="sec">' + secHead("S3", "全部设置", "WRITE") +
       '<div class="sec__grid">' + panel("受控写入", "未启用",
-        '<div class="row row__v--muted">需配置 AGENT_WEB_ALLOW_CIDRS 且 AGENT_WEB_WRITE=1（改后重启生效）。凭据与安全边界键（API_KEY/TOKEN/SUPERUSERS 等）一律走 SSH，不做 web 写入。</div>') +
+        '<div class="row row__v--muted">需配置 AGENT_WEB_ALLOW_CIDRS 且 AGENT_WEB_WRITE=1（改后重启生效）。开启后全部键（含凭据与安全边界键）都可在此编辑：凭据只写不回显，危险键保存前会先提示影响。</div>') +
       "</div></section>";
   }
 
@@ -4294,8 +4568,8 @@ function renderTtsView(d) {
       '<div class="wrow srow"><span class="wk"><b>' + esc(it.label || it.key) + '</b> ' +
       '<span style="color:var(--muted)">' + esc(it.key) + '</span></span>' +
       '<span class="mono">' + esc(fmtSetting(it)) + "</span></div>").join("");
-    config = panel("配置", "只读", rows +
-      '<div class="row row__v--muted">受控写入未启用；凭据、端点与群白名单仍只走 SSH。</div>');
+    config = panel("配置", "写入未启用", rows +
+      '<div class="row row__v--muted">受控写入未启用（需 AGENT_WEB_WRITE=1 + CIDR 白名单），以下仅展示当前值。</div>');
   }
   document.getElementById("ttsView").innerHTML =
     '<section class="sec">' + secHead("T1", "语音合成", "TTS") +
@@ -4306,7 +4580,7 @@ function renderTtsView(d) {
         row("启用开关", "Web 修改后需重启；QQ /tts on|off|N 立即生效并持久化") +
         row("语音回复概率", "0 = 关闭，100 = 每轮；显式 text_to_speech 不受影响") +
         row("模型 / 音色 / 限额", "技能已注册时实时生效") +
-        row("凭据 / 端点 / 群白名单", "只写不回显，走 SSH")) +
+        row("凭据 / 端点 / 群白名单", "只写不回显（值永不回显，编辑时留空 = 不修改）")) +
       panel("投递边界", null,
         row("私聊", "仅 SUPERUSERS") +
         row("群聊", "独立白名单，空名单全拒") +
@@ -4359,7 +4633,12 @@ function nebSkeleton() {
     '<div class="nebbody"><div class="nebcanvas">' +
     '<canvas id="nebCv"></canvas><canvas id="nebCv2"></canvas>' +
     '<div class="nebtip" id="nebTip"></div><div class="nebcard" id="nebCard"></div></div>' +
-    '<aside class="nebdetail" id="nebDetail"><div class="nebdph">点一个点看详情</div></aside></div>' +
+    // 详情外包一层可折叠外壳：桌面折叠条隐藏、aside 直接当第二列；
+    // 窄屏默认收起，点一个点（或点折叠条）才展开
+    '<div class="nebsheet" id="nebSheet">' +
+    '<button type="button" class="nebsheet__bar" id="nebSheetBar" aria-expanded="false" onclick="nebToggleDetail()">' +
+    '<span>详情</span><i class="nebsheet__hint" id="nebSheetHint">点一个点看详情</i></button>' +
+    '<aside class="nebdetail" id="nebDetail"><div class="nebdph">点一个点看详情</div></aside></div></div>' +
     '<div class="neblegend mono"><span><i class="nebdot nebdot--fact"></i>长期事实</span>' +
     '<span><i class="nebdot nebdot--kb"></i>知识块（抽样）</span>' +
     '<span><i class="nebdot nebdot--session"></i>会话</span>' +
@@ -4659,7 +4938,19 @@ function nebCloseDetail() {
   nebState.sel = null;
   const el = document.getElementById("nebDetail");
   if (el) el.innerHTML = '<div class="nebdph">点一个点看详情</div>';
+  nebToggleDetail(false);
   nebDraw();
+}
+
+/* 窄屏详情是可折叠底部区：默认收起，点一个点 / 点折叠条才展开。
+   桌面端这层外壳只当容器（折叠条 display:none），开关状态不影响布局。 */
+function nebToggleDetail(open) {
+  const sheet = document.getElementById("nebSheet");
+  if (!sheet) return;
+  const want = open === undefined ? !sheet.classList.contains("nebsheet--open") : Boolean(open);
+  sheet.classList.toggle("nebsheet--open", want);
+  const bar = document.getElementById("nebSheetBar");
+  if (bar) bar.setAttribute("aria-expanded", want ? "true" : "false");
 }
 
 function nebDetailHtml(kind, d) {
@@ -4689,6 +4980,7 @@ function nebDetailHtml(kind, d) {
 async function nebDetail(hit) {
   const el = document.getElementById("nebDetail");
   if (!el) return;
+  nebToggleDetail(true); // 窄屏详情默认收起，点到点才展开
   const cluster = hit.cluster || {};
   const kind = cluster.tier === 0 ? "fact" : cluster.tier === 1 ? "kb" : "session";
   const id = hit.p[5] || 0;
@@ -5627,6 +5919,10 @@ document.addEventListener("keydown", (e) => {
 gateInput(); // 浏览器自动填充不保证触发 input 事件：启动时对齐一次提交按钮的可用态
 bindSettingRowActions();
 bindProviderPanelActions();
+// 窄屏导航横滑的渐隐提示：滚到头/缩放后都要重算
+const _tabsBar = document.querySelector(".tabs");
+if (_tabsBar) _tabsBar.addEventListener("scroll", syncTabsHint, { passive: true });
+window.addEventListener("resize", syncTabsHint);
 load();
 setInterval(load, 5000);
 </script>
@@ -6592,12 +6888,7 @@ def _mount_settings_write_routes(app, _auth) -> None:
                 key, payload.get("value")
             )
         except cw.ValueValidationError as e:
-            code = (
-                409
-                if str(e).startswith("cluster_disabled:")
-                or str(e) == "legacy_model_key"
-                else 422
-            )
+            code = 409 if str(e).startswith("cluster_disabled:") else 422
             raise HTTPException(status_code=code, detail=str(e)) from e
         if scope == "yaml":
             import yaml
@@ -6644,22 +6935,28 @@ def _mount_settings_write_routes(app, _auth) -> None:
         except Exception as e:
             raise HTTPException(status_code=422, detail="invalid json") from e
         key = str(payload.get("key") or "")
+        clear = payload.get("clear") is True
         # P5 第一道：发确认码之前就挡掉过期版本——管理员不必白跑一趟私聊
         # 取 2FA 码才发现值已被别人改掉。真正的无竞态校验在写锁内（下面）。
         if _stale_revision(key, str(payload.get("base_rev") or "")):
             raise HTTPException(status_code=409, detail="stale_revision")
         try:
             scope, spec, normalized, file_text = _validate_write(
-                key, payload.get("value")
+                key, payload.get("value"), clear=clear
             )
         except cw.ValueValidationError as e:
             reason = str(e)
             if reason in {"key_not_writable", "yaml_key_not_writable"}:
                 raise HTTPException(status_code=403, detail=reason) from e
-            if reason.startswith("cluster_disabled:") or reason == "legacy_model_key":
-                # 簇开关关闭 / legacy 模型键：与"文件/键冲突"同档 409
+            if reason.startswith("cluster_disabled:"):
+                # 簇开关关闭：与"文件/键冲突"同档 409
                 raise HTTPException(status_code=409, detail=reason) from e
             raise HTTPException(status_code=422, detail=reason) from e
+        # P3 上下文护栏：CIDR 必须含当前请求 IP、DATABASE_URL 必须连得上。
+        # 放在 _validate_write 之后、两段分叉之前 —— 第一段与第二段各跑一次。
+        guard_err = await _context_guard(key, file_text, request)
+        if guard_err:
+            raise HTTPException(status_code=400, detail=guard_err)
 
         token = str(payload.get("confirm_token") or "")
         nonce = str(payload.get("confirm_nonce") or "")
@@ -6677,6 +6974,10 @@ def _mount_settings_write_routes(app, _auth) -> None:
                     "scope": scope,
                     # 前端在确认框里就要说清"保存后立即生效/需重启"
                     "effective": ("live" if spec.live else "boot"),
+                    "secret": bool(getattr(spec, "secret", False)),
+                    "clear": clear,
+                    # 危险键的影响说明（确认框追加展示；空串 = 无）
+                    "warning": _write_warning(key, scope, spec, normalized),
                     "old": (
                         cw.masked(cur_old, secret=getattr(spec, "secret", False))
                         if cur_old is not None
@@ -6749,18 +7050,32 @@ def _mount_settings_write_routes(app, _auth) -> None:
             effective = cw.apply_runtime(spec, normalized, file_text)
         from agentcore.diagnostics import record as _record
 
-        _record(
-            "config_write",
-            key=key,
-            old=cw.masked(old_value, secret=getattr(spec, "secret", False)),
-            new=cw.masked(file_text, secret=getattr(spec, "secret", False)),
-            backup=backup.name,
-            effective=effective,
-            # 定稿「审计 who/when/key/old→new」的 who：CIDR 是门禁不是
-            # 记录，同一 token 多人共持时靠它区分操作者（REVIEW M10）
-            source_ip=request.client.host if request.client else "",
-            confirm_nonce=nonce,
-        )
+        if getattr(spec, "secret", False):
+            # P3：凭据类只记 key / 动作，不记值（连掩码也不记——审计面板会被
+            # 截图外传，"***" 之外的任何片段都是泄漏面）
+            _record(
+                "config_write",
+                key=key,
+                secret=True,
+                action="clear" if clear else "set",
+                backup=backup.name,
+                effective=effective,
+                source_ip=request.client.host if request.client else "",
+                confirm_nonce=nonce,
+            )
+        else:
+            _record(
+                "config_write",
+                key=key,
+                old=cw.masked(old_value, secret=getattr(spec, "secret", False)),
+                new=cw.masked(file_text, secret=getattr(spec, "secret", False)),
+                backup=backup.name,
+                effective=effective,
+                # 定稿「审计 who/when/key/old→new」的 who：CIDR 是门禁不是
+                # 记录，同一 token 多人共持时靠它区分操作者（REVIEW M10）
+                source_ip=request.client.host if request.client else "",
+                confirm_nonce=nonce,
+            )
         return JSONResponse(
             {
                 "ok": True,

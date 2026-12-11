@@ -151,8 +151,8 @@ Messages**），并可在 web「模型」标签或 QQ 命令里设主、排序�
 ```
 
 - **key 只写不回显**：`GET /api/settings` 的 provider 只含 `key_set`；编辑时留空 =
-  保持不变，`clear_key` 才清空。这是对"凭据不 web 写"的**显式例外**，仅限
-  「模型」标签的 provider 面板（web token + 写门禁），审计只记 `key_set`。
+  保持不变，`clear_key` 才清空。设置页的 secret 行（2026-12-11 起 21 个凭据键全部可见可写）
+  沿用同一口径，审计只记 `key_set` / 键名 / 动作，不记值。
   **完整 endpoint 只在鉴权 web 设置面返回**；`model_status()`/current_model skill
   只含模型名与 endpoint host（AGENTS「响应体不得含 base_url」的例外边界）。
 - **自动迁移**：首次启动（插件初始化）若文件缺失，从 `LLM_MODEL` +
@@ -175,8 +175,9 @@ Messages**），并可在 web「模型」标签或 QQ 命令里设主、排序�
 | `/model reset` | 回第一个 enabled provider |
 
 **曾经的 `.env` 单模型/池配置**仍被读取用于一次性迁移；迁移后 `LLM_MODEL` /
-`LLM_FALLBACK_MODEL` 在设置页标为 **已迁移**，编辑按钮替换为"已迁移 → 模型标签"，
-后端也返回 409 `legacy_model_key`——**热切换只走 Providers 面板或 `/model`**。
+`LLM_FALLBACK_MODEL` 在设置页标为 **已迁移**，仍可编辑（2026-12-11 起不再返回 409
+`legacy_model_key`），确认框提示"已迁移，此处写入等同直接改 .env，模型页仍是首选"——
+**热切换只走 Providers 面板或 `/model`**。
 （2026-10-19 实测缺陷：旧实现仍允许写 `LLM_MODEL`，但它只改 legacy 活跃位，
 provider 模式下的 `chat()` 根本不看那个字段 → 页面显示成功、实际仍在打旧 provider。）
 `LLM_MODEL` 的运行期覆盖只在**没有 provider 文件**的兼容路径下生效（测试与旧部署）。
@@ -325,6 +326,17 @@ fragment 不进服务器日志，页面读到手**预填** token 输入框（2FA
 （数据面同门槛：页面公开、`/api/*` 强制会话鉴权；页面顶部可在
 「总览 / 设置 / 模型 / 语音 / MCP / 人格 / 记忆 / 备份 / 群统计 / 主动 / 定时 / 日志」十二个 tab 间切换）
 
+**移动端（2026-12-11）**：≤640px 下 12 个 tab 改成**单行横向滚动吸顶条**（scroll-snap、
+隐藏滚动条 + 右侧渐隐提示、切换后当前 tab `scrollIntoView` 居中），不再折行撑高页面；
+表格（总览 6 张 `.tbl`）自动**卡片化**——`decorateTables()` 给每张表外包 `.tbl__wrap`、
+按表头给每个 `td` 写 `data-label`，窄屏下 thead 隐藏、每行变一张卡片、首列作标题
+（超过 6 列的表保留横向滚动兜底）；设置行改纵向块（标签/徽标一行、值单独一行可换行、
+操作按钮全宽），簇导航同样横滑；弹窗全屏（`100dvh`、头尾 sticky、footer 按钮全宽、长警告可滚）、
+输入框 16px（防 iOS 聚焦自动放大）、可点目标 ≥44px；`viewport-fit=cover` +
+`env(safe-area-inset-top/bottom)` 适配刘海与手势条；星云画布降到 `min(56dvh,480px)`，
+详情改成**可折叠底部区**（默认收起，点一个点自动展开）。契约由
+`tests/test_web.py::TestMobileLayout` 锁住（CSS/JS 断言）。
+
 - **LLM 线路**：当前生效型号、主/备线路（降级中会标红）、主备型号
 - **协议端连接**：reverse-WS 是否连上（`driver.bots` 为空即未连接）
 - **今日用量**：对话 token / 请求数 / 估算成本 / 预算占比与闸门档位，**按模型**拆分
@@ -370,7 +382,7 @@ fragment 不进服务器日志，页面读到手**预填** token 输入框（2FA
 - 可写项仍由 `settings_spec.py` 的「语音合成」簇驱动，保存复用
   `POST /api/settings/write` 的两段确认、审计与改前备份；不新增写接口。
 - Web 修改启用开关后需重启（技能注册时检查依赖与重名）；QQ `/tts on|off|N` 立即生效并持久化。模型、音色、概率与限额在技能已注册时实时生效。
-- 凭据、端点与群白名单只走 SSH；原设置页的「语音合成」簇只保留「前往语音」跳转，避免双入口漂移。
+- 凭据、端点与群白名单在「语音」页即可编辑（凭据只写不回显，留空 = 不修改）；原设置页的「语音合成」簇只保留「前往语音」跳转，避免双入口漂移。
 
 **定时 tab（`/api/cron`，写面，2026-11-06 新增）**：把 `data/cron/jobs.json`
 的自主任务与 `schedules` 表的提醒做成表单——
@@ -486,21 +498,24 @@ Web 导入条目）——
   未装配时，确认框会说「立即生效」而实际要等重启。属已知取舍（preview 是纯读
   路径，不为此起一次运行态探测），不是文案错误。
 - **全部设置的单一事实源**是 `plugins/qq_agent_adapter/settings_spec.py`：
-  `.env` 的 192 个键（总 schema 213 个，secret 21 个）逐个带
-  `kind/group/label/description/live/writable/secret/cluster`，由 API 返回 schema 动态渲染
-  （不再前后端各手抄一份白名单）
+  `.env` 的 213 个键逐个带 `kind/group/label/description/live/writable/secret/risk/warning/cluster`，
+  由 API 返回 schema 动态渲染（不再前后端各手抄一份白名单）
 - `config.yaml` 另有 36 个标量项（`agent` / `archive` / `backup` / `rag` / `push`），
   同样由 `config_yaml.py` 的 `YAML_SPECS` 驱动；`push.jobs` 这类列表只展示、不可逐键编辑
-- **凭据与端点/URL 类（21 个）连键名都不进设置页响应体**：页面只显示"另有 N 个走 SSH"。
-  其中 `SEARCH_API_KEY` / `SEARCH_BASE_URL` / `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY`
-  四个改在 **「模型」标签**配置（M3/M4 面板，密码框只写不回显、改后重启生效），
-  与 LLM provider 同源；其余只读项（ACL、保留期、结构路径等）可见但不可写。某块取不到置
+- **2026-12-11 起 213 个 env 键 + 36 个 yaml 标量项全部可写**（历史 `writable=False` 标注保留为
+  痕迹，由模块末尾 `dataclasses.replace` 统一打开）；真正的闸门是护栏与写入前的影响说明（见下）
+- **凭据与端点/URL 类（21 个 secret）出键名、label、description 与"是否已设置"，`value` 恒为 `null`**
+  （不回长度、末位或片段）：编辑用密码框 + 显示/隐藏切换，**留空 = 不修改现有值**，
+  「清除此值」按钮二次确认后才写空串；确认弹窗对 secret 只显示"将覆盖 `<KEY>` 的现有值"，
+  审计只记键名/secret 标记/动作，不记值。
+  `SEARCH_API_KEY` / `SEARCH_BASE_URL` / `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY`
+  另有 **「模型」标签**的 M3/M4 面板（改后重启生效），与 LLM provider 同源。某块取不到置
   `null` 并进 errors，不影响整页
 - **按 20 个设置簇**呈现：顶部簇导航 + 一次只显示一个簇的 `panel`（与 S1/S2 的
   「LLM 线路 / 运行开关」同款块），不再是一张长列表；搜索时切换为跨簇结果视图。
   簇：模型与 LLM、Embedding 与向量、消息与交互、图片与视觉、文档读取、长期记忆、
   历史与摘要、知识库、搜索、点歌、语音合成、群统计、出站与长回复、聊天记录归档、
-  数据库备份、群原文归档、定时推送、主动联系、人格、高级（只读）
+  数据库备份、群原文归档、定时推送、主动联系、人格、高级
 - **簇开关**：有总开关的簇把开关排第一；开关关闭时同簇其余项灰置 **且后端拒写**
   （409 `cluster_disabled:<gate>`），直接 POST 绕不过去。gate 值从**文件**读，
   不用进程里的旧 `os.environ`（避免"已存盘待重启的关闭状态"被绕过）
@@ -535,24 +550,36 @@ QQ 侧同名 `/reboot`（superuser 直接执行，无二次确认；web 重启�
 
 - 开启条件**缺一不可**：`AGENT_WEB_ALLOW_CIDRS` 已配置 **且** `AGENT_WEB_WRITE=1`
   （改后重启生效）；任一缺失写路由整体不挂载
-- **可写 125 个 `.env` 键 + 30 个 `config.yaml` 标量项**，按组渲染并支持搜索；
-  每项标「即时 / 重启生效」，保存 boot 项后页面提示需重启（面板底部有重启按钮）
-- **刻意不可写的边界**（仍是 SSH）：
-  - 凭据/URL：API key、token、`DATABASE_URL`、`LLM_MODELS`（条目可内联 key）、
-    LLM/协议端/看板端点（Embedding 端点与搜索 key 已改在「模型」标签可配）
-  - 安全与权限：`SUPERUSERS`、`ALLOWED_GROUPS`、`BLOCKED_USERS`、
-    `AGENT_PERMISSION_LEVEL`、`AGENT_WEB_*`
-  - 数据保留/删除：归档/备份/日志保留期、备份 cron、群原文归档及其保留
-  - 隐私面：原始消息诊断（`AGENT_DEBUG_RAW_DUMP`）、日志正文（`AGENT_LOG_CONTENT`）、日志白名单、
-    私聊蒸馏（`AGENT_KB_DISTILL_PRIVATE`）、PII 词表
-  - SSRF/白名单：图片 host 全放行、`fetch_url` 放行网段、npm 全局包登记表
-  - 结构路径：工作区、归档/备份/日志/音乐缓存目录、`AGENT_CONFIG`
+- **213 个 `.env` 键 + 36 个 `config.yaml` 标量项全部可写**（2026-12-11），按簇渲染并支持
+  键名/名称/说明搜索与「仅已设置 / 仅未设置」过滤；每项标「可写 / 待重启 / 危险 / 已迁移」，
+  保存 boot 项后页面顶部出现「待重启才生效」提示条（列出键名 + 重启按钮）
+- **护栏（危险键的真正闸门）**：纯函数护栏在 `config_write.validate_value` /
+  `config_yaml.validate_value`，上下文护栏 `web._context_guard` 在**两段确认各跑一次**，
+  失败返回可读错误码，页面 toast 原文：
+
+  | 键 | 护栏 | 失败码 |
+  |---|---|---|
+  | `AGENT_WEB_ALLOW_CIDRS` | 新列表必须包含当前请求 IP（否则保存即自锁） | 400 `guard_current_ip_required` |
+  | `DATABASE_URL` | 先 `asyncpg.connect(timeout=3)` 测通才放行（否则 bot 起不来） | 400 `guard_database_unreachable` |
+  | `SUPERUSERS` | 拒 `*` 与空值，每项必须 ASCII 数字，至少 1 个 | 422 `guard_superusers_wildcard` / `guard_superusers_empty` / `guard_csv_not_numeric` |
+  | `ALLOWED_GROUPS` / `BLOCKED_USERS` 等 ACL CSV | 每项 ASCII 数字；空值允许 | 422 `guard_csv_not_numeric` |
+  | `AGENT_PERMISSION_LEVEL` | 仅 `low` / `medium` / `high`；`high` 追加"将开放 run_shell"警告 | 422 `guard_permission_level` |
+  | `AGENT_WEB_TOKEN` | 至少 16 位；提示"重启后旧 token 失效，需用新 token 重登" | 422 `guard_token_too_short` |
+  | `AGENT_WEB_TRUSTED_PROXIES` / `AGENT_FETCH_ALLOW_RANGES` | 每项可解析为 IP/CIDR；前者空值允许 | 422 `guard_cidr_invalid` |
+  | URL 类（LLM / 协议端 / 看板 / 音乐 / TTS / 搜索 / Embedding 端点） | 必须 `http`/`https` 且有 netloc | 422 `guard_url_invalid` |
+  | 结构路径（工作区、归档/备份/日志/预算账本/`AGENT_CONFIG` 等 20 键） | 必须绝对路径、不含 NUL、最近已存在祖先可创建；提示"改后需重启，原数据不会迁移" | 422 `guard_path_invalid` / `guard_path_parent_not_writable` |
+  | 其余 secret | 非空校验；清除动作单独走「清除此值」，仅 `can_clear()` 键放行 | 422 `empty_value` / `guard_clear_not_allowed` |
+
+  危险键（73 个，`settings_spec._DANGER` 集中映射表）在行内显示危险徽标 + 一行影响说明，
+  同一段文案随第一段 `confirm_token` 返回给确认弹窗。**自锁恢复路径只有 SSH**：
+  把 CIDR 改到不含自己、token 改错、`AGENT_WEB_WRITE=0`、DSN 写错之后，
+  只能登服务器改回 `.env` 再重启。
 - **`.env` 与 `config.yaml` 共用同一套写入链**：两段确认（确认码 HMAC 绑定
   nonce+键+新值+5 分钟窗口，单次有效——保证「确认框显示的值 = 实际写入的值」，
   防重放）；**两次确认都在页面内完成**（页内模态框，
   不调浏览器原生 `confirm()`/`prompt()`；2026-10-31 起弹窗是真正的 modal：
   **点蒙层不关闭**、ESC 对有未保存修改的编辑框只提示不关、编辑框「取消」
-  在有修改时需 2.5s 内点两次才丢弃；保存前弹的二次确认会把编辑表单**暂存**，
+  单击即关并丢弃（2026-12-11 P2；防误触交给「点蒙层不关 + ESC 脏检查」）；保存前弹的二次确认会把编辑表单**暂存**，
   取消确认或写入失败都带着已填的值原样恢复，不再从头填）
   → 整文件快照（`data/backups/config/`，
   滚动 10 份）→ 手术式补丁（只改目标行）→ 原子写 → 写后验证 → 失败还原 +
@@ -577,8 +604,8 @@ QQ 侧同名 `/reboot`（superuser 直接执行，无二次确认；web 重启�
 | 源 IP | 可选 `AGENT_WEB_ALLOW_CIDRS`（登录口同样受约束）；反代部署下应在反代层做限制 |
 | 取不到的数据 | 置 `null` 并在页面"取数失败的部分"里说明原因，**不猜不补零** |
 
-后续要加写入类功能（配置编辑、记忆删除等）时，必须同时补：审计
-（`agentcore/diagnostics.py`）+ 二次确认 + 改前备份原值。当前**刻意只读**。
+后续要加写入类功能（记忆删除等）时，必须同时补：审计
+（`agentcore/diagnostics.py`）+ 二次确认 + 改前备份原值。
 
 ## 本机概览（戳一戳出图）
 

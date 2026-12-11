@@ -9,7 +9,7 @@
 | 配置项 | 标注 | 默认 | 说明 |
 |---|---|---|---|
 | `AGENT_LOG_DIR` / `AGENT_LOG_KEEP_DAYS` | 选配 | `data/logs` / `14` | 按天落盘轮转（目录 0700、当前/轮转文件 0600；含聊天明文，勿分享） |
-| `AGENT_LOG_CONTENT` | 选配 | `1` | 置 `0` 后日志只记 `<len=N>`/段类型，不落消息正文（适配层 + agentcore 内容日志；不可经 web 改） |
+| `AGENT_LOG_CONTENT` | 选配 | `1` | 置 `0` 后日志只记 `<len=N>`/段类型，不落消息正文（适配层 + agentcore 内容日志；web 可改但属危险键，保存前确认框会提示影响） |
 | `AGENT_ARCHIVE_ENABLED` / `_DIR` / `_KEEP_DAYS` | 选配（默认开） | `1` / `data/archive` / `7` | JSONL 归档（数据库之外的副本） |
 | `AGENT_BACKUP_ENABLED` / `_DIR` / `_KEEP` / `_CRON` | 选配（默认开） | `1` / `data/backups` / `7` / `30 3 * * *` | 每日备份 |
 | `AGENT_BACKUP_MIRROR_DIR` | 选配（**推荐**） | 空 = 无异地副本 | 异地镜像目录 |
@@ -19,6 +19,35 @@
 | `AGENT_SHUTDOWN_FLUSH_TIMEOUT` | 选配 | `30` | 停机 flush deadline（`0` = 不限） |
 | `AGENT_MAX_CONCURRENT_TURNS` / `AGENT_TURN_TIMEOUT` | 选配 | `4` / `180` | 全局并发闸门 / **单回合总期限**（覆盖"等闸门 + 跑引擎"整段，见 [FIX-turn-deadline-20261104.md](../review/FIX-turn-deadline-20261104.md)） |
 | `AGENT_DEBOUNCE` / `AGENT_TURN_TRACE` | 选配 | `3` / `1` | 防抖合并窗口（秒，`0` = 不合并直接跑）/ 派发路径 `[turn-trace]` 逐格埋点（`0` = 关闭） |
+
+## Web 设置写面：自锁与 SSH 恢复
+
+`/agent-web` 的写面（`AGENT_WEB_WRITE=1` + `AGENT_WEB_ALLOW_CIDRS`）自 2026-12-11 起覆盖
+`.env` 的全部 213 个键与 `config.yaml` 的全部 36 个标量。危险键（73 个，由
+`plugins/qq_agent_adapter/settings_spec.py::_DANGER` 集中标注）在页面行内与写入确认框里
+都会给出影响说明，后端另有两层前置校验：
+
+- **纯函数校验**（`config_write.validate_value` / `config_yaml.validate_value`）：URL 必须
+  `http`/`https` 且带 netloc；结构路径必须绝对、无 NUL、最近的已存在祖先可创建；CIDR 列表必须
+  可解析；ACL 类 CSV 必须 ASCII 数字；`SUPERUSERS` 拒 `*` 与空值且至少 1 个；
+  `AGENT_PERMISSION_LEVEL` 仅 `low/medium/high`；`AGENT_WEB_TOKEN` 至少 16 位。
+- **上下文校验**（`web._context_guard`，写入第一段与第二段各跑一次）：
+  `AGENT_WEB_ALLOW_CIDRS` 的新值必须包含**当前请求的 IP**，否则 400
+  `guard_current_ip_required`；`DATABASE_URL` 先 `asyncpg.connect(timeout=3)` 测通才放行，
+  否则 400 `guard_database_unreachable`。
+
+即便如此，下面四类改动仍可能把自己关在门外，**恢复只能走 SSH**（改服务器上的 `.env` 再重启）：
+
+| 症状 | 原因 | 恢复 |
+|---|---|---|
+| 页面直接 403 / 登录口都进不去 | `AGENT_WEB_ALLOW_CIDRS` 改成了不含自己的网段（写入当时会被护栏拒，但 `.env` 被 SSH 或脚本改过就会生效） | SSH 改回 `AGENT_WEB_ALLOW_CIDRS` 并重启 |
+| 登录提示 token 无效 | `AGENT_WEB_TOKEN` 改错或忘了新值 | SSH 读 `.env` 里的 `AGENT_WEB_TOKEN`（至少 16 位），用新值重登 |
+| 写面整体消失（只剩只读） | `AGENT_WEB_WRITE` 被置 0 / `false` | SSH 改回 `1` 并重启 |
+| bot 起不来 / 记忆库连不上 | `DATABASE_URL` 写错（写时有连通性护栏，但重启前被外部改动即失守） | SSH 改回原 DSN 并重启 |
+
+每次写入前都会在 `data/backups/config/`（`AGENT_WEB_BACKUP_DIR` 可覆盖）留一份 0600 的改前备份，
+恢复时可直接对照最近一份。凭据类键（21 个 secret）**只写不回显**：页面只显示键名、说明与
+「已设置 / 未设置」，值永不进响应体与审计日志；清除某个凭据用编辑框里的「清除此值」（二次确认后写空串）。
 
 ## 容器化部署
 

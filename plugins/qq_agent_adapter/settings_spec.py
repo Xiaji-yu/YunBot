@@ -7,10 +7,15 @@
 注册表，设置页由 API 返回的 schema 驱动渲染。
 
 字段语义：
-- ``writable``：是否允许 web 受控写入。凭据/安全边界/结构路径一律 False，
-  它们必须走 SSH——web 只有一个 bearer token，泄漏后不能再升级成「拿走全部凭据」。
+- ``writable``：是否允许 web 受控写入。2026-12-11 起**全部键可写**（D3 定稿：
+  「只有能锁死 web 或让 bot 起不来的键才做前置校验」），历史遗留的
+  ``writable=False`` 标注保留在声明里作为「曾经刻意不可写」的痕迹，由模块末尾的
+  后处理统一打开——真正的闸门是 :data:`_DANGER` 的护栏与写入前的值确认。
 - ``secret``：值永不回显（只报「已设置/未设置」）。URL 类也在此列：
-  响应体不得含 base_url（AGENTS.md 不变量）。
+  响应体不得含 base_url（AGENTS.md 不变量）。secret 键**出键名与说明**，
+  只是 ``value`` 恒为 None。
+- ``risk`` / ``warning``：``risk="danger"`` 的键在写入前的值确认弹窗里追加
+  ``warning``（影响说明）；由集中映射表 :data:`_DANGER` 打标，不逐条散写。
 - ``live``：调用时读取，保存即生效；False = 启动期装配，改后需重启。
   拿不准时一律 False（保守：多提示一次重启，好过谎报已生效）。
 
@@ -22,7 +27,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 @dataclass(frozen=True)
@@ -44,6 +49,9 @@ class EnvSpec:
     budget_attr: str = ""
     validator: Callable[[str], str] | None = None
     cluster: str = ""
+    # P3：写入前确认弹窗追加的影响说明（risk="danger" 才显示）
+    risk: str = ""
+    warning: str = ""
 
 
 @dataclass(frozen=True)
@@ -88,21 +96,15 @@ CLUSTERS: tuple[ClusterSpec, ...] = (
     ClusterSpec(
         "archive",
         "聊天记录归档",
-        "JSONL 归档与日志保留（只读）",
+        "JSONL 归档与日志保留",
         "AGENT_ARCHIVE_ENABLED",
     ),
-    ClusterSpec(
-        "backup", "数据库备份", "pg_dump / JSONL 备份（只读）", "AGENT_BACKUP_ENABLED"
-    ),
-    ClusterSpec(
-        "group_archive", "群原文归档", "群消息原文留存（只读）", "AGENT_GROUP_ARCHIVE"
-    ),
+    ClusterSpec("backup", "数据库备份", "pg_dump / JSONL 备份", "AGENT_BACKUP_ENABLED"),
+    ClusterSpec("group_archive", "群原文归档", "群消息原文留存", "AGENT_GROUP_ARCHIVE"),
     ClusterSpec("push", "定时推送", "按 cron 生成并投递内容", "AGENT_PUSH_ENABLED"),
     ClusterSpec("nudge", "主动联系", "沉默检测器与主动搭话", "AGENT_NUDGE_ENABLED"),
     ClusterSpec("persona", "人格", "成长层轮数与字数", "AGENT_PERSONA_GROWTH_ENABLED"),
-    ClusterSpec(
-        "advanced", "高级（只读）", "协议端 / 数据库 / Web / 工具与沙箱 / 运维"
-    ),
+    ClusterSpec("advanced", "高级", "协议端 / 数据库 / Web / 工具与沙箱 / 运维"),
 )
 CLUSTER_BY_ID = {c.id: c for c in CLUSTERS}
 
@@ -235,8 +237,8 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         "ONEBOT_ONEV11_SECRET",
         "str",
         "协议端",
-        "ONEBOT_ONEV11_SECRET",
-        "",
+        "协议端签名密钥",
+        "OneBot 适配器事件签名密钥（与协议端配置保持一致；留空 = 不校验签名）",
         "",
         writable=False,
         secret=True,
@@ -258,7 +260,7 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         "str",
         "模型与推理",
         "模型 key",
-        "",
+        "主模型的 API key（与 LLM_BASE_URL 配套；只写不回显）",
         "...",
         writable=False,
         secret=True,
@@ -344,8 +346,8 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         "LLM_FALLBACK_API_KEY",
         "str",
         "模型与推理",
-        "LLM_FALLBACK_API_KEY",
-        "",
+        "备用模型 key",
+        "独立备用线的 API key（LLM_FALLBACK_* 整套配齐才启用；只写不回显）",
         "",
         writable=False,
         secret=True,
@@ -393,8 +395,8 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         "AGENT_WEB_TOKEN",
         "str",
         "Web 面",
-        "AGENT_WEB_TOKEN",
-        "",
+        "Web 访问令牌",
+        "Web 总览/写面的访问令牌（至少 16 位；未配置则整个 /agent-web 不挂载；改后需用新令牌重新登录）",
         "",
         writable=False,
         secret=True,
@@ -517,7 +519,7 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         "str",
         "数据库",
         "DATABASE_URL",
-        '可选——精选子集落进向量知识库（kind="wiki"）：建 data/wiki_subset/<site>.txt',
+        "PostgreSQL + pgvector 连接串（记忆库与知识库需要）；改后需重启，写入前会先测连通性",
         "postgresql://user:pass@127.0.0.1:5432/dbname",
         writable=False,
         secret=True,
@@ -537,8 +539,8 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         "POSTGRES_PASSWORD",
         "str",
         "数据库",
-        "POSTGRES_PASSWORD",
-        "",
+        "数据库密码",
+        "PostgreSQL 连接密码（与 DATABASE_URL 配套；只写不回显）",
         "qqagent",
         writable=False,
         secret=True,
@@ -612,7 +614,7 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         "bool",
         "数据库",
         "AGENT_MIGRATE_VECTOR",
-        "向量维度迁移（有数据丢失风险）：当模型输出维度与库中已有 vector 列不一致时，",
+        "向量维度迁移（有数据丢失风险）：模型输出维度与库中 vector 列不一致时，开启后启动期会 TRUNCATE+ALTER 重建列（已有向量全部丢弃）；默认关闭只告警",
         "0",
         writable=False,
         cluster="advanced",
@@ -666,7 +668,7 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         "str",
         "成本预算",
         "账本目录",
-        "用量账本目录；结构路径只读，Web 不得改账本落点（走 SSH）",
+        "用量账本目录；结构路径，改后需重启，只能经 SSH 改回 .env",
         "data/budget",
         writable=False,
         cluster="llm",
@@ -749,8 +751,8 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         "NAPCAT_HTTP_TOKEN",
         "str",
         "协议端",
-        "NAPCAT_HTTP_TOKEN",
-        "",
+        "NapCat HTTP 令牌",
+        "NapCat HTTP 接口的鉴权令牌（只写不回显）",
         "",
         writable=False,
         secret=True,
@@ -1506,7 +1508,7 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         "str",
         "主动联系",
         "配置文件路径",
-        "主动联系的参数文件（目标/静默时段/退避）；结构路径只读，Web 保存仅允许 CWD/data 下的文件",
+        "主动联系的参数文件（目标/静默时段/退避）；结构路径，改后需重启；Web 保存仅允许 CWD/data 下的文件",
         "data/nudge.json",
         writable=False,
         cluster="nudge",
@@ -1526,7 +1528,7 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         "str",
         "主动联系",
         "热点状态文件",
-        "热点候选池与去重记录的路径（结构路径，只读）",
+        "热点候选池与去重记录的路径（结构路径，改后需重启）",
         "data/nudge-hotspot.json",
         writable=False,
         cluster="nudge",
@@ -2032,7 +2034,7 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         "TTS 端点",
         "OpenAI 兼容 TTS API 根地址；留空复用当前 active OpenAI provider 的端点。"
         "显式覆盖 URL 时必须同时配置 AGENT_TTS_API_KEY，避免把 LLM 凭据发到第三方。"
-        "URL 仅走 SSH 配置，不回显。",
+        "URL 只写不回显。",
         "",
         writable=False,
         secret=True,
@@ -2044,7 +2046,7 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         "语音合成",
         "TTS key",
         "TTS Bearer key；与 AGENT_TTS_BASE_URL 均留空时复用 active provider 凭据；"
-        "只覆盖 key 时沿用默认端点。仅走 SSH 配置，不回显。",
+        "只覆盖 key 时沿用默认端点。只写不回显。",
         "",
         writable=False,
         secret=True,
@@ -2170,7 +2172,7 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         "str",
         "语音合成",
         "TTS 用量文件",
-        "TTS 用量账本文件；结构路径仅走 SSH 配置。",
+        "TTS 用量账本文件（结构路径，改后需重启）。",
         "data/state/tts-usage.json",
         writable=False,
         cluster="tts",
@@ -2420,7 +2422,7 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
     EnvSpec(
         "AGENT_MCP_CONFIG_FILE",
         "str",
-        "高级（只读）",
+        "高级",
         "MCP server 配置文件",
         "独立 JSON（0600）；留空 = data/state/mcp-servers.json；支持 HTTP/SSE/stdio",
         "",
@@ -2430,7 +2432,7 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
     EnvSpec(
         "AGENT_2FA_SECRET_FILE",
         "str",
-        "高级（只读）",
+        "高级",
         "2FA secret 文件",
         "TOTP 双因素认证 secret（0600）；留空 = data/2fa-secret.json；首次自动生成",
         "",
@@ -2439,6 +2441,132 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
     ),
 )
 
+# ---------------------------------------------------------------------------
+# P3（2026-12-11）：危险键集中映射表 + 全部键开放 web 受控写入
+#
+# 定稿口径：213 个 env 全部可编辑，**只对可能锁死 web 或让 bot 起不来的键**做
+# 前置校验/提示。护栏分两层——
+#   1. 纯函数护栏（config_write.validate_value）：格式类（URL/路径/枚举/CIDR/
+#      token 长度/CSV 数字），落盘前就拒；
+#   2. 上下文护栏（web 写路由两段都跑）：CIDR 必须含当前请求 IP、DATABASE_URL
+#      必须连得上。
+# 这一层只负责「让人看见影响」：risk="danger" 的键在写入前的值确认弹窗里追加
+# warning。**警告不是闸门**——真正的拒绝在后两层，别把这里当成唯一防线。
+# ---------------------------------------------------------------------------
+
+_SECRET_WARN = "凭据只写不回显；写错会让对应功能失效，只能经 SSH 改回 .env。"
+_ENDPOINT_WARN = "端点只写不回显；写错会让对应功能失效，只能经 SSH 改回 .env。"
+_PATH_WARN = "改后需重启；新路径不会自动迁移原数据，旧数据留在原地。"
+_KEEP_WARN = "调小会在下次运行时立即删除超期数据，不可恢复。"
+_SSRF_WARN = "放宽会扩大出网面（可被诱导访问白名单外的主机）。"
+_STARTUP_WARN = "改后需重启；写错会导致 bot 起不来或对应服务连不上，只能经 SSH 恢复。"
+
+_DANGER: dict[str, str] = {
+    # —— 自锁 web：写错之后本页立刻进不来 ——
+    "AGENT_WEB_WRITE": "关闭后 web 写面立即失效，只能经 SSH 改回 .env 恢复。",
+    "AGENT_WEB_TOKEN": "重启后旧 token 失效，必须用新 token 重新登录；留空会让整个 /agent-web 不挂载。",
+    "AGENT_WEB_ALLOW_CIDRS": "新列表必须包含你当前的访问 IP，否则保存后本页立即失去访问权，只能经 SSH 恢复。",
+    "AGENT_WEB_TRUSTED_PROXIES": "影响客户端 IP 判定；写错会让鉴权把代理当成真实客户端，或让所有请求都被判未授权。",
+    "AGENT_WEB_SESSION_TTL_MIN": "重启后生效；调小会让当前登录会话提前失效。",
+    # —— 权限与准入 ——
+    "SUPERUSERS": "最高权限名单；把自己移出会立刻失去管理员权限（web 写面、/reboot 等全部失效）。",
+    "ALLOWED_GROUPS": "群准入白名单；写错会让群静默失联（未授权只记日志、不回话）。",
+    "BLOCKED_USERS": "用户黑名单；写错会静默拒绝正常用户（superuser 豁免）。",
+    "AGENT_PERMISSION_LEVEL": "high 会开放 run_shell（任意命令执行）；low 会关闭写工作区等管理员动作。",
+    "AGENT_GROUP_EXTRA_SKILLS": "群聊额外开放的技能；写错会让群成员看到本应仅私聊可用的技能。",
+    # —— 启动与连接 ——
+    "DRIVER": _STARTUP_WARN,
+    "HOST": _STARTUP_WARN,
+    "PORT": _STARTUP_WARN,
+    "ONEBOT_ONEV11_ACCESS_TOKEN": "协议端鉴权凭据；写错会让协议端连不上（反向 WS 403），只能经 SSH 恢复。",
+    "ONEBOT_ONEV11_SECRET": "协议端签名密钥；写错会让协议端连不上，只能经 SSH 恢复。",
+    "DATABASE_URL": "改后需重启；写错会让 bot 起不来（记忆与知识库全部不可用）。保存前会先测试连通性。",
+    "POSTGRES_USER": _STARTUP_WARN,
+    "PG_CONTAINER": "改后需重启；写错会让备份找不到数据库容器。",
+    "AGENT_MIGRATE_VECTOR": "向量维度迁移有数据丢失风险；开启后需重启，且应先确认已备份。",
+    # —— 结构路径（改后不迁移数据）——
+    "AGENT_CONFIG": _PATH_WARN,
+    "WORKSPACE_DIR": _PATH_WARN,
+    "AGENT_BUDGET_DIR": _PATH_WARN,
+    "AGENT_LOG_DIR": _PATH_WARN,
+    "AGENT_ARCHIVE_DIR": _PATH_WARN,
+    "AGENT_BACKUP_DIR": _PATH_WARN,
+    "AGENT_BACKUP_MIRROR_DIR": _PATH_WARN,
+    "AGENT_CRON_DIR": _PATH_WARN,
+    "AGENT_NOTIFY_BUDGET_FILE": _PATH_WARN,
+    "AGENT_OUTBOX_FILE": _PATH_WARN,
+    "AGENT_NUDGE_CONFIG": _PATH_WARN,
+    "AGENT_NUDGE_HOTSPOT_FILE": _PATH_WARN,
+    "AGENT_TTS_USAGE_FILE": _PATH_WARN,
+    "AGENT_MUSIC_CACHE_DIR": _PATH_WARN,
+    "AGENT_DOC_DIR": _PATH_WARN,
+    "AGENT_DOC_QUOTA": _PATH_WARN,
+    "AGENT_LLM_PROVIDERS_FILE": _PATH_WARN,
+    "AGENT_SEARCH_PROVIDERS_FILE": _PATH_WARN,
+    "AGENT_MCP_CONFIG_FILE": _PATH_WARN,
+    "AGENT_2FA_SECRET_FILE": _PATH_WARN,
+    # —— 数据保留期 ——
+    "AGENT_LOG_KEEP_DAYS": _KEEP_WARN,
+    "AGENT_ARCHIVE_KEEP_DAYS": _KEEP_WARN,
+    "AGENT_BACKUP_KEEP": _KEEP_WARN,
+    "AGENT_DOC_KEEP_DAYS": _KEEP_WARN,
+    "AGENT_GROUP_ARCHIVE_RETENTION_DAYS": _KEEP_WARN,
+    "AGENT_GROUP_STATS_RETENTION_DAYS": _KEEP_WARN,
+    # —— 日志与隐私 ——
+    "AGENT_LOG_CONTENT": "开启后日志会落消息正文（隐私面扩大）。",
+    "AGENT_DEBUG_RAW_DUMP": "开启后会把原始请求体落盘（可能含凭据与正文）。",
+    "AGENT_KB_DISTILL_PRIVATE": "开启后允许把私聊内容蒸馏进公共知识库。",
+    "AGENT_KB_PII_TERMS": "隐私词表；删词会让本应脱敏的内容进入知识库。",
+    # —— SSRF 白名单 ——
+    "AGENT_IMAGE_HOSTS": _SSRF_WARN,
+    "AGENT_IMAGE_ALLOW_ANY_HOST": "开启后识图不再限制图片来源主机（出网面显著扩大）。",
+    "AGENT_FETCH_ALLOW_RANGES": _SSRF_WARN,
+    "AGENT_MUSIC_AUDIO_HOSTS": _SSRF_WARN,
+    "AGENT_LOG_ALLOWLIST": _SSRF_WARN,
+    # —— 备份加密 ——
+    "AGENT_BACKUP_ENCRYPT": "开启加密后，没有对应私钥将无法恢复备份。",
+    "AGENT_BACKUP_AGE_RECIPIENT": "写错公钥会让备份无法解密。",
+    # —— 凭据与端点（值永不回显）——
+    "LLM_API_KEY": _SECRET_WARN,
+    "LLM_MODELS": _SECRET_WARN,
+    "LLM_FALLBACK_API_KEY": _SECRET_WARN,
+    "POSTGRES_PASSWORD": _SECRET_WARN,
+    "NAPCAT_HTTP_TOKEN": _SECRET_WARN,
+    "AGENT_DASHBOARD_TOKEN": _SECRET_WARN,
+    "AGENT_TTS_API_KEY": _SECRET_WARN,
+    "LLM_BASE_URL": _ENDPOINT_WARN,
+    "LLM_FALLBACK_BASE_URL": _ENDPOINT_WARN,
+    "NAPCAT_HTTP_URL": _ENDPOINT_WARN,
+    "AGENT_DASHBOARD_URL": _ENDPOINT_WARN,
+    "AGENT_MUSIC_API_URL": _ENDPOINT_WARN,
+    "AGENT_TTS_BASE_URL": _ENDPOINT_WARN,
+    "SEARCH_API_KEY": _SECRET_WARN,
+    "EMBEDDING_API_KEY": _SECRET_WARN,
+    "SEARCH_BASE_URL": _ENDPOINT_WARN,
+    "EMBEDDING_BASE_URL": _ENDPOINT_WARN,
+}
+
+# 全部键开放 web 受控写入；危险键打 risk/warning。声明里的 writable=False 是
+# 历史痕迹（哪些键曾经刻意不可写），后处理统一打开——config_write.WRITABLE
+# 仍按 s.writable 过滤，语义不变。
+ENV_SPECS = tuple(
+    replace(
+        s,
+        writable=True,
+        risk="danger" if s.key in _DANGER else "",
+        warning=_DANGER.get(s.key, ""),
+    )
+    for s in ENV_SPECS
+)
+
 WRITABLE: dict[str, EnvSpec] = {s.key: s for s in ENV_SPECS if s.writable}
 
-__all__ = ["ClusterSpec", "EnvSpec", "CLUSTERS", "ENV_SPECS", "OPTIONS", "WRITABLE"]
+__all__ = [
+    "ClusterSpec",
+    "EnvSpec",
+    "CLUSTERS",
+    "ENV_SPECS",
+    "OPTIONS",
+    "WRITABLE",
+    "_DANGER",
+]

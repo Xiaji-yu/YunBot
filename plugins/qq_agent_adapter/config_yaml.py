@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .config_write import (
@@ -28,6 +28,7 @@ from .config_write import (
     atomic_write,
     backup_dir,
     backup_file,
+    guard_path,
     read_env_text,
     restore_file,
 )
@@ -54,6 +55,9 @@ class YamlSpec:
     writable: bool = True
     cluster: str = ""
     live: bool = False  # 写入后是否有运行态同步钩子（默认启动期装配）
+    # P3：写入前确认弹窗追加的影响说明（risk="danger" 才显示）
+    risk: str = ""
+    warning: str = ""
 
 
 YAML_OPTIONS: dict[str, tuple[str, ...]] = {
@@ -427,6 +431,33 @@ YAML_SPECS: tuple[YamlSpec, ...] = (
     ),
 )
 
+# ---------------------------------------------------------------------------
+# P3（2026-12-11）：记录保全四键（archive.*/backup.*）开放 web 受控写入。
+# 声明里的 writable=False 是历史痕迹（曾刻意不可写），后处理统一打开；
+# 目录类键与 .env 的结构路径走同一套 guard_path 判据。
+# ---------------------------------------------------------------------------
+_YAML_PATH_WARN = "改后需重启；新路径不会自动迁移原数据，旧数据留在原地。"
+_YAML_KEEP_WARN = "调小会在下次运行时立即删除超期数据，不可恢复。"
+_YAML_DANGER: dict[str, str] = {
+    "archive.dir": _YAML_PATH_WARN,
+    "archive.keep_days": _YAML_KEEP_WARN,
+    "backup.dir": _YAML_PATH_WARN,
+    "backup.keep": _YAML_KEEP_WARN,
+    "backup.cron": "改后需重启；写错 cron 会让备份与归档轮转不再触发。",
+    "backup.mirror_dir": _YAML_PATH_WARN,
+}
+_YAML_PATH_KEYS = frozenset({"archive.dir", "backup.dir", "backup.mirror_dir"})
+
+YAML_SPECS = tuple(
+    replace(
+        s,
+        writable=True,
+        risk="danger" if s.path in _YAML_DANGER else "",
+        warning=_YAML_DANGER.get(s.path, ""),
+    )
+    for s in YAML_SPECS
+)
+
 YAML_WRITABLE: dict[str, YamlSpec] = {s.path: s for s in YAML_SPECS if s.writable}
 
 
@@ -458,9 +489,18 @@ def validate_value(path: str, raw: object) -> tuple[YamlSpec, object, str]:
         raise ValueError("yaml_key_not_writable")
     s = str(raw if raw is not None else "").strip()
     if not s:
-        raise ValueError("empty_value")
+        # 默认值就是空的键（backup.mirror_dir「为空则不做镜像」）允许写空；
+        # 其余键写空会改变读取语义，拒。
+        if spec.default != "":
+            raise ValueError("empty_value")
+        return spec, "", _scalar("", "str")
     if any(c in s for c in _FORBIDDEN):
         raise ValueError("value_contains_forbidden_chars")
+    if path in _YAML_PATH_KEYS:
+        try:
+            guard_path(s)
+        except Exception as e:  # config_write.ValueValidationError 已是 ValueError
+            raise ValueError(str(e)) from None
     if spec.kind == "bool":
         low = s.lower()
         if low not in {"1", "true", "yes", "on", "0", "false", "no", "off"}:

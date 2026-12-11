@@ -2,9 +2,11 @@
 
 设计定稿（BACKLOG §1 D 组，2026-09-29 两轮交互）：
 
-- **白名单**：可写清单与元数据在 :mod:`settings_spec`（单一事实源）。凭据、
-  安全边界、数据保留期、日志正文开关、SSRF 白名单与结构路径**刻意不可写**，
-  那类变更必须走 SSH，否则"web 被打穿 → 换门锁"是完整攻击链。
+- **白名单**：可写清单与元数据在 :mod:`settings_spec`（单一事实源）。2026-12-11
+  起全部键可写（D3 定稿），危险键靠两层护栏挡：**纯函数护栏**（本模块
+  ``validate_value``：URL / 绝对路径 / 枚举 / CIDR / token 长度 / CSV 数字）与
+  **上下文护栏**（web 写路由两段都跑：CIDR 必须含当前请求 IP、DATABASE_URL
+  必须连得上）。凭据类仍然「只写不回显」，值永不进响应体与审计。
 - **持久化 = 改文件本身**：写 ``.env``（唯一落盘），优先级模型不变
   （env > config.yaml > 默认）；web 改的就是 env 层。
 - **运行态同步**：``spec.live=True`` 的键（调用时读 env，或 budget/群上下文
@@ -18,6 +20,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import shutil
@@ -25,6 +28,7 @@ import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .settings_spec import ENV_SPECS, EnvSpec
 
@@ -56,22 +60,191 @@ class ValueValidationError(ValueError):
     """值不合法：message 面向管理员，直接进 HTTP 422。"""
 
 
-def validate_value(key: str, raw: object) -> tuple[KeySpec, object, str]:
+# ---------------------------------------------------------------------------
+# P3（2026-12-11）纯函数护栏：全部键可写之后，"写错就起不来/锁死 web"的键
+# 必须在**落盘前**拒掉，而不是等重启后才发现。错误码面向管理员（页面 toast
+# 原文展示），因此用可读的 guard_* 命名而不是内部枚举。
+# ---------------------------------------------------------------------------
+
+# http(s) 端点：scheme + netloc 必须齐（DATABASE_URL 是 postgresql:// 走连通性护栏）
+_URL_KEYS = frozenset(
+    {
+        "LLM_BASE_URL",
+        "LLM_FALLBACK_BASE_URL",
+        "SEARCH_BASE_URL",
+        "EMBEDDING_BASE_URL",
+        "NAPCAT_HTTP_URL",
+        "AGENT_DASHBOARD_URL",
+        "AGENT_MUSIC_API_URL",
+        "AGENT_TTS_BASE_URL",
+    }
+)
+
+# 结构路径：必须绝对（相对路径取决于 CWD，重启/换 supervisor 就漂）+ 无 NUL
+_PATH_KEYS = frozenset(
+    {
+        "AGENT_CONFIG",
+        "WORKSPACE_DIR",
+        "AGENT_BUDGET_DIR",
+        "AGENT_LOG_DIR",
+        "AGENT_DOC_DIR",
+        "AGENT_DOC_QUOTA",
+        "AGENT_ARCHIVE_DIR",
+        "AGENT_BACKUP_DIR",
+        "AGENT_BACKUP_MIRROR_DIR",
+        "AGENT_CRON_DIR",
+        "AGENT_NOTIFY_BUDGET_FILE",
+        "AGENT_OUTBOX_FILE",
+        "AGENT_NUDGE_CONFIG",
+        "AGENT_NUDGE_HOTSPOT_FILE",
+        "AGENT_MUSIC_CACHE_DIR",
+        "AGENT_TTS_USAGE_FILE",
+        "AGENT_LLM_PROVIDERS_FILE",
+        "AGENT_SEARCH_PROVIDERS_FILE",
+        "AGENT_MCP_CONFIG_FILE",
+        "AGENT_2FA_SECRET_FILE",
+    }
+)
+
+# 逗号分隔的 CIDR/IP（与 web._ip_allowed 同一解析口径）
+_CIDR_KEYS = frozenset(
+    {"AGENT_WEB_ALLOW_CIDRS", "AGENT_WEB_TRUSTED_PROXIES", "AGENT_FETCH_ALLOW_RANGES"}
+)
+
+# QQ 号 / 群号列表：每项必须是 ASCII 数字（全角数字能过 isdigit()，不能过 isascii）
+_NUMERIC_CSV_KEYS = frozenset(
+    {
+        "SUPERUSERS",
+        "ALLOWED_GROUPS",
+        "BLOCKED_USERS",
+        "AGENT_MUSIC_ALLOWED_GROUPS",
+        "AGENT_TTS_ALLOWED_GROUPS",
+        "AGENT_GROUP_STATS_ALLOWED_GROUPS",
+    }
+)
+
+# 空值有明确语义的键（留空 = 不限制 / 回落默认），普通写入也允许写空
+_EMPTY_ALLOWED = frozenset(
+    {
+        "ALLOWED_GROUPS",
+        "BLOCKED_USERS",
+        "AGENT_WEB_TRUSTED_PROXIES",
+        "AGENT_MUSIC_ALLOWED_GROUPS",
+        "AGENT_TTS_ALLOWED_GROUPS",
+        "AGENT_GROUP_STATS_ALLOWED_GROUPS",
+        "AGENT_GROUP_EXTRA_SKILLS",
+        "AGENT_SCHEDULER_TZ",
+    }
+)
+
+# 写空 = 自锁或起不来，一律不给「清除此值」入口
+_NO_CLEAR = frozenset(
+    {"SUPERUSERS", "AGENT_WEB_TOKEN", "AGENT_WEB_ALLOW_CIDRS", "DATABASE_URL"}
+)
+
+# 普通写入也必须非空的键：键 → 错误码
+_REQUIRE_NON_EMPTY = {"SUPERUSERS": "guard_superusers_empty"}
+
+_PERMISSION_LEVELS = frozenset({"low", "medium", "high"})
+_WEB_TOKEN_MIN_LEN = 16
+
+
+def can_clear(spec: KeySpec) -> bool:
+    """是否提供「清除此值」（写空字符串）。只给值本身可空且不会自锁的键。"""
+    return (
+        spec.kind in {"str", "csv"}
+        and (spec.secret or spec.default == "" or spec.key in _EMPTY_ALLOWED)
+        and spec.key not in _NO_CLEAR
+    )
+
+
+def guard_path(value: str) -> None:
+    """结构路径护栏：必须绝对 + 无 NUL，且父目录建得出来。
+
+    供 ``config_yaml`` 的目录类键复用（同一套判据，不各写一份）。
+    """
+    if "\x00" in value or not Path(value).is_absolute():
+        raise ValueValidationError("guard_path_invalid")
+    parent = Path(value).parent
+    missing = not parent.exists()
+    anc = parent
+    while not anc.exists() and anc.parent != anc:
+        anc = anc.parent
+    if not anc.is_dir():
+        raise ValueValidationError("guard_path_invalid")
+    if missing and not os.access(anc, os.W_OK | os.X_OK):
+        # 父目录还不存在且最近的已有祖先不可写 → 运行期也建不出来
+        raise ValueValidationError("guard_path_parent_not_writable")
+
+
+def _guard_key(key: str, s: str) -> None:
+    """键级格式护栏（与 kind 无关，对规范化前的去空白字符串生效）。"""
+    if key in _URL_KEYS:
+        parts = urlsplit(s)
+        if parts.scheme not in {"http", "https"} or not parts.netloc:
+            raise ValueValidationError("guard_url_invalid")
+    if key in _PATH_KEYS:
+        guard_path(s)
+    if key in _CIDR_KEYS:
+        for item in (x.strip() for x in s.split(",")):
+            if not item:
+                continue
+            try:
+                ipaddress.ip_network(item, strict=False)
+            except ValueError:
+                raise ValueValidationError("guard_cidr_invalid") from None
+    if key in _NUMERIC_CSV_KEYS:
+        items = [x.strip() for x in s.split(",") if x.strip()]
+        if key == "SUPERUSERS" and any(x == "*" for x in items):
+            # env 层通配 superuser 已被明令禁止（permissions.py），别让 web 写回去
+            raise ValueValidationError("guard_superusers_wildcard")
+        if key in _REQUIRE_NON_EMPTY and not items:
+            raise ValueValidationError(_REQUIRE_NON_EMPTY[key])
+        if any(not (x.isascii() and x.isdigit()) for x in items):
+            raise ValueValidationError("guard_csv_not_numeric")
+    if key == "AGENT_PERMISSION_LEVEL" and s.lower() not in _PERMISSION_LEVELS:
+        raise ValueValidationError("guard_permission_level")
+    if key == "AGENT_WEB_TOKEN" and len(s) < _WEB_TOKEN_MIN_LEN:
+        # 太短的 token 等于没有鉴权；而写错/写空会让整个 /agent-web 不挂载
+        raise ValueValidationError("guard_token_too_short")
+
+
+def validate_value(
+    key: str, raw: object, *, allow_empty: bool = False
+) -> tuple[KeySpec, object, str]:
     """校验并归一化。返回 ``(spec, normalized, file_text)``；不合法抛
     :class:`ValueValidationError`。
 
     ``file_text`` 是写进 .env 的规范字符串（与 normalized 语义等价，
     读取端解析回来必须得到同一个 normalized）。
+
+    ``allow_empty=True`` 只给「清除此值」动作用（写空字符串），普通写入
+    走 :func:`can_clear` 之外的规则：secret 必须非空。
     """
     spec = WRITABLE.get(key)
     if spec is None:
         raise ValueValidationError("key_not_writable")
     s = str(raw if raw is not None else "").strip()
     if not s:
-        raise ValueValidationError("empty_value")
+        if key in _REQUIRE_NON_EMPTY:
+            raise ValueValidationError(_REQUIRE_NON_EMPTY[key])
+        if spec.kind not in {"str", "csv"}:
+            # bool/int/float 没有「空」这个取值：写空串只会让读取端回落默认，
+            # 却在 .env 里留下一行看起来像配置的空值，直接拒（AGENT_WEB_WRITE
+            # 这类 default="" 的开关尤其不能被"清空"）。
+            raise ValueValidationError("empty_value")
+        if allow_empty:
+            if not can_clear(spec):
+                raise ValueValidationError("guard_clear_not_allowed")
+        elif spec.secret or not (spec.default == "" or key in _EMPTY_ALLOWED):
+            # secret 的空值只能走「清除此值」（留空提交 = 不写）；默认非空的键
+            # 写空会改变读取语义（env 空串 ≠ 未设置），不接受。
+            raise ValueValidationError("empty_value")
+        return spec, ([] if spec.kind == "csv" else ""), ""
     if any(c in s for c in _FORBIDDEN_CHARS):
         # 行格式注入面：换行=注入任意新键；# 引号改变 dotenv 解析边界
         raise ValueValidationError("value_contains_forbidden_chars")
+    _guard_key(key, s)
     if spec.kind == "bool":
         low = s.lower()
         if low not in {"1", "true", "yes", "on", "0", "false", "no", "off"}:
