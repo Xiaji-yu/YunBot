@@ -3,6 +3,16 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
+## [1.7.1] - 2026-12-11
+
+### 新增
+
+- **总览用量趋势图**：首屏「当前模型 / 协议端」数据带下方并排展示两张自绘 SVG 折线图——对话 token（实线）对比 embedding token（虚线）、对话请求对比 embedding 请求；支持近 7 / 15 天切换，窄屏自动上下堆叠。后端新增 `CostBudget.daily_series()`，缺失日期补 0、跨月可读、损坏月份跳过，一次取 15 天供前端切换。
+
+### 修复
+
+- **移动端行操作撑爆右侧**：模型 Providers、联网搜索源、MCP Servers、人格与备份历史里的「设为主 / 测试 / 编辑 / 上下移 / 删除」等按钮收进右侧 `⋯` 菜单；桌面贴右展开，窄屏菜单项全宽，点击外部或 Escape 收起。
+
 ## [1.7.0] - 2026-12-11
 
 ### 新增
