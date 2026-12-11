@@ -278,16 +278,20 @@ def render_table_png(
     show_brand: bool = True,
     embedded: bool = False,
     max_width: int | None = None,
+    min_width: int | None = None,
 ) -> bytes | None:
     """把一个 MD 表格块渲染为 PNG bytes；无可用字体/超规模返回 None。
 
     ``show_brand=False`` 供文字卡片内嵌表格使用：外层已有品牌行，避免双水印。
     ``embedded=True`` 使用卡片内嵌样式：浅灰表头、无外框，与正文融为一体。
     ``max_width`` 让内嵌渲染直接按正文面板宽度排版，避免整图二次缩放把字号压到不可读。
+    ``min_width`` 把窄表扩到指定宽度（列宽按比例分配），供与其它面板对齐网格；
+    不得超过 ``max_width``。
     """
     width_limit = _MAX_WIDTH if max_width is None else int(max_width)
     if width_limit <= 0:
         return None
+    min_width = None if min_width is None else min(int(min_width), width_limit)
     if font_path is None and not ensure_font_probed():
         return None
     titles, rows = _parse_rows(table_md)
@@ -380,6 +384,18 @@ def render_table_png(
         # 最小字号仍超宽：等比分列宽（列数已 ≤ _MAX_COLS，不会出现除零）
         scale = width_limit / total_w
         col_w = [max(1, int(w * scale)) for w in col_w]
+        total_w = sum(col_w)
+
+    # 窄表按比例撑到目标宽度（只有调用方显式要求时）：/usage 用它把统计表
+    # 拉到与趋势图面板同宽，左右边缘落在同一条网格线上。
+    if min_width is not None and total_w < min_width:
+        extra = min_width - total_w
+        weights = [max(1, w) for w in col_w]
+        weight_sum = sum(weights)
+        adds = [extra * w // weight_sum for w in weights]
+        for index in range(min_width - total_w - sum(adds)):
+            adds[index % n_cols] += 1
+        col_w = [w + add for w, add in zip(col_w, adds, strict=True)]
         total_w = sum(col_w)
 
     line_h = int(font.size) + 2 * _CELL_PAD_Y

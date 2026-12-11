@@ -1663,13 +1663,15 @@ async def handle_usage(event: MessageEvent):
 
     from agentcore.budget import get_budget
     from agentcore.render.table import render_table_png
+    from agentcore.render.usage_charts import REPORT_WIDTH, render_usage_report_png
 
     # M3（REVIEW-6ec3f7c..a36ea1d）：渲染是同步 CPU（Pillow），必须卸载到线程；
     # 且整个"取账本 → 渲染"都要包异常隔离——旧实现任一抛错都冒泡出 handler，
     # 用户什么都收不到（对照 handle_status 与 outbound 的表格分支都包了）。
     admin_view = is_superuser(str(event.get_user_id()))
     try:
-        table = _render_usage_table(get_budget(), include_routes=admin_view)
+        budget = get_budget()
+        table = _render_usage_table(budget, include_routes=admin_view)
     except Exception:
         logger.exception("/usage: 读取账本失败")
         await usage_cmd.finish("读取用量账本失败，请稍后再试。")
@@ -1677,14 +1679,34 @@ async def handle_usage(event: MessageEvent):
         # L25：非管理员不显示按路由明细（含他人 QQ 号）
         table += "\n\n（按路由明细仅管理员可见）"
     try:
-        png = await asyncio.to_thread(render_table_png, table)
+        # 宽度与趋势图对齐；品牌栏由合并函数统一加，避免上下两条品牌栏。
+        png = await asyncio.to_thread(
+            render_table_png,
+            table,
+            show_brand=False,
+            max_width=REPORT_WIDTH,
+            min_width=REPORT_WIDTH,
+        )
     except Exception:
         logger.exception("/usage: 表格渲染异常，降级为纯文本")
         png = None
     if png is None:
         await usage_cmd.finish(table[:1500])  # 渲染失败回退文本
-    seg = MessageSegment.image(f"base64://{base64.b64encode(png).decode('ascii')}")
-    await usage_cmd.finish(seg)
+
+    # 趋势图是附加信息：绘制失败只发统计表，命令不能因图挂掉。
+    report_png = None
+    try:
+        report_png = await asyncio.to_thread(
+            render_usage_report_png, png, budget.daily_series(7)
+        )
+    except Exception:
+        logger.exception("/usage: 用量趋势图渲染异常，只发统计表")
+    if report_png is None:
+        report_png = png
+
+    await usage_cmd.finish(
+        MessageSegment.image(f"base64://{base64.b64encode(report_png).decode('ascii')}")
+    )
 
 
 # ============================================================

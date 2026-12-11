@@ -125,6 +125,21 @@ class TestRenderTablePng:
         assert img.format == "PNG"
         assert img.size[0] > 100 and img.size[1] > 50
 
+    def test_min_width_stretches_narrow_table_without_changing_height(self):
+        """窄表按比例扩宽到网格宽度，行高保持不变。"""
+        base = render_table_png(TABLE, show_brand=False)
+        wide = render_table_png(TABLE, show_brand=False, min_width=836)
+        assert base is not None and wide is not None
+        base_img = Image.open(io.BytesIO(base))
+        wide_img = Image.open(io.BytesIO(wide))
+        assert base_img.size[0] < 836
+        assert wide_img.size == (836, base_img.size[1])
+
+    def test_min_width_never_exceeds_max_width(self):
+        png = render_table_png(TABLE, show_brand=False, max_width=500, min_width=836)
+        assert png is not None
+        assert Image.open(io.BytesIO(png)).size[0] == 500
+
     def test_font_missing_returns_none(self, tmp_path):
         """无中文字体 → None：调用方据此降级为纯文本（不发豆腐块图）。"""
         png = render_table_png(TABLE, font_path=tmp_path / "nonexistent.ttc")

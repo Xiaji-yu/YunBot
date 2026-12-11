@@ -27,6 +27,13 @@ def render_table(nb_driver):
 
 
 from agentcore.budget import CostBudget  # noqa: E402
+from agentcore.render.usage_charts import (  # noqa: E402
+    REPORT_WIDTH,
+    usage_axis_max,
+    usage_axis_text,
+)
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
 def _seeded(tmp_path):
@@ -74,6 +81,94 @@ class TestRenderUsageTable:
         table = render_table(b)
         assert "估算成本" in table
         assert "≈ 1.0000 元" in table
+
+
+class TestUsageTrendCharts:
+    """/usage 附加的趋势图：上下两张、固定 7 天、纵轴与网页同口径。"""
+
+    ROWS = [
+        {
+            "date": f"2026-12-{index + 6:02d}",
+            "total": 1000 + index * 250,
+            "embedding_tokens": 50 + index,
+            "chat_requests": 10 + index,
+            "embedding_requests": 2 + index,
+        }
+        for index in range(7)
+    ]
+
+    def test_renders_png_with_two_stacked_panels(self):
+        from io import BytesIO
+
+        from PIL import Image
+
+        from agentcore.render.usage_charts import render_usage_charts_png
+
+        png = render_usage_charts_png(self.ROWS)
+        assert png is not None and png.startswith(PNG_MAGIC)
+        with Image.open(BytesIO(png)) as img:
+            assert img.width == 900
+            # 两张面板（各含 150px 绘图区）上下排列，而不是并排或只剩一张
+            assert img.height >= 600
+
+    def test_report_merges_table_and_charts_into_one_image(self):
+        """统计表在图上方，趋势图在下方，最终只发一张图。"""
+        from io import BytesIO
+
+        from PIL import Image
+
+        from agentcore.render.table import render_table_png
+        from agentcore.render.usage_charts import render_usage_report_png
+
+        table_png = render_table_png(
+            "| 指标 | 值 |\n|---|---|\n| token | 1000 |",
+            show_brand=False,
+            max_width=REPORT_WIDTH,
+            min_width=REPORT_WIDTH,
+        )
+        assert table_png is not None
+        png = render_usage_report_png(table_png, self.ROWS)
+        assert png is not None and png.startswith(PNG_MAGIC)
+        with (
+            Image.open(BytesIO(png)) as img,
+            Image.open(BytesIO(table_png)) as table_img,
+        ):
+            assert img.width == 900
+            assert table_img.width == REPORT_WIDTH
+            # 表高 + 两张折线图（约 612px）+ 品牌栏
+            assert img.height > table_img.height + 600
+
+    def test_axis_matches_web_scale(self):
+        assert usage_axis_max(0) == 4
+        assert usage_axis_max(2) == 4
+        assert usage_axis_max(3) == 5
+        assert usage_axis_max(1200) == 2000
+        assert usage_axis_max(2_282_240) == 2_500_000
+        assert usage_axis_text(0) == "0"
+        assert usage_axis_text(1200) == "1.2k"
+        assert usage_axis_text(2_500_000) == "2.5M"
+
+    def test_corrupt_values_do_not_break_render(self):
+        from agentcore.render.usage_charts import render_usage_charts_png
+
+        rows = [
+            {
+                "date": "2026-12-06",
+                "total": True,
+                "embedding_tokens": "999",
+                "chat_requests": None,
+                "embedding_requests": 3,
+            },
+            {
+                "date": "2026-12-07",
+                "total": 123,
+                "embedding_tokens": float("nan"),
+                "chat_requests": 4,
+                "embedding_requests": -9,
+            },
+        ]
+        png = render_usage_charts_png(rows)
+        assert png is not None and png.startswith(PNG_MAGIC)
 
 
 # ==========================================================================
@@ -173,10 +268,18 @@ class TestUsageHandlerOffload:
 
         real_to_thread = asyncio.to_thread
 
+        series_days = []
+
         async def spy_to_thread(fn, *args, **kwargs):
             offloaded.append(getattr(fn, "__name__", str(fn)))
             if fn.__name__ == "render_table_png":
+                # 合并图统一加品牌栏，统计表必须自己关掉，避免上下两条
+                assert kwargs.get("show_brand") is False
+                assert kwargs.get("max_width") == REPORT_WIDTH
+                assert kwargs.get("min_width") == REPORT_WIDTH
                 return b"\x89PNG fake"
+            if fn.__name__ == "render_usage_report_png":
+                return b"\x89PNG report"
             return await real_to_thread(fn, *args, **kwargs)
 
         monkeypatch.setattr(admin.asyncio, "to_thread", spy_to_thread)
@@ -203,6 +306,19 @@ class TestUsageHandlerOffload:
             def estimate_cost(self):
                 return None
 
+            def daily_series(self, days):
+                series_days.append(days)
+                return [
+                    {
+                        "date": f"2026-12-{index + 6:02d}",
+                        "total": 10,
+                        "embedding_tokens": 1,
+                        "chat_requests": 2,
+                        "embedding_requests": 1,
+                    }
+                    for index in range(days)
+                ]
+
         monkeypatch.setattr("agentcore.budget.get_budget", lambda: _B())
 
         async def fake_finish(msg=None, **kw):
@@ -213,12 +329,17 @@ class TestUsageHandlerOffload:
 
         monkeypatch.setattr(admin.usage_cmd, "finish", fake_finish)
 
+        from nonebot.adapters.onebot.v11 import MessageSegment
         from nonebot.exception import FinishedException
 
         with pytest.raises(FinishedException):
             await admin.handle_usage(self._event())
-        assert "render_table_png" in offloaded, "渲染必须卸载到线程"
-        assert calls, "必须有回复"
+        assert "render_table_png" in offloaded, "表格渲染必须卸载到线程"
+        assert "render_usage_report_png" in offloaded, "趋势图合并必须卸载到线程"
+        assert series_days == [7], "趋势图固定近 7 天"
+        assert len(calls) == 1, "统计表与趋势图必须合成一张图发送"
+        assert isinstance(calls[0], MessageSegment)
+        assert calls[0].type == "image"
 
     @pytest.mark.asyncio
     async def test_render_exception_degrades_to_text(self, nb_driver, monkeypatch):

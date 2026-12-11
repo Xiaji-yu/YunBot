@@ -3,6 +3,12 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
+## [Unreleased]
+
+### 新增
+
+- **`/usage` 用量报告单图**：统计表在上、近 7 天趋势折线图在下，合并成一张图发送——对话 token（实线）对比 embedding token（虚线）、对话请求对比 embedding 请求。表与图统一左右网格、标题字号与面板内边距。趋势图绘制失败只保留统计表，不影响命令回复。
+
 ## [1.7.1] - 2026-12-11
 
 ### 新增
