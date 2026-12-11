@@ -355,6 +355,7 @@ class TestAuth:
             "errs",
             "hero",
             "toast",
+            "chartrange",
         ):
             if re.search(rf'["\']{base}[ "\\\']', body):
                 used.add(base)
@@ -4236,6 +4237,9 @@ class TestFullReviewWebSafety:
             pytest.skip("node 不可用")
         js = re.findall(r"<script>(.*?)</script>", web._PAGE, re.DOTALL)[-1]
         esc = js[js.index("function esc(") : js.index("function num(")]
+        acts = js[
+            js.index("function rowActsMenu(") : js.index("function closeRowActs(")
+        ]
         render = js[
             js.index("function renderBackup(") : js.index(
                 '(function () {\n  const view = document.getElementById("backupView")'
@@ -4259,7 +4263,10 @@ if (el.innerHTML.includes(payload)) throw new Error("backup filename was not esc
 if (!el.innerHTML.includes("data-backup-action=")) throw new Error("missing delegated action");
 """
         r = subprocess.run(
-            [node, "-e", script], input=esc + render, capture_output=True, text=True
+            [node, "-e", script],
+            input=esc + acts + render,
+            capture_output=True,
+            text=True,
         )
         assert r.returncode == 0, r.stderr
 
@@ -4289,6 +4296,7 @@ if (!el.innerHTML.includes("data-backup-action=")) throw new Error("missing dele
                 "settingRow",
                 "clusterBody",
                 "bindSettingRowActions",
+                "rowActsMenu",
                 "providerPanel",
                 "bindProviderPanelActions",
                 "searchProviderPanel",
@@ -4473,6 +4481,214 @@ class TestMobileLayout:
         assert ".wrow--set" in css
         # 切 tab 后当前项滚进可视区（否则窄屏切到第 8 个 tab 看不到高亮）
         assert 'scrollIntoView({ inline: "center", block: "nearest" })' in web._PAGE
+
+    def test_row_actions_collapse_into_menu(self):
+        """列表行多按钮收进右侧「⋯」菜单，窄屏不再把按钮挤出右边界。"""
+        css = self._css()
+        assert ".rowacts__toggle{" in css
+        assert (
+            ".rowacts__menu{" in css
+            and ".rowacts--open .rowacts__menu{display:flex}" in css
+        )
+        # 菜单项全宽，长标签（设为主/测试/编辑/排序/删除）不再横向撑破
+        assert ".rowacts__menu .btn{width:100%" in css
+        block = self._narrow()
+        assert ".rowacts{width:100%}" in block
+        assert ".rowacts__menu{min-width:min(220px,calc(100vw - 40px))}" in block
+        # 定义 + 五处列表行（LLM Providers / 搜索源 / MCP / 人格 / 备份）
+        assert web._PAGE.count("rowActsMenu(") >= 6
+        assert "function bindRowActsMenus(" in web._PAGE
+        assert "bindRowActsMenus();" in web._PAGE
+        # 旧的裸按钮行容器不应再出现（否则窄屏仍可能横向溢出）
+        assert '<span style="display:flex;gap:6px;align-items:center">' not in web._PAGE
+        assert (
+            '<span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">'
+            not in web._PAGE
+        )
+
+    def test_row_actions_menu_behavior(self):
+        """node + DOM shim：点「⋯」展开、点外部/Esc/菜单项收起。"""
+        import re as _re
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node 不可用")
+        js = _re.findall(r"<script>(.*?)</script>", web._PAGE, _re.DOTALL)[-1]
+
+        def fn(name):
+            start = js.index(f"function {name}(")
+            following = _re.search(r"\n(?:async )?function ", js[start + 1 :])
+            end = start + 1 + following.start() if following else len(js)
+            return js[start:end]
+
+        code = "\n".join(
+            fn(name) for name in ("rowActsMenu", "closeRowActs", "bindRowActsMenus")
+        )
+        script = r"""
+const vm = require("vm");
+const code = require("fs").readFileSync(0, "utf8");
+const listeners = {};
+const classes = new Set();
+const menu = { closest(sel) { return sel === ".rowacts__menu" ? this : null; } };
+const toggle = {
+  attrs: { "aria-expanded": "false" },
+  closest(sel) {
+    if (sel === "[data-rowacts-toggle]") return toggle;
+    if (sel === ".rowacts") return acts;
+    return null;
+  },
+  setAttribute(k, v) { this.attrs[k] = v; },
+};
+const acts = {
+  toggle,
+  classList: {
+    add: c => classes.add(c),
+    remove: c => classes.delete(c),
+    contains: c => classes.has(c),
+  },
+  querySelector(sel) { return sel === "[data-rowacts-toggle]" ? toggle : null; },
+};
+const menuBtn = {
+  closest(sel) {
+    if (sel === ".rowacts__menu") return menu;
+    if (sel === ".rowacts__menu button") return menuBtn;
+    return null;
+  },
+};
+const outside = { closest() { return null; } };
+const document = {
+  addEventListener(type, cb) { listeners[type] = cb; },
+  querySelectorAll(sel) {
+    return sel === ".rowacts--open" && classes.has("rowacts--open") ? [acts] : [];
+  },
+};
+const ctx = { document };
+vm.createContext(ctx);
+vm.runInContext(code, ctx);
+ctx.bindRowActsMenus();
+const html = ctx.rowActsMenu('<button class="btn"><span>A</span></button>');
+if (!html.includes("data-rowacts-toggle")) throw new Error("menu toggle missing");
+if (!html.includes('class="rowacts__menu"')) throw new Error("menu list missing");
+if (html.includes("onclick=")) throw new Error("toggle must not use inline handler");
+const click = target => listeners.click({ target });
+click(toggle);
+if (!classes.has("rowacts--open")) throw new Error("toggle did not open");
+if (toggle.attrs["aria-expanded"] !== "true") throw new Error("aria-expanded not set");
+click(outside);
+if (classes.has("rowacts--open")) throw new Error("outside click did not close");
+click(toggle);
+click(menuBtn);
+if (classes.has("rowacts--open")) throw new Error("menu action did not close");
+click(toggle);
+listeners.keydown({ key: "Escape" });
+if (classes.has("rowacts--open")) throw new Error("Escape did not close");
+"""
+        r = subprocess.run(
+            [node, "-e", script], input=code, capture_output=True, text=True
+        )
+        assert r.returncode == 0, r.stderr
+
+
+class TestUsageCharts:
+    """总览首屏的 7/15 天折线图：位置/接线 + SVG 数据映射。"""
+
+    def test_overview_wires_range_toggle_and_series(self):
+        page = web._PAGE
+        assert "function setUsageRange(" in page
+        assert "let usageRange = 7;" in page
+        assert 'onclick="setUsageRange(' in page
+        assert "rangeBtn(7)" in page and "rangeBtn(15)" in page
+        assert "usageChart(rows, tokSeries)" in page
+        assert "usageChart(rows, reqSeries)" in page
+        assert "b.series" in page
+        # 两张图并排放在 hero（当前模型/协议端）下面、正文 sections 上面
+        hero = page.index('<div class="hero__grid" id="hero">')
+        charts = page.index('id="usageCharts"')
+        sections = page.index('<div id="sections">')
+        assert hero < charts < sections
+        assert 'document.getElementById("usageCharts").innerHTML = charts;' in page
+        assert '<div class="usagecharts__grid">' in page
+        assert 'panel("TOKEN 用量"' in page
+        assert 'panel("请求数"' in page
+        # 旧的「用量与成本」内嵌位置已移除
+        assert 's2 += panel("用量趋势"' not in page
+
+    def test_usage_charts_are_two_up_then_stack_on_narrow(self):
+        css = re.search(r"<style>(.*?)</style>", web._PAGE, re.DOTALL).group(1)
+        assert (
+            ".usagecharts__grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))"
+            in css
+        )
+        i = css.index("@media (max-width:640px){")
+        j = css.index("@media (max-width:360px){")
+        assert ".usagecharts__grid{grid-template-columns:1fr}" in css[i:j]
+
+    def test_usage_chart_maps_series_to_svg(self):
+        """node：两个序列各自成折线，虚线/图例/坐标轴齐全，7/15 不出界。"""
+        import re as _re
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node 不可用")
+        js = _re.findall(r"<script>(.*?)</script>", web._PAGE, _re.DOTALL)[-1]
+
+        def fn(name):
+            start = js.index(f"function {name}(")
+            following = _re.search(r"\n(?:async )?function ", js[start + 1 :])
+            end = start + 1 + following.start() if following else len(js)
+            return js[start:end]
+
+        code = "\n".join(
+            fn(name)
+            for name in (
+                "esc",
+                "num",
+                "usageAxisMax",
+                "usageAxisText",
+                "usageChart",
+                "usageLegend",
+            )
+        )
+        script = r"""
+const vm = require("vm");
+const code = require("fs").readFileSync(0, "utf8");
+const ctx = {};
+vm.createContext(ctx);
+vm.runInContext(code, ctx);
+const rows = [
+  { date: "2026-12-01", total: 1200, chat_requests: 4, embedding_tokens: 0, embedding_requests: 0 },
+  { date: "2026-12-02", total: 0, chat_requests: 0, embedding_tokens: 30, embedding_requests: 2 },
+  { date: "2026-12-03", total: 600, chat_requests: 2, embedding_tokens: 10, embedding_requests: 1 },
+];
+const tok = [
+  { label: "对话 token", color: "#111111", values: rows.map(r => r.total) },
+  { label: "embedding token", color: "#8a8782", dash: true, values: rows.map(r => r.embedding_tokens) },
+];
+const req = [
+  { label: "对话请求", color: "#111111", values: rows.map(r => r.chat_requests) },
+  { label: "embedding 请求", color: "#8a8782", dash: true, values: rows.map(r => r.embedding_requests) },
+];
+const svg = ctx.usageChart(rows, tok);
+if (!svg.includes("<svg") || !svg.includes("</svg>")) throw new Error("svg missing");
+if ((svg.match(/<polyline/g) || []).length !== 2) throw new Error("expected two polylines");
+if (!svg.includes('stroke-dasharray="4 4"')) throw new Error("embedding series must be dashed");
+if (!svg.includes("12-01") || !svg.includes("12-03")) throw new Error("x labels missing");
+if (ctx.usageAxisMax(0) !== 4) throw new Error("zero series should keep a 4-unit axis");
+if (ctx.usageAxisMax(1200) < 1200) throw new Error("axis max below peak");
+if (ctx.usageAxisText(1200) !== "1.2k") throw new Error("compact axis label broken");
+const legend = ctx.usageLegend(tok);
+if (!legend.includes("对话 token") || !legend.includes("embedding token")) throw new Error("legend missing");
+const reqSvg = ctx.usageChart(rows, req);
+if ((reqSvg.match(/<polyline/g) || []).length !== 2) throw new Error("request chart series missing");
+"""
+        r = subprocess.run(
+            [node, "-e", script], input=code, capture_output=True, text=True
+        )
+        assert r.returncode == 0, r.stderr
 
 
 class TestModalJs:

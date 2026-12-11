@@ -17,6 +17,7 @@ import json
 import pytest
 
 from agentcore import outbox
+from agentcore import tz as tz_mod
 from agentcore.scheduler import jobs as jobs_mod
 from agentcore.scheduler.notify_budget import get_notify_budget
 from plugins.qq_agent_adapter import web
@@ -353,6 +354,25 @@ class TestOverviewWiring:
         # 三类键一个都不能少
         for k in ("outbox_uncertain", "budget_blocked", "one_shot_jobs"):
             assert k in pending
+
+    @pytest.mark.asyncio
+    async def test_budget_daily_series_for_charts(self):
+        """总览折线图：budget.series 恒为 15 天（含今天），字段齐且可 JSON。"""
+        ov = await web.build_overview()
+        assert ov["budget"] is not None
+        series = ov["budget"]["series"]
+        assert isinstance(series, list) and len(series) == 15
+        keys = {
+            "date",
+            "prompt",
+            "completion",
+            "total",
+            "chat_requests",
+            "embedding_tokens",
+            "embedding_requests",
+        }
+        assert set(series[-1]) == keys
+        assert series[-1]["date"] == tz_mod.today_date().isoformat()
 
     @pytest.mark.asyncio
     async def test_pending_failure_does_not_break_overview(self, monkeypatch):
