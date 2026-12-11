@@ -3,6 +3,23 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
+## [1.7.0] - 2026-12-11
+
+### 新增
+
+- **Web 移动端布局**：≤640px 下导航改单行横滑吸顶、表格卡片化、设置行纵向块、弹窗全屏（`100dvh`，头尾 sticky，底部按钮全宽）、输入框 16px 防 iOS 聚焦缩放、可点目标 ≥44px、`viewport-fit=cover` 与安全区内边距、星云详情改可折叠底部区。
+- **设置全部可写**：213 个 `.env` 键 + 36 个 `config.yaml` 标量项全部可在「设置」页编辑（原先仅 125 + 30）；legacy 模型键不再返回 409，改为可写并在确认框提示已迁移。
+
+### 变更
+
+- **设置写面护栏**：危险键（73 个，`settings_spec._DANGER`）保存前展示影响说明；`AGENT_WEB_ALLOW_CIDRS` 新值必须含当前访问 IP（否则 400 `guard_current_ip_required`）；`DATABASE_URL` 写前先测连通（否则 400 `guard_database_unreachable`）；`SUPERUSERS` 拒绝 `*` 与空值；`AGENT_PERMISSION_LEVEL` 仅 low/medium/high；`AGENT_WEB_TOKEN` 至少 16 位；URL / 结构路径 / CIDR / ACL CSV 各有格式校验。改坏写面只能经 SSH 改回 `.env` 并重启。
+- **凭据只写不回显**：21 个 secret 键现在显示键名、说明与是否已设置，值永不回显；编辑用密码框，留空 = 不修改，「清除此值」二次确认后写空串；审计只记键名与动作。
+- **设置页信息架构**：行状态统一为 可写 / 待重启 / 危险 / 已迁移；新增「待重启」提示条、仅已设置/未设置过滤、簇导航计数。
+
+### 修复
+
+- **弹窗取消**：编辑框「取消」改为单击即关并丢弃（原先需 2.5 秒内点两次）；ESC 脏检查与两段确认行为不变。
+
 ## [1.6.1] - 2026-12-11
 
 ### 修复
