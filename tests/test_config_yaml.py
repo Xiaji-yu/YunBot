@@ -96,11 +96,14 @@ class TestValidate:
         with pytest.raises(ValueError, match="forbidden"):
             cy.validate_value("rag.digest_cron", bad)
 
-    def test_non_writable_path_rejected(self):
-        with pytest.raises(ValueError, match="yaml_key_not_writable"):
-            cy.validate_value("archive.keep_days", "1")
+    def test_non_schema_path_rejected(self):
+        # 不在 YAML_SPECS 里的路径仍拒写（push.jobs 是列表，不是可写标量）
         with pytest.raises(ValueError, match="yaml_key_not_writable"):
             cy.validate_value("push.jobs", "x")
+        # 2026-12-11 起原先只读的 6 个键全部开放
+        spec, normalized, _text = cy.validate_value("archive.keep_days", "1")
+        assert spec.writable and spec.path == "archive.keep_days"
+        assert normalized == 1
 
 
 class TestWrite:

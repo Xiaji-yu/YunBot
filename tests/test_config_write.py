@@ -49,11 +49,23 @@ class TestValidateValue:
                 cw.validate_value("AGENT_WAKE_WORDS", bad)
 
     def test_unknown_key_not_writable(self):
+        # 不在 schema 里的键仍拒写（AGENT_ENV_FILE 不在 ENV_SPECS）
         with pytest.raises(cw.ValueValidationError) as ei:
-            cw.validate_value("LLM_API_KEY", "sk-anything")
+            cw.validate_value("NOPE_NOT_IN_SCHEMA", "x")
         assert str(ei.value) == "key_not_writable"
-        with pytest.raises(cw.ValueValidationError):
+        with pytest.raises(cw.ValueValidationError) as ei2:
+            cw.validate_value("AGENT_ENV_FILE", "x")
+        assert str(ei2.value) == "key_not_writable"
+
+    def test_credential_key_is_writable_and_guarded(self):
+        # 2026-12-11 起凭据键可写（只写不回显），不再是 key_not_writable；
+        # 短令牌被护栏拦下，但错误码是护栏码而非 key_not_writable
+        spec, normalized, file_text = cw.validate_value("LLM_API_KEY", "sk-anything")
+        assert spec.secret and normalized == "sk-anything"
+        assert file_text == "sk-anything"
+        with pytest.raises(cw.ValueValidationError) as ei:
             cw.validate_value("AGENT_WEB_TOKEN", "whatever")
+        assert str(ei.value) == "guard_token_too_short"
 
 
 class TestLocateAndPatch:
@@ -162,10 +174,10 @@ class TestApplyAndMask:
         with pytest.raises(cw.ValueValidationError, match="bad_model_spec"):
             cw.validate_value("LLM_MODEL", "m@ftp://x")
 
-    def test_secret_specs_are_not_writable(self):
+    def test_secret_specs_are_writable_but_masked(self):
         from plugins.qq_agent_adapter.settings_spec import ENV_SPECS
 
-        secrets = {
+        keys = {
             "LLM_API_KEY",
             "LLM_MODELS",
             "AGENT_WEB_TOKEN",
@@ -173,8 +185,12 @@ class TestApplyAndMask:
             "NAPCAT_HTTP_TOKEN",
             "SUPERUSERS",
         }
-        assert all(k not in cw.WRITABLE for k in secrets)
+        # 2026-12-11 起全部键可写；凭据靠「只写不回显」而不是「不可写」保护
+        assert all(k in cw.WRITABLE for k in keys)
         assert any(s.secret for s in ENV_SPECS)
+        assert (
+            cw.masked("sk-anything", secret=cw.WRITABLE["LLM_API_KEY"].secret) == "***"
+        )
 
     def test_masked(self):
         assert cw.masked("sk-real-secret") == "***"

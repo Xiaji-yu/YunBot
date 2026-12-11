@@ -76,7 +76,9 @@ docShim.body.insertAdjacentHTML = function (pos, html) {
     let a; const s = m[2];
     while ((a = pairRe.exec(s))) attrs[a[1]] = a[2];
     const el = new El(m[1].toUpperCase(), attrs);
-    if (el.id) mask.appendChild(el);
+    // 无 id 的按钮也要建出来：P2 起「取消」按钮本身是被测对象（内联 onclick
+    // 属性），只建带 id 的节点时取不到它，测的就成了函数直调而非真实点击。
+    if (el.id || el.tagName === "BUTTON") mask.appendChild(el);
   }
   this.appendChild(mask);
 };
@@ -91,6 +93,19 @@ const escHandler = (e) => { eval(escSeg); };
 
 function modalOpen() { return !!docShim.getElementById("modalMask"); }
 function inputSet(id, v) { docShim.getElementById(id).value = v; }
+// 当前弹窗 footer 里带内联 onclick 的按钮（取消）；确认框的 #modalOk / 编辑框的
+// #modalSave 是 id 形态、无 onclick 属性，不会被误取。
+function cancelBtn() {
+  const mask = docShim.getElementById("modalMask");
+  if (!mask) return null;
+  return mask.children.find(c => c.tagName === "BUTTON" && typeof c.attrs.onclick === "string") || null;
+}
+function clickCancel() {
+  const b = cancelBtn();
+  if (!b) return false;
+  eval(b.attrs.onclick); // 内联 onclick 属性：浏览器等价于对该字符串求值
+  return true;
+}
 let pass = 0, fail = 0;
 function check(name, cond) {
   if (cond) { pass++; console.log("  ok  " + name); }
@@ -113,14 +128,16 @@ function check(name, cond) {
   escHandler({ key: "Escape" });
   check("2c 无修改 ESC 关闭", !modalOpen());
 
-  // 3) 取消防手滑：第一次警告不关，第二次才关
+  // 3) P2：取消按钮单击即关——脏状态也立即关闭并丢弃（不再要求点两次）
   openModal("编辑测试", '<input id="f1" class="mfield__input" value="a">', async () => {});
   inputSet("f1", "用户填了半天");
-  closeModalGuarded();
-  check("3a 有修改第一次取消不关", modalOpen());
-  check("3b 提示了再点一次", toasts.some(t => t.includes("再点一次")));
-  closeModalGuarded();
-  check("3c 第二次取消真关", !modalOpen());
+  const toastsBefore = toasts.length;
+  check("3a 取消按钮直连 closeModal()", cancelBtn() !== null && cancelBtn().attrs.onclick === "closeModal()");
+  clickCancel();
+  check("3b 脏状态单击取消立即关闭", !modalOpen());
+  check("3c 关闭即丢弃（无残留输入、无「再点一次」警告）",
+    docShim.getElementById("f1") === null &&
+    !toasts.slice(toastsBefore).some(t => t.includes("再点一次")));
 
   // 4) 确认框取消 → 编辑框带原值恢复
   openModal("编辑测试", '<input id="f1" class="mfield__input" value="初始">', async () => {});
@@ -132,11 +149,10 @@ function check(name, cond) {
   check("4b 取消确认后编辑框恢复", modalOpen() && docShim.getElementById("f1") !== null);
   check("4c 恢复后值还在", docShim.getElementById("f1").value === "填了重要配置");
 
-  // 5) 恢复后的框是脏的：取消需两次
-  closeModalGuarded();
-  check("5a 恢复框第一次取消不关", modalOpen());
-  closeModalGuarded();
-  check("5b 恢复框第二次取消关闭", !modalOpen());
+  // 5) 恢复后的框是脏的（_modalForceDirty）：取消仍是单击即关
+  check("5a 恢复框的取消按钮在场", cancelBtn() !== null);
+  clickCancel();
+  check("5b 恢复框单击取消立即关闭", !modalOpen());
 
   // 6) 确认 OK → 恢复编辑框（等结果）→ 动作成功 closeModal 收尾
   openModal("编辑测试", '<input id="f1" class="mfield__input" value="x">', async () => {});
@@ -155,6 +171,18 @@ function check(name, cond) {
   const cancelled = await p3;
   check("7a 独立确认取消 resolve(false)", cancelled === false);
   check("7b 无残留弹窗", !modalOpen());
+
+  // 9) P2 新增：脏状态取消即关，且是真的丢弃——不留暂存编辑框、不留强制脏标记
+  // （否则下一次 confirmDialog 会把上一轮填了一半的表单「复活」）。
+  openModal("编辑测试", '<input id="f1" class="mfield__input" value="a">', async () => {});
+  inputSet("f1", "脏值");
+  clickCancel();
+  check("9a 脏状态单击取消立即关闭", !modalOpen());
+  const p9 = confirmDialog("独立确认", "内容", "确认");
+  check("9b 取消后不留暂存编辑框", docShim.getElementById("f1") === null);
+  closeModal();
+  await p9;
+  check("9c 取消后无 modal 残留", !modalOpen());
 
   // 8) M3（REVIEW-e079b8d..3a3ce4a）：trusted 勾选必须真的把 enabled 取消
   // + 禁用。cronCollect 恒回传 enabled 布尔，后端 `enabled is None → not

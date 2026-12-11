@@ -884,16 +884,26 @@ class TestSettingsView:
         blob = str(d)
         assert "https://tts.example.com" not in blob
         assert "sk-tts-secret" not in blob
-        assert "base_url" not in blob.lower() and "api_key" not in blob.lower()
+        # P3 起凭据**键名**随设置项一起出（值恒为 None），tts 状态块本身仍只回
+        # 安全摘要——字段名与值都不许出现在这一块里。
+        tblob = str(t).lower()
+        assert "base_url" not in tblob and "api_key" not in tblob
 
     def test_no_secrets_in_payload(self, monkeypatch):
-        """密钥/base_url 绝不进响应体：键名与**真实环境变量值**双重断言。"""
+        """密钥/端点**值**绝不进响应体。
+
+        P3 起凭据键名随设置项一起出（管理员要能看见有哪些键、是否已设置），
+        但值恒为 None：键名可以出现，任何真实值都不许出现。
+        """
         import os
 
         d = self._get(monkeypatch).json()
         blob = str(d)
-        assert "base_url" not in blob.lower()
-        assert "api_key" not in blob.lower() and "apikey" not in blob.lower()
+        items = [it for g in d["settings"]["groups"] for it in g["items"]]
+        secrets = [it for it in items if it["secret"]]
+        assert secrets, "payload 里应当能看到凭据键名"
+        assert all(it["value"] is None for it in secrets), "凭据行不得带值"
+        assert all(it["default"] == "" for it in secrets), "凭据行不得带默认值"
         assert "sk-" not in blob
         for env_key in ("LLM_API_KEY", "EMBEDDING_API_KEY", "AGENT_WEB_TOKEN"):
             v = os.getenv(env_key)
@@ -945,8 +955,9 @@ class TestSettingsView:
             "firecrawl",
         ]
         assert {"value": "baidu", "label": "百度 AI 搜索"} in formats
-        # 字段名与 secret 值不得泄漏 base_url/api_key 子串
-        blob = str(d).lower()
+        # 字段名与 secret 值不得泄漏 base_url/api_key 子串（endpoint URL 允许回显）；
+        # P3 起凭据键名在 settings 段合法出现，这里只看 model_config 这一块
+        blob = str(mc).lower()
         assert "base_url" not in blob and "api_key" not in blob
         assert "sk-emb-secret" not in str(d) and "sk-search-secret" not in str(d)
         assert "https://api.example.com" not in str(d)  # embedding 端点不回显
@@ -1258,11 +1269,15 @@ class TestSettingsSchema:
         return c
 
     def test_payload_has_env_and_yaml_groups(self, monkeypatch, tmp_path):
+        from plugins.qq_agent_adapter.settings_spec import ENV_SPECS
+
         d = self._get(monkeypatch, tmp_path).get(f"{web.PREFIX}/api/settings").json()
         env = d["settings"]
         cfg = d["config"]
-        assert env and env["total"] > 100 and env["writable"] > 50
-        assert env["secret_count"] >= 10
+        # P3：全部键都出且都可写（护栏在写入前，不靠"不可写"）
+        assert env and env["total"] == len(ENV_SPECS)
+        assert env["writable"] == env["total"]
+        assert env["secret_count"] == sum(1 for s in ENV_SPECS if s.secret)
         assert {g["name"] for g in env["groups"]} >= {"模型与推理", "权限与 ACL"}
         assert cfg and cfg["error"] is None and cfg["total"] >= 30
         paths = {i["key"] for g in cfg["groups"] for i in g["items"]}
@@ -1277,11 +1292,23 @@ class TestSettingsSchema:
         assert "思考步数" in maxit["label"]
 
     def test_credentials_and_urls_never_returned(self, monkeypatch, tmp_path):
-        """键名与值都不出：响应体不得含 api_key/base_url（AGENTS 不变量）。"""
+        """P3：凭据**键名**出、**值**不出——注入已知值，响应体一个字节都不许有。"""
+        marker = "sk-p3-marker-value"
+        endpoint = "https://p3-marker.example.com/v1"
+        token = "p3-marker-token-value"
+        monkeypatch.setenv("LLM_API_KEY", marker)
+        monkeypatch.setenv("LLM_BASE_URL", endpoint)
+        monkeypatch.setenv("AGENT_WEB_TOKEN", token)
         d = self._get(monkeypatch, tmp_path).get(f"{web.PREFIX}/api/settings").json()
-        blob = str(d).lower()
-        for bad in ("llm_api_key", "api_key", "base_url", "sk-"):
+        blob = str(d)
+        for bad in (marker, endpoint, token):
             assert bad not in blob, f"{bad} 出现在设置响应里"
+        items = {i["key"]: i for g in d["settings"]["groups"] for i in g["items"]}
+        for key in ("LLM_API_KEY", "LLM_BASE_URL", "AGENT_WEB_TOKEN"):
+            assert items[key]["secret"] is True
+            assert items[key]["value"] is None
+            assert items[key]["default"] == ""
+            assert items[key]["is_set"] is True
 
     def test_live_and_boot_are_labelled(self, monkeypatch, tmp_path):
         d = self._get(monkeypatch, tmp_path).get(f"{web.PREFIX}/api/settings").json()
@@ -1289,16 +1316,68 @@ class TestSettingsSchema:
         assert items["AGENT_VISION"]["live"] is True, "vision 是调用时读 env"
         assert items["LLM_TEMPERATURE"]["live"] is False, "LLM 配置启动期装配"
         assert items["LLM_TEMPERATURE"]["writable"] is True
-        # 安全边界：可见但不可写
-        assert items["SUPERUSERS"]["writable"] is False
-        assert items["AGENT_WEB_WRITE"]["writable"] is False
+        # P3：安全边界键可写，但必须带危险标记与影响说明（写入前确认弹窗展示）
+        for key in ("SUPERUSERS", "AGENT_WEB_WRITE"):
+            assert items[key]["writable"] is True, key
+            assert items[key]["risk"] == "danger", key
+            assert items[key]["warning"], key
 
     def test_acl_values_visible_but_credentials_not(self, monkeypatch, tmp_path):
         monkeypatch.setenv("SUPERUSERS", '["9001"]')
         d = self._get(monkeypatch, tmp_path).get(f"{web.PREFIX}/api/settings").json()
         items = {i["key"]: i for g in d["settings"]["groups"] for i in g["items"]}
         assert items["SUPERUSERS"]["value"] == '["9001"]'
-        assert items["SUPERUSERS"]["writable"] is False
+        assert items["SUPERUSERS"]["writable"] is True
+        assert items["SUPERUSERS"]["risk"] == "danger"
+
+    def test_all_env_and_yaml_writable(self, monkeypatch, tmp_path):
+        """P3/P5：213 个 env + 36 个 yaml 全部可见且 writable=True。
+
+        "全部可写"是 P3 的核心契约：危险键靠护栏 + 写入前确认挡住，而不是靠
+        "不可写"。这条锁的是**响应体口径**（页面拿不到 writable=True 就渲染
+        不出编辑入口），schema 层由 test_schema_covers_env_example_and_invariants 锁。
+        """
+        from plugins.qq_agent_adapter.config_yaml import YAML_SPECS
+        from plugins.qq_agent_adapter.settings_spec import ENV_SPECS
+
+        d = self._get(monkeypatch, tmp_path).get(f"{web.PREFIX}/api/settings").json()
+        env_items = [i for g in d["settings"]["groups"] for i in g["items"]]
+        yaml_items = [i for g in d["config"]["groups"] for i in g["items"]]
+        assert {i["key"] for i in env_items} == {s.key for s in ENV_SPECS}
+        assert {i["path"] for i in yaml_items} == {s.path for s in YAML_SPECS}
+        assert all(i["writable"] is True for i in env_items)
+        assert all(i["writable"] is True for i in yaml_items)
+        # 簇导航的「可写 N / 危险 M」计数也要跟着出（P4）
+        clusters = {c["id"]: c for c in d["clusters"]}
+        for cl in clusters.values():
+            assert cl["danger"] == sum(
+                1 for it in cl["items"] if it.get("risk") == "danger"
+            ), cl["id"]
+        assert clusters["advanced"]["danger"] > 0
+
+    def test_secret_rows_expose_name_and_status_not_value(self, monkeypatch, tmp_path):
+        """P3/P5：凭据行出键名/说明/是否已设置，**值**一个字节都不许回。"""
+        from plugins.qq_agent_adapter import config_write as cw
+        from plugins.qq_agent_adapter.settings_spec import ENV_SPECS
+
+        marker = "sk-p5-secret-row-marker"
+        monkeypatch.setenv("LLM_API_KEY", marker)
+        monkeypatch.setenv("POSTGRES_PASSWORD", "p5-pg-marker")
+        d = self._get(monkeypatch, tmp_path).get(f"{web.PREFIX}/api/settings").json()
+        assert marker not in str(d) and "p5-pg-marker" not in str(d)
+        items = {i["key"]: i for g in d["settings"]["groups"] for i in g["items"]}
+        secrets = [s for s in ENV_SPECS if s.secret]
+        assert secrets, "schema 里应当有凭据键"
+        for s in secrets:
+            it = items[s.key]
+            assert it["secret"] is True, s.key
+            assert it["value"] is None, s.key
+            assert it["default"] == "", s.key
+            assert isinstance(it["is_set"], bool), s.key
+            assert it["label"] and it["description"], s.key
+            assert it["can_clear"] == cw.can_clear(s), s.key
+        assert items["LLM_API_KEY"]["is_set"] is True
+        assert items["AGENT_TTS_API_KEY"]["is_set"] is False
 
 
 class TestLLMProviders:
@@ -1369,7 +1448,9 @@ class TestLLMProviders:
         assert new["key_set"] is True
         blob = str(data)
         assert "sk-test-secret" not in blob
-        assert "api_key" not in blob.lower()
+        # P3 起凭据键名随设置项一起出（值恒为 None）；provider 条目本身仍不得
+        # 带 api_key 字段名或值。
+        assert "api_key" not in str(ps).lower()
         # 文件里确有 key，且 0600
         from agentcore.llm import providers as store
 
@@ -1503,18 +1584,19 @@ class TestLLMProviders:
         finally:
             _clear()
 
-    def test_llm_model_is_legacy_and_readonly_when_providers_exist(
+    def test_llm_model_is_legacy_but_still_writable_when_providers_exist(
         self, monkeypatch, tmp_path
     ):
-        """M8：provider 模式下 LLM_MODEL 必须 409，且不回显值。"""
+        """P3：provider 模式下 LLM_MODEL 仍可编辑（等同直接改 .env），但第一段
+        必须带上「已迁移」提示，且不回显值。"""
         c, _envf = self._mount(monkeypatch, tmp_path)
         data = c.get(f"{web.PREFIX}/api/settings").json()
         items = {i["key"]: i for cl in data["clusters"] for i in cl["items"]}
         assert items["LLM_MODEL"]["legacy"] is True
         assert items["LLM_MODEL"]["value"] is None
         r = TestSettingsWrite()._post(c, {"key": "LLM_MODEL", "value": "m-b"})
-        assert r.status_code == 409
-        assert r.json()["detail"] == "legacy_model_key"
+        assert r.status_code == 200 and r.json()["need_confirm"] is True
+        assert "已迁移" in r.json()["warning"]
 
     def test_llm_model_writable_without_providers(self, monkeypatch, tmp_path):
         c, _ = TestSettingsWrite()._mount_write(monkeypatch, tmp_path)
@@ -1728,6 +1810,9 @@ class TestClusters:
             "AGENT_TTS_DEADLINE",
             "AGENT_TTS_MAX_AUDIO_MB",
             "AGENT_TTS_USAGE_FILE",
+            # P3：凭据键名也随簇出（值恒为 None）
+            "AGENT_TTS_BASE_URL",
+            "AGENT_TTS_API_KEY",
         }
         tts_items = {i["key"]: i for i in clusters["tts"]["items"]}
         assert tts_items["AGENT_TTS_VOICE_PROBABILITY"]["min"] == 0
@@ -1819,6 +1904,21 @@ class TestClusters:
             c, {"key": "AGENT_VISION_MAX_IMAGE_KB", "value": "1024"}
         )
         assert r.status_code == 409
+
+    def test_cluster_gate_still_blocks_siblings(self, monkeypatch, tmp_path):
+        """P3 回归：键全部可写之后，簇闸门仍然是同簇兄弟键的硬门。
+
+        危险键（SSRF 白名单）在 vision 簇关着时必须 409 且不落盘——「全量可写」
+        放开的只是键级 writable，没有拆掉簇开关这道闸。
+        """
+        c, envf, _cfg = self._mount(monkeypatch, tmp_path)
+        before = envf.read_text(encoding="utf-8")
+        r = TestSettingsWrite()._post(
+            c, {"key": "AGENT_IMAGE_HOSTS", "value": "qpic.cn,evil.example.com"}
+        )
+        assert r.status_code == 409
+        assert "cluster_disabled:AGENT_VISION" in r.json()["detail"]
+        assert envf.read_text(encoding="utf-8") == before, "被簇闸门拒的写入不得落盘"
 
 
 class TestSettingsWrite:
@@ -1973,14 +2073,24 @@ class TestSettingsWrite:
             "EMBEDDING_BASE_URL=https://emb.internal.example.com/v1\n",
             encoding="utf-8",
         )
-        for key, live in (
-            ("SEARCH_API_KEY", "sk-live-secret-1"),
-            ("SEARCH_BASE_URL", "http://10.0.0.9:8080/v1"),
-            ("EMBEDDING_BASE_URL", "https://emb.internal.example.com/v1"),
+        for key, live, new in (
+            ("SEARCH_API_KEY", "sk-live-secret-1", "sk-new-secret-2"),
+            (
+                "SEARCH_BASE_URL",
+                "http://10.0.0.9:8080/v1",
+                "https://new.example.com/v1",
+            ),
+            (
+                "EMBEDDING_BASE_URL",
+                "https://emb.internal.example.com/v1",
+                "https://emb2.example.com/v1",
+            ),
         ):
-            r = c.post(self.PREVIEW, json={"key": key, "value": "x"})
+            # P3 起 URL 类键带格式护栏，preview 与写入同一套校验（新值必须是 http(s)）
+            r = c.post(self.PREVIEW, json={"key": key, "value": new})
             assert r.status_code == 200, key
             assert live not in r.text, key
+            assert new not in r.text, key
             j = r.json()
             assert j["current_file"] is True and j["current_runtime"] is True, key
 
@@ -2095,49 +2205,77 @@ class TestSettingsWrite:
         assert r2.status_code == 400
         assert envf.read_text(encoding="utf-8") == "AGENT_VISION=false\n"  # 未被改
 
-    def test_forbidden_key_403(self, monkeypatch, tmp_path):
-        c, _ = self._mount_write(monkeypatch, tmp_path)
-        r = self._post(c, {"key": "LLM_API_KEY", "value": "sk-x"})
-        assert r.status_code == 403 and "key_not_writable" in r.json()["detail"]
+    def test_credential_key_is_writable_but_masked(self, monkeypatch, tmp_path):
+        """P3：凭据键可写（只写不回显）——两段确认里 old/new 一律掩码。"""
+        c, envf = self._mount_write(monkeypatch, tmp_path)
+        envf.write_text("LLM_API_KEY=sk-old-secret\n", encoding="utf-8")
+        r1 = self._post(c, {"key": "LLM_API_KEY", "value": "sk-new-secret"})
+        assert r1.status_code == 200 and r1.json()["need_confirm"] is True
+        j = r1.json()
+        assert j["secret"] is True
+        assert j["old"] == "***" and j["new"] == "***"
+        assert "sk-old-secret" not in r1.text and "sk-new-secret" not in r1.text
+        r2 = self._post(
+            c,
+            {
+                "key": "LLM_API_KEY",
+                "value": "sk-new-secret",
+                "confirm_token": j["confirm_token"],
+                "confirm_nonce": j["confirm_nonce"],
+            },
+        )
+        assert r2.status_code == 200 and r2.json()["ok"] is True
+        assert "LLM_API_KEY=sk-new-secret" in envf.read_text(encoding="utf-8")
 
     @pytest.mark.parametrize(
-        "key",
+        "key,expect",
         [
-            "AGENT_PERMISSION_LEVEL",  # 权限级别：提权入口
-            "SUPERUSERS",  # 管理员名单
-            "AGENT_WEB_TOKEN",  # web 面凭据本身
-            "AGENT_WEB_WRITE",  # 写面总开关（自我提权）
-            "AGENT_WEB_ALLOW_CIDRS",  # 源 IP 白名单（自我扩面）
-            "AGENT_ENV_FILE",  # 改目标文件=改任意键
-            "BLOCKED_USERS",  # 黑名单
-            "DATABASE_URL",  # 连接串/凭据
-            "AGENT_SCHEDULER_TZ",  # 统一日键口径
-            "AGENT_NUDGE_CONFIG",  # 结构路径，写它等于选任意覆盖目标
-            "AGENT_BUDGET_DIR",  # 账本落点不得由 Web 自助改写
+            ("AGENT_PERMISSION_LEVEL", 200),  # 枚举护栏放行（附 run_shell 警告）
+            ("SUPERUSERS", 422),  # guard_csv_not_numeric
+            ("AGENT_WEB_TOKEN", 422),  # guard_token_too_short
+            ("AGENT_WEB_WRITE", 422),  # bool_expect_true_false
+            ("AGENT_WEB_ALLOW_CIDRS", 422),  # guard_cidr_invalid
+            ("AGENT_ENV_FILE", 403),  # 不在 schema 里：仍不可写
+            ("BLOCKED_USERS", 422),  # guard_csv_not_numeric
+            ("DATABASE_URL", 400),  # guard_database_unreachable
+            ("AGENT_SCHEDULER_TZ", 200),  # 普通字符串，放行
+            ("AGENT_NUDGE_CONFIG", 422),  # guard_path_invalid
+            ("AGENT_BUDGET_DIR", 422),  # guard_path_invalid
         ],
     )
-    def test_permission_keys_not_writable(self, monkeypatch, tmp_path, key):
-        """L6（REVIEW-de09478..workdir）：权限/凭据/门禁类键**一律不可写**。
+    def test_permission_keys_now_writable_but_guarded(
+        self, monkeypatch, tmp_path, key, expect
+    ):
+        """P3：权限/凭据/门禁类键不再一律 403——可写，但各自被护栏挡在落盘前。
 
-        web 写面是唯一可改 .env 的通道——AGENT_PERMISSION_LEVEL/SUPERUSERS/
-        TOKEN 等键若可写，等于把权限体系的自助提权口开着。既有
-        test_forbidden_key_403 只覆盖 LLM_API_KEY 一例，这里参数化补负面清单。
+        统一写 "high"（对任何键都不是合法值）：能过的只有真正接受它的两个键
+        （权限级别枚举、时区字符串），其余必须被**具体护栏**拒掉；被拒的写入
+        一律不得落盘。
         """
-        c, _ = self._mount_write(monkeypatch, tmp_path)
+        c, envf = self._mount_write(monkeypatch, tmp_path)
+        before = envf.read_text(encoding="utf-8")
         r = self._post(c, {"key": key, "value": "high"})
-        assert r.status_code == 403, f"{key} 不得可写"
-        assert "key_not_writable" in r.json()["detail"]
+        assert r.status_code == expect, f"{key}: {r.status_code} {r.text}"
+        if expect == 200:
+            assert r.json()["need_confirm"] is True
+        elif key != "AGENT_ENV_FILE":
+            assert "key_not_writable" not in r.json()["detail"], key
+        assert envf.read_text(encoding="utf-8") == before, "第一段不得落盘"
 
-    def test_retention_and_ssrf_keys_are_readonly(self):
-        """L22：数据保留期与图片/音频域名白名单不可 web 写。"""
+    def test_retention_and_ssrf_keys_are_writable_but_flagged(self):
+        """P3：数据保留期与图片/音频域名白名单可写，但必须带危险标记与说明。"""
         from plugins.qq_agent_adapter.config_write import WRITABLE
+        from plugins.qq_agent_adapter.settings_spec import ENV_SPECS
 
+        specs = {s.key: s for s in ENV_SPECS}
         for key in (
             "AGENT_GROUP_STATS_RETENTION_DAYS",
             "AGENT_IMAGE_HOSTS",
             "AGENT_MUSIC_AUDIO_HOSTS",
         ):
-            assert key not in WRITABLE, key
+            assert key in WRITABLE, key
+            assert specs[key].risk == "danger", key
+            assert specs[key].warning, key
 
     def test_schema_covers_env_example_and_invariants(self):
         """schema 是单一事实源：.env.example 的每个键都必须在册。
@@ -2158,7 +2296,9 @@ class TestSettingsWrite:
             s.key for s in ENV_SPECS
         }
         assert set(WRITABLE) == {s.key for s in ENV_SPECS if s.writable}
-        # 凭据 / 安全边界 / 凭据载体一律不可写
+        # P3：schema 里的键全部可写——危险键靠护栏 + 写入前确认，不靠"不可写"
+        assert set(WRITABLE) == {s.key for s in ENV_SPECS}
+        specs = {s.key: s for s in ENV_SPECS}
         for key in (
             "LLM_API_KEY",
             "LLM_MODELS",  # 条目里可内联 key
@@ -2168,9 +2308,11 @@ class TestSettingsWrite:
             "ALLOWED_GROUPS",
             "AGENT_PERMISSION_LEVEL",
             "DATABASE_URL",
-            "AGENT_ENV_FILE",
         ):
-            assert key not in WRITABLE, f"{key} 不得可写"
+            assert specs[key].risk == "danger", f"{key} 缺危险标记"
+            assert specs[key].warning, f"{key} 缺影响说明"
+        # 写面自身的落点不在 schema 里：改它等于改任意键，仍不可写
+        assert "AGENT_ENV_FILE" not in WRITABLE
         # 原有 8 键必须仍在（回归：扩表不得挤掉已上线的写入面）
         for key in (
             "AGENT_VISION",
@@ -2316,11 +2458,12 @@ class TestSettingsWrite:
         text = cfg.read_text(encoding="utf-8")
         assert "max_iterations: 10" in text and "# 工具轮数" in text
 
-    def test_yaml_readonly_path_403(self, monkeypatch, tmp_path):
+    def test_yaml_path_keys_are_writable_but_flagged(self, monkeypatch, tmp_path):
+        """P3：yaml 归档/备份段可写（不再是 403），危险键确认弹窗带影响说明。"""
         c, _ = self._mount_write(monkeypatch, tmp_path)
         r = self._post(c, {"key": "yaml:archive.keep_days", "value": "1"})
-        assert r.status_code == 403
-        assert "yaml_key_not_writable" in r.json()["detail"]
+        assert r.status_code == 200 and r.json()["need_confirm"] is True
+        assert r.json()["warning"], "危险键的确认弹窗必须带影响说明"
 
     def test_yaml_bad_value_422(self, monkeypatch, tmp_path):
         c, _ = self._mount_write(monkeypatch, tmp_path)
@@ -2725,6 +2868,176 @@ class TestSettingsWrite:
         assert 'location.href = "api/logs/download' not in web._PAGE
         assert "URL.createObjectURL" in web._PAGE
         assert "confirm_nonce" in web._PAGE
+
+    def test_secret_write_blank_keeps_and_clear_removes(self, monkeypatch, tmp_path):
+        """P3：凭据留空提交 = 不修改；只有显式「清除此值」才写空串。"""
+        c, envf = self._mount_write(monkeypatch, tmp_path)
+        # apply_runtime 会直接写 os.environ；用 monkeypatch 记账，teardown 还原
+        monkeypatch.setenv("LLM_API_KEY", "sk-old-secret")
+        envf.write_text("LLM_API_KEY=sk-old-secret\n", encoding="utf-8")
+
+        # 普通写入留空：后端也拒（前端另有一层"未修改"提示，不发请求）
+        r = self._post(c, {"key": "LLM_API_KEY", "value": ""})
+        assert r.status_code == 422 and r.json()["detail"] == "empty_value"
+        assert "sk-old-secret" in envf.read_text(encoding="utf-8")
+
+        # 显式清除：两段确认后落成空值，旧值彻底消失
+        r1 = self._post(c, {"key": "LLM_API_KEY", "value": "", "clear": True})
+        assert r1.status_code == 200 and r1.json()["need_confirm"] is True
+        assert r1.json()["clear"] is True and r1.json()["secret"] is True
+        assert r1.json()["old"] == "***" and r1.json()["new"] == "***"
+        assert "sk-old-secret" not in r1.text
+        r2 = self._post(
+            c,
+            {
+                "key": "LLM_API_KEY",
+                "value": "",
+                "clear": True,
+                "confirm_token": r1.json()["confirm_token"],
+                "confirm_nonce": r1.json()["confirm_nonce"],
+            },
+        )
+        assert r2.status_code == 200 and r2.json()["ok"] is True
+        text = envf.read_text(encoding="utf-8")
+        assert re.search(r"^LLM_API_KEY=\s*$", text, re.M), text
+        assert "sk-old-secret" not in text
+
+        # 自锁类键没有清除入口：写空 = 整个 /agent-web 不挂载
+        r3 = self._post(c, {"key": "AGENT_WEB_TOKEN", "value": "", "clear": True})
+        assert (
+            r3.status_code == 422 and r3.json()["detail"] == "guard_clear_not_allowed"
+        )
+
+    def test_cidr_guard_requires_current_ip(self, monkeypatch, tmp_path):
+        """P3 自锁护栏：访问白名单写完就生效，新列表必须含当前请求 IP。"""
+        c, envf = self._mount_write(monkeypatch, tmp_path)
+        before = envf.read_text(encoding="utf-8")
+
+        r = self._post(c, {"key": "AGENT_WEB_ALLOW_CIDRS", "value": "192.168.0.0/16"})
+        assert r.status_code == 400, r.text
+        assert r.json()["detail"] == "guard_current_ip_required"
+        assert envf.read_text(encoding="utf-8") == before
+
+        # 含当前源 IP（10.1.2.3）才放行，且确认框带影响说明
+        r2 = self._post(
+            c,
+            {
+                "key": "AGENT_WEB_ALLOW_CIDRS",
+                "value": "10.0.0.0/8,192.168.0.0/16",
+            },
+        )
+        assert r2.status_code == 200 and r2.json()["need_confirm"] is True
+        assert r2.json()["warning"]
+
+        # 第二段也跑护栏：拿到合法确认码后把护栏换掉，落盘必须仍被挡住
+        r3 = self._post(c, {"key": "AGENT_WEB_ALLOW_CIDRS", "value": "10.0.0.0/8"})
+        assert r3.status_code == 200
+
+        async def _always_reject(key, file_text, request):
+            return "guard_current_ip_required"
+
+        monkeypatch.setattr(web, "_context_guard", _always_reject)
+        r4 = self._post(
+            c,
+            {
+                "key": "AGENT_WEB_ALLOW_CIDRS",
+                "value": "10.0.0.0/8",
+                "confirm_token": r3.json()["confirm_token"],
+                "confirm_nonce": r3.json()["confirm_nonce"],
+            },
+        )
+        assert r4.status_code == 400, r4.text
+        assert r4.json()["detail"] == "guard_current_ip_required"
+        assert envf.read_text(encoding="utf-8") == before
+
+    def test_superusers_guard_rejects_wildcard_and_empty(self, monkeypatch, tmp_path):
+        """P3 权限护栏：SUPERUSERS 不接受通配/空值/非 ASCII 数字。"""
+        c, envf = self._mount_write(monkeypatch, tmp_path)
+        before = envf.read_text(encoding="utf-8")
+        for value, code in (
+            ("*", "guard_superusers_wildcard"),
+            ("", "guard_superusers_empty"),
+            ("１２３", "guard_csv_not_numeric"),  # 全角数字过不了 isascii
+        ):
+            r = self._post(c, {"key": "SUPERUSERS", "value": value})
+            assert r.status_code == 422, (value, r.text)
+            assert r.json()["detail"] == code, (value, r.text)
+        assert envf.read_text(encoding="utf-8") == before
+
+        r = self._post(c, {"key": "SUPERUSERS", "value": "123,456"})
+        assert r.status_code == 200 and r.json()["need_confirm"] is True
+        assert r.json()["warning"]
+
+    def test_permission_level_guard(self, monkeypatch, tmp_path):
+        """P3 权限护栏：级别只有 low/medium/high，high 必须先告知 run_shell。"""
+        c, _envf = self._mount_write(monkeypatch, tmp_path)
+        r = self._post(c, {"key": "AGENT_PERMISSION_LEVEL", "value": "ultra"})
+        assert r.status_code == 422 and r.json()["detail"] == "guard_permission_level"
+
+        r_high = self._post(c, {"key": "AGENT_PERMISSION_LEVEL", "value": "high"})
+        assert r_high.status_code == 200 and r_high.json()["need_confirm"] is True
+        # spec 自带说明里就有 run_shell；值相关的那句只在真要升到 high 时追加
+        assert "新值 high 将开放 run_shell" in r_high.json()["warning"]
+
+        r_low = self._post(c, {"key": "AGENT_PERMISSION_LEVEL", "value": "low"})
+        assert r_low.status_code == 200
+        assert "新值 high" not in r_low.json()["warning"]
+
+    def test_database_url_guard_rejects_unreachable(self, monkeypatch, tmp_path):
+        """P3 启动护栏：DSN 先连一次，连不上就不许写（写错=bot 起不来）。"""
+        import sys
+        import types
+
+        c, envf = self._mount_write(monkeypatch, tmp_path)
+        before = envf.read_text(encoding="utf-8")
+        dsn = "postgresql://u:p@127.0.0.1:5432/yunbot_guard"
+
+        calls: list[tuple[str, object]] = []
+        fake = types.ModuleType("asyncpg")
+
+        async def _connect(dsn_, timeout=None):
+            calls.append((dsn_, timeout))
+            raise OSError("connection refused")
+
+        fake.connect = _connect
+        monkeypatch.setitem(sys.modules, "asyncpg", fake)
+
+        r = self._post(c, {"key": "DATABASE_URL", "value": dsn})
+        assert r.status_code == 400, r.text
+        assert r.json()["detail"] == "guard_database_unreachable"
+        assert calls and calls[0][1] == 3, calls
+        assert dsn not in r.text
+        assert envf.read_text(encoding="utf-8") == before
+
+        class _Conn:
+            async def close(self):
+                return None
+
+        async def _ok(dsn_, timeout=None):
+            calls.append((dsn_, timeout))
+            return _Conn()
+
+        fake.connect = _ok
+        r2 = self._post(c, {"key": "DATABASE_URL", "value": dsn})
+        assert r2.status_code == 200 and r2.json()["need_confirm"] is True
+        assert r2.json()["secret"] is True
+        assert dsn not in r2.text  # 只写不回显
+
+    def test_dangerous_write_confirm_includes_warning(self, monkeypatch, tmp_path):
+        """P3：危险键的第一段响应必须带影响说明（确认框据此追加展示）。"""
+        from plugins.qq_agent_adapter.settings_spec import ENV_SPECS
+
+        specs = {s.key: s for s in ENV_SPECS}
+        c, _envf = self._mount_write(monkeypatch, tmp_path)
+
+        r = self._post(c, {"key": "AGENT_WEB_TOKEN", "value": "x" * 20})
+        assert r.status_code == 200 and r.json()["need_confirm"] is True
+        assert specs["AGENT_WEB_TOKEN"].warning in r.json()["warning"]
+
+        # 普通键不带警告（不是所有写入都要吓人）
+        r2 = self._post(c, {"key": "AGENT_VISION", "value": "true"})
+        assert r2.status_code == 200
+        assert r2.json()["warning"] == ""
 
 
 class TestGroupStatsView:
@@ -3895,10 +4208,10 @@ class TestFullReviewWebSafety:
         assert "AGENT_WEB_ALLOW_CIDRS" in specs["AGENT_WEB_WRITE"].description
         assert "superuser 豁免" in specs["BLOCKED_USERS"].description
         assert "不拉黑" in specs["BLOCKED_USERS"].description
-        assert specs["AGENT_NUDGE_CONFIG"].writable is False
-        assert specs["AGENT_BUDGET_DIR"].writable is False
-        assert "结构路径只读" in specs["AGENT_BUDGET_DIR"].description
-        assert specs["AGENT_WEB_TRUSTED_PROXIES"].writable is False
+        assert specs["AGENT_NUDGE_CONFIG"].writable is True
+        assert specs["AGENT_BUDGET_DIR"].writable is True
+        assert "结构路径" in specs["AGENT_BUDGET_DIR"].description
+        assert specs["AGENT_WEB_TRUSTED_PROXIES"].writable is True
         assert "回环始终可信" in specs["AGENT_WEB_TRUSTED_PROXIES"].description
 
     @pytest.mark.parametrize("raw", ["0", "false", "no", "off"])
@@ -4101,6 +4414,65 @@ vm.runInContext(code, ctx);
             [node, "-e", script], input=logout, capture_output=True, text=True
         )
         assert r.returncode == 0, r.stderr
+
+
+class TestMobileLayout:
+    """P1 移动端契约：窄屏不出现页面级横向滚动、输入不触发 iOS 放大、触控目标 ≥44px。
+
+    没有浏览器可跑，验收只能落在「CSS/JS 里必须存在这些判据」上——手工验收
+    （390×844 / 360×640 逐 tab）另记在 review/FIX-web-mobile-full-settings.md。
+    """
+
+    @staticmethod
+    def _css() -> str:
+        return re.search(r"<style>(.*?)</style>", web._PAGE, re.DOTALL).group(1)
+
+    @staticmethod
+    def _narrow() -> str:
+        css = TestMobileLayout._css()
+        i = css.index("@media (max-width:640px){")
+        j = css.index("@media (max-width:360px){")
+        return css[i:j]
+
+    def test_viewport_and_safe_area(self):
+        assert "viewport-fit=cover" in web._PAGE
+        css = self._css()
+        assert "env(safe-area-inset-top" in css
+        assert "env(safe-area-inset-bottom" in css
+
+    def test_narrow_tabs_scroll_instead_of_wrapping(self):
+        block = self._narrow()
+        # 导航单行横滚（不换行、不撑出页面级横向滚动）
+        assert ".tabs{" in block and "flex-wrap:nowrap" in block
+        assert "overflow-x:auto" in block
+        assert "scroll-snap-type" in block
+        # 触控目标与防 iOS 聚焦缩放
+        assert "min-height:44px" in block
+        assert "font-size:16px" in block
+        # 弹窗按动态视口高度铺满、簇导航同样横滚
+        assert "100dvh" in block
+        assert ".cnav{" in block and "flex-wrap:nowrap" in block
+
+    def test_tables_cardify_on_narrow_screens(self):
+        css = self._css()
+        # 桌面兜底：表格自己横滚，不撑破页面
+        assert ".tbl__wrap{overflow-x:auto" in css
+        block = self._narrow()
+        # ≤640px 卡片化（>6 列的 .tbl--wide 保留横滚兜底）
+        assert ".tbl:not(.tbl--wide)" in block
+        assert "attr(data-label)" in block
+        # JS 侧必须真的装饰（包滚动盒 + 写 data-label）
+        assert "function decorateTables(" in web._PAGE
+        assert 'className = "tbl__wrap"' in web._PAGE
+        assert 'setAttribute("data-label"' in web._PAGE
+
+    def test_setting_rows_reflow_and_tab_follows(self):
+        css = self._css()
+        # P1 删除的旧规则：窄屏把值挤到右下角，读起来像另一行
+        assert ".wrow>span:last-child" not in css
+        assert ".wrow--set" in css
+        # 切 tab 后当前项滚进可视区（否则窄屏切到第 8 个 tab 看不到高亮）
+        assert 'scrollIntoView({ inline: "center", block: "nearest" })' in web._PAGE
 
 
 class TestModalJs:
