@@ -21,7 +21,7 @@ import logging
 import math
 import os
 import threading
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from agentcore import tz
@@ -421,6 +421,60 @@ class CostBudget:
                                 dst[k] += v
         totals["total"] = totals["prompt"] + totals["completion"]
         return totals
+
+    def daily_series(self, days: int = 15) -> list[dict]:
+        """最近 ``days`` 天（含今天）的逐日用量，缺失日期补 0。
+
+        总览折线图的数据源：跨月读 ``usage-YYYY-MM.json``（原子写，读取不加锁，
+        最坏读到上一秒的完整快照）；损坏月份跳过只告警，不阻断其余月份。
+        非正 ``days`` 返回空列表（与 store 的 limit 口径一致）。
+        """
+        if days <= 0:
+            return []
+        today = tz.today_date()
+        start = today - timedelta(days=days - 1)
+        by_date: dict[str, dict] = {}
+        months = sorted(
+            {(start + timedelta(days=i)).strftime("%Y-%m") for i in range(days)}
+        )
+        for month in months:
+            path = self._month_file(month)
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                ledger = raw.get("days") if isinstance(raw, dict) else None
+            except FileNotFoundError:
+                continue
+            except Exception:
+                logger.warning("budget: corrupt usage file %s, skipped", path)
+                continue
+            if not isinstance(ledger, dict):
+                continue
+            for key, day in ledger.items():
+                if isinstance(day, dict):
+                    by_date[str(key)] = day
+
+        def _int(day: dict, key: str) -> int:
+            v = day.get(key)
+            return v if isinstance(v, int) and not isinstance(v, bool) else 0
+
+        out: list[dict] = []
+        for i in range(days):
+            key = (start + timedelta(days=i)).isoformat()
+            day = by_date.get(key) or {}
+            prompt = _int(day, "prompt")
+            completion = _int(day, "completion")
+            out.append(
+                {
+                    "date": key,
+                    "prompt": prompt,
+                    "completion": completion,
+                    "total": prompt + completion,
+                    "chat_requests": _int(day, "chat_requests"),
+                    "embedding_tokens": _int(day, "embedding_tokens"),
+                    "embedding_requests": _int(day, "embedding_requests"),
+                }
+            )
+        return out
 
     def chat_blocked(self) -> tuple[bool, str]:
         """硬闸门：enforce 开启且当日对话 token 达到预算时返回 (True, 用户提示)。

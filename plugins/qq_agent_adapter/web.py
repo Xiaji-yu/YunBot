@@ -499,6 +499,12 @@ async def build_overview() -> dict:
             "enforce": b.enforce,
             "history": _history_cache["value"],
         }
+        # 总览折线图：一次取 15 天，前端在 7/15 之间切换（不再追加请求）。
+        try:
+            out["budget"]["series"] = b.daily_series(15)
+        except Exception as e:
+            out["budget"]["series"] = []
+            _fail("budget_series", e)
     except Exception as e:
         out["budget"] = None
         _fail("budget", e)
@@ -1924,6 +1930,16 @@ input,button{font:inherit;color:inherit}
 .wrow__val{max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wrow__act{display:flex;align-items:center}
 .wrow__warn{display:block;margin-top:2px;color:var(--alert);font-size:11px;line-height:1.45}
+/* 列表行操作收进右侧「⋯」菜单：按钮不再挤成一排撑破窄屏。
+   按钮保留在 .rowacts__menu 内，事件委托与两段确认流程都不变。 */
+.rowacts{position:relative;display:flex;align-items:center;justify-content:flex-end;flex:0 0 auto}
+.rowacts__toggle{width:44px;min-width:44px;padding:0;font-size:17px;line-height:1;letter-spacing:.02em}
+.rowacts__menu{display:none;position:absolute;right:0;top:calc(100% + 6px);z-index:40;
+  min-width:168px;max-width:calc(100vw - 40px);flex-direction:column;align-items:stretch;gap:4px;
+  padding:6px;background:var(--paper);border:1px solid var(--line);
+  box-shadow:0 12px 32px rgba(17,17,17,.16)}
+.rowacts--open .rowacts__menu{display:flex}
+.rowacts__menu .btn{width:100%;justify-content:flex-start;text-align:left;padding:0 14px;font-size:13px}
 .sel,.inp{font-family:var(--mono);font-size:11px;letter-spacing:.06em;background:var(--white);
   border:1px solid var(--line-soft);color:var(--ink);padding:7px 10px}
 .sel:focus,.inp:focus{border-color:var(--line);outline:none}
@@ -2365,6 +2381,24 @@ input,button{font:inherit;color:inherit}
 .bar i{display:block;height:100%;background:var(--ink);transition:width .9s var(--ease)}
 .bar.is-over i{background-image:repeating-linear-gradient(45deg,var(--ink) 0 1px,transparent 1px 4px)}
 
+/* 用量趋势折线图：自绘 SVG（不引外部图表库，局域网页面自包含） */
+.usagecharts{margin:clamp(20px,2.6vw,32px) 0 0}
+.usagecharts__hd{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 10px}
+.usagecharts__t{color:var(--muted);font-size:11px;letter-spacing:.12em}
+.usagecharts__hd .chartbar{margin:0 0 0 auto}
+.usagecharts__grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:clamp(14px,1.8vw,24px)}
+.chartbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 10px}
+.chartbar>span{color:var(--muted);font-size:11px}
+.chartrange{height:32px;padding:0 12px;border:1px solid var(--line-soft);border-radius:999px;
+  background:var(--paper);color:var(--muted);font-family:var(--mono);font-size:10px;
+  letter-spacing:.08em;cursor:pointer}
+.chartrange.is-on{border-color:var(--line);background:var(--ink);color:var(--paper)}
+.spark{display:block;width:100%;height:auto;overflow:visible}
+.chartlegend{display:flex;gap:14px;flex-wrap:wrap;color:var(--muted);font-size:11px;margin:2px 0 0}
+.chartlegend span{display:flex;align-items:center;gap:5px}
+.chartlegend i{display:inline-block;width:14px;height:2px;background:var(--ink)}
+
 /* 表格：细线、行悬停 ---------------------------------------------------- */
 .tbl{width:100%;border-collapse:collapse;font-size:12.5px}
 .tbl th{font-family:var(--mono);font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;
@@ -2433,6 +2467,13 @@ input,button{font:inherit;color:inherit}
   .wrow--set .wrow__act{grid-column:1 / -1;flex-direction:column;align-items:stretch;gap:6px}
   .wrow--set .wrow__act .btn{width:100%}
   .wk{width:100%}
+  /* 行操作菜单在窄屏贴右展开，按钮全宽；菜单本身不参与行内挤压 */
+  .rowacts{width:100%}
+  .rowacts__menu{min-width:min(220px,calc(100vw - 40px))}
+  .chartrange{min-height:44px;padding:0 14px}
+  /* 两张用量图在窄屏改为上下堆叠，各自占满一行 */
+  .usagecharts__grid{grid-template-columns:1fr}
+  .usagecharts__hd .chartbar{margin-left:0}
   .panel__hd{flex-wrap:wrap;padding:10px 12px}
   /* 全屏弹窗：只有 .modal__bd 滚动，头尾作为 flex 项常驻（等价 sticky，且不与
      overflow 嵌套出兼容问题）；底部按钮全宽 + 安全区内边距 */
@@ -2627,6 +2668,7 @@ input,button{font:inherit;color:inherit}
     <div class="hero__grid" id="hero"></div>
   </section>
   <div class="hatch"></div>
+  <div id="usageCharts" class="usagecharts"></div>
   <div id="sections"></div>
   </div>
   <div id="settingsView" hidden></div>
@@ -2793,6 +2835,61 @@ function esc(s) {
 }
 function num(n) { return (n === null || n === undefined) ? "—" : Number(n).toLocaleString(); }
 function pct(a, b) { return (b > 0) ? Math.min(100, Math.round(a / b * 100)) : 0; }
+// 用量趋势：纯 SVG 折线图（不依赖外部图表库，局域网页面保持自包含）。
+function usageAxisMax(v) {
+  if (!(v > 0)) return 4;
+  const p = Math.pow(10, Math.floor(Math.log10(v)));
+  const n = v / p;
+  const k = n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10;
+  return Math.max(4, k * p);
+}
+function usageAxisText(v) {
+  if (v >= 1e6) return (v / 1e6).toFixed(v % 1e6 ? 1 : 0) + "M";
+  if (v >= 1e3) return (v / 1e3).toFixed(v % 1e3 ? 1 : 0) + "k";
+  return String(Math.round(v));
+}
+function usageChart(rows, series) {
+  const W = 420, H = 180, L = 42, R = 8, T = 12, B = 24;
+  const iw = W - L - R, ih = H - T - B;
+  const n = rows.length;
+  let peak = 0;
+  series.forEach(s => s.values.forEach(v => { if (v > peak) peak = v; }));
+  const max = usageAxisMax(peak);
+  const X = i => (n <= 1 ? L + iw / 2 : L + iw * i / (n - 1));
+  const Y = v => T + ih - ih * (max > 0 ? v / max : 0);
+  let g = "";
+  for (let k = 0; k <= 4; k++) {
+    const yy = T + ih * k / 4;
+    g += '<line x1="' + L + '" y1="' + yy + '" x2="' + (W - R) + '" y2="' + yy +
+      '" stroke="#e4e2dc" stroke-width="1"/>' +
+      '<text x="' + (L - 7) + '" y="' + (yy + 4) + '" text-anchor="end" ' +
+      'font-family="ui-monospace,monospace" font-size="11" fill="#8a8782">' +
+      usageAxisText(max * (1 - k / 4)) + "</text>";
+  }
+  let idxs;
+  if (n <= 7) idxs = rows.map((_, i) => i);
+  else idxs = [0, Math.floor((n - 1) / 2), n - 1];
+  idxs.forEach(i => {
+    g += '<text x="' + X(i) + '" y="' + (H - 6) + '" text-anchor="middle" ' +
+      'font-family="ui-monospace,monospace" font-size="11" fill="#8a8782">' +
+      esc((rows[i].date || "").slice(5)) + "</text>";
+  });
+  series.forEach(s => {
+    const pts = s.values.map((v, i) => X(i) + "," + Y(v)).join(" ");
+    g += '<polyline points="' + pts + '" fill="none" stroke="' + s.color +
+      '" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"' +
+      (s.dash ? ' stroke-dasharray="4 4"' : "") + "/>";
+    s.values.forEach((v, i) => {
+      g += '<circle cx="' + X(i) + '" cy="' + Y(v) + '" r="2.6" fill="' + s.color + '">' +
+        "<title>" + esc(rows[i].date) + " · " + esc(s.label) + " " + num(v) + "</title></circle>";
+    });
+  });
+  return '<svg class="spark" viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="用量趋势">' + g + "</svg>";
+}
+function usageLegend(series) {
+  return '<div class="chartlegend">' + series.map(s =>
+    "<span><i style=\"background:" + s.color + '"></i>' + esc(s.label) + "</span>").join("") + "</div>";
+}
 function row(k, v, cls) {
   return '<div class="row"><span class="row__k">' + k + '</span><span class="row__v ' + (cls || "") + '">' + v + "</span></div>";
 }
@@ -2841,6 +2938,9 @@ function decorateTables(root) {
 let view = "overview";
 let lastSettings = null;
 let statsState = { at: 0 };
+// 总览用量趋势的显示范围（数据后端一次给 15 天，切换只重绘不再追加请求）
+let usageRange = 7;
+function setUsageRange(n) { usageRange = n === 15 ? 15 : 7; load(); }
 /* 窄屏导航是横向滚动条：右侧还有 tab 没滚到时挂 tabs--more（CSS 边缘渐隐提示） */
 function syncTabsHint() {
   const bar = document.querySelector(".tabs");
@@ -2958,6 +3058,39 @@ async function doLoad() {
   hero += stat("协议端", online ? (d.bots || []).length + ' <span class="mono" style="font-size:12px;color:var(--muted)">个</span>' : "0",
     online ? "reverse-WS 已连接" : "reverse-WS 未连接");
   document.getElementById("hero").innerHTML = hero;
+
+  /* ---- 首屏用量趋势：两张图并排放在「当前模型 / 协议端」数据带下面 ---- */
+  {
+    const all = b.series || [];
+    let charts = "";
+    if (!all.length) {
+      charts = panel("用量趋势", "暂无账本",
+        '<div class="row row__v--muted">逐日用量账本还没有数据（产生 LLM 调用后出现）</div>');
+    } else {
+      const rows = all.slice(-usageRange);
+      const tokSeries = [
+        { label: "对话 token", color: "#111111", values: rows.map(x => Number(x.total) || 0) },
+        { label: "embedding token", color: "#8a8782", dash: true, values: rows.map(x => Number(x.embedding_tokens) || 0) },
+      ];
+      const reqSeries = [
+        { label: "对话请求", color: "#111111", values: rows.map(x => Number(x.chat_requests) || 0) },
+        { label: "embedding 请求", color: "#8a8782", dash: true, values: rows.map(x => Number(x.embedding_requests) || 0) },
+      ];
+      const rangeBtn = n => '<button type="button" class="chartrange' +
+        (usageRange === n ? " is-on" : "") + '" onclick="setUsageRange(' + n + ')">' +
+        "<span>近 " + n + " 天</span></button>";
+      charts = '<div class="usagecharts__hd"><span class="mono usagecharts__t">用量趋势 · 近 ' +
+        usageRange + ' 天</span><div class="chartbar"><span>范围</span>' +
+        rangeBtn(7) + rangeBtn(15) + "</div></div>" +
+        '<div class="usagecharts__grid">' +
+          panel("TOKEN 用量", null,
+            usageChart(rows, tokSeries) + usageLegend(tokSeries)) +
+          panel("请求数", null,
+            usageChart(rows, reqSeries) + usageLegend(reqSeries)) +
+        "</div>";
+    }
+    document.getElementById("usageCharts").innerHTML = charts;
+  }
 
   /* ---- 01 运行状态 ---- */
   let s1 = "";
@@ -3226,6 +3359,45 @@ async function doPost(url, body) {
   });
   return { status: r.status, data: await r.json().catch(() => ({})) };
 }
+// 列表行操作收进右侧「⋯」菜单（折叠后不在行内排开）。按钮仍留在同一
+// 容器里，data-* 委托与 inline onclick 都不受影响；开关由 bindRowActsMenus
+// 统一处理（点外部 / 选中任一项 / ESC 收起）。
+function rowActsMenu(buttons) {
+  return '<span class="rowacts">' +
+    '<button type="button" class="btn rowacts__toggle" data-rowacts-toggle ' +
+      'aria-expanded="false" aria-label="更多操作" title="更多操作"><span>⋯</span></button>' +
+    '<span class="rowacts__menu">' + buttons + '</span>' +
+    "</span>";
+}
+function closeRowActs() {
+  document.querySelectorAll(".rowacts--open").forEach((el) => {
+    el.classList.remove("rowacts--open");
+    const t = el.querySelector("[data-rowacts-toggle]");
+    if (t) t.setAttribute("aria-expanded", "false");
+  });
+}
+function bindRowActsMenus() {
+  document.addEventListener("click", (event) => {
+    const toggle = event.target.closest("[data-rowacts-toggle]");
+    if (toggle) {
+      const acts = toggle.closest(".rowacts");
+      if (!acts) return;
+      const open = !acts.classList.contains("rowacts--open");
+      closeRowActs();
+      if (open) {
+        acts.classList.add("rowacts--open");
+        toggle.setAttribute("aria-expanded", "true");
+      }
+      return;
+    }
+    // 点菜单外的任意位置收起；菜单内动作执行后也收起（失败提示留在页面）
+    if (!event.target.closest(".rowacts__menu")) closeRowActs();
+    else if (event.target.closest(".rowacts__menu button")) closeRowActs();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeRowActs();
+  });
+}
 function providerPanel(d) {
   const l = d.llm || {};
   const ps = l.providers || [];
@@ -3238,17 +3410,17 @@ function providerPanel(d) {
     return '<div class="wrow" data-pid="' + pid + '"><span class="wk"><b>' + esc(p.name) + '</b> ' +
       '<span style="color:var(--muted)">' + pid + '</span>' +
       '<span style="color:var(--muted);font-size:11px">' + meta + '</span></span>' +
-      '<span style="display:flex;gap:6px;align-items:center">' +
-      (cur ? chip("当前", "chip--ink")
-        : (p.enabled
-          ? '<button type="button" class="btn" data-provider-action="set_active" data-pid="' + pid + '"><span>设为主</span></button>'
-          : chip("已停用", "chip--muted"))) +
-      '<button type="button" class="btn" data-provider-action="test" data-pid="' + pid + '"><span>测试</span></button>' +
-      '<button type="button" class="btn" data-provider-action="edit" data-pid="' + pid + '"><span>编辑</span></button>' +
-      (i > 0 ? '<button type="button" class="btn" data-provider-action="move" data-pid="' + pid + '" data-dir="-1"><span>↑</span></button>' : '') +
-      (i < ps.length - 1 ? '<button type="button" class="btn" data-provider-action="move" data-pid="' + pid + '" data-dir="1"><span>↓</span></button>' : '') +
-      '<button type="button" class="btn" data-provider-action="delete" data-pid="' + pid + '"><span>删除</span></button>' +
-      "</span></div>";
+      rowActsMenu(
+        (cur ? chip("当前", "chip--ink")
+          : (p.enabled
+            ? '<button type="button" class="btn" data-provider-action="set_active" data-pid="' + pid + '"><span>设为主</span></button>'
+            : chip("已停用", "chip--muted"))) +
+        '<button type="button" class="btn" data-provider-action="test" data-pid="' + pid + '"><span>测试</span></button>' +
+        '<button type="button" class="btn" data-provider-action="edit" data-pid="' + pid + '"><span>编辑</span></button>' +
+        (i > 0 ? '<button type="button" class="btn" data-provider-action="move" data-pid="' + pid + '" data-dir="-1"><span>↑</span></button>' : '') +
+        (i < ps.length - 1 ? '<button type="button" class="btn" data-provider-action="move" data-pid="' + pid + '" data-dir="1"><span>↓</span></button>' : '') +
+        '<button type="button" class="btn" data-provider-action="delete" data-pid="' + pid + '"><span>删除</span></button>') +
+      "</div>";
   }).join("");
   return '<div class="sgrp-h">LLM Providers（' + ps.length + '）</div>' +
     (rows || '<div class="row row__v--muted">尚未配置 provider</div>') +
@@ -3551,14 +3723,14 @@ function searchProviderPanel(d) {
     return '<div class="wrow" data-pid="' + pid + '"><span class="wk"><b>' + esc(p.name) + '</b> ' +
       '<span style="color:var(--muted)">' + pid + '</span>' +
       '<span style="color:var(--muted);font-size:11px">' + meta + '</span></span>' +
-      '<span style="display:flex;gap:6px;align-items:center">' +
-      (p.enabled ? "" : chip("已停用", "chip--muted")) +
-      '<button type="button" class="btn" data-search-action="test" data-pid="' + pid + '"><span>测试</span></button>' +
-      '<button type="button" class="btn" data-search-action="edit" data-pid="' + pid + '"><span>编辑</span></button>' +
-      (i > 0 ? '<button type="button" class="btn" data-search-action="move" data-pid="' + pid + '" data-dir="-1"><span>↑</span></button>' : '') +
-      (i < ps.length - 1 ? '<button type="button" class="btn" data-search-action="move" data-pid="' + pid + '" data-dir="1"><span>↓</span></button>' : '') +
-      '<button type="button" class="btn" data-search-action="delete" data-pid="' + pid + '"><span>删除</span></button>' +
-      "</span></div>";
+      rowActsMenu(
+        (p.enabled ? "" : chip("已停用", "chip--muted")) +
+        '<button type="button" class="btn" data-search-action="test" data-pid="' + pid + '"><span>测试</span></button>' +
+        '<button type="button" class="btn" data-search-action="edit" data-pid="' + pid + '"><span>编辑</span></button>' +
+        (i > 0 ? '<button type="button" class="btn" data-search-action="move" data-pid="' + pid + '" data-dir="-1"><span>↑</span></button>' : '') +
+        (i < ps.length - 1 ? '<button type="button" class="btn" data-search-action="move" data-pid="' + pid + '" data-dir="1"><span>↓</span></button>' : '') +
+        '<button type="button" class="btn" data-search-action="delete" data-pid="' + pid + '"><span>删除</span></button>') +
+      "</div>";
   }).join("");
   return '<div class="sgrp-h">搜索源（' + ps.length + '，按顺序 fallback）</div>' +
     degraded +
@@ -4031,11 +4203,11 @@ function mcpPanel(d) {
     return '<div class="wrow" data-mid="' + pid + '"><span class="wk"><b>' + esc(p.name) + '</b> ' +
       '<span style="color:var(--muted)">' + pid + '</span> ' + state +
       '<span style="color:var(--muted);font-size:11px">' + meta + '</span></span>' +
-      '<span style="display:flex;gap:6px;align-items:center">' +
-      '<button type="button" class="btn" data-mcp-action="test" data-mid="' + pid + '"><span>测试</span></button>' +
-      '<button type="button" class="btn" data-mcp-action="edit" data-mid="' + pid + '"><span>编辑</span></button>' +
-      '<button type="button" class="btn" data-mcp-action="delete" data-mid="' + pid + '"><span>删除</span></button>' +
-      "</span></div>";
+      rowActsMenu(
+        '<button type="button" class="btn" data-mcp-action="test" data-mid="' + pid + '"><span>测试</span></button>' +
+        '<button type="button" class="btn" data-mcp-action="edit" data-mid="' + pid + '"><span>编辑</span></button>' +
+        '<button type="button" class="btn" data-mcp-action="delete" data-mid="' + pid + '"><span>删除</span></button>') +
+      "</div>";
   }).join("");
   return degraded + '<div class="sgrp-h">MCP Servers（' + ps.length + '）</div>' +
     (rows || '<div class="row row__v--muted">尚未配置 MCP server</div>') +
@@ -4300,10 +4472,10 @@ function renderPersonaList(d) {
       (p.default ? chip("默认", "chip--ink") : "") +
       '<span style="color:var(--muted);font-size:11px">' + esc(p.description || "（无描述）") +
       (p.mtime ? " · " + new Date(p.mtime * 1000).toLocaleString() : "") + "</span></span>" +
-      '<span style="display:flex;gap:6px;align-items:center">' +
-      '<button class="btn" onclick="personaEdit(\'' + esc(p.name) + '\')"><span>编辑</span></button>' +
-      (p.default ? "" : '<button class="btn" onclick="personaDelete(\'' + esc(p.name) + '\')"><span>删除</span></button>') +
-      "</span></div>").join("");
+      rowActsMenu(
+        '<button class="btn" onclick="personaEdit(\'' + esc(p.name) + '\')"><span>编辑</span></button>' +
+        (p.default ? "" : '<button class="btn" onclick="personaDelete(\'' + esc(p.name) + '\')"><span>删除</span></button>')) +
+      "</div>").join("");
   box.innerHTML = panel("Personas", ps.length + " 个",
     gate + (rows || '<div class="row row__v--muted">目录下没有可用的人格文件</div>'));
 }
@@ -5713,13 +5885,13 @@ function renderBackup(d) {
         esc(kindText[it.kind] || it.kind) + " · " + fmtBytes(it.bytes) +
         (it.has_sha256 ? " · sha256 ✓" : " · 无 sha256") +
       "</span></span>" +
-      '<span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">' +
+      rowActsMenu(
         '<button type="button" class="btn" data-backup-action="verify" data-name="' + nameArg + '"><span>校验</span></button>' +
         '<button type="button" class="btn" data-backup-action="download" data-name="' + nameArg + '"><span>下载</span></button>' +
         (d.write_enabled && !isLatest
           ? '<button type="button" class="btn" data-backup-action="delete" data-name="' + nameArg + '"><span>删除</span></button>'
-          : "") +
-      "</span></div>";
+          : "")) +
+      "</div>";
   }).join("");
   const mirrorText = mirror.configured
     ? '<span class="mono">' + esc(mirror.dir) + "</span>" +
@@ -5919,6 +6091,7 @@ document.addEventListener("keydown", (e) => {
 gateInput(); // 浏览器自动填充不保证触发 input 事件：启动时对齐一次提交按钮的可用态
 bindSettingRowActions();
 bindProviderPanelActions();
+bindRowActsMenus();
 // 窄屏导航横滑的渐隐提示：滚到头/缩放后都要重算
 const _tabsBar = document.querySelector(".tabs");
 if (_tabsBar) _tabsBar.addEventListener("scroll", syncTabsHint, { passive: true });

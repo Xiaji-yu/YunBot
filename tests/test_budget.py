@@ -553,3 +553,91 @@ class TestRouteContext:
         today = b.today()
         assert today["chat_requests"] == 1
         assert today["by_route"] == {}
+
+
+class TestDailySeries:
+    """总览折线图数据源：最近 N 天逐日用量，缺失日期补 0、跨月可读。"""
+
+    @staticmethod
+    def _write(root, month, days):
+        root.mkdir(parents=True, exist_ok=True)
+        (root / f"usage-{month}.json").write_text(
+            json.dumps({"days": days}), encoding="utf-8"
+        )
+
+    def test_cross_month_fill_and_sums(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(budget_mod.tz, "today_date", lambda: date(2026, 3, 2))
+        self._write(
+            tmp_path,
+            "2026-02",
+            {
+                "2026-02-27": {
+                    "prompt": 10,
+                    "completion": 5,
+                    "chat_requests": 2,
+                    "embedding_tokens": 3,
+                    "embedding_requests": 1,
+                },
+                "2026-02-28": {"prompt": 7, "completion": 3, "chat_requests": 1},
+            },
+        )
+        self._write(
+            tmp_path,
+            "2026-03",
+            {
+                "2026-03-02": {
+                    "prompt": 100,
+                    "completion": 50,
+                    "chat_requests": 4,
+                    "embedding_tokens": 9,
+                    "embedding_requests": 2,
+                }
+            },
+        )
+        series = CostBudget(root=tmp_path).daily_series(4)
+        assert [r["date"] for r in series] == [
+            "2026-02-27",
+            "2026-02-28",
+            "2026-03-01",
+            "2026-03-02",
+        ]
+        assert series[0]["total"] == 15 and series[0]["chat_requests"] == 2
+        assert series[0]["embedding_tokens"] == 3
+        # 03-01 账本缺失：补 0，而不是从序列里消失
+        assert series[2] == {
+            "date": "2026-03-01",
+            "prompt": 0,
+            "completion": 0,
+            "total": 0,
+            "chat_requests": 0,
+            "embedding_tokens": 0,
+            "embedding_requests": 0,
+        }
+        assert series[3]["total"] == 150
+        assert series[3]["embedding_requests"] == 2
+
+    def test_nonpositive_days_is_empty(self, tmp_path):
+        b = CostBudget(root=tmp_path)
+        assert b.daily_series(0) == []
+        assert b.daily_series(-3) == []
+
+    def test_corrupt_month_skipped_and_bad_values_zeroed(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(budget_mod.tz, "today_date", lambda: date(2026, 4, 1))
+        (tmp_path / "usage-2026-03.json").write_text("{broken", encoding="utf-8")
+        self._write(
+            tmp_path,
+            "2026-04",
+            {
+                "2026-04-01": {
+                    "prompt": True,  # bool 不得当 int 累计
+                    "completion": "9",  # 字符串同理
+                    "chat_requests": 2,
+                    "embedding_tokens": None,
+                }
+            },
+        )
+        series = CostBudget(root=tmp_path).daily_series(2)
+        assert len(series) == 2
+        assert series[1]["total"] == 0
+        assert series[1]["chat_requests"] == 2
+        assert series[0]["total"] == 0
