@@ -30,7 +30,9 @@ import asyncio
 import logging
 import re
 import time
+import uuid
 from pathlib import Path
+from typing import Any
 
 from agentcore import tz
 from agentcore.scheduler.jobs import CronJob, parse_target, update_state
@@ -170,6 +172,10 @@ def _next_run_ms(cron: str, tz_name: str | None) -> int:
     return int(nxt.timestamp() * 1000) if nxt else _NEVER_FIRE
 
 
+def _schedule_signature(job: CronJob) -> tuple:
+    return (job.cron, job.tz, job.delete_after_run, job.once_at_ms)
+
+
 def _target_allowed(to: str, group_allowed) -> bool:
     """M1：投递目标过群白名单。私聊目标不设限（superuser 本人配置的通道），
     群目标必须命中白名单——判定函数由 plugins 接线时注入（acl 的群准入同一
@@ -183,7 +189,11 @@ def _target_allowed(to: str, group_allowed) -> bool:
         return True
     if group_allowed is None:
         return False
-    return bool(group_allowed(str(ident)))
+    try:
+        return bool(group_allowed(str(ident)))
+    except Exception:
+        logger.warning("cron 群白名单校验异常，按拒绝处理：%s", to, exc_info=True)
+        return False
 
 
 class AgentTurnRunner:
@@ -233,7 +243,7 @@ class AgentTurnRunner:
         if job.delete_after_run:
             if status == "failed":
                 return int(time.time() * 1000) + self.retry_delay * 1000
-            if status in {"ok", "uncertain"}:
+            if status in {"ok", "uncertain", "partial"}:
                 # 停用落盘失败时也不能立刻重跑；至少守到宽限边界，届时 tick
                 # 会按过期一次性任务停用。
                 anchor = job.once_at_ms or int(time.time() * 1000)
@@ -308,8 +318,11 @@ class AgentTurnRunner:
             )
 
     async def run_job(self, job: CronJob) -> str:
-        """执行一条 job（M9：与 tick / 手动试跑互斥），返回三态：
-        ``ok`` / ``failed`` / ``uncertain``。"""
+        """执行一条 job（与 tick / 手动试跑互斥）。
+
+        返回 ``ok`` / ``failed`` / ``uncertain`` / ``partial``；多目标任务只跑
+        一次引擎，再逐目标独立投递，任何目标失败都不会重跑整个任务。
+        """
         async with self._run_lock:
             return await self._run_job_locked(job)
 
@@ -322,57 +335,66 @@ class AgentTurnRunner:
         if _next_run_ms(job.cron, job.tz) == _NEVER_FIRE:
             self._warn_dead_once(job)
             return "failed"
-        target = parse_target(job.to)
-        if target is None:
-            logger.warning("cron job %s (%s) 目标非法：%r", job.id, job.name, job.to)
+
+        targets = job.delivery_targets()
+        multi_target = len(targets) > 1
+        run_id = uuid.uuid4().hex
+        target_states = {target: {"status": "pending"} for target in targets}
+        reservations: dict[str, Any] = {}
+        runnable: list[str] = []
+
+        def summary(status: str) -> dict:
+            return {"runId": run_id, "status": status, "targets": target_states}
+
+        # ACL 先于预算：被白名单拒绝的目标不消耗打扰额度。部分目标不可投递
+        # 时仍允许其余目标跑引擎，但会在 lastRun 中保留 blocked 原因。
+        for target in targets:
+            if parse_target(target) is None:
+                target_states[target] = {
+                    "status": "blocked",
+                    "errorType": "invalid_target",
+                }
+                logger.warning(
+                    "cron job %s (%s) 目标非法：%r", job.id, job.name, target
+                )
+                continue
+            if not _target_allowed(target, self._group_allowed):
+                target_states[target] = {
+                    "status": "blocked",
+                    "errorType": "target_denied",
+                }
+                logger.warning(
+                    "cron job %s (%s) 目标 %s 不在 ALLOWED_GROUPS，已跳过投递",
+                    job.id,
+                    job.name,
+                    target,
+                )
+                continue
+            budget_ok, budget_reserve = self._budget.reserve(target, "agent_turn")
+            if not budget_ok:
+                self._budget.record_blocked(target, "agent_turn")
+                self._warn_budget_once(job, target)
+                target_states[target] = {
+                    "status": "blocked",
+                    "errorType": "budget_exhausted",
+                }
+                continue
+            runnable.append(target)
+            reservations[target] = budget_reserve
+
+        if not runnable:
             update_state(
                 job.id,
                 status="failed",
                 next_run_ms=self._next_after(job, "failed"),
-                path=self._jobs_path,
-            )
-            return "failed"
-        # M1：白名单外目标零投递（写在 next_run 推进之后——失败的 job 也要
-        # 推进到下个周期，否则下个 tick 立即重试同样的失败）
-        if not _target_allowed(job.to, self._group_allowed):
-            logger.warning(
-                "cron job %s (%s) 目标 %s 不在 ALLOWED_GROUPS，已跳过投递",
-                job.id,
-                job.name,
-                job.to,
-            )
-            update_state(
-                job.id,
-                status="failed",
-                next_run_ms=self._next_after(job, "failed"),
+                last_run=summary("failed"),
                 path=self._jobs_path,
             )
             return "failed"
 
-        # 全局打扰预算（P3）：agent_turn 的产出是 LLM 生成正文，跑一轮要花
-        # token，所以预算闸必须放在引擎**之前**——省 LLM 调用，也省一次无意
-        # 义的 tool-loop。仍推进下次执行时刻：否则 tick 会每 60s 重试一次，
-        # 把日志刷满。
-        # M13：判定 + 预占一步走（reserve）。旧流程 check→await 引擎+投递→record
-        # 之间隔着整轮 LLM 调用，并发 tick 会双双看到空位而超发。
-        budget_ok, budget_reserve = self._budget.reserve(job.to, "agent_turn")
-        if not budget_ok:
-            # P4：被全局预算拦下要留痕（面板「待决定区」据此显示"被挡下几次"）
-            self._budget.record_blocked(job.to, "agent_turn")
-            self._warn_budget_once(job, job.to)
-            update_state(
-                job.id,
-                status="failed",
-                next_run_ms=self._next_after(job, "failed"),
-                path=self._jobs_path,
-            )
-            return "failed"
-
-        kind, ident = target
         # M2：会话隔离键 + 预算路由都以 cron 命名空间记——真实用户/群的
-        # 历史、摘要、成本账一概不碰。轮次身份用伪用户 cron:<job_id>（非超管），
-        # 无人值守轮次一概看不到 superuser 技能（私聊目标也不例外）；
-        # unattended 供 engine 跳过 growth（不写任何用户的成长层）。
+        # 历史、摘要、成本账一概不碰。多目标轮次不取首目标作为 group_id，避免
+        # 权限轴随目标顺序漂移；仅单目标任务保留旧的 singular delivery 字段。
         search_policy, search_policy_reason = _classify_search_task(job.message)
         logger.info(
             "cron job %s (%s) search policy=%s (%s)",
@@ -383,21 +405,23 @@ class AgentTurnRunner:
         )
         context = {
             "user_id": f"cron:{job.id}",
-            "group_id": str(ident) if kind == "group" else "",
+            "group_id": "",
             "session_override": f"cron:{job.id}",
             "route_override": f"cron:{job.id}",
             "unattended": True,
-            # required 由 engine 强制成功搜索；off/auto 由任务正文与智能联网
-            # 提示决定，纯文件投递不会被强行拖去搜网。
             "search_policy": search_policy,
             "search_policy_reason": search_policy_reason,
-            # 主动投递类技能（发文件/图片）的目标会话：无人值守轮次的轮次
-            # 身份是伪用户，直接拿 user_id 当投递目标必然失败——技能级产物
-            # 的去处只能是 job.to。只解耦「投给谁」，不改权限轴（伪用户
-            # 依旧看不到 superuser 技能）。
-            "delivery_user_id": str(ident) if kind == "private" else "",
-            "delivery_group_id": str(ident) if kind == "group" else "",
         }
+        if multi_target:
+            context["delivery_targets"] = list(runnable)
+        else:
+            parsed = parse_target(runnable[0])
+            assert parsed is not None  # 预检已校验；这里仅收窄类型
+            kind, ident = parsed
+            context["group_id"] = str(ident) if kind == "group" else ""
+            context["delivery_user_id"] = str(ident) if kind == "private" else ""
+            context["delivery_group_id"] = str(ident) if kind == "group" else ""
+
         # AC-cron-trusted：显式信任的 job 以 owner 的权限身份执行（技能可见性
         # 与放行用 perm_user_id；会话键/预算/growth 隔离不变）。fail-closed：
         # trusted 与 owner 任一缺失 → 不带 perm_user_id，按伪用户收窄。
@@ -411,55 +435,182 @@ class AgentTurnRunner:
                 job_id=job.id,
                 owner=job.owner,
                 to=job.to,
+                targets=targets,
             )
-        # L3：先把 next_run 推进到下个周期再执行——执行中崩溃不会重跑（宁可
-        # 少一次，不可多一次）；执行完再以最终状态覆盖一次
-        update_state(
-            job.id,
-            status="running",
-            next_run_ms=_next_run_ms(job.cron, job.tz),
-            path=self._jobs_path,
-        )
-        status = "failed"
+
+        # L3：先把 next_run 推进到下个周期，并把所有目标写为 pending，再跑
+        # 引擎。write-ahead 失败时绝不执行，也不能把 enabled 留在“会立即重跑”
+        # 的状态上。
+        running_next = _next_run_ms(job.cron, job.tz)
+        if running_next <= 0:
+            self._warn_dead_once(job)
+            for reserve in reservations.values():
+                if reserve is not None:
+                    reserve.rollback()
+            return "failed"
+        try:
+            update_state(
+                job.id,
+                status="running",
+                next_run_ms=running_next,
+                last_run=summary("running"),
+                path=self._jobs_path,
+                strict=True,
+            )
+        except Exception:
+            logger.exception("cron job %s 执行前状态写入失败，已取消本轮", job.id)
+            for reserve in reservations.values():
+                if reserve is not None:
+                    reserve.rollback()
+            return "failed"
+        job.next_run_at_ms = running_next
+
         try:
             text = await self.engine.run(context, job.message)
         except Exception:
             logger.exception("cron job %s (%s) agent_turn 执行失败", job.id, job.name)
             text = ""
+
         if not text or not str(text).strip():
             logger.warning("cron job %s (%s) 产出为空，不投递", job.id, job.name)
-            # M13：没投递就不占额度（预占在闸门处，归还放在所有不投递的出口）
-            if budget_reserve is not None:
-                budget_reserve.rollback()
+            for target in runnable:
+                target_states[target] = {
+                    "status": "failed",
+                    "errorType": "empty_output",
+                }
+                reserve = reservations.get(target)
+                if reserve is not None:
+                    reserve.rollback()
         else:
-            # ref 供出站 outbox 记账（只存字段不存正文，见 agentcore/outbox.py）
-            outcome = await self.sink.send_once(job.to, str(text), ref=str(job.id))
-            if outcome == "sent":
-                status = "ok"
-                # 预占已在闸门处完成，确认送达即 commit（M13）
-                if budget_reserve is not None:
-                    budget_reserve.commit()
-            elif outcome == "uncertain":
-                status = "uncertain"
-                if budget_reserve is not None:
-                    budget_reserve.rollback()  # 没送达不占额度
-            else:
-                logger.warning("cron job %s (%s) 投递失败", job.id, job.name)
-                if budget_reserve is not None:
-                    budget_reserve.rollback()
+            for index, target in enumerate(runnable):
+                # 配置可能在引擎运行期间变化；发送前再次复核 ACL，撤回的
+                # 目标零投递。已经发送成功的目标绝不因后续失败而重发。
+                if not _target_allowed(target, self._group_allowed):
+                    target_states[target] = {
+                        "status": "blocked",
+                        "errorType": "target_denied",
+                    }
+                    reserve = reservations.get(target)
+                    if reserve is not None:
+                        reserve.rollback()
+                    continue
+
+                target_states[target] = {"status": "sending"}
+                try:
+                    update_state(
+                        job.id,
+                        status="running",
+                        next_run_ms=None,
+                        last_run=summary("running"),
+                        path=self._jobs_path,
+                        strict=True,
+                    )
+                except Exception:
+                    # 无法落盘 sending 时不发送；其余尚未尝试的目标保持
+                    # not_attempted，重启后也不会自动续投。
+                    target_states[target] = {
+                        "status": "uncertain",
+                        "errorType": "state_write_failed",
+                    }
+                    for pending in runnable[index + 1 :]:
+                        target_states[pending] = {
+                            "status": "not_attempted",
+                            "errorType": "state_write_failed",
+                        }
+                    reserve = reservations.get(target)
+                    if reserve is not None:
+                        reserve.rollback()
+                    for pending in runnable[index + 1 :]:
+                        reserve = reservations.get(pending)
+                        if reserve is not None:
+                            reserve.rollback()
+                    break
+
+                try:
+                    outcome = await self.sink.send_once(
+                        target, str(text), ref=str(job.id)
+                    )
+                except Exception:
+                    logger.exception(
+                        "cron job %s 投递目标 %s 时异常，按结果不确定处理",
+                        job.id,
+                        target,
+                    )
+                    outcome = "uncertain"
+                if outcome == "sent":
+                    target_states[target] = {"status": "sent"}
+                    reserve = reservations.get(target)
+                    if reserve is not None:
+                        reserve.commit()
+                elif outcome == "uncertain":
+                    target_states[target] = {
+                        "status": "uncertain",
+                        "errorType": "delivery_uncertain",
+                    }
+                    reserve = reservations.get(target)
+                    if reserve is not None:
+                        reserve.rollback()
+                elif outcome == "failed":
+                    target_states[target] = {
+                        "status": "failed",
+                        "errorType": "delivery_failed",
+                    }
+                    reserve = reservations.get(target)
+                    if reserve is not None:
+                        reserve.rollback()
+                else:
+                    target_states[target] = {
+                        "status": "uncertain",
+                        "errorType": "delivery_unknown",
+                    }
+                    reserve = reservations.get(target)
+                    if reserve is not None:
+                        reserve.rollback()
+
+                # 每个目标的结果都落盘；失败只告警，不重发。重启时看到
+                # sending 会按 uncertain 处理，不会把未确认投递当成 sent。
+                update_state(
+                    job.id,
+                    status="running",
+                    next_run_ms=None,
+                    last_run=summary("running"),
+                    path=self._jobs_path,
+                )
+
+        statuses = [entry["status"] for entry in target_states.values()]
+        sent = statuses.count("sent")
+        if sent == len(statuses):
+            status = "ok"
+        elif sent:
+            status = "partial"
+        elif "uncertain" in statuses:
+            status = "uncertain"
+        else:
+            status = "failed"
+
+        final_next = self._next_after(job, status)
+        try:
+            from agentcore.scheduler import jobs as jobs_mod
+
+            current, _ = jobs_mod.load(self._jobs_path)
+            current_hit = next((j for j in current if j.id == job.id), None)
+            if current_hit is not None and (
+                _schedule_signature(current_hit) != _schedule_signature(job)
+                or current_hit.next_run_at_ms != job.next_run_at_ms
+            ):
+                # 运行期间任务被改了周期/重新启用：旧执行只回写 last status，
+                # 下次时间保留配置更新刚写好的值。
+                final_next = None
+        except Exception:
+            logger.warning("cron job %s 结束时读取最新配置失败", job.id, exc_info=True)
         update_state(
             job.id,
             status=status,
-            next_run_ms=self._next_after(job, status),
+            next_run_ms=final_next,
+            last_run=summary(status),
             path=self._jobs_path,
         )
-        if job.delete_after_run and status in {"ok", "uncertain"}:
-            # M7（REVIEW-6867995..e079b8d）：一次性语义的执行侧落地——
-            # deleteAfterRun 此前只有解析/落盘/面板三处消费，执行侧从不删除
-            # 也从不停用：跑成后 last_status=ok 让它从「待处理」面板消失，
-            # 明年同一时刻却照常触发且不可见（旧判据至少还挂假阳性，新判据
-            # 彻底静默）。这里跑成即停用并落盘（write_lock 与 M9 写锁同口径，
-            # 临界区内无 await），面板不再挂榜、明年不再触发。
+        if job.delete_after_run and status in {"ok", "uncertain", "partial"}:
             self._disable_once(job)
         return status
 

@@ -254,6 +254,7 @@ def register_workspace_skills(registry: SkillRegistry) -> None:
         group_id: str = "",
         delivery_user_id: str = "",
         delivery_group_id: str = "",
+        delivery_targets: list[str] | None = None,
     ) -> str:
         # 权限判定用轮次身份（trusted cron 经 permission_identity 认可 owner）；
         # 投递目标单独走 delivery_*，不能拿伪用户 cron:<job_id> 当收件人。
@@ -261,13 +262,21 @@ def register_workspace_skills(registry: SkillRegistry) -> None:
         if fs is None:
             return "无权限：仅管理员可使用工作区。"
         # 读取 + 沙箱校验与 send_markdown_file 的 path 分支共用一份实现
-        from agentcore.skills.file_sender import read_workspace_file, send_markdown_file
+        from agentcore.skills.file_sender import (
+            read_workspace_file,
+            send_markdown_file,
+            send_markdown_file_to_targets,
+        )
 
         content, filename, err = await read_workspace_file(
             path, reject_prefix=MSG_REJECTED
         )
         if err is not None:
             return err
+        if delivery_targets is not None:
+            return await send_markdown_file_to_targets(
+                user_id, content, filename, delivery_targets
+            )
         if delivery_user_id or delivery_group_id:
             user_id, group_id = delivery_user_id, delivery_group_id
         # 投递复用 file_sender：三态语义（uncertain 不重发）/ 群文件上传 /

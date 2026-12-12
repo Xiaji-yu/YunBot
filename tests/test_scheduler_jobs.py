@@ -169,6 +169,16 @@ class TestStateSidecar:
         assert sidecar["j1"]["lastStatus"] == "ok"
         assert sidecar["j1"]["nextRunAtMs"] == 999
 
+    def test_update_state_none_preserves_next_run(self, tmp_path):
+        p = tmp_path / "jobs.json"
+        jobs, _ = jobs_mod.parse_jobs({"jobs": [_job_raw()]})
+        jobs_mod.save(jobs, p)
+        jobs_mod.update_state("j1", status="running", next_run_ms=12345, path=p)
+        jobs_mod.update_state("j1", status="ok", next_run_ms=None, path=p)
+        sidecar = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+        assert sidecar["j1"]["lastStatus"] == "ok"
+        assert sidecar["j1"]["nextRunAtMs"] == 12345
+
     def test_load_merges_sidecar(self, tmp_path):
         p = tmp_path / "jobs.json"
         jobs, _ = jobs_mod.parse_jobs({"jobs": [_job_raw()]})
@@ -586,12 +596,7 @@ class TestAgentTurn:
 
     @pytest.mark.asyncio
     async def test_l3_crash_mid_run_does_not_rerun(self, tmp_path):
-        """L3：执行前先把 next 推进到下个周期——执行途中崩溃（结尾回写不可达）
-        时 sidecar 仍有「running + 新 next」，下个 tick 不会重跑。
-
-        崩溃窗口的构造：send_once 抛异常（run_job 对它没有 try/except——结尾的
-        update_state 不可达），能断言的只有执行前那次写入。"""
-        import pytest
+        """L3：执行前先推进 next；投递异常按 uncertain 保守处理且不重发。"""
 
         class _BoomSink:
             async def send_once(self, target, message, *, ref: str = ""):
@@ -605,10 +610,12 @@ class TestAgentTurn:
             jobs_path=p,
         )
         jobs, _ = jobs_mod.load(p)
-        with pytest.raises(RuntimeError):
-            await runner.run_job(jobs[0])
+        assert await runner.run_job(jobs[0]) == "uncertain"
         sidecar = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
-        assert sidecar["j1"]["lastStatus"] == "running"
+        assert sidecar["j1"]["lastStatus"] == "uncertain"
+        assert sidecar["j1"]["lastRun"]["targets"]["group:123456789"]["status"] == (
+            "uncertain"
+        )
         assert sidecar["j1"]["nextRunAtMs"] > 0, (
             "执行前必须先推进 next（崩溃窗口不重投），否则进程死亡后下个 tick 立即重跑"
         )
@@ -725,6 +732,42 @@ class TestAgentTurn:
         assert engine.contexts == [] and sink.sent == []
         loaded, _ = jobs_mod.load(p)
         assert loaded[0].enabled is False
+
+    @pytest.mark.asyncio
+    async def test_running_job_does_not_overwrite_updated_schedule(self, tmp_path):
+        """运行中改周期：旧快照只回写 last status，不覆盖更新后的 nextRunAtMs。"""
+        from agentcore.scheduler.cron_service import apply_update
+
+        p = self._write_job(tmp_path)
+
+        class _BlockingEngine:
+            def __init__(self):
+                self.started = asyncio.Event()
+                self.release = asyncio.Event()
+
+            async def run(self, context, message):
+                self.started.set()
+                await self.release.wait()
+                return "旧快照正文"
+
+        engine = _BlockingEngine()
+        runner = AgentTurnRunner(
+            engine, _FakeSink(), group_allowed=lambda _g: True, jobs_path=p
+        )
+        jobs, _ = jobs_mod.load(p)
+        task = asyncio.create_task(runner.run_job(jobs[0]))
+        await asyncio.wait_for(engine.started.wait(), timeout=1)
+
+        apply_update("j1", {"cron": "30 10 * * *"}, jobs_path=p)
+        expected_next = jobs_mod._load_state(tmp_path / "state.json")["j1"][
+            "nextRunAtMs"
+        ]
+        engine.release.set()
+        assert await task == "ok"
+
+        sidecar = jobs_mod._load_state(tmp_path / "state.json")["j1"]
+        assert sidecar["lastStatus"] == "ok"
+        assert sidecar["nextRunAtMs"] == expected_next
 
     @pytest.mark.asyncio
     async def test_tick_respects_future_next_run(self, tmp_path):
@@ -1118,3 +1161,296 @@ class TestWriteLock:
         asyncio.run(_add(p, "b"))
         jobs, _ = jobs_mod.load(p)
         assert sorted(j.id for j in jobs) == ["a", "b"]
+
+
+class _OutcomeSink:
+    def __init__(self, outcomes: list[str]):
+        self.outcomes = list(outcomes)
+        self.sent: list[tuple[str, str]] = []
+
+    async def send_once(self, target, message, *, ref: str = ""):
+        self.sent.append((target, message))
+        return self.outcomes.pop(0) if self.outcomes else "sent"
+
+
+class _Reservation:
+    def __init__(self):
+        self.committed = 0
+        self.rolled_back = 0
+
+    def commit(self):
+        self.committed += 1
+
+    def rollback(self):
+        self.rolled_back += 1
+
+
+class _Budget:
+    def __init__(self, allowed: set[str]):
+        self.allowed = allowed
+        self.reservations: dict[str, _Reservation] = {}
+        self.blocked: list[str] = []
+
+    def reserve(self, target, kind):
+        if target not in self.allowed:
+            return False, None
+        reservation = _Reservation()
+        self.reservations[target] = reservation
+        return True, reservation
+
+    def record_blocked(self, target, kind):
+        self.blocked.append(target)
+
+
+class TestMultiTarget:
+    @staticmethod
+    def _raw(targets: list[str], **over) -> dict:
+        payload = {
+            "kind": "agent_turn",
+            "message": "跑一轮报告",
+            "channel": "onebot",
+            "targets": targets,
+        }
+        return _job_raw(payload=payload, **over)
+
+    @staticmethod
+    def _write(tmp_path: Path, targets: list[str], **over) -> Path:
+        p = tmp_path / "jobs.json"
+        jobs, errors = jobs_mod.parse_jobs(
+            {"jobs": [TestMultiTarget._raw(targets, **over)]}
+        )
+        assert not errors, errors
+        jobs_mod.save(jobs, p)
+        return p
+
+    def test_parse_and_roundtrip_targets(self, tmp_path):
+        raw = self._raw(["group:123456789", "private:2224513919", "group:123456789"])
+        jobs, errors = jobs_mod.parse_jobs({"jobs": [raw]})
+        assert not errors
+        job = jobs[0]
+        assert job.to == "group:123456789"
+        assert job.targets == ["group:123456789", "private:2224513919"]
+        assert job.delivery_targets() == job.targets
+
+        p = tmp_path / "jobs.json"
+        jobs_mod.save(jobs, p)
+        dumped = json.loads(p.read_text(encoding="utf-8"))["jobs"][0]["payload"]
+        assert dumped["targets"] == job.targets
+        assert "to" not in dumped
+        loaded, errors = jobs_mod.load(p)
+        assert not errors and loaded[0].targets == job.targets
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"kind": "agent_turn", "message": "x", "channel": "onebot", "targets": []},
+            {
+                "kind": "agent_turn",
+                "message": "x",
+                "channel": "onebot",
+                "targets": [f"private:{10000 + i}" for i in range(9)],
+            },
+            {
+                "kind": "agent_turn",
+                "message": "x",
+                "channel": "onebot",
+                "targets": ["private:abc"],
+            },
+            {
+                "kind": "agent_turn",
+                "message": "x",
+                "channel": "onebot",
+                "to": "private:10000",
+                "targets": ["private:20000"],
+            },
+        ],
+    )
+    def test_invalid_targets_rejected(self, payload):
+        jobs, errors = jobs_mod.parse_jobs({"jobs": [_job_raw(payload=payload)]})
+        assert jobs == [] and errors
+
+    def test_restart_normalizes_write_ahead_without_rewriting_sidecar(self, tmp_path):
+        p = self._write(tmp_path, ["private:10000", "private:20000"])
+        last_run = {
+            "runId": "r1",
+            "status": "running",
+            "targets": {
+                "private:10000": {"status": "sent"},
+                "private:20000": {"status": "sending"},
+            },
+        }
+        jobs_mod.update_state(
+            "j1", status="running", next_run_ms=12345, last_run=last_run, path=p
+        )
+        before = (tmp_path / "state.json").read_bytes()
+        loaded, _ = jobs_mod.load(p)
+        assert loaded[0].last_status == "partial"
+        assert loaded[0].last_run["targets"]["private:20000"]["status"] == "uncertain"
+        assert loaded[0].last_run["targets"]["private:20000"]["errorType"] == (
+            "restart_uncertain"
+        )
+        assert (tmp_path / "state.json").read_bytes() == before
+
+    def test_update_state_preserves_last_run(self, tmp_path):
+        p = self._write(tmp_path, ["private:10000", "private:20000"])
+        last_run = {
+            "runId": "r1",
+            "status": "ok",
+            "targets": {
+                "private:10000": {"status": "sent"},
+                "private:20000": {"status": "sent"},
+            },
+        }
+        jobs_mod.update_state(
+            "j1", status="ok", next_run_ms=12345, last_run=last_run, path=p
+        )
+        jobs_mod.update_state("j1", status="running", next_run_ms=None, path=p)
+        loaded, _ = jobs_mod.load(p)
+        assert loaded[0].last_run["runId"] == "r1"
+        assert loaded[0].last_run["targets"] == last_run["targets"]
+
+    @pytest.mark.asyncio
+    async def test_mixed_targets_run_engine_once_and_share_body(self, tmp_path):
+        targets = ["group:123456789", "private:2224513919"]
+        p = self._write(tmp_path, targets)
+        engine = _FakeEngine(text="同一份正文")
+        sink = _OutcomeSink(["sent", "sent"])
+        runner = AgentTurnRunner(
+            engine, sink, group_allowed=lambda gid: True, jobs_path=p
+        )
+        jobs, _ = jobs_mod.load(p)
+        assert await runner.run_job(jobs[0]) == "ok"
+        assert len(engine.contexts) == 1
+        ctx = engine.contexts[0]
+        assert ctx["group_id"] == ""
+        assert ctx["delivery_targets"] == targets
+        assert "delivery_user_id" not in ctx and "delivery_group_id" not in ctx
+        assert sink.sent == [(target, "同一份正文") for target in targets]
+        loaded, _ = jobs_mod.load(p)
+        assert loaded[0].last_status == "ok"
+        assert loaded[0].last_run["status"] == "ok"
+        assert all(
+            entry["status"] == "sent"
+            for entry in loaded[0].last_run["targets"].values()
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("outcomes", "expected"),
+        [
+            (["sent", "sent"], "ok"),
+            (["sent", "failed"], "partial"),
+            (["failed", "sent"], "partial"),
+            (["sent", "uncertain"], "partial"),
+            (["uncertain", "sent"], "partial"),
+            (["failed", "uncertain"], "uncertain"),
+            (["uncertain", "failed"], "uncertain"),
+            (["failed", "failed"], "failed"),
+            (["sent", "mystery"], "partial"),
+        ],
+    )
+    async def test_delivery_status_matrix(self, tmp_path, outcomes, expected):
+        targets = ["private:10000", "private:20000"]
+        p = self._write(tmp_path, targets)
+        sink = _OutcomeSink(outcomes)
+        runner = AgentTurnRunner(_FakeEngine(), sink, jobs_path=p)
+        jobs, _ = jobs_mod.load(p)
+        assert await runner.run_job(jobs[0]) == expected
+        assert len(sink.sent) == 2, "任何目标失败都不能重跑整个 job"
+        loaded, _ = jobs_mod.load(p)
+        assert loaded[0].last_status == expected
+        assert loaded[0].last_run["status"] == expected
+
+    @pytest.mark.asyncio
+    async def test_acl_blocks_only_denied_target(self, tmp_path):
+        targets = ["group:123456789", "private:10000"]
+        p = self._write(tmp_path, targets)
+        engine = _FakeEngine()
+        sink = _OutcomeSink(["sent"])
+        runner = AgentTurnRunner(
+            engine, sink, group_allowed=lambda gid: False, jobs_path=p
+        )
+        jobs, _ = jobs_mod.load(p)
+        assert await runner.run_job(jobs[0]) == "partial"
+        assert len(engine.contexts) == 1
+        assert engine.contexts[0]["delivery_targets"] == ["private:10000"]
+        assert sink.sent == [("private:10000", "报告正文")]
+        loaded, _ = jobs_mod.load(p)
+        state = loaded[0].last_run["targets"]["group:123456789"]
+        assert state == {"status": "blocked", "errorType": "target_denied"}
+
+    @pytest.mark.asyncio
+    async def test_all_targets_blocked_skips_engine(self, tmp_path):
+        p = self._write(tmp_path, ["group:123456789", "group:987654321"])
+        engine = _FakeEngine()
+        sink = _OutcomeSink([])
+        runner = AgentTurnRunner(
+            engine, sink, group_allowed=lambda gid: False, jobs_path=p
+        )
+        jobs, _ = jobs_mod.load(p)
+        assert await runner.run_job(jobs[0]) == "failed"
+        assert engine.contexts == [] and sink.sent == []
+
+    @pytest.mark.asyncio
+    async def test_budget_is_per_target_and_partial_still_runs(self, tmp_path):
+        targets = ["private:10000", "private:20000"]
+        p = self._write(tmp_path, targets)
+        engine = _FakeEngine()
+        sink = _OutcomeSink(["sent"])
+        runner = AgentTurnRunner(engine, sink, jobs_path=p)
+        budget = _Budget({"private:10000"})
+        runner._budget = budget
+        jobs, _ = jobs_mod.load(p)
+        assert await runner.run_job(jobs[0]) == "partial"
+        assert len(engine.contexts) == 1
+        assert sink.sent == [("private:10000", "报告正文")]
+        assert budget.blocked == ["private:20000"]
+        assert budget.reservations["private:10000"].committed == 1
+        loaded, _ = jobs_mod.load(p)
+        assert loaded[0].last_run["targets"]["private:20000"] == {
+            "status": "blocked",
+            "errorType": "budget_exhausted",
+        }
+
+    @pytest.mark.asyncio
+    async def test_write_ahead_failure_prevents_engine_and_rolls_back_budget(
+        self, tmp_path, monkeypatch
+    ):
+        from agentcore.scheduler import agent_turn
+
+        targets = ["private:10000", "private:20000"]
+        p = self._write(tmp_path, targets)
+        engine = _FakeEngine()
+        sink = _OutcomeSink([])
+        runner = AgentTurnRunner(engine, sink, jobs_path=p)
+        budget = _Budget(set(targets))
+        runner._budget = budget
+
+        def _fail_strict(*args, **kwargs):
+            if kwargs.get("strict"):
+                raise OSError("disk full")
+            return None
+
+        monkeypatch.setattr(agent_turn, "update_state", _fail_strict)
+        jobs, _ = jobs_mod.load(p)
+        assert await runner.run_job(jobs[0]) == "failed"
+        assert engine.contexts == [] and sink.sent == []
+        assert all(r.rolled_back == 1 for r in budget.reservations.values())
+
+    @pytest.mark.asyncio
+    async def test_once_partial_disables_and_never_reruns_whole_job(self, tmp_path):
+        targets = ["private:10000", "private:20000"]
+        p = self._write(
+            tmp_path,
+            targets,
+            deleteAfterRun=True,
+            onceAtMs=jobs_mod._now_ms() + 60_000,
+        )
+        sink = _OutcomeSink(["sent", "failed"])
+        runner = AgentTurnRunner(_FakeEngine(), sink, jobs_path=p)
+        jobs, _ = jobs_mod.load(p)
+        assert await runner.run_job(jobs[0]) == "partial"
+        loaded, _ = jobs_mod.load(p)
+        assert loaded[0].enabled is False
+        assert loaded[0].last_status == "partial"
+        assert len(sink.sent) == 2

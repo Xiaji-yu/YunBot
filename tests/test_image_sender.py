@@ -272,3 +272,92 @@ async def test_m17_soft_limit_annotation_path(monkeypatch):
     )
     assert result.startswith(ti.IMAGE_SEND_OK_PREFIX)
     assert "已截断" in result
+
+
+@pytest.mark.asyncio
+async def test_multi_target_renders_once_and_sends_to_each(monkeypatch):
+    from plugins.qq_agent_adapter import outbound
+
+    bot = FakeBot()
+    renders = []
+
+    def fake_render(text, title):
+        renders.append((text, title))
+        return TextCardResult(b"\x89PNG-fake")
+
+    monkeypatch.setattr(ti, "render_text_card_png", fake_render)
+    monkeypatch.setattr(ti, "_first_bot", lambda: bot)
+    monkeypatch.setattr(outbound, "default_throttle", _throttle)
+    registry = SkillRegistry()
+    ti.register_text_image_skill(registry)
+    result = await registry.execute(
+        "render_text_image",
+        user_id="cron:j1",
+        delivery_targets=["private:123", "group:456"],
+        content="多目标正文",
+    )
+    assert result.startswith(ti.IMAGE_SEND_OK_PREFIX), result
+    assert renders == [("多目标正文", "")]
+    assert [(kind, ident) for kind, ident, _msg in bot.calls] == [
+        ("private", 123),
+        ("group", 456),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_multi_target_partial_does_not_retry_success(monkeypatch):
+    from plugins.qq_agent_adapter import outbound
+
+    class PartialBot(FakeBot):
+        async def send_group_msg(self, group_id=0, message=None):
+            self.calls.append(("group", group_id, message))
+            raise ValueError("group send failed")
+
+    bot = PartialBot()
+    monkeypatch.setattr(
+        ti, "render_text_card_png", lambda *a, **k: TextCardResult(b"\x89PNG-fake")
+    )
+    monkeypatch.setattr(ti, "_first_bot", lambda: bot)
+    monkeypatch.setattr(outbound, "default_throttle", _throttle)
+    registry = SkillRegistry()
+    ti.register_text_image_skill(registry)
+    result = await registry.execute(
+        "render_text_image",
+        user_id="cron:j1",
+        delivery_targets=["private:123", "group:456"],
+        content="多目标正文",
+    )
+    assert result.startswith(ti.IMAGE_SEND_PARTIAL_PREFIX), result
+    assert len(bot.calls) == 2
+    assert "private:123=sent" in result and "group:456=failed" in result
+
+
+@pytest.mark.asyncio
+async def test_multi_target_uncertain_never_retries(monkeypatch):
+    from plugins.qq_agent_adapter import outbound
+
+    class UncertainBot(FakeBot):
+        async def send_private_msg(self, user_id=0, message=None):
+            self.calls.append(("private", user_id, message))
+            raise TimeoutError("websocket timed out")
+
+        async def send_group_msg(self, group_id=0, message=None):
+            self.calls.append(("group", group_id, message))
+            raise TimeoutError("websocket timed out")
+
+    bot = UncertainBot()
+    monkeypatch.setattr(
+        ti, "render_text_card_png", lambda *a, **k: TextCardResult(b"\x89PNG-fake")
+    )
+    monkeypatch.setattr(ti, "_first_bot", lambda: bot)
+    monkeypatch.setattr(outbound, "default_throttle", _throttle)
+    registry = SkillRegistry()
+    ti.register_text_image_skill(registry)
+    result = await registry.execute(
+        "render_text_image",
+        user_id="cron:j1",
+        delivery_targets=["private:123", "group:456"],
+        content="多目标正文",
+    )
+    assert result.startswith(ti.IMAGE_SEND_UNCERTAIN_PREFIX), result
+    assert len(bot.calls) == 2

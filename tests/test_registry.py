@@ -336,3 +336,92 @@ class TestReadOnlyFlag:
     def test_unknown_skill_fail_closed(self, reg):
         assert reg.is_read_only("nope") is False
         reg.mark_read_only("nope")  # 条件注册的技能：静默跳过不报错
+
+
+class TestMultiTargetDelivery:
+    @pytest.mark.asyncio
+    async def test_singular_delivery_handler_rejected_for_multi_target(self):
+        reg = SkillRegistry()
+        called = []
+
+        async def send_file(delivery_user_id="", delivery_group_id=""):
+            called.append((delivery_user_id, delivery_group_id))
+            return "sent"
+
+        reg.register("send_file", "发文件", {"type": "object"}, permission="public")(
+            send_file
+        )
+        out = await reg.execute(
+            "send_file",
+            user_id="cron:j1",
+            delivery_targets=["private:10000", "group:20000"],
+        )
+        assert "does not support multi-target delivery" in out
+        assert called == []
+
+    @pytest.mark.asyncio
+    async def test_targets_aware_handler_receives_full_list(self):
+        reg = SkillRegistry()
+        received = []
+
+        async def fanout(delivery_targets=None):
+            received.append(list(delivery_targets or []))
+            return "sent"
+
+        reg.register("fanout", "多目标投递", {"type": "object"}, permission="public")(
+            fanout
+        )
+        targets = ["private:10000", "group:20000"]
+        out = await reg.execute("fanout", user_id="cron:j1", delivery_targets=targets)
+        assert out == "sent"
+        assert received == [targets]
+
+    @pytest.mark.asyncio
+    async def test_handler_with_both_delivery_forms_uses_targets_for_multi(self):
+        reg = SkillRegistry()
+        received = []
+
+        async def send_file(
+            delivery_user_id="",
+            delivery_group_id="",
+            delivery_targets=None,
+        ):
+            received.append(
+                (delivery_user_id, delivery_group_id, list(delivery_targets or []))
+            )
+            return "sent"
+
+        reg.register("send_file", "发文件", {"type": "object"}, permission="public")(
+            send_file
+        )
+        targets = ["private:10000", "group:20000"]
+        out = await reg.execute(
+            "send_file",
+            user_id="cron:j1",
+            delivery_user_id="999",
+            delivery_group_id="888",
+            delivery_targets=targets,
+        )
+        assert out == "sent"
+        assert received == [("", "", targets)]
+
+    @pytest.mark.asyncio
+    async def test_single_target_keeps_singular_delivery_contract(self):
+        reg = SkillRegistry()
+        received = []
+
+        async def send_file(delivery_user_id="", delivery_group_id=""):
+            received.append((delivery_user_id, delivery_group_id))
+            return "sent"
+
+        reg.register("send_file", "发文件", {"type": "object"}, permission="public")(
+            send_file
+        )
+        out = await reg.execute(
+            "send_file",
+            user_id="cron:j1",
+            delivery_user_id="10000",
+            delivery_group_id="",
+        )
+        assert out == "sent"
+        assert received == [("10000", "")]

@@ -529,3 +529,34 @@ class TestTrustedCronHandlerPermission:
         assert out == "ok"
         assert sent["user_id"] == "2224513919"
         assert "备忘录正文" in sent["content"]
+
+    @pytest.mark.asyncio
+    async def test_send_workspace_file_multi_target(
+        self, registry, tmp_path, monkeypatch
+    ):
+        import agentcore.skills.file_sender as fs_sender
+
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        (ws / "memorandum.md").write_text("备忘录正文", encoding="utf-8")
+        calls = []
+
+        async def fake_send(
+            user_id, content, filename="report.md", *, group_id=None, bot=None
+        ):
+            calls.append((user_id, group_id, content, filename))
+            return f"{fs_sender.FILE_SEND_OK_PREFIX} ok"
+
+        monkeypatch.setattr(fs_sender, "send_markdown_file", fake_send)
+        out = await registry.execute(
+            "send_workspace_file",
+            user_id="cron:j1",
+            perm_user_id="10000",
+            delivery_targets=["private:2224513919", "group:1051425116"],
+            path="memorandum.md",
+        )
+        assert out.startswith(fs_sender.FILE_SEND_OK_PREFIX), out
+        assert calls == [
+            ("2224513919", None, "备忘录正文", "memorandum.md"),
+            ("cron:j1", "1051425116", "备忘录正文", "memorandum.md"),
+        ]

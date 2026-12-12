@@ -30,6 +30,7 @@ from agentcore.skills.file_sender import (
     _safe_group_id,
     _safe_user_id,
     is_uncertain_send_error,
+    split_delivery_target,
 )
 from agentcore.skills.registry import SkillRegistry
 
@@ -39,6 +40,8 @@ logger = logging.getLogger(__name__)
 
 IMAGE_SEND_OK_PREFIX = "IMAGE_OK:"
 IMAGE_SEND_UNCERTAIN_PREFIX = "IMAGE_UNCERTAIN:"
+IMAGE_SEND_PARTIAL_PREFIX = "IMAGE_PARTIAL:"
+IMAGE_SEND_FAILED_PREFIX = "IMAGE_FAILED:"
 
 RENDER_TIMEOUT_S = 10
 MAX_PNG_BYTES = 5 * 1024 * 1024
@@ -66,6 +69,29 @@ def _text_fallback(reason: str, text: str) -> str:
     return f"[图片渲染失败：{reason}，返回文本内容]\n{preview}{suffix}"
 
 
+def _summarize_image_results(results: list[tuple[str, str, str]]) -> str:
+    states = [state for _target, state, _error in results]
+    sent = states.count("sent")
+    uncertain = states.count("uncertain")
+    details = "；".join(
+        f"{target}={state}" + (f"({error[:120]})" if error else "")
+        for target, state, error in results
+    )
+    if sent == len(results):
+        return f"{IMAGE_SEND_OK_PREFIX} 图片已发送到 {sent} 个目标（{details}）"
+    if sent:
+        return (
+            f"{IMAGE_SEND_PARTIAL_PREFIX} {sent}/{len(results)} 个目标确认成功"
+            f"（{details}）"
+        )
+    if uncertain:
+        return (
+            f"{IMAGE_SEND_UNCERTAIN_PREFIX} 0/{len(results)} 个目标确认成功，"
+            f"结果不确定不重发（{details}）"
+        )
+    return f"{IMAGE_SEND_FAILED_PREFIX} 0/{len(results)} 个目标发送成功（{details}）"
+
+
 async def send_text_image(
     user_id: str,
     content: str,
@@ -74,6 +100,7 @@ async def send_text_image(
     group_id: str | None = None,
     bot=None,
     throttle: OutboundThrottle | None = None,
+    targets: list[str] | None = None,
 ) -> str:
     """渲染并发送文字卡片；返回 ``IMAGE_OK:`` / ``IMAGE_UNCERTAIN:`` / 降级文本。"""
     text = (content or "").strip()
@@ -85,6 +112,17 @@ async def send_text_image(
             f"Error: 内容 {len(text)} 字，超过渲染上限 {MAX_TEXT_CHARS_HARD} 字；"
             "请先摘要，或分 2–3 段发送。"
         )
+
+    parsed_targets: list[tuple[str, str, str]] = []
+    if targets is not None:
+        if not isinstance(targets, list) or not targets:
+            return "Error: targets 必须是非空数组"
+        for target in targets:
+            try:
+                kind, ident = split_delivery_target(target)
+            except ValueError as e:
+                return f"Error: {e}"
+            parsed_targets.append((target, kind, ident))
 
     # M16：title 限长（软截断 + note 告知）。超长 title 直通渲染会以 O(n²)
     # 击穿 10s 超时并留下满核僵尸线程。
@@ -127,6 +165,41 @@ async def send_text_image(
         bot = _first_bot()
     if bot is None:
         return _text_fallback("没有已连接的 bot", text)
+
+    if targets is not None:
+        results: list[tuple[str, str, str]] = []
+        for target, kind, ident in parsed_targets:
+            try:
+                await _send_image(
+                    bot,
+                    kind,
+                    _safe_group_id(ident) if kind == "group" else _safe_user_id(ident),
+                    png,
+                    throttle,
+                    mode=MODE_TEXT_IMAGE,
+                )
+            except Exception as e:
+                if is_uncertain_send_error(e):
+                    logger.error(
+                        "文字卡片多目标投递结果未确认（不重发）：target=%s err=%s",
+                        target,
+                        e,
+                        exc_info=True,
+                    )
+                    results.append((target, "uncertain", str(e)))
+                else:
+                    logger.warning(
+                        "文字卡片多目标投递失败：target=%s err=%s",
+                        target,
+                        e,
+                        exc_info=True,
+                    )
+                    results.append((target, "failed", str(e)))
+            else:
+                results.append((target, "sent", ""))
+        note = "（内容过长，已截断）" if result.truncated else ""
+        note = f"{note}{title_note}" if title_note else note
+        return _summarize_image_results(results) + note
 
     try:
         if group_id:
@@ -214,11 +287,20 @@ def register_text_image_skill(registry: SkillRegistry) -> None:
         group_id: str = "",
         delivery_user_id: str = "",
         delivery_group_id: str = "",
+        delivery_targets: list[str] | None = None,
     ) -> str:
         if not user_id:
             return "Error: missing user_id"
         # 无人值守轮次（agent_turn）：轮次身份是伪用户 cron:<job_id>，不能当
         # 投递目标——图片投到 job.to 解析出的目标会话（registry 按参数名注入）。
+        if delivery_targets is not None:
+            return await send_text_image(
+                user_id,
+                content,
+                title,
+                group_id=group_id or None,
+                targets=delivery_targets,
+            )
         if delivery_user_id or delivery_group_id:
             user_id, group_id = delivery_user_id, delivery_group_id
         return await send_text_image(user_id, content, title, group_id=group_id or None)

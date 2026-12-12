@@ -1889,6 +1889,7 @@ class AgentEngine:
         unattended: bool = False,
         delivery_user_id: str = "",
         delivery_group_id: str = "",
+        delivery_targets: list[str] | None = None,
         perm_user_id: str = "",
         trusted_channel: bool = False,
         require_search: bool = False,
@@ -1899,9 +1900,11 @@ class AgentEngine:
         REVIEW-63f9444..858afcc：不写任何用户的成长层）。
         ``require_search``：定时任务强制联网——至少一次搜索返回可用结果后才允许
         产出正文；模型跳过时先纠偏，仍跳过则返回空串（cron 不投递并记 failed）。
-        ``delivery_user_id``/``delivery_group_id``：无人值守轮次的技能级
+        ``delivery_user_id``/``delivery_group_id``：单目标无人值守轮次的技能级
         投递目标（agent_turn 写入 context，来自 job.to）——伪用户身份下
-        发文件/图片类技能的目标会话。
+        发文件/图片类技能的目标会话。``delivery_targets`` 为多目标轮次；
+        只声明单数 delivery 参数的 handler 会被 registry 明确拒绝，避免
+        文件/图片只发第一个目标却记为全部成功。
         ``perm_user_id``：权限身份（cron trusted 轮次 = job owner）——只改变
         技能可见性与放行（get_schemas/execute 判定用），会话键、预算路由、
         growth、handler 数据身份全部不变。
@@ -2152,6 +2155,7 @@ class AgentEngine:
                             group_id=group_id,
                             delivery_user_id=delivery_user_id or None,
                             delivery_group_id=delivery_group_id or None,
+                            delivery_targets=delivery_targets,
                             perm_user_id=perm_user_id or None,
                             **func_args,
                         )
@@ -2596,6 +2600,7 @@ class AgentEngine:
             unattended=bool(context.get("unattended")),
             delivery_user_id=str(context.get("delivery_user_id") or ""),
             delivery_group_id=str(context.get("delivery_group_id") or ""),
+            delivery_targets=context.get("delivery_targets") or None,
             perm_user_id=str(context.get("perm_user_id") or ""),
             trusted_channel=bool(context.get("trusted_channel")),
             require_search=context.get("search_policy") == "required",

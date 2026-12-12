@@ -40,6 +40,8 @@ class TestParse:
         assert parse_cron_cmd("")[0] == "list"
         assert parse_cron_cmd("list")[0] == "list"
         assert parse_cron_cmd("add {}") == ("add", "{}")
+        assert parse_cron_cmd("update j1 {}") == ("update", "j1 {}")
+        assert parse_cron_cmd("edit j1 {}") == ("update", "j1 {}")
         assert parse_cron_cmd("del  j1 ") == ("del", "j1")
         assert parse_cron_cmd("on j1") == ("on", "j1")
         assert parse_cron_cmd("off j1") == ("off", "j1")
@@ -112,6 +114,178 @@ class TestCronActions:
         data = json.loads(p.read_text(encoding="utf-8"))
         assert data["jobs"][0]["enabled"] is True
         assert "已启用" in run_cron_action("on", "sample", jobs_path=p)
+
+    def test_update_two_phase_modifies_existing(self, tmp_path):
+        from agentcore.scheduler import jobs as jobs_mod
+
+        p = self._seed_with_sample(tmp_path, enabled=False)
+        before = p.read_text(encoding="utf-8")
+        reply = run_cron_action(
+            "update",
+            'sample {"message":"新内容","to":"group:1051425116"}',
+            jobs_path=p,
+            owner="2224513919",
+        )
+        assert "修改预览" in reply and "确认落盘" in reply
+        assert p.read_text(encoding="utf-8") == before, "预览阶段不得落盘"
+        token = reply.split("/cron confirm ")[1].strip()
+        assert "已修改" in run_cron_action("confirm", token, jobs_path=p)
+
+        jobs, _ = jobs_mod.load(p)
+        assert len(jobs) == 1
+        assert jobs[0].id == "sample"
+        assert jobs[0].message == "新内容"
+        assert jobs[0].to == "group:1051425116"
+
+    def test_update_schedule_recomputes_next_run(self, tmp_path):
+        import datetime as dt
+        import time
+        from zoneinfo import ZoneInfo
+
+        from agentcore.scheduler import jobs as jobs_mod
+
+        p = self._seed_with_sample(tmp_path, enabled=True)
+        reply = run_cron_action("update", 'sample {"cron":"30 10 * * *"}', jobs_path=p)
+        token = reply.split("/cron confirm ")[1].strip()
+        assert "已修改" in run_cron_action("confirm", token, jobs_path=p)
+
+        jobs, _ = jobs_mod.load(p)
+        assert jobs[0].cron == "30 10 * * *"
+        state = jobs_mod._load_state(tmp_path / "state.json")
+        next_ms = state["sample"]["nextRunAtMs"]
+        assert next_ms > int(time.time() * 1000)
+        fired = dt.datetime.fromtimestamp(next_ms / 1000, tz=ZoneInfo("Asia/Shanghai"))
+        assert (fired.hour, fired.minute) == (10, 30)
+
+    def test_update_enable_uses_activation_semantics(self, tmp_path):
+        import time
+
+        from agentcore.scheduler import jobs as jobs_mod
+
+        p = self._seed_with_sample(tmp_path, enabled=False)
+        reply = run_cron_action("update", 'sample {"enabled":true}', jobs_path=p)
+        token = reply.split("/cron confirm ")[1].strip()
+        assert "已修改" in run_cron_action("confirm", token, jobs_path=p)
+
+        jobs, _ = jobs_mod.load(p)
+        assert jobs[0].enabled is True
+        state = jobs_mod._load_state(tmp_path / "state.json")
+        assert state["sample"]["nextRunAtMs"] > int(time.time() * 1000)
+
+    def test_update_preview_conflict_is_rejected(self, tmp_path):
+        from agentcore.scheduler import jobs as jobs_mod
+
+        p = self._seed_with_sample(tmp_path, enabled=False)
+        reply = run_cron_action("update", 'sample {"message":"新内容"}', jobs_path=p)
+        token = reply.split("/cron confirm ")[1].strip()
+        jobs, _ = jobs_mod.load(p)
+        jobs[0].name = "别人先改了"
+        jobs_mod.save(jobs, p)
+
+        out = run_cron_action("confirm", token, jobs_path=p)
+        assert "预览后已被修改" in out
+        jobs, _ = jobs_mod.load(p)
+        assert jobs[0].message == "早安报告"
+
+    def test_update_invalid_target_rejected_without_write(self, tmp_path):
+        p = self._seed_with_sample(tmp_path, enabled=False)
+        before = p.read_text(encoding="utf-8")
+        reply = run_cron_action("update", 'sample {"to":"group:abc"}', jobs_path=p)
+        assert "修改预览失败" in reply
+        assert p.read_text(encoding="utf-8") == before
+
+    def test_add_multi_targets_preview_and_confirm(self, tmp_path):
+        from agentcore.scheduler import jobs as jobs_mod
+
+        p = self._seed(tmp_path)
+        payload = json.loads(_JOB_JSON)
+        payload["payload"].pop("to")
+        payload["payload"]["targets"] = [
+            "private:2224513919",
+            "group:1051425116",
+        ]
+        reply = run_cron_action(
+            "add", json.dumps(payload, ensure_ascii=False), jobs_path=p
+        )
+        assert "private:2224513919、group:1051425116" in reply
+        token = reply.split("/cron confirm ")[1].strip()
+        assert "已新增" in run_cron_action("confirm", token, jobs_path=p)
+        jobs, _ = jobs_mod.load(p)
+        assert jobs[0].targets == ["private:2224513919", "group:1051425116"]
+        assert jobs[0].to == "private:2224513919"
+
+    @pytest.mark.asyncio
+    async def test_partial_job_manual_run_rejected(self, tmp_path):
+        from agentcore.scheduler import jobs as jobs_mod
+
+        p = self._seed_with_sample(tmp_path)
+        jobs_mod.update_state(
+            "sample",
+            status="partial",
+            next_run_ms=jobs_mod._now_ms() + 60_000,
+            last_run={
+                "runId": "r1",
+                "status": "partial",
+                "targets": {
+                    "group:123456789": {"status": "sent"},
+                    "private:2224513919": {"status": "failed"},
+                },
+            },
+            path=p,
+        )
+        reply = run_cron_action("run", "sample", jobs_path=p)
+        assert "部分目标投递成功" in reply and "不能整轮重跑" in reply
+
+    def test_enable_sets_future_next_run(self, tmp_path):
+        """启用新任务不是试跑：sidecar 必须写成未来的下一次周期。"""
+        import datetime as dt
+        import time
+        from zoneinfo import ZoneInfo
+
+        from agentcore.scheduler import jobs as jobs_mod
+
+        p = self._seed_with_sample(tmp_path, enabled=False)
+        reply = run_cron_action("on", "sample", jobs_path=p)
+        assert "已启用" in reply
+
+        jobs, _ = jobs_mod.load(p)
+        assert jobs[0].enabled is True
+        state = jobs_mod._load_state(tmp_path / "state.json")
+        next_ms = state["sample"]["nextRunAtMs"]
+        assert next_ms > int(time.time() * 1000)
+        fired = dt.datetime.fromtimestamp(next_ms / 1000, tz=ZoneInfo("Asia/Shanghai"))
+        assert (fired.hour, fired.minute) == (9, 0)
+
+    def test_enable_sidecar_failure_keeps_disabled(self, tmp_path, monkeypatch):
+        """下次时间写不进去时不能把 enabled 落成 true（fail-closed）。"""
+        from agentcore.scheduler import jobs as jobs_mod
+
+        p = self._seed_with_sample(tmp_path, enabled=False)
+
+        def _boom(*args, **kwargs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(jobs_mod, "set_next_run", _boom)
+        reply = run_cron_action("on", "sample", jobs_path=p)
+        assert "下次时间写入失败" in reply
+        jobs, _ = jobs_mod.load(p)
+        assert jobs[0].enabled is False
+
+    def test_enable_expired_once_rejected(self, tmp_path):
+        from agentcore.scheduler import jobs as jobs_mod
+
+        p = self._seed(tmp_path)
+        raw = json.loads(_JOB_JSON)
+        raw["enabled"] = False
+        raw["deleteAfterRun"] = True
+        raw["onceAtMs"] = 1
+        job = jobs_mod.parse_jobs({"jobs": [raw]})[0][0]
+        jobs_mod.save([job], p)
+
+        reply = run_cron_action("on", "sample", jobs_path=p)
+        assert "已过期" in reply
+        jobs, _ = jobs_mod.load(p)
+        assert jobs[0].enabled is False
 
     def test_del(self, tmp_path):
         p = self._seed_with_sample(tmp_path)
