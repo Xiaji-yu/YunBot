@@ -47,7 +47,7 @@
 | 音乐 | `play_music` | **restricted** | 群内语音放歌（需 `AGENT_MUSIC_API_URL` + `NAPCAT_HTTP_URL` + pysilk/ffmpeg；**群白名单硬闸**在 handler 内，未开放群调用即拒）。见 [features-interaction.md](features-interaction.md) 的「点歌 / 放歌」一节 |
 | 语音 | `text_to_speech` | **restricted** | 把纯文本合成为 QQ 语音并发送（OpenAI 兼容 provider + pysilk/ffmpeg；默认关闭；群独立白名单、私聊仅管理员、cron 拒绝；正文不进历史/日志，uncertain 不重发）。见 [features-interaction.md](features-interaction.md) 的「TTS 文字转语音」一节 |
 | 阶段 | `reminder_add` / `reminder_list` / `reminder_cancel` | **superuser** | 定时提醒（AC-cron-superuser-only 收窄：仅超管，私聊/群聊均可用，群友自助提醒下线；见 [features-community.md](features-community.md) 的「定时提醒」一节） |
-| 阶段 | `cron_job_add` / `cron_job_list` / `cron_job_cancel` | **superuser** | 定时自主任务（agent_turn）：自然语言创建/查看/取消自主任务（支持「每天下午2点半」「30 14 * * *」等），到点自主调工具执行并投递 |
+| 阶段 | `cron_job_add` / `cron_job_list` / `cron_job_update` / `cron_job_cancel` | **superuser** | 定时自主任务（agent_turn）：自然语言创建/查看/修改/取消自主任务（支持「每天下午2点半」「30 14 * * *」等），修改既有任务不新建副本；新增/修改支持 `targets` 多目标（最多 8 个，只跑一次 agent、逐目标投递，`partial` 禁止整轮重跑） |
 | 社区 | `my_group_review` | public | 群发言周点评（人格化锐评），per-user 冷却 + 完整周缓存（本周刷新）。见 [features-community.md](features-community.md) |
 | 运维 | `system_status` | **superuser** | 主机概览：负载/内存/**swap 归因**/磁盘/进程/GPU/Docker（含本机信息，仅管理员） |
 | 运维 | `proc_detail` / `disk_usage` / `port_check` / `service_status` / `log_tail` | **superuser** | 进程（CPU/内存/**RSS/swap**）、磁盘、端口监听、systemd 服务、日志尾部（全只读） |

@@ -5441,11 +5441,12 @@ function renderCron(d) {
 
 function cronJobRow(j) {
   const next = j.next_run_at_ms ? new Date(j.next_run_at_ms).toLocaleString() : "—";
+  const targets = (j.targets && j.targets.length ? j.targets : [j.to]).join("、");
   const last = j.last_status ? " · 上次 " + esc(j.last_status) : "";
   return '<div class="row"><span class="row__k">' + esc(j.name) +
     ' <span class="mono" style="color:var(--muted)">' + esc(j.id) + "</span></span>" +
     '<span class="row__v">' + (j.enabled ? chip("启用", "chip--ink") : chip("停用", "chip--hatch")) +
-    ' · <span class="mono">' + esc(j.cron) + "</span> · " + esc(j.to) +
+    ' · <span class="mono">' + esc(j.cron) + "</span> · " + esc(targets) +
     " · 下次 " + esc(next) + last + "</span></div>" +
     '<div class="cnav" style="margin:-6px 0 12px">' +
     '<button class="btn" data-id="' + esc(j.id) + '" onclick="cronToggle(this.dataset.id,' +
@@ -5527,10 +5528,7 @@ function cronFormBody(f) {
   const week = CRON_WEEK.map((n, d) =>
     '<label style="margin-right:8px"><input type="checkbox" name="crWeek" value="' + d + '"' +
     ((f.weekdays || []).includes(d) ? " checked" : "") + "> " + n + "</label>").join("");
-  const target = String(f.target || "private:");
-  const sep = target.indexOf(":");
-  const tk = sep > 0 ? target.slice(0, sep) : "private";
-  const tid = sep > 0 ? target.slice(sep + 1) : "";
+  const targets = (f.targets && f.targets.length ? f.targets : [f.target || ""]).filter(Boolean).join("\n");
   return field("任务类型", '<select id="crKind" class="mfield__sel" onchange="cronKindChanged()">' + kindOpts + "</select>") +
     field("任务名称", '<input id="crName" class="mfield__input" maxlength="40" value="' +
       esc(f.name || "") + '">') +
@@ -5554,12 +5552,9 @@ function cronFormBody(f) {
     field("任务内容", '<textarea id="crMessage" class="mfield__input" rows="4" maxlength="2000">' +
       esc(f.message || "") + "</textarea>",
       "自主任务写自然语言指令；提醒写固定文本（≤200 字）") +
-    field("推送路由", '<div style="display:flex;gap:6px">' +
-      '<select id="crTargetKind" class="mfield__sel" style="flex:0 0 110px">' +
-        '<option value="private"' + sel("private", tk) + ">私聊</option>" +
-        '<option value="group"' + sel("group", tk) + ">群聊</option></select>" +
-      '<input id="crTargetId" class="mfield__input mono" value="' + esc(tid) +
-        '" placeholder="QQ 号 / 群号"></div>') +
+    field("推送路由", '<textarea id="crTargets" class="mfield__input mono" rows="3">' +
+      esc(targets) + "</textarea>",
+      "每行一个目标：private:<QQ号> 或 group:<群号>；自主任务最多 8 个，提醒只能 1 个") +
     field("执行权限", '<label><input type="checkbox" id="crTrusted" onchange="cronTrustedChanged(true)"' +
       (f.trusted ? " checked" : "") + '> trusted（超管权限执行）</label>',
       "trusted 可调 run_shell/db_query 等；新建时默认停用，需保存后手动启用") +
@@ -5577,7 +5572,7 @@ function openCronForm(id) {
   let f = {
     id: "", kind: "agent_turn", name: "", freq: "daily", time: "09:00",
     date: "", weekdays: [0, 1, 2, 3, 4], day: 1, cron: "", message: "",
-    target: "private:" + owner, trusted: false, owner: owner,
+    target: "private:" + owner, targets: ["private:" + owner], trusted: false, owner: owner,
     enabled: true, delete_after_run: false,
   };
   if (id) {
@@ -5586,6 +5581,7 @@ function openCronForm(id) {
       f = {
         ...f, id: hit.id, kind: "agent_turn", name: hit.name, freq: "custom",
         cron: hit.cron, message: hit.message, target: hit.to,
+        targets: hit.targets && hit.targets.length ? hit.targets : [hit.to],
         trusted: !!hit.trusted, owner: hit.owner || owner,
         enabled: !!hit.enabled, delete_after_run: !!hit.delete_after_run,
       };
@@ -5596,7 +5592,7 @@ function openCronForm(id) {
         f = {
           ...f, id: String(hit.id), kind: "reminder", name: "提醒",
           freq: once ? "once" : "custom", cron: hit.cron || "",
-          message: hit.message, target: hit.target, trusted: false,
+          message: hit.message, target: hit.target, targets: [hit.target], trusted: false,
           owner: owner, enabled: true, delete_after_run: once,
         };
         if (once && hit.next_run) {
@@ -5637,8 +5633,17 @@ function cronCollect() {
   if (!name) throw new Error("任务名称不能为空");
   const msg = val("crMessage").trim();
   if (!msg) throw new Error("任务内容不能为空");
-  const tid = val("crTargetId").trim();
-  if (!/^[0-9]{5,12}$/.test(tid)) throw new Error("QQ 号/群号应为 5–12 位数字");
+  const targets = val("crTargets").split(/\n/).map(x => x.trim()).filter(Boolean);
+  if (!targets.length) throw new Error("至少需要一个推送目标");
+  if (targets.length > 8) throw new Error("自主任务最多 8 个推送目标");
+  for (const target of targets) {
+    if (!/^(private|group):[0-9]{5,12}$/.test(target)) {
+      throw new Error("推送目标格式应为 private:<QQ号> 或 group:<群号>");
+    }
+  }
+  if (val("crKind") === "reminder" && targets.length > 1) {
+    throw new Error("提醒只支持一个推送目标");
+  }
   return {
     id: cronCurrentId || "",
     kind: val("crKind"),
@@ -5650,7 +5655,8 @@ function cronCollect() {
     day: Number(val("crDay") || 0),
     cron: val("crCron"),
     message: msg,
-    target: val("crTargetKind") + ":" + tid,
+    target: targets[0],
+    targets: targets,
     trusted: checked("crTrusted"),
     owner: val("crOwner").trim(),
     enabled: checked("crEnabled"),

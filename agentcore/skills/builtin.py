@@ -160,7 +160,9 @@ def register_builtin_skills(registry: SkillRegistry) -> None:
 
     # cron 定时任务自然语言技能（仅 superuser 可用，私聊/群聊均可）
     register_cron_skills(registry)
-    logger.info("Cron skills registered: cron_job_add, cron_job_list, cron_job_cancel")
+    logger.info(
+        "Cron skills registered: cron_job_add, cron_job_list, cron_job_update, cron_job_cancel"
+    )
 
     # 管理员动作类（仅 superuser）：docker_ps/logs/stats 只读 low+；
     # 服务/容器控制、两段确认杀进程、构建脚本 medium+（注册期过滤 + 函数内

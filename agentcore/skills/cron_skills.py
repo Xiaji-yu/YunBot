@@ -1,4 +1,4 @@
-"""cron 定时任务的 LLM 自然语言技能（cron_job_add / list / cancel）。
+"""cron 定时任务的 LLM 自然语言技能（cron_job_add / list / update / cancel）。
 
 让 superuser 可以直接在对话中用自然语言建立/管理 agent_turn 定时任务，
 不再需要手写 /cron add <JSON>。
@@ -87,7 +87,8 @@ def register_cron_skills(
         "执行一轮对话，并可调用工具（发文件、执行脚本、查数据等），结果自动发到目标会话。"
         "when 支持自然语言如「每天下午2点半」「工作日9点」「每周一10点」或标准 5 段 cron 表达式（如「30 14 * * *」）；"
         "task 是交给 agent 的具体指令（如「读取工作区 memorandum.md 用 send_markdown_file 发给我」）；"
-        "target 缺省时自动使用当前会话（私聊发给提问者，群聊发到当前群）。",
+        "target 缺省时自动使用当前会话（私聊发给提问者，群聊发到当前群）；"
+        "targets 可一次指定多个投递目标（与 target 二选一，最多 8 个）。",
         {
             "type": "object",
             "properties": {
@@ -107,6 +108,13 @@ def register_cron_skills(
                     "type": "string",
                     "description": "投递目标会话，如 private:123456789 或 group:123456789；缺省自动推导",
                 },
+                "targets": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "description": "多个投递目标；与 target 二选一，按顺序投递同一份结果",
+                },
                 "trusted": {
                     "type": "boolean",
                     "description": "是否以管理员最高权限执行任务（可调 run_shell/db_query 等；默认 false，开启前请确认）",
@@ -122,6 +130,7 @@ def register_cron_skills(
         task: str,
         name: str = "",
         target: str = "",
+        targets: list[str] | None = None,
         trusted: bool = False,
         user_id: str = "",
         group_id: str = "",
@@ -140,16 +149,39 @@ def register_cron_skills(
         if err or not cron_expr:
             return f"错误：{err}"
 
-        # 确定目标 target
-        final_target = (target or "").strip()
-        if not final_target:
-            if group_id:
-                final_target = f"group:{group_id}"
-            else:
-                final_target = f"private:{user_id}"
-
-        if parse_target(final_target) is None:
-            return f"错误：目标会话格式不合法（{final_target}），应为 group:<群号> 或 private:<QQ号>"
+        # 确定投递目标：targets 与 target 二选一，多目标保存为扩展字段。
+        final_targets: list[str] = []
+        if targets is not None:
+            if (target or "").strip():
+                return "错误：target 与 targets 不能同时提供"
+            if not isinstance(targets, list) or not (1 <= len(targets) <= 8):
+                return "错误：targets 必须为 1–8 个目标的数组"
+            for raw in targets:
+                value = str(raw or "").strip()
+                parsed = parse_target(value)
+                if parsed is None:
+                    return (
+                        f"错误：目标会话格式不合法（{value}），应为 group:<群号> 或 "
+                        "private:<QQ号>"
+                    )
+                canonical = f"{parsed[0]}:{parsed[1]}"
+                if canonical not in final_targets:
+                    final_targets.append(canonical)
+            final_target = final_targets[0]
+        else:
+            final_target = (target or "").strip()
+            if not final_target:
+                if group_id:
+                    final_target = f"group:{group_id}"
+                else:
+                    final_target = f"private:{user_id}"
+            parsed = parse_target(final_target)
+            if parsed is None:
+                return (
+                    f"错误：目标会话格式不合法（{final_target}），应为 group:<群号> 或 "
+                    "private:<QQ号>"
+                )
+            final_target = f"{parsed[0]}:{parsed[1]}"
 
         # 任务名称与 id
         job_name = (name or "").strip()
@@ -187,6 +219,7 @@ def register_cron_skills(
                     message=task,
                     channel="onebot",
                     to=final_target,
+                    targets=final_targets if len(final_targets) > 1 else [],
                     owner=user_id,
                     trusted=trusted,
                 )
@@ -212,7 +245,7 @@ def register_cron_skills(
         return (
             f"已创建定时任务 #{job_id}（{job_name}）（停用状态）：\n"
             f"· 触发周期：{human_time}（cron: {cron_expr}）\n"
-            f"· 投递目标：{final_target}\n"
+            f"· 投递目标：{'、'.join(new_job.delivery_targets())}\n"
             f"· 权限模式：{trust_desc}\n"
             f"· 任务内容：{task}\n"
             f"试跑：/cron run {job_id} · 启用：/cron on {job_id}"
@@ -244,9 +277,126 @@ def register_cron_skills(
             state = "启用" if j.enabled else "停用"
             trust = " [trusted]" if j.trusted else ""
             lines.append(
-                f"- #{j.id} [{state}]{trust} {j.name} | 周期: {j.cron} | 目标: {j.to} | 归属: {j.owner or '-'}"
+                f"- #{j.id} [{state}]{trust} {j.name} | 周期: {j.cron} | "
+                f"目标: {'、'.join(j.delivery_targets())} | 归属: {j.owner or '-'}"
             )
         return "\n".join(lines)
+
+    @registry.register(
+        "cron_job_update",
+        "修改一个已有的定时自主任务，不会新建任务。job_id 必填；其余字段只传需要改的部分。"
+        "when 支持自然语言周期或标准 5 段 cron；task 是新的任务内容；target/targets 是新的投递目标；"
+        "enabled 可启停；trusted 可调整执行权限。改周期或启用时会重算下一次触发时间，"
+        "只改内容/目标时保留原下次时间。",
+        {
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "description": "要修改的任务 id（从 cron_job_list 获取）",
+                },
+                "when": {
+                    "type": "string",
+                    "description": "新的触发周期，如「每天9点」「工作日9点」「0 9 * * *」",
+                },
+                "task": {
+                    "type": "string",
+                    "description": "新的任务内容/指令",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "新的任务名称",
+                },
+                "target": {
+                    "type": "string",
+                    "description": "新的单一投递目标，如 private:123456789 或 group:123456789",
+                },
+                "targets": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "description": "新的多个投递目标；与 target 二选一，按顺序投递同一份结果",
+                },
+                "trusted": {
+                    "type": "boolean",
+                    "description": "是否以管理员最高权限执行；默认不修改",
+                },
+                "enabled": {
+                    "type": "boolean",
+                    "description": "是否启用；默认不修改",
+                },
+            },
+            "required": ["job_id"],
+        },
+        permission="superuser",
+        sessions="all",
+    )
+    async def cron_job_update_skill(
+        job_id: str,
+        when: str | None = None,
+        task: str | None = None,
+        name: str | None = None,
+        target: str | None = None,
+        targets: list[str] | None = None,
+        trusted: bool | None = None,
+        enabled: bool | None = None,
+        user_id: str = "",
+    ) -> str:
+        if not user_id:
+            return "错误：缺失当前会话身份"
+        if not is_superuser(user_id):
+            return "无权限：仅管理员可修改定时任务。"
+
+        jid = (job_id or "").strip()
+        if not jid:
+            return "错误：请提供要修改的任务 id"
+
+        changes: dict = {}
+        if when is not None:
+            cron_expr, _human_time, err = _resolve_cron_schedule(when)
+            if err or not cron_expr:
+                return f"错误：{err}"
+            changes["cron"] = cron_expr
+        if task is not None:
+            changes["message"] = task
+        if name is not None:
+            changes["name"] = name
+        if targets is not None:
+            if target is not None:
+                return "错误：target 与 targets 不能同时提供"
+            changes["targets"] = targets
+        elif target is not None:
+            changes["to"] = target
+        if trusted is not None:
+            changes["trusted"] = trusted
+        if enabled is not None:
+            changes["enabled"] = enabled
+        if not changes:
+            return "错误：没有提供要修改的字段"
+
+        from agentcore.scheduler.cron_service import apply_update
+
+        try:
+            apply_update(jid, changes, actor=user_id, jobs_path=jobs_path)
+        except JobsError as e:
+            return f"错误：任务修改失败：{e}"
+
+        from agentcore.diagnostics import record
+
+        record(
+            "cron_updated",
+            by=user_id,
+            action="update",
+            job_id=jid,
+            via="llm_skill",
+            changed=",".join(sorted(changes)),
+        )
+        return (
+            f"已修改定时任务 #{jid}（未新建任务）\n"
+            f"· 修改字段：{', '.join(sorted(changes))}\n"
+            "· 只改内容/目标时保留原下次时间；改周期或启用时已重算下次触发"
+        )
 
     @registry.register(
         "cron_job_cancel",

@@ -39,6 +39,7 @@ agent_turn 间接表达它们只会更脆（多一层 LLM 依赖，失败时连�
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import logging
 import os
@@ -74,6 +75,7 @@ _ID_RE = re.compile(r"^\w[\w-]{0,63}$")
 _SUPPORTED_KINDS = {"agent_turn"}
 _SUPPORTED_CHANNELS = {"onebot"}
 _MSG_MAX = 2000
+_TARGETS_MAX = 8
 
 
 class JobsError(Exception):
@@ -88,6 +90,9 @@ class CronJob:
     cron: str
     message: str
     to: str
+    # 多目标投递扩展：空列表表示旧版单目标 ``to``；非空时 ``to`` 为首目标，
+    # 仅用于兼容旧读取方，执行与展示统一走 delivery_targets()。
+    targets: list[str] = field(default_factory=list)
     channel: str = "onebot"
     tz: str | None = None
     delete_after_run: bool = False
@@ -105,6 +110,8 @@ class CronJob:
     once_at_ms: int = 0
     last_run_at_ms: int = 0
     last_status: str = ""
+    # sidecar 的 body-free 逐目标执行摘要；不落回 jobs.json。
+    last_run: dict = field(default_factory=dict)
     raw: dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -122,14 +129,20 @@ class CronJob:
             "tz": self.tz,
             "channel": self.channel,
             "to": self.to,
+            "targets": self.delivery_targets(),
             "delete_after_run": self.delete_after_run,
             "trusted": self.trusted,
             "message_len": len(self.message),
             "message_head": self.message[:80],
             "last_run_at_ms": self.last_run_at_ms,
             "last_status": self.last_status,
+            "last_run": self.last_run,
             "next_run_at_ms": self.next_run_at_ms,
         }
+
+    def delivery_targets(self) -> list[str]:
+        """执行用目标列表；旧版单目标配置自动兼容为一个元素。"""
+        return list(self.targets) if self.targets else [self.to]
 
 
 # ---------------------------------------------------------------- 路径
@@ -224,11 +237,33 @@ def _validate_job(raw: Any, index: int) -> tuple[CronJob | None, str | None]:
     channel = str(payload.get("channel") or "onebot").strip().lower()
     if channel not in _SUPPORTED_CHANNELS:
         return None, f"{name}: payload.channel 只支持 onebot，实为 {channel!r}"
-    to = str(payload.get("to") or "").strip()
-    if parse_target(to) is None:
-        return None, (
-            f"{name}: payload.to 非法（应为 group:<群号> / private:<QQ号>）：{to!r}"
-        )
+    raw_targets = payload.get("targets")
+    targets: list[str] = []
+    if raw_targets is not None:
+        if "to" in payload:
+            return None, f"{name}: payload.to 与 payload.targets 不能同时出现"
+        if not isinstance(raw_targets, list) or not (
+            1 <= len(raw_targets) <= _TARGETS_MAX
+        ):
+            return None, f"{name}: payload.targets 必须为 1–{_TARGETS_MAX} 个目标的数组"
+        for value in raw_targets:
+            target = str(value or "").strip()
+            parsed_target = parse_target(target)
+            if parsed_target is None:
+                return None, (
+                    f"{name}: payload.targets 含非法目标（应为 group:<群号> / "
+                    f"private:<QQ号>）：{target!r}"
+                )
+            canonical = f"{parsed_target[0]}:{parsed_target[1]}"
+            if canonical not in targets:
+                targets.append(canonical)
+        to = targets[0]
+    else:
+        to = str(payload.get("to") or "").strip()
+        if parse_target(to) is None:
+            return None, (
+                f"{name}: payload.to 非法（应为 group:<群号> / private:<QQ号>）：{to!r}"
+            )
     # trusted/owner：轮次放权声明（语义见 CronJob 字段注释）。owner 缺失或
     # 非 ASCII 数字串 → 按「无 owner」处理，agent_turn 侧再叠加 trusted 判定。
     trusted = env_flag(f"jobs[{index}].trusted", raw.get("trusted", False), False)
@@ -250,6 +285,7 @@ def _validate_job(raw: Any, index: int) -> tuple[CronJob | None, str | None]:
         message=message,
         channel=channel,
         to=to,
+        targets=targets,
         delete_after_run=bool(raw.get("deleteAfterRun", False)),
         created_at_ms=_as_ms(raw.get("createdAtMs")),
         owner=owner,
@@ -353,6 +389,45 @@ def _load_state(path: Path | None = None) -> dict[str, dict]:
     return data
 
 
+def _normalize_last_run(raw: Any) -> dict:
+    """重启/读取时把 write-ahead 的中间态收敛为终态。
+
+    ``pending`` 表示尚未尝试投递，``sending`` 表示发送结果未确认；进程崩溃后
+    两者都不能自动续发。这里只在内存中归一化，不改写 sidecar，以便审计保留
+    崩溃窗口原状。
+    """
+    if not isinstance(raw, dict):
+        return {}
+    out = dict(raw)
+    if out.get("status") != "running":
+        return out
+    targets = out.get("targets")
+    if not isinstance(targets, dict):
+        return out
+    normalized: dict[str, dict] = {}
+    for target, entry in targets.items():
+        state = dict(entry) if isinstance(entry, dict) else {"status": "not_attempted"}
+        if state.get("status") == "pending":
+            state["status"] = "not_attempted"
+            state["errorType"] = "restart_not_attempted"
+        elif state.get("status") == "sending":
+            state["status"] = "uncertain"
+            state["errorType"] = "restart_uncertain"
+        normalized[str(target)] = state
+    statuses = [state.get("status") for state in normalized.values()]
+    sent = statuses.count("sent")
+    if sent and sent == len(statuses):
+        out["status"] = "ok"
+    elif sent:
+        out["status"] = "partial"
+    elif "uncertain" in statuses:
+        out["status"] = "uncertain"
+    else:
+        out["status"] = "failed"
+    out["targets"] = normalized
+    return out
+
+
 def load(path: Path | None = None) -> tuple[list[CronJob], list[str]]:
     """读 jobs.json 并合并 sidecar 运行态；文件缺失返回 ([], [])（全新部署正常态）。"""
     p = path or jobs_path()
@@ -374,6 +449,11 @@ def load(path: Path | None = None) -> tuple[list[CronJob], list[str]]:
             job.next_run_at_ms = _as_ms(ent.get("nextRunAtMs")) or job.next_run_at_ms
             job.last_run_at_ms = _as_ms(ent.get("lastRunAtMs")) or job.last_run_at_ms
             job.last_status = str(ent.get("lastStatus") or job.last_status)
+            last_run = _normalize_last_run(ent.get("lastRun"))
+            if last_run:
+                job.last_run = last_run
+                if job.last_status == "running":
+                    job.last_status = str(last_run.get("status") or "failed")
     return jobs, errors
 
 
@@ -431,7 +511,8 @@ def _dump_job(job: CronJob, now_ms: int) -> dict:
             "kind": "agent_turn",
             "message": job.message,
             "channel": job.channel,
-            "to": job.to,
+            # 多目标是本仓库扩展；单目标继续写 OpenClaw 兼容的 to。
+            **({"targets": job.targets} if job.targets else {"to": job.to}),
         },
         "createdAtMs": job.created_at_ms or now_ms,
         "updatedAtMs": now_ms,
@@ -493,12 +574,19 @@ def save(jobs: list[CronJob], path: Path | None = None) -> None:
     logger.info("cron jobs saved: %d jobs", len(jobs))
 
 
-def set_next_run(job_id: str, next_run_ms: int, path: Path | None = None) -> None:
+def set_next_run(
+    job_id: str,
+    next_run_ms: int,
+    path: Path | None = None,
+    *,
+    strict: bool = False,
+) -> None:
     """只设置 sidecar 的 ``nextRunAtMs``（新建/编辑任务后避免 tick 立即跑一次）。
 
     与 :func:`update_state` 的区别：不动 ``lastRunAtMs`` / ``lastStatus``——
-    Web 保存任务不是一次执行，不能把「上次运行」显示成现在。失败只告警，
-    与状态回写同口径（任务已落盘，回写下次时间失败不该让保存本身失败）。
+    Web 保存任务不是一次执行，不能把「上次运行」显示成现在。默认失败只告警，
+    与状态回写同口径；启用任务走 ``strict=True``：下次时间写不进去就不能把
+    ``enabled`` 落成 true，否则下一个 tick 会把 0 当成立即执行。
     """
     try:
         sp = (path.parent / STATE_FILENAME) if path else state_path()
@@ -509,21 +597,87 @@ def set_next_run(job_id: str, next_run_ms: int, path: Path | None = None) -> Non
         sp.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write(sp, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
     except Exception:
+        if strict:
+            raise
         logger.warning("cron job %s 下次时间回写失败", job_id, exc_info=True)
+
+
+def _next_fire_ms(job: CronJob, now_ms: int) -> int:
+    """启用时计算未来的下一次触发时刻；永触发/过期一次性任务拒绝启用。"""
+    if job.delete_after_run and job.once_at_ms:
+        if job.once_at_ms <= now_ms:
+            raise JobsError(f"一次性任务 {job.id} 已过期，不能启用")
+        return job.once_at_ms
+
+    from zoneinfo import ZoneInfo
+
+    zone = agent_tz.zoneinfo()
+    if job.tz:
+        try:
+            zone = ZoneInfo(job.tz)
+        except Exception:
+            logger.warning(
+                "cron job %s 时区 %r 不可用，启用时回退进程统一时区（%s）",
+                job.id,
+                job.tz,
+                zone,
+            )
+    try:
+        from apscheduler.triggers.cron import CronTrigger
+
+        trigger = CronTrigger.from_crontab(job.cron, timezone=zone)
+        base = dt.datetime.fromtimestamp(now_ms / 1000, tz=zone)
+        nxt = trigger.get_next_fire_time(None, base)
+    except Exception as e:
+        raise JobsError(f"任务 {job.id} 的 cron 表达式无法解析：{job.cron!r}") from e
+    if nxt is None:
+        raise JobsError(f"任务 {job.id} 的 cron 表达式没有下一次触发时间")
+    return int(nxt.timestamp() * 1000)
+
+
+def set_enabled(job_id: str, enabled: bool, path: Path | None = None) -> CronJob:
+    """启停任务；启用时先写未来的 ``nextRunAtMs``，再落盘 ``enabled=true``。
+
+    这样 ``/cron on``、Web 启用与后续 LLM 更新共用同一语义：启用不是“试跑”，
+    不会因为 sidecar 缺省或已过期而在下一个 tick 立即执行一轮真实 LLM/工具。
+    一次性任务过期直接拒绝；sidecar 写入失败时保持原停用状态（fail-closed）。
+    """
+    p = path or jobs_path()
+    with write_lock(p):
+        jobs, _ = load(p)
+        hit = next((j for j in jobs if j.id == job_id), None)
+        if hit is None:
+            raise JobsError(f"没有 id 为 {job_id} 的任务")
+        if enabled:
+            next_ms = _next_fire_ms(hit, _now_ms())
+            try:
+                # 先写 sidecar 再开 enabled：写失败时任务仍保持停用。
+                set_next_run(job_id, next_ms, p, strict=True)
+            except Exception as e:
+                raise JobsError(
+                    f"任务 {job_id} 下次时间写入失败：{type(e).__name__}"
+                ) from e
+        hit.enabled = enabled
+        save(jobs, p)
+        return hit
 
 
 def update_state(
     job_id: str,
     *,
     status: str,
-    next_run_ms: int = 0,
+    next_run_ms: int | None = 0,
     path: Path | None = None,
+    last_run: dict | None = None,
+    strict: bool = False,
 ) -> None:
     """执行体回写某条 job 的运行状态到 **sidecar**（M4：不触碰 jobs.json）。
 
     ``path`` 与 :func:`load`/:func:`save` 同参数名，测试必须显式传入——否则会
-    写到真实 state.json。失败只告警不抛：回写状态失败不该让「任务已经跑完」
-    这件事本身失败。
+    写到真实 state.json。``next_run_ms=None`` 表示保留 sidecar 里的下次时间，
+    供运行中的旧快照在配置已被更新时只回写 last status。``last_run`` 是
+    body-free 的逐目标执行摘要，与标量状态合并保存。执行前 write-ahead 用
+    ``strict=True``：状态写不进去就不能开始真实执行；普通结束回写仍只告警。
 
     并发前提（线1-L4，REVIEW-6867995..e079b8d）：本函数对 sidecar 是**无锁**
     read-modify-write，今天安全靠「单事件循环 + run_job 的 _run_lock 串行」
@@ -533,12 +687,19 @@ def update_state(
     try:
         sp = (path.parent / STATE_FILENAME) if path else state_path()
         data = _load_state(sp)
-        data[job_id] = {
-            "lastRunAtMs": _now_ms(),
-            "lastStatus": status,
-            "nextRunAtMs": int(next_run_ms),
-        }
+        ent = dict(data.get(job_id) or {})
+        ent["lastRunAtMs"] = _now_ms()
+        ent["lastStatus"] = status
+        # None = 保留配置更新刚写好的下次时间；运行中的旧快照不能把它覆盖掉。
+        ent["nextRunAtMs"] = (
+            ent.get("nextRunAtMs", 0) if next_run_ms is None else int(next_run_ms)
+        )
+        if last_run is not None:
+            ent["lastRun"] = last_run
+        data[job_id] = ent
         sp.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write(sp, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
     except Exception:
+        if strict:
+            raise
         logger.warning("cron job %s 状态回写失败", job_id, exc_info=True)

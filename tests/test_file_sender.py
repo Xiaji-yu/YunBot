@@ -925,6 +925,99 @@ class TestSendMarkdownFilePathBranch:
         assert "拒绝" in out
 
     @pytest.mark.asyncio
+    async def test_multi_target_content_sends_same_file_to_each(self, reg, monkeypatch):
+        import agentcore.skills.file_sender as fs
+
+        calls = []
+
+        async def fake_send(user_id, content, filename, *, group_id=None, bot=None):
+            calls.append((user_id, group_id, content, filename))
+            return f"{fs.FILE_SEND_OK_PREFIX} ok"
+
+        monkeypatch.setattr(fs, "send_markdown_file", fake_send)
+        out = await reg.execute(
+            "send_markdown_file",
+            user_id="10000",
+            content="# 报告",
+            filename="r.md",
+            delivery_targets=["private:2224513919", "group:1051425116"],
+        )
+        assert out.startswith(fs.FILE_SEND_OK_PREFIX), out
+        assert calls == [
+            ("2224513919", None, "# 报告", "r.md"),
+            ("10000", "1051425116", "# 报告", "r.md"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_multi_target_partial_is_reported_without_retry(
+        self, reg, monkeypatch
+    ):
+        import agentcore.skills.file_sender as fs
+
+        calls = []
+
+        async def fake_send(user_id, content, filename, *, group_id=None, bot=None):
+            calls.append((user_id, group_id))
+            if group_id:
+                return "群文件发送失败"
+            return f"{fs.FILE_SEND_OK_PREFIX} ok"
+
+        monkeypatch.setattr(fs, "send_markdown_file", fake_send)
+        out = await reg.execute(
+            "send_markdown_file",
+            user_id="10000",
+            content="# 报告",
+            delivery_targets=["private:2224513919", "group:1051425116"],
+        )
+        assert out.startswith(fs.FILE_SEND_PARTIAL_PREFIX), out
+        assert len(calls) == 2
+        assert "private:2224513919=sent" in out
+        assert "group:1051425116=failed" in out
+
+    @pytest.mark.asyncio
+    async def test_path_permission_uses_identity_not_delivery_target(
+        self, reg, monkeypatch
+    ):
+        import agentcore.skills.file_sender as fs
+
+        called = []
+
+        async def fake_send(*args, **kwargs):
+            called.append((args, kwargs))
+            return f"{fs.FILE_SEND_OK_PREFIX} ok"
+
+        monkeypatch.setattr(fs, "send_markdown_file", fake_send)
+        out = await reg.execute(
+            "send_markdown_file",
+            user_id="cron:j1",
+            path="nudge-mvp.md",
+            delivery_targets=["private:10000"],
+        )
+        assert "无权限" in out
+        assert called == []
+
+    @pytest.mark.asyncio
+    async def test_trusted_cron_path_can_fanout(self, reg, monkeypatch):
+        import agentcore.skills.file_sender as fs
+
+        calls = []
+
+        async def fake_send(user_id, content, filename, *, group_id=None, bot=None):
+            calls.append((user_id, group_id))
+            return f"{fs.FILE_SEND_OK_PREFIX} ok"
+
+        monkeypatch.setattr(fs, "send_markdown_file", fake_send)
+        out = await reg.execute(
+            "send_markdown_file",
+            user_id="cron:j1",
+            perm_user_id="10000",
+            path="nudge-mvp.md",
+            delivery_targets=["private:2224513919", "group:1051425116"],
+        )
+        assert out.startswith(fs.FILE_SEND_OK_PREFIX), out
+        assert calls == [("2224513919", None), ("cron:j1", "1051425116")]
+
+    @pytest.mark.asyncio
     async def test_schema_has_no_required_content(self, reg):
         schema = next(
             s

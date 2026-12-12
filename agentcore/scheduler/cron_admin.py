@@ -70,6 +70,7 @@ def parse_cron_cmd(raw: str) -> tuple[str, str]:
     """解析 /cron 的参数，返回 (action, rest)：
     - ("list", "")         列表（空参数/未知动词都回落 list，与 /persona 同口径）
     - ("add", json_text)
+    - ("update", "job_id json_text")；``edit`` 是别名
     - ("del"|"on"|"off"|"run"|"confirm", job_id 或 token)
 
     入参可能是**完整消息**（matcher 传 ``str(event.get_message())``，含
@@ -84,6 +85,8 @@ def parse_cron_cmd(raw: str) -> tuple[str, str]:
         return "list", ""
     action = tokens[0].strip().lower()
     rest = tokens[1].strip() if len(tokens) > 1 else ""
+    if action in {"update", "edit"}:
+        return "update", rest
     if action in {"add", "del", "on", "off", "run", "confirm"}:
         return action, rest
     return "list", text
@@ -151,8 +154,27 @@ def _fmt_list(manager, jobs_path=None) -> str:
             else ""
         )
         last = f"，上次 {j.last_status}" if j.last_status else ""
-        lines.append(f"· [{state}] {j.name}（{j.id}）{j.cron} → {j.to}{next_run}{last}")
+        targets = "、".join(j.delivery_targets())
+        lines.append(
+            f"· [{state}] {j.name}（{j.id}）{j.cron} → {targets}{next_run}{last}"
+        )
     return head + "\n".join(lines)
+
+
+def _fmt_update_preview(preview: dict) -> str:
+    lines = [f"修改预览（{preview['job_id']}）："]
+    for key in preview["changed"]:
+        before = preview["before"][key]
+        after = preview["after"][key]
+        if key == "message":
+            before = str(before)[:120]
+            after = str(after)[:120]
+        lines.append(f"· {key}: {before!r} → {after!r}")
+    next_text = (
+        "重算下次触发时间" if preview["recompute_next"] else "保留原下次触发时间"
+    )
+    lines.append(f"· 下次时间：{next_text}")
+    return "\n".join(lines)
 
 
 def _apply_add(job_payload: Any, jobs_path=None, owner: str = "") -> tuple[bool, str]:
@@ -191,7 +213,11 @@ def _apply_add(job_payload: Any, jobs_path=None, owner: str = "") -> tuple[bool,
                     "kind": "agent_turn",
                     "message": new["message"],
                     "channel": new["channel"],
-                    "to": new["to"],
+                    **(
+                        {"targets": new["targets"]}
+                        if new.get("targets")
+                        else {"to": new["to"]}
+                    ),
                 },
             }
             parsed, errors = jobs_mod.parse_jobs({"jobs": [raw_payload]})
@@ -249,7 +275,7 @@ def run_cron_action(action: str, rest: str, jobs_path=None, owner: str = "") -> 
         )
         return (
             f"新增预览（{job.id}）：\n· 名称 {job.name}\n· 周期 {job.cron}"
-            f"（{job.tz or '进程时区'}）\n· 投递 → {job.to}\n{trust_note}"
+            f"（{job.tz or '进程时区'}）\n· 投递 → {'、'.join(job.delivery_targets())}\n{trust_note}"
             f"· 内容 {job.message[:120]}\n"
             f"确认落盘（停用状态）：/cron confirm {token}"
         )
@@ -263,7 +289,63 @@ def run_cron_action(action: str, rest: str, jobs_path=None, owner: str = "") -> 
                 payload["job"], payload.get("jobs_path"), owner=payload.get("owner", "")
             )
             return msg
+        if payload.get("action") == "update":
+            from agentcore.scheduler.cron_service import apply_update
+
+            try:
+                apply_update(
+                    payload["job_id"],
+                    payload["changes"],
+                    actor=payload.get("owner", ""),
+                    jobs_path=payload.get("jobs_path"),
+                    expected_before=payload.get("expected_before"),
+                )
+            except jobs_mod.JobsError as e:
+                return f"修改失败：{e}"
+            _record(
+                "cron_updated",
+                by=payload.get("owner") or "qq",
+                action="update",
+                job_id=payload["job_id"],
+                changed=",".join(payload.get("changed") or []),
+            )
+            return f"已修改：{payload['job_id']}（未改变任务 id）"
         return "未知的确认类型。"
+
+    if action == "update":
+        parts = rest.split(None, 1)
+        if len(parts) != 2:
+            return "用法：/cron update <任务id> <部分字段JSON>（edit 为别名）"
+        jid, json_text = parts
+        try:
+            changes = json.loads(json_text)
+        except json.JSONDecodeError as e:
+            return f"解析失败：不是合法 JSON: {e}"
+        if not isinstance(changes, dict):
+            return "解析失败：修改字段必须是 JSON 对象"
+        from agentcore.scheduler.cron_service import preview_update
+
+        try:
+            preview = preview_update(jid, changes, actor=owner, jobs_path=jobs_path)
+        except jobs_mod.JobsError as e:
+            return f"修改预览失败：{e}"
+        token = _confirm_token()
+        now = time.time()
+        _prune_pending(now)
+        _pending[token] = (
+            now,
+            {
+                "action": "update",
+                "job_id": jid,
+                "changes": changes,
+                "owner": owner,
+                "jobs_path": jobs_path,
+                "expected_before": preview["before"],
+                "changed": preview["changed"],
+            },
+        )
+        _prune_pending(now)
+        return _fmt_update_preview(preview) + f"\n确认落盘：/cron confirm {token}"
 
     if not rest:
         return "缺任务 id。"
@@ -284,15 +366,10 @@ def run_cron_action(action: str, rest: str, jobs_path=None, owner: str = "") -> 
         return f"已删除：{jid}"
 
     if action in {"on", "off"}:
-        # M9：同上——enabled 翻转与落盘必须在同一把锁内
+        # 启用不是试跑：共享激活逻辑先写未来的 nextRunAtMs，再落盘 enabled。
+        # 否则新任务 sidecar=0 会在下一个 tick 立即跑一轮真实 LLM/工具。
         try:
-            with jobs_mod.write_lock(jobs_path):
-                jobs, _ = jobs_mod.load(jobs_path)
-                hit = next((j for j in jobs if j.id == jid), None)
-                if hit is None:
-                    return f"没有 id 为 {jid} 的任务。"
-                hit.enabled = action == "on"
-                jobs_mod.save(jobs, jobs_path)
+            jobs_mod.set_enabled(jid, action == "on", jobs_path)
         except jobs_mod.JobsError as e:
             return f"任务配置读写失败：{e}"
         _record("cron_updated", by=owner or "qq", action=action, job_id=jid)
@@ -308,6 +385,11 @@ def run_cron_action(action: str, rest: str, jobs_path=None, owner: str = "") -> 
         hit = next((j for j in jobs if j.id == jid), None)
         if hit is None:
             return f"没有 id 为 {jid} 的任务。"
+        if hit.last_status == "partial":
+            return (
+                "该任务上次仅部分目标投递成功，不能整轮重跑（会重复给已成功目标发内容）；"
+                "请检查 lastRun 后重新配置或新建任务。"
+            )
         runner = _RUNNER_REF[0]
         if runner is None:
             return "试跑器未接线（bot 尚未完成启动）。"
@@ -330,7 +412,8 @@ def run_cron_action(action: str, rest: str, jobs_path=None, owner: str = "") -> 
         msg = f"试跑已发起（{jid}）"
         if hints:
             msg += "：" + "；".join(hints)
-        return msg + f"；结果将投递到 {hit.to}，完成后状态见 /cron。"
+        targets = "、".join(hit.delivery_targets())
+        return msg + f"；结果将投递到 {targets}，完成后状态见 /cron。"
 
     return f"未知动作：{action}"
 

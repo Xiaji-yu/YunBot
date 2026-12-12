@@ -234,6 +234,39 @@ class TestNormalize:
         with pytest.raises(cron_web.CronWebError):
             cron_web.normalize_payload(_base(name="  "), {"10000"})
 
+    def test_multi_targets_are_normalized_and_deduplicated(self):
+        item = cron_web.normalize_payload(
+            _base(
+                targets=[
+                    "private:10000",
+                    "group:20000",
+                    "private:10000",
+                ]
+            ),
+            {"10000"},
+        )
+        assert item["target"] == "private:10000"
+        assert item["targets"] == ["private:10000", "group:20000"]
+
+    @pytest.mark.parametrize(
+        "targets",
+        [
+            [],
+            ["private:abc"],
+            [f"private:{10000 + i}" for i in range(9)],
+        ],
+    )
+    def test_invalid_multi_targets_rejected(self, targets):
+        with pytest.raises(cron_web.CronWebError):
+            cron_web.normalize_payload(_base(targets=targets), {"10000"})
+
+    def test_reminder_rejects_multi_targets(self):
+        with pytest.raises(cron_web.CronWebError, match="单个推送目标"):
+            cron_web.normalize_payload(
+                _base(kind="reminder", targets=["private:10000", "group:20000"]),
+                {"10000"},
+            )
+
 
 @pytest.fixture
 def cron_dir(monkeypatch, tmp_path):
@@ -302,10 +335,83 @@ class TestPersistence:
         with pytest.raises(cron_web.CronWebError):
             cron_web.delete_agent_turn(jid)
 
+    def test_toggle_enable_repairs_missing_next_run(self, cron_dir):
+        """Web 启用同样走共享激活逻辑，不能因 sidecar=0 立即执行。"""
+        import time
+
+        from agentcore.scheduler import jobs as jobs_mod
+
+        item = cron_web.normalize_payload(_base(enabled=False), {"10000"})
+        jid = cron_web.save_agent_turn(item)
+        jobs_mod.set_next_run(jid, 0)
+        cron_web.toggle_agent_turn(jid, True)
+
+        jobs, _ = jobs_mod.load()
+        assert jobs[0].enabled is True
+        state = jobs_mod._load_state(jobs_mod.state_path())
+        assert state[jid]["nextRunAtMs"] > int(time.time() * 1000)
+
     def test_edit_missing_id_rejected(self, cron_dir):
         item = cron_web.normalize_payload(_base(id="nope"), {"10000"})
         with pytest.raises(cron_web.CronWebError):
             cron_web.save_agent_turn(item)
+
+    def test_multi_target_save_and_edit_roundtrip(self, cron_dir):
+        from agentcore.scheduler import jobs as jobs_mod
+
+        item = cron_web.normalize_payload(
+            _base(targets=["private:10000", "group:20000"]), {"10000"}
+        )
+        jid = cron_web.save_agent_turn(item)
+        jobs, errors = jobs_mod.load()
+        assert not errors
+        assert jobs[0].targets == ["private:10000", "group:20000"]
+        assert jobs[0].to == "private:10000"
+
+        item2 = cron_web.normalize_payload(
+            _base(
+                id=jid,
+                name="多目标改名",
+                targets=["group:20000", "private:30000"],
+            ),
+            {"10000"},
+        )
+        assert cron_web.save_agent_turn(item2) == jid
+        jobs, _ = jobs_mod.load()
+        assert len(jobs) == 1
+        assert jobs[0].targets == ["group:20000", "private:30000"]
+        assert jobs[0].to == "group:20000"
+
+    @pytest.mark.asyncio
+    async def test_partial_job_manual_run_rejected(self, monkeypatch, cron_dir):
+        from agentcore.scheduler import cron_admin
+        from agentcore.scheduler import jobs as jobs_mod
+
+        item = cron_web.normalize_payload(
+            _base(targets=["private:10000", "group:20000"]), {"10000"}
+        )
+        jid = cron_web.save_agent_turn(item)
+        jobs_mod.update_state(
+            jid,
+            status="partial",
+            next_run_ms=jobs_mod._now_ms() + 60_000,
+            last_run={
+                "runId": "r1",
+                "status": "partial",
+                "targets": {
+                    "private:10000": {"status": "sent"},
+                    "group:20000": {"status": "failed"},
+                },
+            },
+        )
+
+        class _Runner:
+            async def run_job(self, hit):
+                raise AssertionError("partial 任务不应被整轮重跑")
+
+        monkeypatch.setattr(cron_admin, "_RUNNER_REF", [_Runner()])
+        with pytest.raises(cron_web.CronWebError, match="部分目标投递成功"):
+            cron_web.run_agent_turn(jid)
 
 
 class _FakeStore:

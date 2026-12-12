@@ -139,6 +139,7 @@ class TestCronSkills:
             names = [s["function"]["name"] for s in schemas]
             assert "cron_job_add" not in names
             assert "cron_job_list" not in names
+            assert "cron_job_update" not in names
             assert "cron_job_cancel" not in names
 
             res = await reg.execute(
@@ -159,6 +160,7 @@ class TestCronSkills:
         cases = [
             ("cron_job_add", {"when": "每天9点", "task": "x"}),
             ("cron_job_list", {}),
+            ("cron_job_update", {"job_id": "x", "task": "y"}),
             ("cron_job_cancel", {"job_id": "x"}),
         ]
         for skill, kwargs in cases:
@@ -176,6 +178,7 @@ class TestCronSkills:
             names = [s["function"]["name"] for s in schemas]
             assert "cron_job_add" in names
             assert "cron_job_list" in names
+            assert "cron_job_update" in names
             assert "cron_job_cancel" in names
 
     @pytest.mark.asyncio
@@ -233,3 +236,90 @@ class TestCronSkills:
         jobs, _ = jobs_mod.load(p)
         assert jobs[0].trusted is True
         assert jobs[0].enabled is False
+
+    @pytest.mark.asyncio
+    async def test_cron_job_update_modifies_existing_without_clone(self, tmp_path):
+        p = tmp_path / "jobs.json"
+        reg = _make_reg(p)
+        await reg.execute(
+            "cron_job_add",
+            user_id=_SU,
+            when="每天9点",
+            task="旧内容",
+            name="每日摘要",
+        )
+        jobs, _ = jobs_mod.load(p)
+        jid = jobs[0].id
+        next_before = jobs[0].next_run_at_ms
+
+        res = await reg.execute(
+            "cron_job_update",
+            user_id=_SU,
+            job_id=jid,
+            task="新内容",
+            target="group:1051425116",
+        )
+        assert "已修改定时任务" in res and "未新建任务" in res
+
+        jobs_after, _ = jobs_mod.load(p)
+        assert len(jobs_after) == 1
+        assert jobs_after[0].id == jid
+        assert jobs_after[0].message == "新内容"
+        assert jobs_after[0].to == "group:1051425116"
+        assert jobs_after[0].next_run_at_ms == next_before
+
+        evs = [
+            e
+            for e in recent()
+            if e.get("kind") == "cron_updated"
+            and e.get("action") == "update"
+            and e.get("job_id") == jid
+        ]
+        assert evs and evs[-1]["via"] == "llm_skill"
+
+    @pytest.mark.asyncio
+    async def test_cron_job_add_multi_targets(self, tmp_path):
+        p = tmp_path / "jobs.json"
+        reg = _make_reg(p)
+        res = await reg.execute(
+            "cron_job_add",
+            user_id=_SU,
+            when="每天9点",
+            task="每日摘要",
+            name="多目标摘要",
+            targets=["private:2224513919", "group:1051425116"],
+        )
+        assert "已创建定时任务" in res
+        assert "private:2224513919、group:1051425116" in res
+        jobs, _ = jobs_mod.load(p)
+        assert len(jobs) == 1
+        assert jobs[0].targets == ["private:2224513919", "group:1051425116"]
+        assert jobs[0].to == "private:2224513919"
+
+    @pytest.mark.asyncio
+    async def test_cron_job_update_multi_targets_without_clone(self, tmp_path):
+        p = tmp_path / "jobs.json"
+        reg = _make_reg(p)
+        await reg.execute(
+            "cron_job_add",
+            user_id=_SU,
+            when="每天9点",
+            task="每日摘要",
+            name="多目标摘要",
+            target="private:2224513919",
+        )
+        jobs, _ = jobs_mod.load(p)
+        jid = jobs[0].id
+        next_before = jobs[0].next_run_at_ms
+        res = await reg.execute(
+            "cron_job_update",
+            user_id=_SU,
+            job_id=jid,
+            targets=["private:2224513919", "group:1051425116"],
+        )
+        assert "已修改定时任务" in res and "未新建任务" in res
+        jobs_after, _ = jobs_mod.load(p)
+        assert len(jobs_after) == 1
+        assert jobs_after[0].id == jid
+        assert jobs_after[0].targets == ["private:2224513919", "group:1051425116"]
+        assert jobs_after[0].next_run_at_ms == next_before

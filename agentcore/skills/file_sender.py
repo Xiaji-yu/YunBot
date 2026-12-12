@@ -30,6 +30,8 @@ FILE_SEND_OK_PREFIX = "FILE_OK:"
 # 结果**未知**（超时/断连）的统一前缀：请求可能已经送达，上层绝不能据此重发或降级
 # 重发全文，否则同一内容会到用户手里两遍（评审 M6）。
 FILE_SEND_UNCERTAIN_PREFIX = "FILE_UNCERTAIN:"
+FILE_SEND_PARTIAL_PREFIX = "FILE_PARTIAL:"
+FILE_SEND_FAILED_PREFIX = "FILE_FAILED:"
 
 
 def _safe_filename(name: str) -> str:
@@ -66,6 +68,88 @@ def _safe_group_id(group_id: str) -> int:
     if not text or not text.isascii() or not text.isdigit():
         raise ValueError(f"invalid group_id: {group_id}")
     return int(text)
+
+
+def split_delivery_target(target: str) -> tuple[str, str]:
+    """把 ``private:<QQ>`` / ``group:<群号>`` 拆成 ``(kind, id)`` 并校验 ASCII 数字。"""
+    kind, sep, ident = str(target or "").partition(":")
+    if not sep or kind not in {"private", "group"}:
+        raise ValueError(f"invalid delivery target: {target}")
+    if kind == "private":
+        _safe_user_id(ident)
+    else:
+        _safe_group_id(ident)
+    return kind, ident
+
+
+def _file_result_state(result: str) -> str:
+    if result.startswith(FILE_SEND_OK_PREFIX):
+        return "sent"
+    if result.startswith(FILE_SEND_UNCERTAIN_PREFIX):
+        return "uncertain"
+    return "failed"
+
+
+def _brief_file_result(result: str) -> str:
+    state = _file_result_state(result)
+    if state != "failed":
+        return state
+    first = str(result or "").splitlines()[0] if result else "unknown error"
+    return f"failed: {first[:160]}"
+
+
+def _summarize_file_results(results: list[tuple[str, str]]) -> str:
+    states = [_file_result_state(result) for _target, result in results]
+    sent = states.count("sent")
+    uncertain = states.count("uncertain")
+    details = "；".join(
+        f"{target}={_brief_file_result(result)}" for target, result in results
+    )
+    if sent == len(results):
+        return f"{FILE_SEND_OK_PREFIX} 已发送到 {sent} 个目标（{details}）"
+    if sent:
+        return (
+            f"{FILE_SEND_PARTIAL_PREFIX} {sent}/{len(results)} 个目标确认成功"
+            f"（{details}）"
+        )
+    if uncertain:
+        return (
+            f"{FILE_SEND_UNCERTAIN_PREFIX} 0/{len(results)} 个目标确认成功，"
+            f"结果不确定不重发（{details}）"
+        )
+    return f"{FILE_SEND_FAILED_PREFIX} 0/{len(results)} 个目标发送成功（{details}）"
+
+
+async def send_markdown_file_to_targets(
+    user_id: str,
+    content: str | bytes,
+    filename: str,
+    targets: list[str],
+    *,
+    bot=None,
+) -> str:
+    """同一份文件逐目标发送；任何目标失败都不重读文件、不重跑任务。"""
+    if not isinstance(targets, list) or not targets:
+        return "Error: targets 必须是非空数组"
+    parsed: list[tuple[str, str, str]] = []
+    for target in targets:
+        try:
+            kind, ident = split_delivery_target(target)
+        except ValueError as e:
+            return f"Error: {e}"
+        parsed.append((target, kind, ident))
+    results: list[tuple[str, str]] = []
+    for target, kind, ident in parsed:
+        if kind == "group":
+            result = await send_markdown_file(
+                user_id, content, filename, group_id=ident, bot=bot
+            )
+        else:
+            result = await send_markdown_file(
+                ident, content, filename, group_id=None, bot=bot
+            )
+        results.append((target, result))
+    return _summarize_file_results(results)
 
 
 def _content_bytes(content: str | bytes) -> bytes:
@@ -327,19 +411,15 @@ def register_file_skills(registry: SkillRegistry) -> None:
         group_id: str = "",
         delivery_user_id: str = "",
         delivery_group_id: str = "",
+        delivery_targets: list[str] | None = None,
     ) -> str:
         if not user_id:
             return "Error: missing user_id"
-        # 无人值守轮次（agent_turn）：轮次身份是伪用户 cron:<job_id>，不能当
-        # 投递目标——产物投到 job.to 解析出的目标会话（agentcore/scheduler/
-        # agent_turn.py 写入 context，registry 按参数名注入）。
-        if delivery_user_id or delivery_group_id:
-            user_id, group_id = delivery_user_id, delivery_group_id
         if path:
             # B1（REVIEW 2026-11-02）：path 分支读的是**服务器工作区文件**（含 0600 的
             # 日志/备份清单/.env 派生物），而本技能注册为 permission="public"——任意
-            # 用户都能让 bot 原样回传。鉴权放在 handler（不在 read_workspace_file），
-            # 否则 send_workspace_file 的双重判断会重复。
+            # 用户都能让 bot 原样回传。鉴权必须用轮次身份，不能用投递目标覆盖：
+            # 否则非 trusted cron 只要把私聊目标设成超管 QQ 就能绕过 path 权限。
             if not is_superuser(user_id):
                 return "无权限：仅管理员可发送服务器工作区里的文件。"
             # 服务端直读原始字节：不走 fs_read 的文本清洗/截断，空文件也可发送。
@@ -354,6 +434,15 @@ def register_file_skills(registry: SkillRegistry) -> None:
             )
         if not filename:
             filename = "report.md"
+        if delivery_targets is not None:
+            return await send_markdown_file_to_targets(
+                user_id, content, filename, delivery_targets
+            )
+        # 无人值守轮次（agent_turn）：轮次身份是伪用户 cron:<job_id>，不能当
+        # 投递目标——产物投到 job.to 解析出的目标会话（agentcore/scheduler/
+        # agent_turn.py 写入 context，registry 按参数名注入）。
+        if delivery_user_id or delivery_group_id:
+            user_id, group_id = delivery_user_id, delivery_group_id
         return await send_markdown_file(
             user_id, content, filename, group_id=group_id or None
         )

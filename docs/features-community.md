@@ -171,11 +171,50 @@ AGENT_GROUP_ARCHIVE_BUFFER_MAX=50000     # 内存缓冲行数上限（超了丢�
   自主任务（agent_turn）与提醒在同一页，但两者的存储与执行路径不同：前者写 `data/cron/jobs.json`，
   后者写 `schedules` 表。
   自主任务的运行态另写 `data/cron/state.json`（与 `jobs.json` 分离）。**该文件损坏时修 JSON，不要直接
-  删除或清空**：state 缺失会让 enabled（含 `trusted`）任务在下一 tick 被视为首次运行并全量立即执行。
+  删除或清空**：state 缺失会让手动启用的 enabled（含 `trusted`）任务在下一 tick 被视为首次运行并全量立即执行。
+  `/cron on` 与 Web 启用会先写入未来的下一次触发时间，不再把“启用”当成“立即试跑”；需要立刻执行请用 `/cron run`。
    agent_turn 先识别显式离线/联网指令，再区分纯已有文件投递与搜集/生成信息后投递，
    最后按外部时效信息决定 `required / off / auto`；分类理由一并交给模型。强制搜索只认内置
    搜索工具的有效结果，搜索成功后才放行副作用，失败不投递但闭合历史（详见
    `features-interaction.md` 的「定时 tab」）。
+
+## 定时自主任务（agent_turn）
+
+`data/cron/jobs.json` 里的自主任务到点会让 agent 跑一轮对话、调用工具并把结果投递到目标会话。
+仅 `SUPERUSERS` 可管理，私聊/群聊均可用：
+
+- 查看：`/cron list`
+- 新增：`/cron add <JSON>` → 两段确认 → `/cron run <id>` 试跑 → `/cron on <id>` 启用
+- 修改：`/cron update <id> <部分字段JSON>`（别名 `/cron edit`）→ 预览 → `/cron confirm <token>`
+- 启停：`/cron on|off <id>`；删除：`/cron del <id>`；立即试跑：`/cron run <id>`
+
+修改示例（只改内容与投递目标，保留任务 id 和原下次时间）：
+
+```text
+/cron update 每日AI与科技资讯摘要 {"message":"生成每日 AI 与科技资讯摘要","to":"group:123456789"}
+```
+
+可修改字段为 `name/cron/message/to/targets/tz/enabled/owner/trusted/delete_after_run/once_at_ms`；未传字段保持原值。
+`to` 与 `targets` 二选一：`to` 表示单目标，`targets` 表示同一轮结果按顺序投递到多个会话（最多 8 个，
+目标会规范化去重）。例如同时发私聊和群聊：
+
+```text
+/cron update 每日AI与科技资讯摘要 {"targets":["private:123456789","group:123456789"]}
+```
+
+改周期或启用时重算下一次触发时间，只改内容/目标时保留原下次时间。自然语言通道对应技能为
+`cron_job_add / cron_job_list / cron_job_update / cron_job_cancel`，修改既有任务不会另建副本；新增/修改
+均支持 `targets`。
+
+多目标执行**只跑一次 agent**，随后逐目标独立投递，任何目标失败都不会重跑整个任务。`lastRun` 记录
+每个目标的 `sent/failed/uncertain/blocked/not_attempted` 状态（不含正文）：全部成功为 `ok`，至少一个
+成功但不全成功为 `partial`，没有成功但有结果不确定为 `uncertain`，其余为 `failed`。一次性任务遇到
+`ok/uncertain/partial` 都会停用；`partial` 任务禁止手动整轮重跑，避免已成功目标重复收到内容。
+崩溃重启后 `sending` 按 `uncertain`、`pending` 按 `not_attempted` 处理，不自动续投。内置
+`render_text_image`、`send_markdown_file`、`send_workspace_file` 已支持 `delivery_targets`：图片只渲染
+一次、文件只读取一次，再逐目标发送并汇总 `IMAGE_OK/PARTIAL/UNCERTAIN/FAILED` 或
+`FILE_OK/PARTIAL/UNCERTAIN/FAILED`。registry 仍拒绝只声明单数
+`delivery_user_id/delivery_group_id` 的未知 handler，避免产物偷偷只发第一个目标。
 
 ## 定时内容推送（M7）
 

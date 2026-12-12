@@ -174,6 +174,7 @@ class SkillRegistry:
         *,
         delivery_user_id: str | None = None,
         delivery_group_id: str | None = None,
+        delivery_targets: list[str] | None = None,
         perm_user_id: str | None = None,
         **kwargs,
     ) -> str:
@@ -211,14 +212,32 @@ class SkillRegistry:
                     params["user_id"] = user_id
                 if "group_id" in sig.parameters and group_id is not None:
                     params["group_id"] = group_id
-                # 无人值守轮次的投递目标（agent_turn 写入 context）：只注入
-                # 声明了这两个参数的主动投递类技能，其余技能不受影响。
+                multi_target = bool(delivery_targets and len(delivery_targets) > 1)
                 if (
+                    multi_target
+                    and (
+                        "delivery_user_id" in sig.parameters
+                        or "delivery_group_id" in sig.parameters
+                    )
+                    and "delivery_targets" not in sig.parameters
+                ):
+                    # 单数 delivery 参数无法表达「同一份结果发多个目标」。拒绝而
+                    # 不是偷偷取首目标，否则文件/图片技能会在多目标 cron 轮次里
+                    # 只投一个会话，任务状态却显示全部成功。
+                    return f"Error: skill {name} does not support multi-target delivery"
+                if (
+                    "delivery_targets" in sig.parameters
+                    and delivery_targets is not None
+                ):
+                    params["delivery_targets"] = list(delivery_targets)
+                # 单目标轮次保留原有 singular delivery 注入，避免破坏文件发送
+                # 等既有 handler 的调用契约；多目标轮次只注入 targets-aware 参数。
+                if not multi_target and (
                     "delivery_user_id" in sig.parameters
                     and delivery_user_id is not None
                 ):
                     params["delivery_user_id"] = delivery_user_id
-                if (
+                if not multi_target and (
                     "delivery_group_id" in sig.parameters
                     and delivery_group_id is not None
                 ):

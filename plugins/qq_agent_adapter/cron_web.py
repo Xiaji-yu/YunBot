@@ -72,6 +72,17 @@ def validate_target(text: Any) -> str:
     return t
 
 
+def validate_targets(value: Any) -> list[str]:
+    if not isinstance(value, list) or not (1 <= len(value) <= 8):
+        raise CronWebError("推送路由必须为 1–8 个目标的数组")
+    targets: list[str] = []
+    for raw in value:
+        target = validate_target(raw)
+        if target not in targets:
+            targets.append(target)
+    return targets
+
+
 def _next_fire(cron: str, now: dt.datetime) -> dt.datetime:
     from apscheduler.triggers.cron import CronTrigger
 
@@ -192,7 +203,15 @@ def normalize_payload(payload: dict, superusers: set[str]) -> dict:
     if len(message) > limit:
         raise CronWebError(f"任务内容最多 {limit} 字")
 
-    target = validate_target(payload.get("target"))
+    raw_targets = payload.get("targets")
+    if raw_targets is not None:
+        targets = validate_targets(raw_targets)
+        if kind == "reminder" and len(targets) > 1:
+            raise CronWebError("提醒只支持单个推送目标")
+        target = targets[0]
+    else:
+        target = validate_target(payload.get("target"))
+        targets = [target]
     trusted = env_flag("cron_web.trusted", payload.get("trusted"), False)
     owner = str(payload.get("owner") or "").strip()
     if trusted:
@@ -231,6 +250,7 @@ def normalize_payload(payload: dict, superusers: set[str]) -> dict:
         "name": name,
         "message": message,
         "target": target,
+        "targets": targets,
         "freq": str(payload.get("freq") or "").strip().lower(),
         "time": str(payload.get("time") or "").strip(),
         "date": str(payload.get("date") or "").strip(),
@@ -310,6 +330,7 @@ def save_agent_turn(item: dict) -> str:
                 cron=item["cron"],
                 message=item["message"],
                 to=item["target"],
+                targets=item["targets"] if len(item["targets"]) > 1 else [],
                 channel="onebot",
                 tz=str(tz.zoneinfo()),
                 delete_after_run=item["delete_after_run"],
@@ -325,6 +346,7 @@ def save_agent_turn(item: dict) -> str:
             hit.cron = item["cron"]
             hit.message = item["message"]
             hit.to = item["target"]
+            hit.targets = item["targets"] if len(item["targets"]) > 1 else []
             hit.tz = str(tz.zoneinfo())
             hit.delete_after_run = item["delete_after_run"]
             hit.owner = item["owner"]
@@ -369,14 +391,10 @@ async def save_reminder(item: dict, store) -> str:
 def toggle_agent_turn(job_id: str, enabled: bool) -> None:
     from agentcore.scheduler import jobs as jobs_mod
 
-    path = jobs_mod.jobs_path()
-    with jobs_mod.write_lock(path):
-        jobs, _ = jobs_mod.load(path)
-        hit = next((j for j in jobs if j.id == job_id), None)
-        if hit is None:
-            raise CronWebError("任务不存在（可能已被删除）")
-        hit.enabled = enabled
-        jobs_mod.save(jobs, path)
+    try:
+        jobs_mod.set_enabled(job_id, enabled)
+    except jobs_mod.JobsError as e:
+        raise CronWebError(str(e)) from e
 
 
 def delete_agent_turn(job_id: str) -> None:
@@ -405,6 +423,11 @@ def run_agent_turn(job_id: str) -> str:
     hit = next((j for j in jobs if j.id == job_id), None)
     if hit is None:
         raise CronWebError("任务不存在（可能已被删除）")
+    if hit.last_status == "partial":
+        raise CronWebError(
+            "该任务上次仅部分目标投递成功，不能整轮重跑（会重复给已成功目标发内容）；"
+            "请检查 lastRun 后重新配置或新建任务"
+        )
     # L3（REVIEW-e079b8d..3a3ce4a）：事件循环只持 task 弱引用，长跑 run_job
     # 有被 GC 中途取消的文档化风险——保存引用，完成即摘（/cron run 试跑同型）。
     from agentcore.scheduler.cron_admin import _BG_TASKS
