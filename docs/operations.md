@@ -23,7 +23,7 @@
 ## Web 设置写面：自锁与 SSH 恢复
 
 `/agent-web` 的写面（`AGENT_WEB_WRITE=1` + `AGENT_WEB_ALLOW_CIDRS`）自 2026-12-11 起覆盖
-`.env` 的全部 213 个键与 `config.yaml` 的全部 36 个标量。危险键（73 个，由
+`.env` 的全部 214 个键与 `config.yaml` 的全部 36 个标量。危险键（73 个，由
 `plugins/qq_agent_adapter/settings_spec.py::_DANGER` 集中标注）在页面行内与写入确认框里
 都会给出影响说明，后端另有两层前置校验：
 

@@ -92,29 +92,44 @@ def render_help_image() -> bytes | None:
 
 def _render(Image, ImageDraw) -> bytes | None:
     from agentcore.render.branding import draw_brand_label
-    from agentcore.render.style import INK, INK_SOFT, LINE_SOFT, MUTED, PAPER, hatch
+    from agentcore.render.style import (
+        INK,
+        INK_SOFT,
+        LINE_SOFT,
+        MUTED,
+        PAPER,
+        font_scale,
+        hatch,
+        scale_px,
+    )
 
-    title_f = _load_font(38)
+    # 字号倍率（AGENT_RENDER_FONT_SCALE）：整图等比放大，版式不变。只放大字号
+    # 不放大画布时，1.5× 的行宽约 1251px，会远超 808px 可用宽度并压垮两列布局。
+    s = font_scale()
+    width = scale_px(_WIDTH, s)
+
+    title_f = _load_font(scale_px(38, s))
     if title_f is None:  # 无中文字体
         return None
-    head_f = _load_font(30)
-    body_f = _load_font(25)
-    small_f = _load_font(20)
+    head_f = _load_font(scale_px(30, s))
+    body_f = _load_font(scale_px(25, s))
+    small_f = _load_font(scale_px(20, s))
 
-    pad = _PAD
-    brand_h = 24
-    title_h = 48
-    hatch_h = 8
-    head_h = 44
-    row_h = 44
-    sec_gap = 26
+    pad = scale_px(_PAD, s)
+    brand_h = scale_px(24, s)
+    title_h = scale_px(48, s)
+    hatch_h = scale_px(8, s)
+    head_h = scale_px(44, s)
+    row_h = scale_px(44, s)
+    sec_gap = scale_px(26, s)
 
-    height = pad + brand_h + 10 + title_h + 12 + hatch_h + 22
+    height = pad + brand_h + scale_px(10, s) + title_h + scale_px(12, s) + hatch_h
+    height += scale_px(22, s)
     for _, rows in _SECTIONS:
         height += head_h + row_h * len(rows) + sec_gap
-    height += 14 + 28 + pad
+    height += scale_px(14, s) + scale_px(28, s) + pad
 
-    img = Image.new("RGB", (_WIDTH, height), PAPER)
+    img = Image.new("RGB", (width, height), PAPER)
     draw = ImageDraw.Draw(img)
 
     # 页眉品牌行与其它机器人图片共用固定身份；◆ 用几何标记避免字体缺字。
@@ -122,15 +137,15 @@ def _render(Image, ImageDraw) -> bytes | None:
     draw_brand_label(
         draw,
         pad,
-        brand_top + 2,
-        max_width=_WIDTH - 2 * pad - 140,
-        size=20,
+        brand_top + scale_px(2, s),
+        max_width=width - 2 * pad - scale_px(140, s),
+        size=scale_px(20, s),
         color=MUTED,
         marker="diamond",
         suffix=" · HELP",
     )
     draw.text(
-        (_WIDTH - pad, brand_top + 2),
+        (width - pad, brand_top + scale_px(2, s)),
         "QQ 机器人",
         font=small_f,
         fill=MUTED,
@@ -138,39 +153,55 @@ def _render(Image, ImageDraw) -> bytes | None:
     )
 
     # 大标题 + 斜纹分隔条（web 的 .gate__title + .hatch）
-    title_y = brand_top + brand_h + 10
+    title_y = brand_top + brand_h + scale_px(10, s)
     draw.text((pad, title_y), "使用帮助", font=title_f, fill=INK)
-    hatch_y = title_y + title_h + 12
-    hatch(img, (pad, hatch_y, _WIDTH - pad, hatch_y + hatch_h), step=5)
+    hatch_y = title_y + title_h + scale_px(12, s)
+    hatch(
+        img,
+        (pad, hatch_y, width - pad, hatch_y + hatch_h),
+        step=scale_px(5, s),
+    )
 
-    y = hatch_y + hatch_h + 22
+    y = hatch_y + hatch_h + scale_px(22, s)
     for head, rows in _SECTIONS:
         # 节头：墨色标题 + 1px 墨线下划（web .sec-head 的 border-bottom）
         draw.text((pad, y), head, font=head_f, fill=INK)
         draw.line(
-            (pad, y + head_h - 8, _WIDTH - pad, y + head_h - 8), fill=INK, width=1
+            (
+                pad,
+                y + head_h - scale_px(8, s),
+                width - pad,
+                y + head_h - scale_px(8, s),
+            ),
+            fill=INK,
+            width=1,
         )
         y += head_h
         desc_x = (
             pad
-            + 8
+            + scale_px(8, s)
             + max(int(draw.textlength(cmd, font=body_f)) for cmd, _ in rows)
-            + 32
+            + scale_px(32, s)
         )
         for i, (cmd, desc) in enumerate(rows):
-            draw.text((pad + 8, y), cmd, font=body_f, fill=INK)
+            draw.text((pad + scale_px(8, s), y), cmd, font=body_f, fill=INK)
             draw.text((desc_x, y), desc, font=body_f, fill=INK_SOFT)
             if i < len(rows) - 1:
                 # 行间细线（web .row 的 border-bottom，末行不留）
                 draw.line(
-                    (pad, y + row_h - 6, _WIDTH - pad, y + row_h - 6),
+                    (
+                        pad,
+                        y + row_h - scale_px(6, s),
+                        width - pad,
+                        y + row_h - scale_px(6, s),
+                    ),
                     fill=LINE_SOFT,
                     width=1,
                 )
             y += row_h
         y += sec_gap
 
-    draw.text((pad, height - pad - 28), _FOOTER, font=small_f, fill=MUTED)
+    draw.text((pad, height - pad - scale_px(28, s)), _FOOTER, font=small_f, fill=MUTED)
 
     buf = io.BytesIO()
     img.save(buf, format="PNG")

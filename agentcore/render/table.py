@@ -26,7 +26,14 @@ from PIL import Image, ImageDraw, ImageFont
 
 from agentcore.render import fonts as fonts_mod
 from agentcore.render.branding import add_brand_bar
-from agentcore.render.style import INK, LINE_SOFT, PAPER, PAPER_2
+from agentcore.render.style import (
+    INK,
+    LINE_SOFT,
+    PAPER,
+    PAPER_2,
+    font_scale,
+    scale_px,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,14 +57,17 @@ _TABLE_LINE = re.compile(r"^\s*\|.*\|\s*$")
 _SEP_LINE = re.compile(r"^\s*\|?(\s*:?-{2,}:?\s*\|)+(\s*:?-{2,}:?\s*)?\|?\s*$")
 
 # 渲染参数
-_BASE_FONT_SIZE = 16
-_MIN_FONT_SIZE = 10
-_CELL_PAD_X = 12
-_CELL_PAD_Y = 8
+# 字号倍率在 import 期固定（同 text_card）：_MAX_WIDTH 不缩放，超宽表仍按
+# 原有自适应逻辑缩回，不会因放大字号产生超宽图。
+_SCALE = font_scale()
+_BASE_FONT_SIZE = scale_px(16, _SCALE)
+_MIN_FONT_SIZE = scale_px(10, _SCALE)
+_CELL_PAD_X = scale_px(12, _SCALE)
+_CELL_PAD_Y = scale_px(8, _SCALE)
 _MAX_WIDTH = 1600  # 超过则缩小字号（QQ 端超宽图会被压缩得看不清）
 # 配色统一走 WebUI（/agent-web）黑白点阵 token（agentcore/render/style.py）：
 # 表头墨底纸字、数据行墨字、行间 1px 弱线、1px 墨线外框——不再是深蓝表头+斑马纹
-_TITLE_GAP = 14  # 标题区每行附加间距（像素）
+_TITLE_GAP = scale_px(14, _SCALE)  # 标题区每行附加间距（像素）
 
 # 规模护栏（评审 M-1）
 _MAX_ROWS = 100  # 行数上限，超出截断并注明
@@ -401,7 +411,7 @@ def render_table_png(
     line_h = int(font.size) + 2 * _CELL_PAD_Y
     # 标题区（`#` 行）：墨色文字 + 左侧墨色色条，字号比正文大 6px
     try:
-        title_font = _load_font(int(font.size) + 6, font_path)
+        title_font = _load_font(int(font.size) + scale_px(6, _SCALE), font_path)
     except Exception:
         title_font = font
     title_line_h = int(title_font.size) + _TITLE_GAP

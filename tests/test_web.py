@@ -1332,7 +1332,7 @@ class TestSettingsSchema:
         assert items["SUPERUSERS"]["risk"] == "danger"
 
     def test_all_env_and_yaml_writable(self, monkeypatch, tmp_path):
-        """P3/P5：213 个 env + 36 个 yaml 全部可见且 writable=True。
+        """P3/P5：214 个 env + 36 个 yaml 全部可见且 writable=True。
 
         "全部可写"是 P3 的核心契约：危险键靠护栏 + 写入前确认挡住，而不是靠
         "不可写"。这条锁的是**响应体口径**（页面拿不到 writable=True 就渲染
