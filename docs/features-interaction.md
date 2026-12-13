@@ -512,7 +512,7 @@ Web 导入条目）——
   由 API 返回 schema 动态渲染（不再前后端各手抄一份白名单）
 - `config.yaml` 另有 36 个标量项（`agent` / `archive` / `backup` / `rag` / `push`），
   同样由 `config_yaml.py` 的 `YAML_SPECS` 驱动；`push.jobs` 这类列表只展示、不可逐键编辑
-- **2026-12-11 起 213 个 env 键 + 36 个 yaml 标量项全部可写**（历史 `writable=False` 标注保留为
+- **2026-12-11 起 214 个 env 键 + 36 个 yaml 标量项全部可写**（历史 `writable=False` 标注保留为
   痕迹，由模块末尾 `dataclasses.replace` 统一打开）；真正的闸门是护栏与写入前的影响说明（见下）
 - **凭据与端点/URL 类（21 个 secret）出键名、label、description 与"是否已设置"，`value` 恒为 `null`**
   （不回长度、末位或片段）：编辑用密码框 + 显示/隐藏切换，**留空 = 不修改现有值**，
