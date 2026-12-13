@@ -28,11 +28,12 @@ import logging
 import re
 from dataclasses import dataclass, replace
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from agentcore import tz
 from agentcore.render import markdown as md
 from agentcore.render.branding import draw_brand_label
+from agentcore.render.fonts import _covers as _font_covers
 from agentcore.render.fonts import ensure_font_probed, font_for
 from agentcore.render.fonts import font as _font
 from agentcore.render.style import (
@@ -94,6 +95,42 @@ _CONTROL_RE = re.compile(r"[\x00-\x08\x0e-\x1f\x7f]")
 _PLAIN_COLUMNS = re.compile(r" {2,}")
 _TABLE_SEPARATOR_CELL = re.compile(r"^:?-{2,}:?$")
 _HEADING_RE = re.compile(r"^#{1,6}\s+(.*)$")
+
+# 斜体必须选真正的 italic 字面；Pillow 不会把常规字体自动变成斜体。
+# 与 fonts.py 的常规/粗体链分离，避免改变既有正文回落行为。
+_ITALIC_CANDIDATES = (
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Italic.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Italic.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSans-Italic.ttf",
+    "/usr/share/fonts/opentype/urw-base35/NimbusMonoPS-Italic.otf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSansOblique.ttf",
+)
+_italic_font_cache: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
+_italic_unsupported_warned = False
+
+
+def _font_for_span(text: str, size: int, *, bold: bool, italic: bool):
+    """按 span 的字重/字斜选字体；无斜体字面时明确告警并回落常规字体。"""
+    global _italic_unsupported_warned
+    regular = font_for(text, size, bold=bold)
+    if not italic:
+        return regular
+    for path in _ITALIC_CANDIDATES:
+        key = (path, size)
+        loaded = _italic_font_cache.get(key)
+        if loaded is None:
+            try:
+                loaded = ImageFont.truetype(path, size)
+            except OSError:
+                continue
+            _italic_font_cache[key] = loaded
+        if _font_covers(path, text):
+            return loaded
+    if not _italic_unsupported_warned:
+        logger.warning("text card: 当前字体链无斜体字面，斜体文本按常规字体渲染")
+        _italic_unsupported_warned = True
+    return regular
 
 
 @dataclass(frozen=True)
@@ -392,7 +429,7 @@ def _layout_spans(
     for span in spans:
         if not span.text:
             continue
-        font = font_for(span.text, size, bold=span.bold)
+        font = _font_for_span(span.text, size, bold=span.bold, italic=span.italic)
         for ch in span.text:
             cw = draw.textlength(ch, font=font)
             if current and width + cw > avail:
@@ -559,7 +596,7 @@ def _draw_styled_line(
     for span in line.spans:
         if not span.text:
             continue
-        font = font_for(span.text, line.size, bold=span.bold)
+        font = _font_for_span(span.text, line.size, bold=span.bold, italic=span.italic)
         width = draw.textlength(span.text, font=font)
         if span.highlight:
             draw.rectangle(

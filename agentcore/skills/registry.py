@@ -253,20 +253,32 @@ class SkillRegistry:
             return "Error: skill 执行失败，请稍后再试。"
 
     def is_allowed(
-        self, skill_name: str, user_id: str | None, group_id: str | None
+        self,
+        skill_name: str,
+        user_id: str | None,
+        group_id: str | None,
     ) -> bool:
         skill = self.skills.get(skill_name)
         if not skill:
             return False
         return self._is_allowed(skill, user_id, group_id)
 
-    def _sessions_allowed(self, skill: Skill, group_id: str | None) -> bool:
+    def _sessions_allowed(
+        self,
+        skill: Skill,
+        group_id: str | None,
+    ) -> bool:
         """where 轴：private 技能在群聊不可见；显式白名单可加开（只读类）。
 
         判据用调用参数 group_id（engine 在群聊/私聊分别传真实群号/None）；
         cron 的 agent_turn 同样带目标群 → 无人值守任务天然看不到运维技能
         （纵深：即使 cron 配置被改坏，它能调用的工具面也收窄）。
         """
+        if group_id == "__cron_multi_group__":
+            # M1：多目标群/群私混合上下文的 where 轴哨兵，绝不是私聊放行。
+            from agentcore.skills.registry import _group_extra_skills
+
+            return skill.name in _group_extra_skills()
         if not group_id:
             return True
         if skill.sessions != "private":
@@ -276,7 +288,10 @@ class SkillRegistry:
         return skill.name in _group_extra_skills()
 
     def _is_allowed(
-        self, skill: Skill, user_id: str | None, group_id: str | None
+        self,
+        skill: Skill,
+        user_id: str | None,
+        group_id: str | None,
     ) -> bool:
         if not self._sessions_allowed(skill, group_id):
             return False

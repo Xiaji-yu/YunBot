@@ -140,6 +140,9 @@ _login_lock_notified: set[str] = set()
 # 记账，跨窗口边界时同一码的第二次消费会落到新键上被放行（REVIEW
 # 26fec4d..3ce6e0a 的 M1，时钟推进复现实锤）。
 _used_confirms: dict[str, int] = {}
+# MCP 保存确认额外绑定「预览时已有的配置」；nonce -> (时间, 配置指纹)。
+# 只存在内存，绝不写盘/日志；与 _used_confirms 一同清理。
+_confirm_bases: dict[str, tuple[int, str]] = {}
 
 
 def _session_ttl_s() -> float:
@@ -1441,6 +1444,30 @@ def _write_warning(key: str, scope: str, spec, normalized: object) -> str:
             "此键已迁移到「模型」页的 provider 配置；此处写入等同直接改 .env，模型页仍是首选。"
         )
     return "；".join(parts)
+
+
+def _tts_endpoint_key_guard(key: str, value: object) -> str | None:
+    """H1（REVIEW-858afcc..909e19e）：Web 不允许单独换 TTS 端点。
+
+    settings 的 endpoint/key 是独立键，没有 providers 那种成对绑定；只改 URL
+    会让 load_config 沿用旧独立 key 并携带旧 key 给新端点。单次写入无法证明新 key
+    属于新端点，因此换端点要求经 SSH 成对修改。清空端点不携凭据，放行；
+    首次设置端点且当前没有独立 key 时也可放行。
+    """
+    if key != "AGENT_TTS_BASE_URL":
+        return None
+    if not str(value or "").strip():
+        return None
+    current = (_env_value_or_none("AGENT_TTS_BASE_URL") or "").strip().rstrip("/")
+    new = str(value).strip().rstrip("/")
+    if current == new:
+        return None
+    # endpoint 与 key 是两个独立键，单次写入无法证明 key 属于新端点；
+    # 已有 key 同样可能属于旧端点，因此换端点只允许经 SSH 成对修改。
+    # 首次设置端点且当前没有独立 key 时允许（load_config 不会携凭据）。
+    if not current and not (_env_value_or_none("AGENT_TTS_API_KEY") or "").strip():
+        return None
+    return "guard_tts_endpoint_change_requires_ssh"
 
 
 async def _context_guard(key: str, file_text: str, request: Request) -> str | None:
@@ -4268,7 +4295,7 @@ async function mcpPost(body) {
 }
 async function mcpTest(ev, id) {
   const done = setBusy(ev && ev.target && ev.target.closest("button"), "测试中…");
-  const res = await doPost("api/settings/mcp/servers", { action: "test", id: id });
+  const res = await doPost("api/settings/mcp/servers", { action: "test", id: id, allow_stdio_test: true });
   done();
   if (res.status !== 200) { toast("失败：" + (res.data.detail || JSON.stringify(res.data)), "err"); return; }
   toast(res.data.ok ? res.data.detail : (res.data.detail || "连接失败"), res.data.ok ? "ok" : "err");
@@ -7131,8 +7158,12 @@ def _mount_settings_write_routes(app, _auth) -> None:
                 # 簇开关关闭：与"文件/键冲突"同档 409
                 raise HTTPException(status_code=409, detail=reason) from e
             raise HTTPException(status_code=422, detail=reason) from e
-        # P3 上下文护栏：CIDR 必须含当前请求 IP、DATABASE_URL 必须连得上。
+        # P3 上下文护栏：CIDR 必须含当前请求 IP、DATABASE_URL 必须连得上；
+        # TTS 换端点必须同时提供新 key（H1，REVIEW-858afcc..909e19e）。
         # 放在 _validate_write 之后、两段分叉之前 —— 第一段与第二段各跑一次。
+        tts_err = _tts_endpoint_key_guard(key, normalized)
+        if tts_err:
+            raise HTTPException(status_code=400, detail=tts_err)
         guard_err = await _context_guard(key, file_text, request)
         if guard_err:
             raise HTTPException(status_code=400, detail=guard_err)
@@ -7668,6 +7699,35 @@ def _mount_search_provider_routes(app, _auth) -> None:
 def _mount_mcp_routes(app, _auth) -> None:
     """MCP server 配置：保存 / 删除 / 测试连接（凭据只写不回显）。"""
 
+    sensitive_headers = {
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "api-key",
+        "apikey",
+        "cookie",
+        "set-cookie",
+        "x-auth-token",
+        "x-access-token",
+        "x-session-token",
+        "x-secret-key",
+        "x-amz-security-token",
+        "x-goog-api-key",
+        "x-api-token",
+        "x-token",
+        "x-functions-key",
+        "x-csrf-token",
+        "x-xsrf-token",
+        "authentication",
+    }
+
+    def _is_sensitive_header(key) -> bool:
+        name = str(key).lower()
+        normalized = re.sub(r"[^a-z0-9]", "", name)
+        return name in sensitive_headers or normalized.endswith(
+            ("token", "secret", "password", "apikey", "authorization", "cookie")
+        )
+
     @app.post(
         f"{PREFIX}/api/settings/mcp/servers",
         dependencies=[Depends(_auth)],
@@ -7680,6 +7740,8 @@ def _mount_mcp_routes(app, _auth) -> None:
         if not isinstance(payload, dict):
             raise HTTPException(status_code=422, detail="not_an_object")
         action = str(payload.get("action") or "save").strip().lower()
+        if action not in {"test", "save", "delete"}:
+            raise HTTPException(status_code=422, detail="unknown_action")
         from agentcore.mcp.config import (
             MCPConfig,
             MCPConfigError,
@@ -7689,10 +7751,14 @@ def _mount_mcp_routes(app, _auth) -> None:
             validate_server,
         )
 
-        try:
-            cfg = load_config()
-        except MCPConfigError as e:
-            raise HTTPException(status_code=500, detail="mcp_config_invalid") from e
+        def _new_credentials(raw: dict) -> bool:
+            if isinstance(raw.get("token"), str) and raw["token"].strip():
+                return True
+            headers = raw.get("headers")
+            return isinstance(headers, dict) and any(
+                _is_sensitive_header(key) and isinstance(value, str) and value.strip()
+                for key, value in headers.items()
+            )
 
         def _ensure_endpoint_credentials(raw: dict, existing, merged: dict) -> None:
             if existing is None:
@@ -7703,16 +7769,13 @@ def _mount_mcp_routes(app, _auth) -> None:
             ).strip()
             if transport not in {"http", "sse"} or endpoint == existing.url:
                 return
-            has_credentials = bool(existing.token) or any(
-                key.lower() == "authorization" for key in existing.headers
+            has_credentials = bool(str(existing.token or "").strip()) or any(
+                _is_sensitive_header(key) and str(value or "").strip()
+                for key, value in existing.headers.items()
             )
-            explicit = bool(str(raw.get("token") or "").strip()) or bool(
-                payload.get("clear_token") or payload.get("clear_headers")
-            )
-            if isinstance(raw.get("headers"), dict) and any(
-                key.lower() == "authorization" for key in raw["headers"]
-            ):
-                explicit = True
+            # 空 Authorization / clear_token / clear_headers 都不是新凭据，
+            # 绝不能让旧 secret 跟到新端点。
+            explicit = _new_credentials(raw)
             if has_credentials and not explicit:
                 raise HTTPException(
                     status_code=409,
@@ -7723,7 +7786,8 @@ def _mount_mcp_routes(app, _auth) -> None:
             merged = dict(raw)
             if existing is None:
                 return merged
-            if not str(merged.get("token") or "").strip():
+            token = merged.get("token")
+            if token is None or (isinstance(token, str) and not token.strip()):
                 merged["token"] = "" if payload.get("clear_token") else existing.token
             if payload.get("clear_headers"):
                 merged["headers"] = {}
@@ -7731,9 +7795,10 @@ def _mount_mcp_routes(app, _auth) -> None:
                 merged["headers"] = dict(existing.headers)
             elif isinstance(merged.get("headers"), dict):
                 headers = dict(merged["headers"])
+                old_headers = {str(k).lower(): v for k, v in existing.headers.items()}
                 for key, value in list(headers.items()):
-                    if value == "" and key in existing.headers:
-                        headers[key] = existing.headers[key]
+                    if value == "" and str(key).lower() in old_headers:
+                        headers[key] = old_headers[str(key).lower()]
                 merged["headers"] = headers
             if payload.get("clear_env"):
                 merged["env"] = {}
@@ -7747,98 +7812,180 @@ def _mount_mcp_routes(app, _auth) -> None:
                 merged["env"] = env
             return merged
 
-        if action == "test":
-            raw = payload.get("server")
-            if not isinstance(raw, dict):
-                sid = str(payload.get("id") or "")
-                existing = cfg.by_id(sid)
-                if existing is None:
-                    raise HTTPException(status_code=404, detail="mcp_server_not_found")
-                server = existing
-            else:
-                existing = cfg.by_id(str(raw.get("id") or "").strip().lower())
-                merged = _merge_secrets(raw, existing)
-                _ensure_endpoint_credentials(raw, existing, merged)
-                try:
-                    server = validate_server(merged)
-                except MCPConfigError as e:
-                    raise HTTPException(status_code=422, detail=str(e)) from e
-            from agentcore.mcp.confirm import ConfirmationGate
-            from agentcore.mcp.drafts import DraftStore
-            from agentcore.mcp.manager import MCPManager
-            from agentcore.skills.registry import SkillRegistry
+        def _confirm_value(server) -> str:
+            data = server.to_dict()
 
-            probe = MCPManager(
-                [server],
-                SkillRegistry(),
-                ConfirmationGate(),
-                DraftStore(),
-                output_root=None,
-            )
-            await probe.start()
+            def digest(value) -> str:
+                text = str(value or "")
+                return hashlib.sha256(text.encode("utf-8")).hexdigest() if text else ""
+
+            # 用不可逆摘要绑定确切的凭据值，防止确认后被换值；
+            # secret 原文既不进入确认计算，也不进入审计/响应。
+            data["token"] = digest(server.token)
+            for field in ("headers", "env"):
+                if isinstance(data.get(field), dict):
+                    data[field] = {
+                        key: digest(value) for key, value in data[field].items()
+                    }
+            return json.dumps(data, sort_keys=True, ensure_ascii=False)
+
+        def _prepare(raw, existing):
+            if not isinstance(raw, dict):
+                raise HTTPException(status_code=422, detail="server_required")
+            merged = _merge_secrets(raw, existing)
+            _ensure_endpoint_credentials(raw, existing, merged)
             try:
-                await probe.wait_ready(timeout=server.connect_timeout + 5)
-                status = probe.public_status()[0]
-            finally:
-                await probe.stop()
-            ok = bool(status.get("connected"))
-            detail = "连接正常" if ok else "连接失败"
-            if ok:
-                detail += f"（tools={status.get('tools', 0)} resources={status.get('resources', 0)} prompts={status.get('prompts', 0)}）"
+                return validate_server(merged)
+            except MCPConfigError as e:
+                raise HTTPException(status_code=422, detail=str(e)) from e
+
+        def _config_fingerprint(server) -> str:
+            """内存中的完整配置指纹，只用于并发冲突比较，绝不写入响应/审计。"""
+            if server is None:
+                return ""
+            return json.dumps(server.to_dict(), sort_keys=True, ensure_ascii=False)
+
+        def _audit(key, preview, mode, nonce):
             from agentcore.diagnostics import record as _record
 
             _record(
                 "config_write",
-                key="mcp:test",
-                new=server.id,
-                mode="mcp-server-test",
+                key=key,
+                new=json.dumps(preview, ensure_ascii=False)[:200],
+                mode=mode,
                 source_ip=request.client.host if request.client else "",
+                confirm_nonce=nonce,
             )
-            return JSONResponse({"ok": ok, "detail": detail, "status": status})
 
-        if action == "save":
-            raw = payload.get("server")
-            if not isinstance(raw, dict):
-                raise HTTPException(status_code=422, detail="server_required")
-            existing = cfg.by_id(str(raw.get("id") or "").strip().lower())
-            merged = _merge_secrets(raw, existing)
-            _ensure_endpoint_credentials(raw, existing, merged)
-            try:
-                server = validate_server(merged)
-            except MCPConfigError as e:
-                raise HTTPException(status_code=422, detail=str(e)) from e
-            value_text = json.dumps(server.__dict__, sort_keys=True, ensure_ascii=False)
-            confirm_key = f"mcp:save:{server.id}"
-            preview = server.admin_view()
-        elif action == "delete":
-            sid = str(payload.get("id") or "")
-            if cfg.by_id(sid) is None:
-                raise HTTPException(status_code=404, detail="mcp_server_not_found")
-            value_text = f"delete:{sid}"
-            confirm_key = "mcp:delete"
-            preview = {"id": sid}
-        else:
-            raise HTTPException(status_code=422, detail="unknown_action")
-
-        token = str(payload.get("confirm_token") or "")
-        nonce = str(payload.get("confirm_nonce") or "")
-        if not token or not nonce:
-            nonce = secrets.token_hex(8)
-            return JSONResponse(
-                {
-                    "need_confirm": True,
-                    "confirm_token": _confirm_token(nonce, confirm_key, value_text),
-                    "confirm_nonce": nonce,
-                    "expires_in": _WRITE_WINDOW,
-                    "action": action,
-                    "preview": preview,
-                }
-            )
-        err = _consume_confirm(nonce, token, confirm_key, value_text)
-        if err:
-            raise HTTPException(status_code=400, detail=err)
-
+        # test 与 save/delete 共用确认/审计编排；配置读也放进写锁。
         async with _write_lock:
+            try:
+                cfg = load_config()
+            except MCPConfigError as e:
+                raise HTTPException(status_code=500, detail="mcp_config_invalid") from e
+
+            base_existing = None
+            if action == "delete":
+                sid = str(payload.get("id") or "")
+                if cfg.by_id(sid) is None:
+                    raise HTTPException(status_code=404, detail="mcp_server_not_found")
+                server = None
+                value_text = f"delete:{sid}"
+                confirm_key = "mcp:delete"
+                preview = {"id": sid}
+            else:
+                raw = payload.get("server")
+                if not isinstance(raw, dict):
+                    if action == "test":
+                        existing = cfg.by_id(str(payload.get("id") or ""))
+                        if existing is None:
+                            raise HTTPException(
+                                status_code=404, detail="mcp_server_not_found"
+                            )
+                        server = existing
+                    else:
+                        raise HTTPException(status_code=422, detail="server_required")
+                else:
+                    existing = cfg.by_id(str(raw.get("id") or "").strip().lower())
+                    base_existing = existing
+                    server = _prepare(raw, existing)
+                value_text = _confirm_value(server)
+                confirm_key = f"mcp:{action}:{server.id}"
+                preview = server.admin_view()
+                if action == "test" and server.transport == "stdio":
+                    if payload.get("allow_stdio_test") is not True:
+                        raise HTTPException(
+                            status_code=403,
+                            detail="mcp_stdio_test_requires_explicit_opt_in",
+                        )
+
+            token = str(payload.get("confirm_token") or "")
+            nonce = str(payload.get("confirm_nonce") or "")
+            if not token or not nonce:
+                nonce = secrets.token_hex(8)
+                now = int(time.time())
+                if action == "save":
+                    _confirm_bases[nonce] = (now, _config_fingerprint(base_existing))
+                for stale in [
+                    n for n, (t, _v) in _confirm_bases.items() if t < now - 600
+                ]:
+                    del _confirm_bases[stale]
+                return JSONResponse(
+                    {
+                        "need_confirm": True,
+                        "confirm_token": _confirm_token(nonce, confirm_key, value_text),
+                        "confirm_nonce": nonce,
+                        "expires_in": _WRITE_WINDOW,
+                        "action": action,
+                        "preview": preview,
+                    }
+                )
+            err = None
+            if action == "save":
+                base = _confirm_bases.get(nonce)
+                if base is not None and base[1] != _config_fingerprint(base_existing):
+                    _confirm_bases.pop(nonce, None)
+                    err = "mcp_config_changed_since_confirm"
+            if err is None:
+                err = _consume_confirm(nonce, token, confirm_key, value_text)
+            if err:
+                status = 409 if err == "mcp_config_changed_since_confirm" else 400
+                raise HTTPException(status_code=status, detail=err)
+            _confirm_bases.pop(nonce, None)
+
+            if action == "test":
+                if (
+                    payload.get("allow_stdio_test") is not True
+                    and server.transport == "stdio"
+                ):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="mcp_stdio_test_requires_explicit_opt_in",
+                    )
+                from agentcore.mcp.confirm import ConfirmationGate
+                from agentcore.mcp.drafts import DraftStore
+                from agentcore.mcp.manager import MCPManager
+                from agentcore.skills.registry import SkillRegistry
+
+                probe = MCPManager(
+                    [server],
+                    SkillRegistry(),
+                    ConfirmationGate(),
+                    DraftStore(),
+                    output_root=None,
+                )
+                await probe.start()
+                try:
+                    await probe.wait_ready(timeout=server.connect_timeout + 5)
+                    status = probe.public_status()[0]
+                finally:
+                    await probe.stop()
+                ok = bool(status.get("connected"))
+                detail = "连接正常" if ok else "连接失败"
+                if ok:
+                    detail += f"（tools={status.get('tools', 0)} resources={status.get('resources', 0)} prompts={status.get('prompts', 0)}）"
+                _audit(confirm_key, preview, "mcp-server-test", nonce)
+                return JSONResponse({"ok": ok, "detail": detail, "status": status})
+
+        # 确认期间可能又有写入：写锁内重读合并，拒绝非 secret 字段变更。
+        async with _write_lock:
+            try:
+                cfg = load_config()
+            except MCPConfigError as e:
+                raise HTTPException(status_code=500, detail="mcp_config_invalid") from e
+            if action == "save":
+                current_existing = cfg.by_id(server.id)
+                if _config_fingerprint(current_existing) != _config_fingerprint(
+                    base_existing
+                ):
+                    raise HTTPException(
+                        status_code=409, detail="mcp_config_changed_since_confirm"
+                    )
+                server = _prepare(payload["server"], current_existing)
+                if _confirm_value(server) != value_text:
+                    raise HTTPException(
+                        status_code=409, detail="mcp_config_changed_since_confirm"
+                    )
             path = config_path()
             backup = None
             try:
@@ -7846,7 +7993,7 @@ def _mount_mcp_routes(app, _auth) -> None:
                     bdir = Path(os.getenv("AGENT_WEB_BACKUP_DIR", "data/backups"))
                     bdir.mkdir(parents=True, exist_ok=True)
                     stamp = time.strftime("%Y%m%d-%H%M%S")
-                    backup = bdir / f"mcp-servers-{stamp}.json"
+                    backup = bdir / f"mcp-servers-{stamp}-{time.time_ns()}.json"
                     _atomic_copy_0600(path, backup)
                     olds = sorted(
                         bdir.glob("mcp-servers-*.json"),
@@ -7867,16 +8014,7 @@ def _mount_mcp_routes(app, _auth) -> None:
                 save_config(cfg, path)
             except OSError as e:
                 raise _write_os_error(e) from e
-        from agentcore.diagnostics import record as _record
-
-        _record(
-            "config_write",
-            key=confirm_key,
-            new=json.dumps(preview, ensure_ascii=False)[:200],
-            mode="mcp-server",
-            source_ip=request.client.host if request.client else "",
-            confirm_nonce=nonce,
-        )
+        _audit(confirm_key, preview, "mcp-server", nonce)
         return JSONResponse(
             {
                 "ok": True,

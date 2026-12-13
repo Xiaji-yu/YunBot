@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import time
 
 import pytest
 
@@ -59,6 +60,24 @@ def test_unclosed_markers_stay_literal():
     text = md.plain_text(spans)
     assert "**没有收尾" in text
     assert "`没有收尾" in text
+
+
+def test_unclosed_wiki_openers_are_bounded_and_literal():
+    text = "[[" * 6000
+    started = time.perf_counter()
+    spans = md.parse_inline(text)
+    elapsed = time.perf_counter() - started
+    assert md.plain_text(spans) == text
+    assert elapsed < 0.5, f"未闭合 wiki 标记解析耗时 {elapsed:.3f}s"
+
+
+def test_wiki_link_window_preserves_normal_rendering():
+    spans = md.parse_inline("[[Note|别名]] and [[unclosed")
+    assert md.plain_text(spans) == "别名 and [[unclosed"
+    assert any(s.link and s.text == "别名" for s in spans)
+    # 超长目标不再尝试正则重扫，按普通文本保留。
+    long_link = "[[" + "x" * (md._MAX_WIKI_LINK_CHARS + 1) + "]]"
+    assert md.plain_text(md.parse_inline(long_link)) == long_link
 
 
 def test_preprocess_obsidian():

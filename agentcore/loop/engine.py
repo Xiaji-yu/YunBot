@@ -259,6 +259,24 @@ def _canonical_args_text(args: Any) -> str:
         return repr(args)
 
 
+def _redact_mcp_config_tokens(value: Any) -> Any:
+    """mcp_config_save 的 token 是凭据；递归掩码，不依赖模型使用的键形状。"""
+    if isinstance(value, dict):
+        return {
+            key: (
+                "<mcp token hidden>"
+                if str(key).lower() == "token"
+                else _redact_mcp_config_tokens(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_mcp_config_tokens(item) for item in value]
+    if not isinstance(value, dict):
+        return {"arguments": "<mcp arguments hidden>"}
+    return value
+
+
 def _redact_mcp_args(func_name: str, args: Any) -> Any:
     """MCP 长正文/编码值与 TTS 正文不进历史与日志。"""
     if func_name == _TTS_SKILL_NAME:
@@ -267,7 +285,11 @@ def _redact_mcp_args(func_name: str, args: Any) -> Any:
         raw = _canonical_args_text(args)
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
         return {"text": f"<tts text {len(raw)} chars sha256={digest}>"}
-    if not func_name.startswith(_MCP_SKILL_PREFIX) or not isinstance(args, dict):
+    if not func_name.startswith(_MCP_SKILL_PREFIX):
+        return args
+    if func_name == "mcp_config_save":
+        return _redact_mcp_config_tokens(args)
+    if not isinstance(args, dict):
         return args
     redacted = dict(args)
     for key, value in list(redacted.items()):
@@ -299,13 +321,17 @@ def _history_tool_calls(tool_calls: list[dict]) -> list[dict]:
         try:
             args = json.loads(func.get("arguments") or "{}")
         except Exception:
-            if name == _TTS_SKILL_NAME:
+            if name in {_TTS_SKILL_NAME, "mcp_config_save"}:
                 raw = str(func.get("arguments") or "")
                 digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
                 func["arguments"] = json.dumps(
                     {
-                        "text": (
-                            f"<tts arguments unparseable {len(raw)} chars "
+                        (
+                            "text"
+                            if name == _TTS_SKILL_NAME
+                            else name.replace("_", " ")
+                        ): (
+                            f"<{name} arguments unparseable {len(raw)} chars "
                             f"sha256={digest}>"
                         )
                     },
@@ -554,6 +580,34 @@ def _estimate_tokens(text: str) -> int:
         return 0
     cjk = len(_CJK_RE.findall(text))
     return cjk + (len(text) - cjk) // 4
+
+
+def _reserve_chat_budget() -> tuple[bool, str, tuple[Any, object | None] | None]:
+    """调用 LLM 前做账号级并发预占（M6）。
+
+    老测试/替身预算可能只实现 ``chat_blocked``，此时保持兼容；真实预算返回
+    ``(预算对象, 结算句柄)``，调用方必须在 finally 中释放，失败/取消都不滞留。
+    """
+    budget = get_budget()
+    reserve = getattr(budget, "reserve_chat", None)
+    if reserve is None:
+        # 兼容只实现 chat_blocked 的旧预算替身；原有入口/每步检查保持不变，
+        # 不能在调用点额外重复计数（某些测试用调用次数模拟预算翻转）。
+        return True, "", None
+    ok, handle = reserve()
+    if ok:
+        return True, "", (budget, handle)
+    blocked, reason = budget.chat_blocked()
+    return False, reason, None
+
+
+def _release_chat_budget(reservation: tuple[Any, object | None] | None) -> None:
+    if reservation is None:
+        return
+    budget, handle = reservation
+    release = getattr(budget, "release_chat", None)
+    if release is not None:
+        release(handle)
 
 
 def _should_extract_facts(message: str) -> bool:
@@ -1401,10 +1455,56 @@ class AgentEngine:
     ) -> tuple[str | None, int | None]:
         """把旧摘要与新掉出窗口的消息压缩成一份摘要。
 
-        返回 ``(摘要文本, 实际喂给摘要器的最后一条消息 id)``；失败/无有效行返回
+        返回 ``(摘要文本, 完整喂入的最后一条消息 id)``；失败/无有效行返回
         ``(None, None)``——水位不动，下次再试（不伤主流程）。
+
+        H7：长消息按 ``_SUMMARY_LINE_MAX_CHARS`` 拆成多行，不能再截掉尾部却
+        把整条 id 标为已摘要。若单条消息本身超过行数上限，则分多次 LLM 调用
+        续喂并合并摘要；任一批失败都不返回部分结果，水位保持不动以免重复落痕。
         """
-        lines: list[tuple[int, str]] = []
+        prompt = (
+            "你是对话摘要器。把「已有摘要」与「新对话」合并为一份连贯的要点摘要：\n"
+            "保留用户偏好、重要事实、已达成的结论、未决问题；\n"
+            "丢弃寒暄与过程性细节；不超过 500 字；只输出摘要正文，不要任何解释。"
+        )
+
+        async def _ask(previous: str, fed: list[str]) -> str | None:
+            messages = [
+                {"role": "system", "content": prompt},
+                {
+                    "role": "user",
+                    "content": f"【已有摘要】\n{previous or '（无）'}\n\n【新对话】\n"
+                    + "\n".join(fed),
+                },
+            ]
+            ok, reason, reservation = _reserve_chat_budget()
+            if not ok:
+                logger.info("rolling summary skipped by budget gate (%s)", reason)
+                return None
+            try:
+                resp = await self.llm.chat(messages, max_tokens=self.summary_max_tokens)
+                choices = resp.get("choices")
+                first = (choices or [{}])[0]
+                text = (first.get("message") or {}).get("content") or ""
+                text = self._safe_text(text).strip()
+                if not text:
+                    logger.warning(
+                        "rolling summary produced empty text (finish_reason=%s, "
+                        "max_tokens=%s); summary watermark not advanced",
+                        first.get("finish_reason"),
+                        self.summary_max_tokens,
+                    )
+                    return None
+                return text
+            except Exception:
+                logger.warning(
+                    "rolling summary failed; keeping old watermark", exc_info=True
+                )
+                return None
+            finally:
+                _release_chat_budget(reservation)
+
+        groups: list[tuple[int, list[str]]] = []
         for m in msgs:
             mid = m.get("id")
             role_key = m.get("role")
@@ -1415,56 +1515,53 @@ class AgentEngine:
             )
             content = (m.get("content") or "").strip()
             if mid is None or not role or not content:
-                continue  # tool 过程性消息（或无 id）不进摘要
+                continue
             if len(content) > _SUMMARY_LINE_MAX_CHARS:
-                content = content[: _SUMMARY_LINE_MAX_CHARS - 1] + "…"
-            lines.append((int(mid), f"{role}：{content}"))
-        if not lines:
+                chunks = [
+                    content[i : i + _SUMMARY_LINE_MAX_CHARS]
+                    for i in range(0, len(content), _SUMMARY_LINE_MAX_CHARS)
+                ]
+                lines = [
+                    f"{role}：{chunk}"
+                    + (
+                        f"〔长消息分段 {i + 1}/{len(chunks)}〕"
+                        if len(chunks) > 1
+                        else ""
+                    )
+                    for i, chunk in enumerate(chunks)
+                ]
+            else:
+                lines = [f"{role}：{content}"]
+            groups.append((int(mid), lines))
+        if not groups:
             return None, None
-        prompt = (
-            "你是对话摘要器。把「已有摘要」与「新对话」合并为一份连贯的要点摘要：\n"
-            "保留用户偏好、重要事实、已达成的结论、未决问题；\n"
-            "丢弃寒暄与过程性细节；不超过 500 字；只输出摘要正文，不要任何解释。"
-        )
-        # H1（REVIEW-c472e56..733f57e）：超出行数上限时喂**最旧**的一段、水位只推进
-        # 到实际入参的最后一条 id。此前是 `lines[-200:]` 留最新丢最旧、水位却越过全部
-        # backlog——被丢出的最旧消息被永久标记为已摘要（静默丢失）。剩余积压下轮续摘。
-        fed = lines[:_SUMMARY_MAX_LINES]
-        messages = [
-            {"role": "system", "content": prompt},
-            {
-                "role": "user",
-                "content": f"【已有摘要】\n{old_summary or '（无）'}\n\n【新对话】\n"
-                + "\n".join(line for _, line in fed),
-            },
-        ]
-        try:
-            resp = await self.llm.chat(messages, max_tokens=self.summary_max_tokens)
-            choices = resp.get("choices")
-            first = (choices or [{}])[0]
-            text = (first.get("message") or {}).get("content") or ""
-            text = self._safe_text(text).strip()
-            if not text:
-                # 推理型模型（step-3.7-flash 等）会把整个 max_tokens 耗在思维链上，
-                # 返回**空 content + finish_reason=length**。旧实现在此静默返回
-                # (None, None)：水位永远不推进、旧摘要（可能是几周前的垃圾片段）
-                # 持续注入 prompt，而日志里一行记录都没有——线上实测 session 71
-                # 的摘要从 09-30 起卡死两周、内容只剩 27 字（2026-10-13）。
-                # 与 distill_max_tokens 同源教训：输出上限别给太小。
-                logger.warning(
-                    "rolling summary produced empty text (finish_reason=%s, "
-                    "max_tokens=%s); summary watermark not advanced",
-                    first.get("finish_reason"),
-                    self.summary_max_tokens,
-                )
-                return None, None
-            return text, fed[-1][0]
-        except Exception:
-            # 摘要失败只影响"长期上下文压缩"，绝不能影响当轮回复；水位不动，下次再试
-            logger.warning(
-                "rolling summary failed; keeping old watermark", exc_info=True
-            )
-            return None, None
+
+        # H1：行数超限时只喂最旧的一整批消息，水位停在完整喂入的末条 id。
+        fed_groups: list[tuple[int, list[str]]] = []
+        line_count = 0
+        for mid, lines in groups:
+            if line_count + len(lines) > _SUMMARY_MAX_LINES:
+                if not fed_groups:
+                    # 单条长消息自身超过行数上限：本轮分多次调用喂完它，
+                    # 之后才允许推进该 id（尾部因此不会永久丢失）。
+                    fed_groups.append((mid, lines))
+                break
+            fed_groups.append((mid, lines))
+            line_count += len(lines)
+
+        fed = [line for _, lines in fed_groups for line in lines]
+        if len(fed) > _SUMMARY_MAX_LINES:
+            merged: str | None = None
+            for start in range(0, len(fed), _SUMMARY_MAX_LINES):
+                batch = fed[start : start + _SUMMARY_MAX_LINES]
+                text = await _ask(merged or old_summary, batch)
+                if text is None:
+                    return None, None
+                merged = text
+            return merged, fed_groups[-1][0]
+
+        text = await _ask(old_summary, fed)
+        return text, fed_groups[-1][0] if text is not None else None
 
     async def _maybe_roll_summary(
         self, session_id: str, kept: list[dict], context: dict | None = None
@@ -1473,9 +1570,10 @@ class AgentEngine:
 
         触发条件：保留窗口之外还有未摘要的消息（水位 < 保留窗口起点−1）。
         摘要覆盖范围 = (水位, 保留窗口起点) 开区间——含超出取数窗口的更早消息，
-        由 `get_session_messages_between` 补漏。水位只推进到**实际喂给摘要器**
-        的最后一条消息 id（H1，REVIEW-c472e56..733f57e），输入超限时剩余积压
-        下轮续摘。注意：摘要 LLM 调用串行在当轮回复之前，积压大的轮次会被
+        由 `get_session_messages_between` 补漏。水位只推进到**完整喂给摘要器**
+        的最后一条消息 id（H1，REVIEW-c472e56..733f57e）；长消息拆块续喂
+        （H7，REVIEW-858afcc..909e19e），尾部未喂完时不动该 id。输入超限时
+        剩余积压下轮续摘。注意：摘要 LLM 调用串行在当轮回复之前，积压大的轮次会被
         顺延其耗时——「绝不影响当轮回复」指失败语义，不含延迟。
         """
         is_trusted = bool((context or {}).get("trusted_channel"))
@@ -1640,11 +1738,19 @@ class AgentEngine:
         # 调用方（nudge.clip_at_sentence）负责，这里只保证"装得下思考+正文"。
         budget = max(int(max_tokens or 0), _PROACTIVE_MIN_OUTPUT_TOKENS)
 
+        ok, reason, reservation = _reserve_chat_budget()
+        if not ok:
+            logger.info(
+                "nudge: budget hard gate reached before generation (%s)", reason
+            )
+            return ""
         try:
             data = await self.llm.chat(messages, max_tokens=budget)
         except Exception:
             logger.exception("nudge: generation failed")
             return ""
+        finally:
+            _release_chat_budget(reservation)
         choices = data.get("choices") if isinstance(data, dict) else None
         if not choices:
             logger.warning("nudge: LLM returned empty choices")
@@ -1987,6 +2093,12 @@ class AgentEngine:
                 # （线上实测 2026-10-02，群 6675****，review/FIX-images-lost-after-tool-call.md）
                 messages[image_msg_index] = {"role": "user", "content": user_message}
             step_started = time.monotonic()
+            ok, reason, reservation = _reserve_chat_budget()
+            if not ok:
+                logger.warning(
+                    "budget: hard gate reservation denied at step %s, aborting", step
+                )
+                return await _abort_turn(session_id, reason)
             try:
                 response = await self.llm.chat(messages, tools=active_schemas)
             except Exception:
@@ -1996,6 +2108,8 @@ class AgentEngine:
                     tz.format_duration(time.monotonic() - step_started),
                 )
                 return _failure_text("LLM 调用失败，请稍后再试。")
+            finally:
+                _release_chat_budget(reservation)
 
             choices = response.get("choices")
             if not choices:
@@ -2469,40 +2583,52 @@ class AgentEngine:
                 "budget: hard gate reached before final answer call (%s)", reason
             )
         else:
-            final_started = time.monotonic()
-            final_content = ""
-            try:
-                messages.append({"role": "user", "content": _FINAL_ANSWER_NUDGE})
-                final = await self.llm.chat(messages, tools=None)
-                choices = final.get("choices") or []
-                if choices:
-                    choice = choices[0].get("message") or {}
-                    final_content = _strip_imitated_time_prefix(
-                        self._safe_text(choice.get("content") or "").strip()
-                    ).strip()
-                    if final_content and choices[0].get("finish_reason") == "length":
-                        # 收尾没有后续补全机会：截断要明说，不能当完整答案
-                        final_content += "…（回答因长度上限被截断）"
-            except Exception:
-                logger.exception("final answer attempt failed after tool loop")
-            logger.info(
-                "final answer after tool loop: %s | content=%r",
-                tz.format_duration(time.monotonic() - final_started),
-                log_text(final_content, 200) if final_content else None,
-            )
-            if final_content:
+            ok, reason, reservation = _reserve_chat_budget()
+            if not ok:
+                logger.info(
+                    "budget: hard gate reservation denied before final answer (%s)",
+                    reason,
+                )
+            else:
+                final_started = time.monotonic()
+                final_content = ""
                 try:
-                    await self.memory.append_message(
-                        session_id, "assistant", final_content
-                    )
+                    messages.append({"role": "user", "content": _FINAL_ANSWER_NUDGE})
+                    final = await self.llm.chat(messages, tools=None)
+                    choices = final.get("choices") or []
+                    if choices:
+                        choice = choices[0].get("message") or {}
+                        final_content = _strip_imitated_time_prefix(
+                            self._safe_text(choice.get("content") or "").strip()
+                        ).strip()
+                        if (
+                            final_content
+                            and choices[0].get("finish_reason") == "length"
+                        ):
+                            # 收尾没有后续补全机会：截断要明说，不能当完整答案
+                            final_content += "…（回答因长度上限被截断）"
                 except Exception:
-                    logger.exception("memory append failed for final answer")
-                if self.growth is not None and not unattended:
+                    logger.exception("final answer attempt failed after tool loop")
+                finally:
+                    _release_chat_budget(reservation)
+                logger.info(
+                    "final answer after tool loop: %s | content=%r",
+                    tz.format_duration(time.monotonic() - final_started),
+                    log_text(final_content, 200) if final_content else None,
+                )
+                if final_content:
                     try:
-                        await self.growth.maybe_trigger(user_id, session_id)
+                        await self.memory.append_message(
+                            session_id, "assistant", final_content
+                        )
                     except Exception:
-                        logger.exception("growth trigger failed")
-                return final_content
+                        logger.exception("memory append failed for final answer")
+                    if self.growth is not None and not unattended:
+                        try:
+                            await self.growth.maybe_trigger(user_id, session_id)
+                        except Exception:
+                            logger.exception("growth trigger failed")
+                    return final_content
 
         if last_step_empty:
             # 最后一步是空响应：真正的死因是"模型没吐内容"，不是步数耗尽

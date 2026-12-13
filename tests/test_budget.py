@@ -132,6 +132,25 @@ class TestCostBudgetLogic:
         blocked, reason = hard.chat_blocked()
         assert blocked is True and "预算" in reason
 
+    def test_chat_reservations_are_atomic_and_releasable(self, tmp_path):
+        """M6：在途预占必须计入硬闸，释放后额度才能再次使用。"""
+        b = CostBudget(root=tmp_path, daily_tokens=100, enforce=True)
+
+        ok, first = b.reserve_chat()
+        assert ok and first is not None
+        assert b.chat_blocked()[0] is True, "在途预占应让并发调用看到预算已占满"
+        assert b.reserve_chat() == (False, None)
+
+        b.release_chat(first)
+        assert b.chat_blocked() == (False, "")
+        ok, second = b.reserve_chat()
+        assert ok and second is not None
+        b.record("chat", prompt_tokens=60)
+        b.release_chat(second)
+        ok, third = b.reserve_chat()
+        assert ok and third is not None, "结算后按真实剩余额度重新预占"
+        b.release_chat(third)
+
     def test_no_budget_never_blocks_without_writing_disk(self, tmp_path):
         b = CostBudget(root=tmp_path, daily_tokens=0, enforce=True)
         assert b.chat_blocked() == (False, "")

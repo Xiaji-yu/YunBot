@@ -185,6 +185,16 @@ def _guard_key(key: str, s: str) -> None:
             raise ValueValidationError("guard_url_invalid")
     if key in _PATH_KEYS:
         guard_path(s)
+    if key == "AGENT_2FA_SECRET_FILE":
+        # H4（REVIEW-858afcc..909e19e）：2FA secret 是专用数据文件，不能指向
+        # dotenv / YAML 配置。损坏 secret 的再生路径会原子替换目标文件。
+        target = Path(s)
+        if (
+            target.name.lower() == ".env"
+            or target.name.lower().startswith(".env.")
+            or target.suffix.lower() in {".yaml", ".yml", ".db", ".sqlite", ".sqlite3"}
+        ):
+            raise ValueValidationError("guard_2fa_secret_dedicated_file_required")
     if key in _CIDR_KEYS:
         for item in (x.strip() for x in s.split(",")):
             if not item:

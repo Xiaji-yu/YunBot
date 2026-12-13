@@ -168,7 +168,11 @@ def _default_service_user(repo: Path) -> str | None:
 
 
 def render_unit(
-    repo: Path, venv_py: Path, run_as: str | None = None, user_mode: bool = False
+    repo: Path,
+    venv_py: Path,
+    run_as: str | None = None,
+    user_mode: bool = False,
+    agent_config: str | None = None,
 ) -> str:
     """渲染 systemd unit。**不含任何密钥**（EnvironmentFile 指向 .env）。
 
@@ -186,6 +190,14 @@ def render_unit(
     for name in (".env", "config.yaml"):
         if (repo / name).exists():
             read_write_paths.append(str(repo / name))
+    # M15：文档部署把 AGENT_CONFIG 指向仓库外；ProtectSystem=strict 下必须显式
+    # 加入可写面。Web 写 YAML 走 atomic_write（同目录临时文件 + os.replace），
+    # 仅放行文件本身仍会在替换时失败，因此放行其父目录。相对路径按 repo 解析。
+    if agent_config:
+        config_path = Path(agent_config).expanduser()
+        if not config_path.is_absolute():
+            config_path = repo / config_path
+        read_write_paths.append(str(config_path.resolve().parent))
     read_write_line = " ".join(read_write_paths)
     return f"""[Unit]
 Description=yunbot (QQ Agent: NoneBot2 reverse-WS + agentcore)
@@ -627,7 +639,15 @@ def cmd_systemd(
         _fail(".env 不存在（unit 的 EnvironmentFile 指向它）——先跑 env 子命令")
         return 1
     try:
-        unit = render_unit(REPO_ROOT, py, run_as=run_as, user_mode=user_mode)
+        env = read_env_file(ENV_FILE)
+        agent_config = os.environ.get("AGENT_CONFIG") or env.get("AGENT_CONFIG") or ""
+        unit = render_unit(
+            REPO_ROOT,
+            py,
+            run_as=run_as,
+            user_mode=user_mode,
+            agent_config=agent_config,
+        )
     except ValueError as exc:
         _fail(str(exc))
         _hint("system 级安装用 --run-as <仓库属主/普通用户>；或用 --user")

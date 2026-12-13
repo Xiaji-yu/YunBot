@@ -231,12 +231,29 @@ async def distill_from_memory(
     watermark = kb_watermark
     latest_message_id: int | None = None
     try:
-        latest_message_id = int(await store.latest_message_id() or 0)
+        latest_value = await store.latest_message_id()
+        if latest_value is None:
+            # 契约是整数（空库返回 0）；None 表示查询无结果，不能折算成 0。
+            logger.warning("distill: latest_message_id returned no value")
+        else:
+            latest_message_id = int(latest_value)
     except Exception:
         logger.exception("distill: latest_message_id failed; keeping stored watermark")
     if first_run:
+        if latest_message_id is None:
+            # M18：首跑取不到最新 id 时不能把“失败”当成 0，否则存量群聊会被
+            # 整体回灌。保持未初始化状态，下轮数据库恢复后再跳过历史。
+            logger.warning(
+                "distill: first-run latest_message_id unavailable; "
+                "skipping this run without persisting a watermark"
+            )
+            return {
+                "status": "skipped",
+                "reason": "latest message id unavailable",
+                "watermark": 0,
+            }
         # 首跑：从「现在」开始，存量历史（可能含私聊）不回灌
-        watermark = latest_message_id or 0
+        watermark = latest_message_id
         logger.info(
             "distill: first run, watermark starts at %s (存量历史不回灌)", watermark
         )
@@ -600,7 +617,10 @@ async def _collect_messages(
 
     archive = getattr(store, "archive", None)
     arch_rows: list[dict] = []
-    if archive is not None:
+    if archive is not None and not read_failed:
+        # H5：archive.read_since 返回的是“最近 N 条”，不是连续区间。DB 抖动时
+        # 它可能从最新行反扫得到 id 4/5，而未确认的 id 2/3 永久被水位越过。
+        # 因此 DB 读取失败时禁用归档回退，宁可本轮空转重试，也不跨未确认区间。
         try:
             arch_rows = archive.read_since(watermark, limit=batch)
             if not include_private:
@@ -613,6 +633,10 @@ async def _collect_messages(
 
     if not archive:
         return db_rows, "db", read_failed
+    if read_failed:
+        # DB 失败时上面已禁用回退；archive 自身失败时同样不能把不完整并集
+        # 当成完整批次推进水位。
+        return db_rows, "db+archive(read failed)", read_failed
     if not db_rows:
         return arch_rows, "archive", read_failed
     # 去重（同一 id 以库为准）后按 id 排序，保持时间顺序

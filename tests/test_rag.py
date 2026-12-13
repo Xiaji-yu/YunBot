@@ -663,6 +663,25 @@ class TestDistill:
         assert "沙箱白名单" in prompt
 
     @pytest.mark.asyncio
+    async def test_first_run_latest_id_failure_is_fail_closed(self, monkeypatch):
+        """M18：首跑 latest_message_id 失败不能用 0 回灌存量历史。"""
+        store = InMemoryMemoryStore()
+        sid = await store.resolve_session("u1", "g1")
+        await store.append_message(sid, "user", "存量群聊历史不应回灌" * 20)
+
+        async def _latest_down():
+            raise RuntimeError("database transient failure")
+
+        monkeypatch.setattr(store, "latest_message_id", _latest_down)
+        llm = FakeLLM(_tc("主题", ["沙箱白名单要逐参数校验"]))
+        result = await distill_from_memory(llm, store, FakeEmbedding(), min_chars=10)
+
+        assert result["status"] == "skipped"
+        assert result["reason"] == "latest message id unavailable"
+        assert await store.kb_last_digest_watermark() == 0
+        assert llm.calls == [], "首跑水位未确认前不能读取/蒸馏任何历史"
+
+    @pytest.mark.asyncio
     async def test_private_messages_are_not_distilled_by_default(self):
         """M1：私聊内容默认不进公共蒸馏，需显式 include_private=True 放开。"""
         store = InMemoryMemoryStore()
@@ -761,6 +780,48 @@ class TestDistill:
             store, 0, 200, include_private=True
         )
         assert [r["id"] for r in rows_all] == [1, 2, 3]
+
+    @pytest.mark.asyncio
+    async def test_db_failure_does_not_use_archive_to_skip_unknown_ids(
+        self, monkeypatch
+    ):
+        """H5：archive 返回最近 N 条而非连续区间，DB 失败时不得推进水位。"""
+        store = InMemoryMemoryStore()
+        sid = await store.resolve_session("u1", "g1")
+        seed = await store.append_message(sid, "user", "已蒸馏历史")
+        await store.kb_add_source(
+            name="水位线种子", kind="distill", meta={"last_message_id": seed}
+        )
+        store.archive = _FakeArchive(
+            [
+                {
+                    "id": 4,
+                    "session_id": "s4",
+                    "role": "user",
+                    "content": "跨越缺失区间的归档消息",
+                    "group_id": "g1",
+                },
+                {
+                    "id": 5,
+                    "session_id": "s5",
+                    "role": "assistant",
+                    "content": "最新归档消息",
+                    "group_id": "g1",
+                },
+            ]
+        )
+
+        async def _db_down(*args, **kwargs):
+            raise RuntimeError("database transient failure")
+
+        monkeypatch.setattr(store, "messages_after", _db_down)
+        llm = FakeLLM(_tc("主题", ["沙箱白名单要逐参数校验"]))
+        result = await distill_from_memory(llm, store, FakeEmbedding(), min_chars=10)
+
+        assert result["status"] == "skipped"
+        assert result["watermark"] == seed
+        assert await store.kb_last_digest_watermark() == seed
+        assert llm.calls == [], "未确认区间不能送进 LLM 并被标记为已处理"
 
     @pytest.mark.asyncio
     async def test_extra_terms_masked_in_transcript_and_chunks(self, monkeypatch):

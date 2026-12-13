@@ -466,6 +466,18 @@ class TestUncertainSendError:
 
         assert not is_uncertain_send_error(ValueError("bad arg"))
 
+    def test_http_non_2xx_is_uncertain(self):
+        """H6：HTTP 非 2xx（至少 5xx）不得当作确定未发出。"""
+        from agentcore.skills.file_sender import is_uncertain_send_error
+
+        request = httpx.Request("POST", "https://example.invalid/upload")
+        for status in (400, 404, 429, 500, 503):
+            response = httpx.Response(status, request=request)
+            err = httpx.HTTPStatusError(
+                "http error", request=request, response=response
+            )
+            assert is_uncertain_send_error(err), status
+
 
 # ==========================================================================
 # H1（REVIEW-6ec3f7c..a36ea1d）：断连家族必须归「结果不确定」

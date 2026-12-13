@@ -3,6 +3,18 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
+## [1.8.1] - 2026-12-14
+
+### 修复
+
+- **MCP 安全边界**：Web 测试/保存/删除统一先确认后执行，凭据护栏覆盖常见敏感头且空值不再被当作新凭据；stdio 测试默认拒绝，显式 `allow_stdio_test: true` 才进入确认。远端 tool/schema 元数据按不可信数据转义，不再直接进入提示词；只读免确认改为管理员显式名单 `AGENT_MCP_READ_ONLY_TOOLS=server:tool,server:*`（默认空，fail-closed），不采信 `readOnlyHint`。分页增加页数/条目/cursor 上限，配置写入口读锁与并发冲突校验，token 在工具历史/日志中脱敏，sampling 受并发预算约束。
+- **凭据与配置**：Web 不允许单独更换 TTS 端点（需 SSH 成对修改端点与独立 key）；2FA secret 文件拒绝指向 `.env`/YAML/数据库且运行时拒绝符号链接，损坏回落不再覆盖配置。MCP 保存确认绑定预览时配置，防止并发写覆盖。
+- **记忆与出站可靠性**：归档数据库瞬时失败不再回退并推进水位；蒸馏首跑无法取得最新消息时暂停；超长消息分段完整送入摘要；HTTP 5xx/应用层失败按不确定送达处理，避免降级重发造成双发；聊天 LLM 并发预算改为原子预占。
+- **定时任务多目标投递**：媒体与文本真实回执逐目标汇总，部分失败/不确定不再误报成功或整轮重跑；运行中撤目标会复核，已发送回执保留；修复多目标群权限轴、搜索分类误判、一次性任务被旧执行误停用。
+- **TTS 与渲染资源**：配额预留/释放移出事件循环并支持取消回滚；跨日冷却与用户容量有界；SILK 解码按 PCM 上限分块拒绝；Markdown 未闭合 wiki 链接不再触发平方级回溯；斜体文本选择真实 italic 字面；出站 history 容量有界。
+- **部署与备份**：U 盘冷备纳入默认/自定义 MCP 配置，人格路径与运行时一致；自更新回滚仅覆盖代码/依赖，数据库迁移前进时拒绝自动 reset 旧代码；systemd 支持外置 `AGENT_CONFIG` 父目录写入；修复容器入口循环与 compose 重复挂载。
+- **依赖安全**：`opentelemetry-api` 下限提升至 `1.45.2`（GHSA-mf5v-w3w3-f6cg），由 `uv lock` 重新生成锁定版本。
+
 ## [1.8.0] - 2026-12-13
 
 ### 新增
@@ -51,7 +63,7 @@
 
 ### 新增
 
-- **TTS 云 MVP 与独立语音页**：新增 provider 无关的 `text_to_speech` 技能与「语音」Web 标签；默认关闭，私聊仅超管、群聊独立白名单，支持 SILK_V3 语音投递、限额、临时文件清理与凭据/正文日志脱敏。语音页复用现有设置 schema 与两段确认写入，状态摘要不回端点或凭据。
+- **TTS 云 MVP 与独立语音页**：新增 provider 无关的 `text_to_speech` 技能与「语音」Web 标签；默认关闭，私聊仅超管、群聊独立白名单，支持 SILK_V3 语音投递、限额、临时文件清理；TTS 入参正文在工具历史与日志中替换为长度/SHA-256 摘要，状态摘要不回端点或凭据（不代表模型上下文中的原文被删除）。语音页复用现有设置 schema 与两段确认写入。
 - **自动语音概率与 QQ 命令**：普通聊天回复可按 0–100% 概率自动改发语音；superuser 可通过 `/tts on|off|N`（兼容 `温度 N` / `temp N`）即时修改并持久化。显式 TTS 与自动语音按轮次去重；确定失败回落文字，结果不确定时不补发、不重发，并以 `TTS_SEND_UNCERTAIN` WARNING 显式标记发送失败。
 - **TTS 配置项**：新增 `AGENT_TTS_ENABLED`、`AGENT_TTS_MODEL`、`AGENT_TTS_VOICE`、`AGENT_TTS_BASE_URL`、`AGENT_TTS_API_KEY`、`AGENT_TTS_ALLOWED_GROUPS`、`AGENT_TTS_VOICE_PROBABILITY`、`AGENT_TTS_MAX_CHARS`、`AGENT_TTS_ACCOUNT_COOLDOWN`、`AGENT_TTS_USER_COOLDOWN`、`AGENT_TTS_GROUP_DAILY_CHARS`、`AGENT_TTS_GLOBAL_DAILY_CHARS`、`AGENT_TTS_PROVIDER_TIMEOUT`、`AGENT_TTS_DEADLINE`、`AGENT_TTS_MAX_AUDIO_MB`、`AGENT_TTS_USAGE_FILE`。
 
@@ -91,7 +103,7 @@
 ### 新增
 
 - **通用 MCP 客户端**：支持 Streamable HTTP / SSE / stdio 多 server，动态注册 `mcp_<server>_<tool>`；覆盖 tools、resources、prompts、completions、资源订阅，以及 sampling、roots、elicitation 回调。
-- **MCP 安全交互**：仅超级管理员私聊/群聊可用，每次远端调用按 user+chat 自然语言确认；cron/unattended 拒绝，MCP 返回统一围栏，读调用可重试、写调用结果不确定绝不重发。
+- **MCP 安全交互**：仅超级管理员私聊/群聊可用，除本地显式只读名单外每次远端调用按 user+chat 自然语言确认（不采信服务端只读 hint）；cron/unattended 拒绝，MCP 返回统一围栏，读调用可重试、写调用结果不确定绝不重发。
 - **长正文与二进制引用**：新增一次性草稿句柄与工作区文件引用，长正文/base64 不进入工具参数、历史和日志；超长结果与图片/音频落工作区并返回路径。
 - **配置与文档**：新增 `data/state/mcp-servers.json`（0600）与 `AGENT_MCP_CONFIG_FILE`，提供配置示例和 `docs/features-mcp.md`；首版不含 OAuth 与 Web 管理面板。
 

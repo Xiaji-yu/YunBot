@@ -9,9 +9,11 @@
 from __future__ import annotations
 
 import io
+import logging
 
 import pytest
 
+from agentcore.render import markdown as md
 from agentcore.render import table
 from agentcore.render import text_card as tc
 
@@ -79,6 +81,73 @@ class TestRenderTextCard:
         result = tc.render_text_card_png("正文", title="标" * 200, now=1790026700.0)
         assert result.png is not None
         assert _open(result.png).width == tc.W
+
+
+class TestItalicFonts:
+    def test_italic_span_uses_italic_face_when_available(self, monkeypatch):
+        from agentcore.render import fonts
+
+        regular = fonts.font(tc.BODY_SIZE)
+        italic_path = "/usr/share/fonts/opentype/urw-base35/NimbusMonoPS-Italic.otf"
+        monkeypatch.setattr(tc, "_ITALIC_CANDIDATES", (italic_path,))
+        monkeypatch.setattr(tc, "_italic_font_cache", {})
+        monkeypatch.setattr(tc, "_italic_unsupported_warned", False)
+        monkeypatch.setattr(tc, "font_for", lambda *_a, **_k: regular)
+        chosen = tc._font_for_span("Abc", tc.BODY_SIZE, bold=False, italic=True)
+        assert chosen is not regular, "斜体必须换用真正的 italic 字面"
+        assert "Italic" in chosen.path
+        assert (
+            tc._font_for_span("Abc", tc.BODY_SIZE, bold=False, italic=False) is regular
+        )
+
+    def test_missing_italic_face_warns_and_falls_back(self, monkeypatch, caplog):
+        from agentcore.render import fonts
+
+        regular = fonts.font(tc.BODY_SIZE)
+        monkeypatch.setattr(tc, "_ITALIC_CANDIDATES", ("/nonexistent/Italic.ttf",))
+        monkeypatch.setattr(tc, "_italic_font_cache", {})
+        monkeypatch.setattr(tc, "_italic_unsupported_warned", False)
+        monkeypatch.setattr(tc, "font_for", lambda *_a, **_k: regular)
+        with caplog.at_level(logging.WARNING, logger="agentcore.render.text_card"):
+            assert (
+                tc._font_for_span("Abc", tc.BODY_SIZE, bold=False, italic=True)
+                is regular
+            )
+        assert "无斜体字面" in caplog.text
+
+    def test_drawing_italic_uses_selected_font(self, monkeypatch):
+        from agentcore.render import fonts
+
+        regular = fonts.font(tc.BODY_SIZE)
+        italic = fonts.font(tc.BODY_SIZE + 1)
+        monkeypatch.setattr(
+            tc,
+            "_font_for_span",
+            lambda text, size, **kw: italic if kw["italic"] else regular,
+        )
+        seen = []
+
+        class _Draw:
+            def textlength(self, _text, font=None):
+                return 10.0
+
+            def text(self, pos, text, font=None, **_kwargs):
+                seen.append(font)
+
+            def rectangle(self, *_args, **_kwargs):
+                pass
+
+            def line(self, *_args, **_kwargs):
+                pass
+
+        tc._draw_styled_line(
+            _Draw(),
+            tc.StyledLine((md.Span("a", italic=True), md.Span("b"))),
+            0,
+            0,
+            100,
+        )
+        assert seen == [italic, regular]
 
 
 class TestTableBlocks:

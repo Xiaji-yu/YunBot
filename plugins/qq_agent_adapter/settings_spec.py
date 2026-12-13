@@ -2443,6 +2443,16 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         cluster="advanced",
     ),
     EnvSpec(
+        "AGENT_MCP_READ_ONLY_TOOLS",
+        "str",
+        "高级",
+        "MCP 只读免确认名单",
+        "逗号分隔 server:tool 或 server:*；默认空 = 全部远端调用需确认，不采信服务端 readOnlyHint；改后重启生效",
+        "",
+        live=False,
+        cluster="advanced",
+    ),
+    EnvSpec(
         "AGENT_2FA_SECRET_FILE",
         "str",
         "高级",

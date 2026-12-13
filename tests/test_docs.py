@@ -107,6 +107,13 @@ def test_has_intent(text, expected):
     assert config.has_intent(text) is expected
 
 
+def test_module_docstring_matches_http_support():
+    from agentcore.docs import fetch
+
+    assert "公网 http/https" in fetch.__doc__
+    assert "只接受公网 https" not in fetch.__doc__
+
+
 def test_normalize_doc_url_keeps_scheme():
     """协议端私聊文件通道给 http IP 直连；不能强升 https（IP 无证书）。"""
     from agentcore.docs.fetch import normalize_doc_url

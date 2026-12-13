@@ -139,37 +139,38 @@ class TTSService:
             reservation: Reservation | None = None
             audio_bytes = 0
             try:
+                # 配额预留不可被 deadline 中途取消：线程会继续写盘，而调用方
+                # 丢失 Reservation 就无法回滚。同步实现原本也不可中断。
+                try:
+                    reservation = await self._store(cfg).reserve_async(
+                        prepared.chars,
+                        user_id=uid,
+                        group_id=gid,
+                        account_cooldown=cfg.account_cooldown,
+                        user_cooldown=cfg.user_cooldown,
+                        group_daily_chars=cfg.group_daily_chars,
+                        global_daily_chars=cfg.global_daily_chars,
+                    )
+                except LimitError as exc:
+                    if exc.reason == "account_cooldown":
+                        message = f"账号语音冷却中，约 {exc.retry_after}s 后再试。"
+                    elif exc.reason == "user_cooldown":
+                        message = f"你的语音冷却中，约 {exc.retry_after}s 后再试。"
+                    elif exc.reason == "group_daily_chars":
+                        message = "本群今日语音字数已用完。"
+                    else:
+                        message = "今日语音字数已用完。"
+                    result = TTSResult(STATUS_REJECTED, message)
+                    self._log(prepared, result.status, user_id=uid, group_id=gid)
+                    return result
+                except UsageError:
+                    logger.warning("TTS 用量记录不可用，已 fail-closed")
+                    result = TTSResult(
+                        STATUS_REJECTED, "语音用量记录不可用，已拒绝合成。"
+                    )
+                    self._log(prepared, result.status, user_id=uid, group_id=gid)
+                    return result
                 async with asyncio.timeout(cfg.deadline):
-                    try:
-                        reservation = self._store(cfg).reserve(
-                            prepared.chars,
-                            user_id=uid,
-                            group_id=gid,
-                            account_cooldown=cfg.account_cooldown,
-                            user_cooldown=cfg.user_cooldown,
-                            group_daily_chars=cfg.group_daily_chars,
-                            global_daily_chars=cfg.global_daily_chars,
-                        )
-                    except LimitError as exc:
-                        if exc.reason == "account_cooldown":
-                            message = f"账号语音冷却中，约 {exc.retry_after}s 后再试。"
-                        elif exc.reason == "user_cooldown":
-                            message = f"你的语音冷却中，约 {exc.retry_after}s 后再试。"
-                        elif exc.reason == "group_daily_chars":
-                            message = "本群今日语音字数已用完。"
-                        else:
-                            message = "今日语音字数已用完。"
-                        result = TTSResult(STATUS_REJECTED, message)
-                        self._log(prepared, result.status, user_id=uid, group_id=gid)
-                        return result
-                    except UsageError:
-                        logger.warning("TTS 用量记录不可用，已 fail-closed")
-                        result = TTSResult(
-                            STATUS_REJECTED, "语音用量记录不可用，已拒绝合成。"
-                        )
-                        self._log(prepared, result.status, user_id=uid, group_id=gid)
-                        return result
-
                     try:
                         audio = await self._client(cfg, prepared.text)
                         audio_bytes = len(audio)
@@ -178,7 +179,7 @@ class TTSService:
                     except TTSClientError as exc:
                         if exc.definitely_not_synthesized and reservation is not None:
                             try:
-                                reservation.release()
+                                await reservation.store.release_async(reservation)
                             except UsageError:
                                 logger.warning("TTS 配额回滚失败")
                         status = (

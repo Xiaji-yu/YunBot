@@ -129,6 +129,28 @@ def config_path() -> Path:
     return Path((os.getenv(CONFIG_FILE_ENV) or "").strip() or _DEFAULT_PATH)
 
 
+def read_only_tools_from_env() -> tuple[tuple[str, str], ...]:
+    """管理员显式免确认名单：``AGENT_MCP_READ_ONLY_TOOLS=server:tool,server:*``。
+
+    远端 annotations 不参与授权；未配置时返回空集合（fail-closed）。
+    非法条目忽略并告警，不让脏配置意外放行。
+    """
+    raw = os.getenv("AGENT_MCP_READ_ONLY_TOOLS") or ""
+    out: set[tuple[str, str]] = set()
+    for item in raw.split(","):
+        server_id, sep, tool_name = item.strip().partition(":")
+        if (
+            not sep
+            or not _ID_RE.fullmatch(server_id)
+            or not tool_name
+            or len(tool_name) > 128
+        ):
+            logger.warning("MCP read-only allowlist entry ignored (invalid format)")
+            continue
+        out.add((server_id, tool_name))
+    return tuple(sorted(out))
+
+
 def resolve_env_ref(value: str) -> str:
     """解析 ``env:NAME``；非引用原样返回。缺失变量返回空串（fail-closed）。"""
     text = (value or "").strip()

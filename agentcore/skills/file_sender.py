@@ -10,6 +10,7 @@ import httpx
 
 from agentcore.outbound_errors import is_uncertain_send_error
 from agentcore.outbound_files import note_sent_file
+from agentcore.skills.delivery_receipts import delivery_allowed, record_delivery
 from agentcore.skills.registry import SkillRegistry
 from agentcore.workspace.utils import is_superuser
 
@@ -140,6 +141,12 @@ async def send_markdown_file_to_targets(
         parsed.append((target, kind, ident))
     results: list[tuple[str, str]] = []
     for target, kind, ident in parsed:
+        # H8/M2：逐目标真实回执；运行中撤目标时零投递，不让 sink 把媒体摘要
+        # 当成普通正文再发一遍。
+        if not delivery_allowed(target):
+            record_delivery(target, "blocked", "target_revoked")
+            results.append((target, f"{FILE_SEND_FAILED_PREFIX} 目标已撤销"))
+            continue
         if kind == "group":
             result = await send_markdown_file(
                 user_id, content, filename, group_id=ident, bot=bot
@@ -149,6 +156,16 @@ async def send_markdown_file_to_targets(
                 ident, content, filename, group_id=None, bot=bot
             )
         results.append((target, result))
+        state = _file_result_state(result)
+        record_delivery(
+            target,
+            state,
+            ""
+            if state == "sent"
+            else "delivery_uncertain"
+            if state == "uncertain"
+            else "delivery_failed",
+        )
     return _summarize_file_results(results)
 
 

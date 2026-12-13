@@ -1028,6 +1028,37 @@ class TestOutboundThrottle:
         assert th.wait_for("group:1") <= 60.0
 
     @pytest.mark.asyncio
+    async def test_global_history_is_bounded_with_frozen_clock(self):
+        th = OutboundThrottle(
+            min_interval=0.0,
+            global_min_interval=0.0,
+            per_window=0,
+            clock=lambda: 1000.0,
+            sleep=_never_advancing_sleep,
+        )
+        for i in range(outbound._MAX_HISTORY_ENTRIES + 100):
+            await th.acquire(f"group:{i}")
+        assert len(th._global.history) <= outbound._MAX_HISTORY_ENTRIES
+
+    @pytest.mark.asyncio
+    async def test_global_history_expires_after_window(self):
+        state = {"t": 1000.0}
+        th = OutboundThrottle(
+            min_interval=0.0,
+            global_min_interval=0.0,
+            per_window=0,
+            window=10.0,
+            clock=lambda: state["t"],
+            sleep=_never_advancing_sleep,
+        )
+        for _ in range(5):
+            await th.acquire("group:1")
+        assert len(th._global.history) == 5
+        state["t"] += 11.0
+        await th.acquire("group:1")
+        assert list(th._global.history) == [1011.0]
+
+    @pytest.mark.asyncio
     async def test_wait_for_does_not_record(self):
         ft = FakeTime()
         th = OutboundThrottle(
@@ -1310,6 +1341,69 @@ class TestFileUncertainM6:
             if name in ("send_group_msg", "send_group_forward_msg", "send_forward_msg")
         ]
         assert bot.delivered == []
+
+    @pytest.mark.asyncio
+    async def test_group_upload_http_500_does_not_resend_text(self, monkeypatch):
+        """H6：群文件 5xx 可能已上传，降级发全文会双发。"""
+        import httpx
+
+        monkeypatch.setenv("AGENT_REPLY_SINGLE_MAX", "100")
+        monkeypatch.setenv("AGENT_REPLY_FORWARD_MAX", "200")
+        request = httpx.Request("POST", "https://example.invalid/upload_group_file")
+        response = httpx.Response(500, request=request)
+        err = httpx.HTTPStatusError("server error", request=request, response=response)
+        bot = FakeBot(group_upload_error=err)
+
+        mode = await deliver_reply(
+            bot,
+            kind="group",
+            ident=1,
+            text=long_text(500),
+            self_id="10001",
+            throttle=no_wait_throttle(),
+        )
+
+        assert mode == outbound.MODE_FILE_UNCONFIRMED
+        assert not [
+            name
+            for name in bot.apis()
+            if name in ("send_group_msg", "send_group_forward_msg", "send_forward_msg")
+        ], "不得再发文本/转发作为降级"
+        assert bot.delivered == []
+
+    @pytest.mark.asyncio
+    async def test_forward_http_500_does_not_try_alternate_api(self):
+        """H6：转发 5xx 已不确定，不能再试备用 API 造成双发。"""
+        import httpx
+
+        request = httpx.Request("POST", "https://example.invalid/forward")
+        err = httpx.HTTPStatusError(
+            "server error",
+            request=request,
+            response=httpx.Response(500, request=request),
+        )
+
+        class Bot:
+            def __init__(self):
+                self.apis = []
+
+            async def call_api(self, api, **kwargs):
+                self.apis.append(api)
+                raise err
+
+        bot = Bot()
+        status = await outbound._try_forward(
+            bot,
+            "group",
+            1,
+            ["a", "b"],
+            "10001",
+            "助手",
+            no_wait_throttle(),
+        )
+
+        assert status == outbound.FORWARD_UNCERTAIN
+        assert bot.apis == ["send_group_forward_msg"]
 
     @pytest.mark.asyncio
     async def test_private_file_timeout_does_not_resend_text(self, monkeypatch):

@@ -73,7 +73,7 @@ log "dump: $DUMP (${age_h}h) -> $DEST"
 # 权限由 systemd 的 UMask=0077 兜底（ext4 上落 0600，见 usb-backup.service）。
 RSYNC=(rsync -rt --modify-window=2 --no-perms --no-owner --no-group)
 rm -rf -- "$TMP"
-mkdir -p "$TMP/personas" "$TMP/data"
+mkdir -p "$TMP/data"
 
 "${RSYNC[@]}" "$DUMP" "$TMP/$DUMP_NAME"
 # 配置源二选一（2026-10-28 JSON 化）：新部署在 config/agent.json，老部署在 .env。
@@ -135,11 +135,12 @@ if [ -f "$SCHEMA_SRC" ]; then
 else
   log "WARN: 本地备份缺少 schema sidecar，U 盘冷备不带版本信息（restore 版本守卫不可用）"
 fi
-# 人格在 data/personas/（2026-10-29 移出 workspace 沙箱写面）。旧的
-# agentcore/personas/*.md 是包内模板，不是运行时人格，别再把空 glob 当内容，
-# 也别让 IO 错误被 `2>/dev/null || true` 吞掉（M15）
+# 人格在 data/personas/（2026-10-29 移出 workspace 沙箱写面）。冷的落点与运行时
+# 保持一致，恢复时直接拷回 data/personas/，不再需要根级 personas/ 的手工映射（L5）。
+# 旧的 agentcore/personas/*.md 是包内模板，不是运行时人格，别再把空 glob 当内容，
+# 也别让 IO 错误被 `2>/dev/null || true` 吞掉（M15）。
 if [ -d "$SRC/data/personas" ]; then
-  "${RSYNC[@]}" "$SRC/data/personas/" "$TMP/personas/"
+  "${RSYNC[@]}" "$SRC/data/personas/" "$TMP/data/personas/"
 else
   log "WARN: 未找到 data/personas，冷备不包含人格"
 fi
@@ -164,6 +165,50 @@ for f in llm-providers.json search-providers.json 2fa-secret.json; do
     log "WARN: 未找到 data/state/$f 或 data/$f，冷备不包含它"
   fi
 done
+
+# MCP 配置默认在 data/state/mcp-servers.json，也允许 AGENT_MCP_CONFIG_FILE 指向
+# 任意绝对/相对路径。绝不 source .env（其中可能有任意 shell 片段），只解析这一个键。
+# 冷备统一落到 data/mcp-servers.json；自定义路径在日志与恢复文档里给出映射。
+MCP_CONFIG_SRC=""
+MCP_CONFIG_VALUE="${AGENT_MCP_CONFIG_FILE:-}"
+# 进程环境优先；否则按当前选中的配置源解析。JSON 部署的真实配置在
+# config/agent.env（由 compose_init 注入），只读 $SRC/.env 会静默漏备。
+if [ -z "$MCP_CONFIG_VALUE" ]; then
+  case "$CONFIG_SRC" in
+    .env) MCP_ENV_FILE="$SRC/.env" ;;
+    config/agent.json) MCP_ENV_FILE="$SRC/config/agent.env" ;;
+    *) MCP_ENV_FILE="" ;;
+  esac
+fi
+if [ -z "$MCP_CONFIG_VALUE" ] && [ -n "${MCP_ENV_FILE:-}" ] && [ -f "$MCP_ENV_FILE" ]; then
+  MCP_CONFIG_VALUE="$(sed -n \
+    -e 's/^[[:space:]]*export[[:space:]]*AGENT_MCP_CONFIG_FILE[[:space:]]*=[[:space:]]*//p' \
+    -e 's/^AGENT_MCP_CONFIG_FILE[[:space:]]*=[[:space:]]*//p' \
+    "$MCP_ENV_FILE" | tail -1)"
+  MCP_CONFIG_VALUE="${MCP_CONFIG_VALUE%\"}"
+  MCP_CONFIG_VALUE="${MCP_CONFIG_VALUE#\"}"
+  MCP_CONFIG_VALUE="${MCP_CONFIG_VALUE%\'}"
+  MCP_CONFIG_VALUE="${MCP_CONFIG_VALUE#\'}"
+fi
+if [ -n "$MCP_CONFIG_VALUE" ]; then
+  case "$MCP_CONFIG_VALUE" in
+    /*) MCP_CONFIG_SRC="$MCP_CONFIG_VALUE" ;;
+    *) MCP_CONFIG_SRC="$SRC/$MCP_CONFIG_VALUE" ;;
+  esac
+  if [ ! -f "$MCP_CONFIG_SRC" ]; then
+    log "ERROR: AGENT_MCP_CONFIG_FILE 指向的文件不存在，拒绝打缺 MCP 配置的冷备：$MCP_CONFIG_SRC"
+    exit 1
+  fi
+  log "MCP 配置：$MCP_CONFIG_SRC -> data/mcp-servers.json（恢复时按 AGENT_MCP_CONFIG_FILE 映射）"
+elif p="$(state_file mcp-servers.json)"; then
+  MCP_CONFIG_SRC="$p"
+else
+  log "WARN: 未找到 data/state/mcp-servers.json 或 data/mcp-servers.json，冷备不包含 MCP 配置"
+fi
+if [ -n "$MCP_CONFIG_SRC" ]; then
+  "${RSYNC[@]}" "$MCP_CONFIG_SRC" "$TMP/data/mcp-servers.json"
+  REQUIRED_FILES+=(data/mcp-servers.json)
+fi
 for d in archive workspace budget skills cron; do
   [ -d "$SRC/data/$d" ] && "${RSYNC[@]}" "$SRC/data/$d/" "$TMP/data/$d/"
 done

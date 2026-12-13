@@ -8,7 +8,9 @@ total_tokens），由 LLMClient 与 EmbeddingClient 在响应处理处上报本�
 - **软预算**：设了每日 token 预算时，`/status` 展示用量与余量，首次到达打 WARNING
 - **硬闸门**：再加 `AGENT_BUDGET_ENFORCE=1`，超限后新的聊天轮次（engine.run）与蒸馏
   （kb.digest）直接返回预算提示；对话进行中的 tool-loop **每一步也会复查并中止**
-  （否则一轮最多还能再打 max_iterations 次 LLM）。次日按日键自动恢复
+  （否则一轮最多还能再打 max_iterations 次 LLM）。engine 的每次 LLM 调用还会做
+  进程内并发预占（M6），失败/取消后释放，避免两个在途调用累计越过日预算。
+  次日按日键自动恢复
 - **成本估算**：配置单价（元/百万 token）后 `/status` 可展示当日估算成本
 """
 
@@ -186,6 +188,9 @@ class CostBudget:
         self._loaded_month: str | None = None
         self._loaded_sig: tuple[int, int, int] | None = None
         self._days: dict[str, dict] = {}
+        # M6：在途 LLM 调用的保守预占。与账本分离结算，避免 provider 的
+        # record_chat_usage 与预占重复计数；只保护本进程内的账号级并发。
+        self._chat_pending: dict[object, tuple[str, int]] = {}
 
     # ---------- 持久化（按月一个 JSON，.part + os.replace 原子写） ----------
     def _month_file(self, month: str) -> Path:
@@ -476,23 +481,85 @@ class CostBudget:
             )
         return out
 
+    def _pending_chat_tokens(self, day_key: str) -> int:
+        return sum(
+            amount
+            for pending_day, amount in self._chat_pending.values()
+            if pending_day == day_key
+        )
+
+    def reserve_chat(
+        self, estimated_tokens: int | None = None
+    ) -> tuple[bool, object | None]:
+        """为一次 LLM 调用预占当日预算，返回 ``(成功, 结算句柄)``。
+
+        M6：旧实现只 ``chat_blocked()`` 检查已结算用量，两个并发调用都能在
+        used=0 时通过，随后各记 60 token 把 100 的预算推到 120。这里在同一个
+        进程内锁下检查“已用量 + 在途预占”，默认预占全部剩余额度（等价于
+        账号级单在途配额）；调用方必须在 ``finally`` 中 ``release_chat``。
+
+        预占不写入持久化账本：真实 usage 由 LLMClient 正常上报，结算时只释放
+        预估，避免双计。跨进程并发不在此保护范围内（账号级指单 bot 进程）。
+        """
+        if not (self.enforce and self.daily_tokens > 0):
+            return True, None
+        now = tz.today_date()
+        day_key = now.isoformat()
+        with _PROCESS_LOCK:
+            day = self._day(now)
+            used = day["prompt"] + day["completion"]
+            remaining = self.daily_tokens - used - self._pending_chat_tokens(day_key)
+            if remaining <= 0:
+                logger.info(
+                    "budget: chat reservation blocked (used=%d pending=%d limit=%d)",
+                    used,
+                    self._pending_chat_tokens(day_key),
+                    self.daily_tokens,
+                )
+                return False, None
+            amount = (
+                remaining if estimated_tokens is None else max(0, int(estimated_tokens))
+            )
+            if amount > remaining:
+                logger.info(
+                    "budget: chat reservation too large (estimate=%d remaining=%d)",
+                    amount,
+                    remaining,
+                )
+                return False, None
+            handle = object()
+            self._chat_pending[handle] = (day_key, amount)
+            return True, handle
+
+    def release_chat(self, handle: object | None) -> None:
+        """释放一次 LLM 调用的预占；失败/取消路径必须调用，不会死锁。"""
+        if handle is None:
+            return
+        with _PROCESS_LOCK:
+            self._chat_pending.pop(handle, None)
+
     def chat_blocked(self) -> tuple[bool, str]:
-        """硬闸门：enforce 开启且当日对话 token 达到预算时返回 (True, 用户提示)。
+        """硬闸门：enforce 开启且当日对话 token（含在途预占）达到预算时阻断。
 
         提示文案**不含**具体 token 数字（评审 L12）：这条文本会直接发给任何群成员，
         内部用量/预算档位只应出现在管理员可见的 ``/status`` 与管理日志里。
         """
         if not (self.enforce and self.daily_tokens > 0):
             return False, ""
-        day = self._day(tz.today_date())
-        used = day["prompt"] + day["completion"]
-        if used >= self.daily_tokens:
-            logger.info(
-                "budget: chat blocked by hard gate (%d/%d tokens)",
-                used,
-                self.daily_tokens,
-            )
-            return True, "（今日 LLM 预算已用完，服务明日自动恢复。）"
+        now = tz.today_date()
+        day_key = now.isoformat()
+        with _PROCESS_LOCK:
+            day = self._day(now)
+            used = day["prompt"] + day["completion"]
+            pending = self._pending_chat_tokens(day_key)
+            if used + pending >= self.daily_tokens:
+                logger.info(
+                    "budget: chat blocked by hard gate (used=%d pending=%d limit=%d)",
+                    used,
+                    pending,
+                    self.daily_tokens,
+                )
+                return True, "（今日 LLM 预算已用完，服务明日自动恢复。）"
         return False, ""
 
     def estimate_cost(self) -> float | None:
