@@ -40,6 +40,8 @@ CHANGELOG = REPO_ROOT / "CHANGELOG.md"
 REVIEW_DIR = REPO_ROOT / "review"
 WORKFLOW = REVIEW_DIR / "REVIEW-WORKFLOW.md"
 BACKLOG = REPO_ROOT / "BACKLOG.md"
+README = REPO_ROOT / "README.md"
+DOCS_DIR = REPO_ROOT / "docs"
 AGENTS_MD = REPO_ROOT / "AGENTS.md"
 
 # BACKLOG 头部的机器生成计数块（``--write-stats`` 只重写两标记之间的内容）
@@ -105,19 +107,19 @@ def check_placement() -> list[str]:
 
 
 def check_doc_map() -> list[str]:
-    """AGENTS.md §6 文档地图引用的文件必须存在（防文档自身断链）。"""
-    if not AGENTS_MD.is_file():
-        return []
-    text = AGENTS_MD.read_text(encoding="utf-8")
-    if "## 6. 文档地图" not in text:
-        return ["AGENTS.md 缺少 §6 文档地图一节"]
-    section = text.split("## 6. 文档地图", 1)[1].split("\n## ", 1)[0]
+    """README 文档索引必须覆盖全部 docs 主题文档（防断链与漏登记）。"""
+    if not README.is_file():
+        return ["README.md 不存在，无法校验文档索引"]
+    text = README.read_text(encoding="utf-8")
+    links = set(re.findall(r"\]\((docs/[^)#\s]+\.md)\)", text))
     problems: list[str] = []
-    for token in re.findall(r"`([^`]+\.md)`", section):
-        if "*" in token or token.startswith(("http://", "https://")):
-            continue
+    for token in sorted(links):
         if not (REPO_ROOT / token).is_file():
-            problems.append(f"AGENTS.md §6 文档地图引用了不存在的文件：{token}")
+            problems.append(f"README.md 文档索引引用了不存在的文件：{token}")
+    for path in sorted(DOCS_DIR.glob("*.md")):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        if rel not in links:
+            problems.append(f"README.md 文档索引缺少：{rel}")
     return problems
 
 
@@ -345,7 +347,7 @@ def main(argv: list[str] | None = None) -> int:
     for line in problems:
         print(f"[FAIL] {line}")
     if not problems:
-        print("[ok] 索引完整 / 产物均在 review/ / 文档地图无断链")
+        print("[ok] 索引完整 / 产物均在 review/ / README 文档索引无断链且全覆盖")
 
     stats_problems: list[str] = []
     if args.write_stats:

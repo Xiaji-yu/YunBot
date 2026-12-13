@@ -7,6 +7,7 @@ M8（REVIEW-6867995..e079b8d）：_changelog_sections 旧实现取
 """
 
 import importlib.util
+import re
 from pathlib import Path
 
 
@@ -181,12 +182,35 @@ def test_changelog_still_catches_truly_new_env_key(tmp_path, monkeypatch):
     )
 
 
-def test_agents_stats_line_references_guarded_backlog_counts():
-    """AGENTS 不得再手抄一份会漂移的测试计数（REVIEW-4aa677a..7553fa1 L）。"""
+def _docs_missing_from_readme(root: Path, text: str) -> set[str]:
+    linked = set(re.findall(r"\]\((docs/[^)]+\.md)\)", text))
+    return {
+        path.relative_to(root).as_posix()
+        for path in (root / "docs").rglob("*.md")
+        if path.relative_to(root).as_posix() not in linked
+    }
+
+
+def test_doc_index_reverse_coverage_detector(tmp_path):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "new.md").write_text("新主题\n", encoding="utf-8")
+    text = "[入口](README.md)\n"
+    assert _docs_missing_from_readme(tmp_path, text) == {"docs/new.md"}
+    text += "\n[新主题](docs/new.md)\n"
+    assert _docs_missing_from_readme(tmp_path, text) == set()
+
+
+def test_all_docs_are_reachable_from_readme():
+    root = Path(__file__).resolve().parent.parent
+    text = (root / "README.md").read_text(encoding="utf-8")
+    assert _docs_missing_from_readme(root, text) == set(), (
+        "docs/ 存在但未进入 README.md 文档索引的主题文档"
+    )
+
+
+def test_agents_does_not_copy_generated_test_counts():
+    """计数只由 BACKLOG 的生成块维护，根指令不复制易漂移数字。"""
     root = Path(__file__).resolve().parent.parent
     text = (root / "AGENTS.md").read_text(encoding="utf-8")
-    lines = text.splitlines()
-    idx = next(i for i, ln in enumerate(lines) if ln.startswith("# 全量默认套件"))
-    block = "\n".join(lines[idx : idx + 3])
-    assert "BACKLOG" in block and "DOCS-STATS" in block
-    assert "check_review_docs.py --check-stats" in block
+    assert "DOCS-STATS" not in text
+    assert "收集：" not in text
