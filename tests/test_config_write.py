@@ -57,6 +57,31 @@ class TestValidateValue:
             cw.validate_value("AGENT_ENV_FILE", "x")
         assert str(ei2.value) == "key_not_writable"
 
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            ".env",
+            ".env.local",
+            "settings.yaml",
+            "settings.yml",
+            "state.db",
+            "cache.sqlite3",
+        ],
+    )
+    def test_2fa_secret_file_rejects_config_and_database_paths(
+        self, tmp_path, filename
+    ):
+        """H4：Web 不能把 2FA 再生路径指向会被覆盖的配置/数据库。"""
+        with pytest.raises(cw.ValueValidationError) as ei:
+            cw.validate_value("AGENT_2FA_SECRET_FILE", str(tmp_path / filename))
+        assert str(ei.value) == "guard_2fa_secret_dedicated_file_required"
+
+    def test_2fa_secret_file_allows_dedicated_json(self, tmp_path):
+        _, normalized, _ = cw.validate_value(
+            "AGENT_2FA_SECRET_FILE", str(tmp_path / "2fa-secret.json")
+        )
+        assert normalized == str(tmp_path / "2fa-secret.json")
+
     def test_credential_key_is_writable_and_guarded(self):
         # 2026-12-11 起凭据键可写（只写不回显），不再是 key_not_writable；
         # 短令牌被护栏拦下，但错误码是护栏码而非 key_not_writable

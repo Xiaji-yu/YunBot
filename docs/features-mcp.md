@@ -17,6 +17,15 @@
 
 默认文件：`data/state/mcp-servers.json`（0600，容器持久化目录）。可用 `AGENT_MCP_CONFIG_FILE` 覆盖。
 
+远端返回的 tool/schema 元数据按不可信数据处理：自由文本有界转义，schema 只保留
+受限结构键；含不安全字段名或非法结构的工具会拒绝注册，`enum`/`const`/`default` 等
+可携带指令的字符串元数据不会进入模型提示词。
+
+管理员只读免确认名单由 `AGENT_MCP_READ_ONLY_TOOLS` 配置，格式为逗号分隔的
+`server:tool` 或 `server:*`（例如 `blog:list_posts,local:*`）。**默认空，fail-closed**：
+所有 MCP 远端调用都需确认；只有管理员显式列入名单的工具可直接执行。名单不采信远端
+`readOnlyHint`，非法条目忽略并告警。该键是启动期配置，修改后需重启 bot。
+
 完整示例见 [`docs/examples/mcp-servers.json`](examples/mcp-servers.json)。
 
 最小 HTTP 配置：
@@ -68,15 +77,15 @@
 | `mcp_config_enable` | 启用/停用 server |
 | `mcp_config_reload` | 从磁盘重载并重连 |
 
-写操作和远端 MCP 调用一样先展示摘要，回复“确认”才落盘；落盘使用原子写 0600，随后热重载，不需要重启。聊天内只开放 HTTP/SSE，stdio（等于任意命令执行）仍需 SSH 改配置并重启。URL 会做内网/保留地址检查，命中时在确认摘要里明确警告，但不会阻止有意的内网部署。
+写操作先展示摘要，回复“确认”才落盘（远端调用的确认规则见下节）；落盘使用原子写 0600，随后热重载，不需要重启。聊天内只开放 HTTP/SSE，stdio（等于任意命令执行）仍需 SSH 改配置并重启。URL 会做内网/保留地址检查，命中时在确认摘要里明确警告，但不会阻止有意的内网部署。
 
-> token 不会回显，但通过聊天发送的 token 会出现在本轮模型上下文中；优先使用 `env:NAME` 引用 `.env`，避免把长期凭据直接贴在聊天里。
+> 配置列表/摘要与 Web 管理视图不显示 token/header 值，但通过聊天发送的 token 会出现在本轮模型上下文中；工具调用历史与操作日志中的 `mcp_config_save.token` 会掩码，模型上下文不受此掩码影响。优先使用 `env:NAME` 引用 `.env`，避免把长期凭据直接贴在聊天里。
 
 ## 权限与确认
 
 - 仅 `SUPERUSERS` 可用，超管私聊和群聊均可。
 - cron / unattended 轮次看不到 MCP 技能，handler 也会拒绝。
-- 每次远端调用（包括只读列表/读取）都先展示摘要；同一用户在同一会话回复“确认”才执行，“取消”放弃。
+- 除管理员通过 `AGENT_MCP_READ_ONLY_TOOLS` 显式列入只读名单的 `(server_id, tool_name)` 外，每次远端调用（包括只读列表/读取）都先展示摘要；同一用户在同一会话回复“确认”才执行，“取消”放弃。名单是本地可信策略，**不采用服务端自报的 `readOnlyHint`**；未列入名单即使用远端只读 hint 也仍需确认。默认未配置名单，全部调用都需确认。
 - 待确认操作按 `user + chat` 隔离，TTL 180 秒，单次消费；同一会话不会覆盖旧待确认项。
 - 确认摘要不显示 token；长正文只显示长度，二进制只显示文件名/大小或句柄。
 
@@ -99,10 +108,10 @@ MCP 返回的超长文本会保存到工作区 `mcp-output/`，工具结果只�
 
 - 新增 / 编辑 / 删除 MCP server；
 - HTTP / SSE / stdio 传输与超时、重连、roots、sampling/elicitation 开关；
-- 测试连接（使用当前保存的配置）；
+- 测试连接（使用当前保存的配置）；stdio server 的测试是命令执行面，必须由管理员在请求中显式带 `allow_stdio_test: true`，否则拒绝测试；
 - Bearer token、自定义 header、stdio env 的只写不回显编辑。
 
-保存走登录会话 + 两段确认 + 审计，并在修改前自动备份旧配置。MCP manager 在启动期装配，**保存后需重启 bot** 生效；测试连接不会修改配置文件。
+保存走登录会话 + 两段确认 + 审计，并在修改前自动备份旧配置；secret 字段只写不回显，审计不记录值。MCP manager 在启动期装配，**Web 保存后需重启 bot** 生效（与聊天内热重载不同）；测试连接不会修改配置文件。
 
 ## 安全与可靠性
 

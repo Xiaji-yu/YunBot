@@ -518,7 +518,59 @@ def _backup_runtime_changes(prev: str) -> str:
     return str(dest)
 
 
-def _rollback(prev: str) -> tuple[bool, str]:
+def _schema_versions() -> tuple[str, ...] | None:
+    """只读查询已应用迁移版本；失败返回 None（调用方必须 fail-closed）。
+
+    不打印 DSN/凭据，stdout 只有版本 JSON。用 venv 里的 asyncpg + dotenv，
+    与 bot 的 .env 加载口径一致；systemd-run 用户单元不继承 EnvironmentFile。
+    """
+    py = ROOT / ".venv" / "bin" / "python"
+    if not py.is_file():
+        return None
+    dotenv_path = str(ROOT / ".env")
+    code = (
+        "import asyncio, json, os; "
+        "from dotenv import load_dotenv; "
+        f"load_dotenv({dotenv_path!r}); "
+        "async def main(): "
+        "import asyncpg; "
+        "conn = await asyncpg.connect(os.environ['DATABASE_URL']); "
+        "try: "
+        "rows = await conn.fetch('SELECT version FROM schema_migrations "
+        "ORDER BY version'); "
+        "print(json.dumps([r['version'] for r in rows])); "
+        "finally: await conn.close(); "
+        "asyncio.run(main())"
+    )
+    proc = _run([str(py), "-c", code], timeout=30)
+    if proc.returncode != 0:
+        return None
+    try:
+        value = json.loads(proc.stdout.strip())
+    except ValueError:
+        return None
+    return tuple(value) if isinstance(value, list) else None
+
+
+def _rollback(
+    prev: str,
+    *,
+    schema_before: tuple[str, ...] | None = None,
+    verify_schema: bool = False,
+) -> tuple[bool, str]:
+    """只回滚代码/依赖；数据库迁移前进后禁止假自动回滚（M14）。"""
+    if verify_schema:
+        current = _schema_versions()
+        if current is None:
+            return False, (
+                "无法确认数据库迁移状态，拒绝自动回滚代码（旧代码可能无法读取新 schema）。"
+                "请人工核对数据库并恢复备份，见 docs/operations.md"
+            )
+        if current != schema_before:
+            return False, (
+                "数据库迁移账本已变化，拒绝自动回滚代码（旧代码可能 fail-closed）。"
+                "请保持当前代码并人工核对数据库/恢复备份，见 docs/operations.md"
+            )
     # M5：reset --hard 会连 RUNTIME_PREFIXES 内被放行的已跟踪修改一起丢弃，
     # 先落备份再回滚（见 _backup_runtime_changes）。
     _backup_runtime_changes(prev)
@@ -640,6 +692,9 @@ def main(argv: list[str] | None = None) -> int:
         log(f"运行态有 {len(dirty)} 处改动，上游未触碰，继续")
 
     log(f"更新 {prev[:12]} -> {target[:12]}")
+    # M14：重启前记录迁移账本。新代码启动可能前进 schema；此时旧代码不能安全
+    # 自动回滚。查询失败不阻断更新，但失败后的自动代码回滚也会被禁止。
+    schema_before = _schema_versions()
     proc = git("merge", "--ff-only", f"{REMOTE}/{BRANCH}", timeout=120)
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout).strip()[-_ROLLBACK_TAIL:]
@@ -711,7 +766,7 @@ def main(argv: list[str] | None = None) -> int:
             "reason": reason,
         }
     )
-    rb_ok, rb_reason = _rollback(prev)
+    rb_ok, rb_reason = _rollback(prev, schema_before=schema_before, verify_schema=True)
     write_state(
         {
             **base,

@@ -23,7 +23,7 @@
 ## Web 设置写面：自锁与 SSH 恢复
 
 `/agent-web` 的写面（`AGENT_WEB_WRITE=1` + `AGENT_WEB_ALLOW_CIDRS`）自 2026-12-11 起覆盖
-`.env` 的全部 214 个键与 `config.yaml` 的全部 36 个标量。危险键（73 个，由
+`.env` 的全部 215 个键与 `config.yaml` 的全部 36 个标量。危险键（73 个，由
 `plugins/qq_agent_adapter/settings_spec.py::_DANGER` 集中标注）在页面行内与写入确认框里
 都会给出影响说明，后端另有两层前置校验：
 
@@ -279,6 +279,10 @@ docker compose -p yunbot-test up -d
 
 `config.yaml` 必须搬出仓库：它是**被 git 跟踪**的文件，而 web 写面会改它——
 留在生产 clone 里，一次设置保存就把工作树弄脏，`git merge --ff-only` 直接失效。
+`deploy.py systemd` 渲染 unit 时会读取 `.env`（或当前环境）的 `AGENT_CONFIG`，把其**父目录**
+的绝对路径加入 `ReadWritePaths`（Web 写 YAML 使用同目录临时文件 + `os.replace`，仅放行
+文件本身不足以完成原子替换）；相对路径按仓库根解析。手工维护 unit 时也必须手工追加
+该父目录，否则 `ProtectSystem=strict` 下 Web YAML 写面只读。
 
 **为什么不能只靠 `git pull && systemctl restart`**：重启指令要 root（或 sudoers），
 而更新脚本需要在服务重启后继续存活才能回滚。`/update` 的做法是让脚本跑在
@@ -296,9 +300,16 @@ docker compose -p yunbot-test up -d
 工作树检查**只对代码/配置严格**：`data/`（装技能、渲染产物）与 `agentcore/personas/`
 （web 编辑人格）是运行时可写的，允许有改动——真正的门是「本次上游改动的文件集」
 与这些改动有没有交集，有交集才拒绝（否则 `merge --ff-only` 会覆盖运行态文件）。
-**任何一步失败都不会重启**；只有「依赖同步或冒烟失败」与「重启后 90 秒内没等到新
-boot marker」会触发 `git reset --hard <更新前提交>` + 重建依赖 + 再重启，并把结果写进
-`data/state/update.json`（0600），由新进程在 `on_bot_connect` 时回执。
+**自动回滚只回滚代码/依赖，不包含数据库迁移**。重启前脚本只读记录
+`schema_migrations` 的版本账本；只有「依赖同步或冒烟失败」与「重启后 90 秒内没等到新
+boot marker」会尝试 `git reset --hard <更新前提交>` + 重建依赖 + 再重启。启动失败时若
+迁移账本已前进，或无法连接数据库确认账本，则**禁止自动回滚代码**（旧代码会因
+schema 较新 fail-closed，假回滚只会扩大故障），状态记为 `failed` 并给出人工恢复指引。
+结果写进 `data/state/update.json`（0600），由新进程在 `on_bot_connect` 时回执。
+
+此时请保持当前代码，先核对数据库迁移账本与启动日志；需要退回旧版本时，按备份流程
+恢复数据库快照后再回退代码。自更新**不自动创建/恢复数据库快照**，上线含迁移的版本前
+仍应先执行 `python scripts/backup_db.py backup` 并确认备份可用。
 
 **CI 门禁与它的逃生门**（1.2.0 新增前置）：merge 之前脚本会用 `gh api
 repos/<slug>/commits/<sha>/check-runs` 校验目标提交——全部 completed 且至少一条
@@ -351,7 +362,8 @@ QQ `/reboot` 与 web 重启一律拒绝——`os.execve` 自替换 **PID 不变*
 只留痕、不阻断回滚——回滚本身是恢复手段。
 
 **回退**：更新自动回滚之外，人工回退是 `git -C <prod> reset --hard <sha>` +
-`uv sync --locked` + `systemctl restart yunbot`。首次迁移前应手动备份旧目录与旧 unit
+`uv sync --locked` + `systemctl restart yunbot`；若数据库 schema 已前进，必须先恢复
+与旧代码兼容的数据库快照，否则旧代码仍会拒绝启动。首次迁移前应手动备份旧目录与旧 unit
 文件；部署脚本不会自动改写或删除旧 unit。
 
 ### 开发库与合成数据（不碰生产）
@@ -537,12 +549,20 @@ sudo systemctl enable --now yunbot-vps-mirror.timer
 dump 时不允许"成功镜像空气"）。
 
 **U 盘离线冷备（可选的第三份）**：`scripts/backup_usb.sh` 把最新 dump、`.env`、
-`config.yaml`、自定义人格 md、provider/2FA 配置和 `data/{archive,workspace,budget,skills}`
-打成一个 `yunbot-YYYY-MM-DD/` 目录写到 U 盘（带 `MANIFEST.sha256`），按 mtime
-保留最近 `KEEP` 份（默认 8）。U 盘未挂载（`mountpoint -q` 判定，**不是**目录存在性——
-挂载点目录拔盘后常驻）时跳过（exit 0，journal 留一条）；本地 dump 超过 30h 拒绝写入；
-先写临时目录、必含清单（dump/`.env`/`config.yaml`）硬断言 + 校验通过才替换当天目录，
-失败不会毁掉上一份。
+`config.yaml`、自定义人格 md、provider/2FA/MCP 配置和
+`data/{archive,workspace,budget,skills,cron}` 打成一个 `yunbot-YYYY-MM-DD/` 目录写到
+U 盘（带 `MANIFEST.sha256`），按 mtime 保留最近 `KEEP` 份（默认 8）。U 盘未挂载
+（`mountpoint -q` 判定，**不是**目录存在性——挂载点目录拔盘后常驻）时跳过（exit 0，
+journal 留一条）；本地 dump 超过 30h 拒绝写入；先写临时目录、必含清单
+（dump/`.env`/`config.yaml`）硬断言 + 校验通过才替换当天目录，失败不会毁掉上一份。
+
+MCP 配置默认查 `data/state/mcp-servers.json` 或 `data/mcp-servers.json`，也解析
+`AGENT_MCP_CONFIG_FILE`（进程环境优先；其次按当前配置源解析 `.env` 或
+`config/agent.env`；支持绝对/相对路径）。冷备统一写到
+`data/mcp-servers.json`；自定义路径若不存在则本次硬失败，默认文件不存在则 WARNING。
+**恢复映射**：把冷备的 `data/mcp-servers.json` 拷回实际部署的 `AGENT_MCP_CONFIG_FILE`
+指向路径（未设置时即 `data/state/mcp-servers.json`），不要只按冷备文件名自动放置。
+人格同样直接恢复为 `data/personas/`，与运行时路径一致。
 
 ```bash
 sudo cp scripts/systemd/yunbot-usb-backup.{service,timer} /etc/systemd/system/
@@ -552,7 +572,7 @@ sudo systemctl enable --now yunbot-usb-backup.timer
 
 U 盘建议 ext4；service 统一 `UMask=0077`（rsync `--no-perms` 下 ext4 目标按 umask
 落盘），FAT32 没有权限位、重挂载时必须带 `umask=077`（或用 fstab 固定），否则 `.env`、
-`2fa-secret.json` 和聊天记录会变成所有人可读。冷备含明文密钥与聊天内容，会带出门时
+`2fa-secret.json`、`mcp-servers.json` 和聊天记录会变成所有人可读。冷备含明文密钥与聊天内容，会带出门时
 请用 LUKS 加密。
 
 **Web「备份」标签**：`/agent-web` 可看本地备份列表（最新年龄、大小、磁盘剩余、镜像配置），

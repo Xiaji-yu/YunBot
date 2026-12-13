@@ -149,6 +149,34 @@ class TestUnitRendering:
             in unit
         )
 
+    def test_external_agent_config_is_read_write(self, tmp_path, monkeypatch):
+        """M15：仓库外 AGENT_CONFIG 必须进入 ReadWritePaths。"""
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / ".env").write_text("AGENT_CONFIG=/srv/yunbot-state/config.yaml\n")
+        external = tmp_path / "state" / "config.yaml"
+        unit = deploy.render_unit(
+            repo,
+            repo / ".venv" / "bin" / "python",
+            run_as="qqbot",
+            agent_config=str(external),
+        )
+        assert f"ReadWritePaths=-{repo}/data {repo}/.env {external.parent}" in unit
+        assert f" {external}\n" not in unit, "atomic_write 需父目录可写，仅文件路径不够"
+
+    def test_relative_agent_config_resolves_against_repo(self, tmp_path):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        unit = deploy.render_unit(
+            repo,
+            repo / ".venv" / "bin" / "python",
+            run_as="qqbot",
+            agent_config="../state/config.yaml",
+        )
+        assert str((tmp_path / "state").resolve()) in unit, (
+            "atomic_write 需父目录可写，相对路径必须相对 repo 解析"
+        )
+
     def test_system_unit_defaults_to_non_root_user(self, monkeypatch):
         monkeypatch.setattr(deploy, "_default_service_user", lambda _repo: "qqbot")
         unit = deploy.render_unit(Path("/srv/a"), Path("/srv/a/.venv/bin/python"))

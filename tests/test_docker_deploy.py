@@ -17,9 +17,11 @@ tuple 取（不写死 x86_64，否则 arm64 构建直接失败）。
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[1]
@@ -184,13 +186,43 @@ class TestEntrypointWritabilitySelfCheck:
         assert "check_writable\nexec" in inline, (
             "gosu 分支的内联自检脚本必须真的调用 check_writable"
         )
-        assert '"$FILES"' in inline, "降权后自检必须覆盖单文件挂载（两份实现不得漂移）"
+        assert "for f in $FILES; do" in inline, (
+            "L2：降权后自检必须遍历 FILES，不能把 '$FILES' 当成单个字面量"
+        )
         # 调用必须在 exec 目标命令之前
         assert ENTRYPOINT.index("check_writable") < ENTRYPOINT.rindex('exec "$@"')
 
     def test_check_is_not_fatal(self):
         """不可写是降级不是致命：打 ERROR 但不得 exit 非零（否则容器起不来）。"""
         assert "exit 1" not in ENTRYPOINT
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root 的 -w 恒真")
+    def test_dropped_privilege_file_loop_reports_every_unwritable_file(self, tmp_path):
+        """L2 行为负例：两个文件都不可写时都喊出来，不能只检查字面量一次。"""
+        import subprocess
+
+        first, second = tmp_path / ".env", tmp_path / "config.yaml"
+        first.write_text("x")
+        second.write_text("x")
+        first.chmod(0o444)
+        second.chmod(0o444)
+        inline = ENTRYPOINT[ENTRYPOINT.index("gosu app") :]
+        loop = inline[inline.index("for f in $FILES; do") :]
+        loop = loop[: loop.index("\n    done") + len("\n    done")]
+        proc = subprocess.run(
+            ["sh", "-c", loop],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "FILES": f"{first} {second}"},
+        )
+        assert proc.returncode == 0, "不可写只告警，不致命"
+        assert str(first) in proc.stderr and str(second) in proc.stderr
+
+    def test_compose_has_no_duplicate_mounts(self):
+        """L3：重复声明虽被 compose 归一，仍应避免清单歧义。"""
+        for name, svc in COMPOSE["services"].items():
+            targets = [str(v).split(":")[1] for v in svc.get("volumes", [])]
+            assert len(targets) == len(set(targets)), f"{name} 有重复挂载"
 
     def test_mount_list_covers_all_runtime_dirs(self):
         """自检目录集必须与 compose 的挂载子目录一致，漏一个就少喊一类故障。"""

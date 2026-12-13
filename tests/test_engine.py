@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import re
@@ -200,6 +201,80 @@ class TestAgentEngine:
         reply = await engine.run({"user_id": "1"}, "算一下")
         assert reply == "（今日 LLM 预算已用完）"
         assert len(engine.llm.calls) == 1  # 第 2 步被闸门拦下，未继续调用
+
+    @pytest.mark.asyncio
+    async def test_concurrent_turns_cannot_both_enter_llm_over_budget(
+        self, monkeypatch, tmp_path
+    ):
+        """M6：两个并发轮次不能都在 used=0 时通过硬闸并累计超限。"""
+        import agentcore.loop.engine as eng
+        from agentcore.budget import CostBudget
+
+        budget = CostBudget(root=tmp_path, daily_tokens=100, enforce=True)
+        monkeypatch.setattr(eng, "get_budget", lambda: budget)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class BlockingLLM:
+            def __init__(self):
+                self.calls = 0
+
+            async def chat(self, messages, tools=None, max_tokens=None):
+                self.calls += 1
+                started.set()
+                await release.wait()
+                budget.record("chat", prompt_tokens=60)
+                return {"choices": [{"message": {"content": "ok"}}]}
+
+        llm = BlockingLLM()
+        engine = AgentEngine(
+            llm, SkillRegistry(), InMemoryMemoryStore(), {"extract_facts": False}
+        )
+        first = asyncio.create_task(engine.run({"user_id": "1"}, "第一问"))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        try:
+            second = asyncio.create_task(engine.run({"user_id": "2"}, "第二问"))
+            reply = await asyncio.wait_for(second, timeout=1)
+            assert "预算" in reply
+            assert llm.calls == 1, "第二个并发轮次不得进入 LLM"
+        finally:
+            release.set()
+            await asyncio.gather(first, return_exceptions=True)
+
+        assert budget.today()["total"] == 60
+
+    @pytest.mark.asyncio
+    async def test_cancelled_llm_call_releases_budget_reservation(
+        self, monkeypatch, tmp_path
+    ):
+        """M6：取消必须释放预占，不能把后续轮次永久卡在硬闸。"""
+        import agentcore.loop.engine as eng
+        from agentcore.budget import CostBudget
+
+        budget = CostBudget(root=tmp_path, daily_tokens=100, enforce=True)
+        monkeypatch.setattr(eng, "get_budget", lambda: budget)
+        started = asyncio.Event()
+
+        class NeverFinishesLLM:
+            async def chat(self, messages, tools=None, max_tokens=None):
+                started.set()
+                await asyncio.Event().wait()
+
+        engine = AgentEngine(
+            NeverFinishesLLM(),
+            SkillRegistry(),
+            InMemoryMemoryStore(),
+            {"extract_facts": False},
+        )
+        task = asyncio.create_task(engine.run({"user_id": "1"}, "第一问"))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        ok, handle = budget.reserve_chat()
+        assert ok and handle is not None
+        budget.release_chat(handle)
 
     @pytest.mark.asyncio
     async def test_tool_call_loop(self, engine):
@@ -2602,6 +2677,61 @@ class TestReviewC472SummaryChain:
         assert fed[0].endswith("暗号ALPHA-0"), "必须从**最旧**的消息喂起"
         _, upto = await memory.get_session_summary(sid)
         assert upto == 200, "水位 = 实际喂入的最后一条（id 200），不得越过未喂的行"
+
+    @pytest.mark.asyncio
+    async def test_long_summary_line_is_chunked_without_losing_tail(self):
+        """H7：单条长消息必须拆块完整喂入，不能截断尾部却推进整条 id。"""
+        engine = self._engine(
+            InMemoryMemoryStore(),
+            [{"choices": [{"message": {"content": "（摘要）"}}]}],
+        )
+        msgs = [
+            {"id": 1, "role": "user", "content": "甲" * 1000},
+            {"id": 2, "role": "assistant", "content": "乙" * 4990 + "尾部暗号TAIL"},
+        ]
+
+        text, upto = await engine._summarize_messages("", msgs)
+
+        assert text == "（摘要）"
+        assert upto == 2
+        prompt = engine.llm.calls[0]["messages"][1]["content"]
+        assert "尾部暗号TAIL" in prompt, "长消息尾部必须进入摘要输入"
+        assert "长消息分段" in prompt, "拆块要有明确标记"
+
+    @pytest.mark.asyncio
+    async def test_single_long_summary_message_continues_across_line_cap(
+        self, monkeypatch
+    ):
+        """H7：单条消息超过行数上限时分多次续喂，全部成功后才推进该 id。"""
+        import agentcore.loop.engine as eng
+
+        monkeypatch.setattr(eng, "_SUMMARY_LINE_MAX_CHARS", 10)
+        monkeypatch.setattr(eng, "_SUMMARY_MAX_LINES", 2)
+        engine = self._engine(
+            InMemoryMemoryStore(),
+            [{"choices": [{"message": {"content": f"摘要批次{i}"}}]} for i in range(4)],
+        )
+
+        text, upto = await engine._summarize_messages(
+            "", [{"id": 7, "role": "user", "content": "X" * 30 + "尾部TAIL"}]
+        )
+
+        assert text == "摘要批次1", "30+4 字拆成 4 块，2 批后应得到第 2 批摘要"
+        assert upto == 7
+        assert len(engine.llm.calls) == 2
+        prompts = [call["messages"][1]["content"] for call in engine.llm.calls]
+        assert any("尾部TAIL" in prompt for prompt in prompts)
+        assert all(
+            len(
+                [
+                    line
+                    for line in prompt.split("【新对话】\n", 1)[1].splitlines()
+                    if line.strip()
+                ]
+            )
+            <= 2
+            for prompt in prompts
+        )
 
     @pytest.mark.asyncio
     async def test_summary_backlog_continues_next_turn(self):

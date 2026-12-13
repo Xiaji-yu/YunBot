@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -24,6 +25,9 @@ except ImportError:  # pragma: no cover - Windows 无 fcntl
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _PROCESS_LOCK = threading.RLock()
 _FCNTL_WARNED = False
+
+# 冷却时间戳只服务当日配额；按用户上限保留，避免长生命周期进程被历史用户撑大。
+_MAX_USER_ENTRIES = 4096
 
 
 class UsageError(RuntimeError):
@@ -99,11 +103,18 @@ def _validate(raw: object) -> dict:
     return raw
 
 
+def _trim_users(users: dict[str, float]) -> None:
+    """仅淘汰最旧条目；同时间戳时淘汰字典里较早的条目，结果确定。"""
+    while len(users) > _MAX_USER_ENTRIES:
+        oldest = min(users, key=lambda key: (users[key], key))
+        users.pop(oldest)
+
+
 class UsageStore:
     def __init__(self, path: str | Path):
         self.path = Path(path)
 
-    def _load(self, today: str) -> dict:
+    def _load(self, today: str, *, reset_day: bool = True) -> dict:
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -111,10 +122,14 @@ class UsageStore:
         except Exception as exc:
             raise UsageError("TTS 用量读取失败") from exc
         data = _validate(raw)
-        if data["day"] != today:
+        if reset_day and data["day"] != today:
             data["day"] = today
             data["global_chars"] = 0
             data["group_chars"] = {}
+            # 冷却是日配额的一部分，跨日不能把昨天的冷却带到今天。
+            data["last_account_ts"] = 0.0
+            data["last_user_ts"] = {}
+        _trim_users(data["last_user_ts"])
         return data
 
     def _save(self, data: dict) -> None:
@@ -154,6 +169,46 @@ class UsageStore:
                     _fcntl.flock(fd, _fcntl.LOCK_UN)
             finally:
                 os.close(fd)
+
+    async def reserve_async(
+        self,
+        chars: int,
+        *,
+        user_id: str,
+        group_id: str = "",
+        account_cooldown: float = 0.0,
+        user_cooldown: float = 0.0,
+        group_daily_chars: int = 0,
+        global_daily_chars: int = 0,
+        now: float | None = None,
+    ) -> Reservation:
+        """事件循环入口：整段锁/读写/fsync 留在工作线程，进程内串行语义不变。"""
+        task = asyncio.create_task(
+            asyncio.to_thread(
+                self.reserve,
+                chars,
+                user_id=user_id,
+                group_id=group_id,
+                account_cooldown=account_cooldown,
+                user_cooldown=user_cooldown,
+                group_daily_chars=group_daily_chars,
+                global_daily_chars=global_daily_chars,
+                now=now,
+            )
+        )
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled():
+                raise
+            # to_thread 取消只会丢弃 future，线程仍会写盘；等它完成并回滚，
+            # 避免调用方已取消却留下无法定位的配额预留。
+            reservation = await task
+            try:
+                await self.release_async(reservation)
+            except UsageError:
+                logger.warning("TTS 配额回滚失败（预留任务已取消）")
+            raise
 
     def reserve(
         self,
@@ -205,6 +260,7 @@ class UsageStore:
                 data["group_chars"][group_id] = used_group + chars
             data["last_account_ts"] = ts
             data["last_user_ts"][user_id] = ts
+            _trim_users(data["last_user_ts"])
             try:
                 self._save(data)
             except Exception as exc:
@@ -219,9 +275,16 @@ class UsageStore:
                 user_ts=ts,
             )
 
+    async def release_async(self, reservation: Reservation) -> None:
+        """与 :meth:`reserve_async` 同口径，回滚也不阻塞事件循环。"""
+        await asyncio.to_thread(self.release, reservation)
+
     def release(self, reservation: Reservation) -> None:
         with self._locked():
-            data = self._load(day_key())
+            # 回滚要对照预留当日的记录；不能把跨日回滚写进今天的新配额。
+            data = self._load(day_key(), reset_day=False)
+            if data["day"] != reservation.day:
+                return
             if data["day"] == reservation.day:
                 data["global_chars"] = max(
                     0, int(data["global_chars"]) - reservation.chars

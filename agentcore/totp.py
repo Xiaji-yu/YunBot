@@ -16,6 +16,7 @@ import hmac
 import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -25,6 +26,22 @@ SECRET_FILE_ENV = "AGENT_2FA_SECRET_FILE"
 _DEFAULT_PATH = "data/2fa-secret.json"
 _STEP = 300  # 5 分钟窗口
 _DIGITS = 6
+# 危险路径被拒绝时不能在每次调用时重新随机：Web 写面与 /2fa 命令会因此
+# 持有不同 secret，2FA 永久无法匹配且 Web 被锁死。按路径缓存一个仅内存
+# secret，保证同一进程内稳定；管理员修正 AGENT_2FA_SECRET_FILE 后重新启动
+# 才会迁回专用文件。
+_MEMORY_SECRETS: dict[str, str] = {}
+_MEMORY_SECRETS_LOCK = threading.Lock()
+
+
+def _memory_secret(path: Path) -> str:
+    key = str(path)
+    with _MEMORY_SECRETS_LOCK:
+        secret = _MEMORY_SECRETS.get(key)
+        if secret is None:
+            secret = generate_secret()
+            _MEMORY_SECRETS[key] = secret
+        return secret
 
 
 def _secret_path() -> Path:
@@ -51,6 +68,22 @@ def load_or_create_secret() -> str:
     （旧码随之失效，属可接受降级：2FA 门禁宁可重置也不静默用固定值）。
     """
     p = _secret_path()
+    # H4（REVIEW-858afcc..909e19e）：secret 只能落在专用文件里。Web 曾允许
+    # 把本键写成 .env/config.yaml；损坏回落时的 os.replace 会把配置/凭据文件
+    # 整个换成 TOTP JSON。格式校验之外，这里连运行时目标也 fail-closed。
+    if (
+        p.name.lower() == ".env"
+        or p.name.lower().startswith(".env.")
+        or p.suffix.lower() in {".env", ".yaml", ".yml", ".db", ".sqlite", ".sqlite3"}
+    ):
+        logger.error("2fa secret 目标不是专用文件，拒绝读写：%s", p)
+        return _memory_secret(p)
+    try:
+        if p.is_symlink():
+            logger.error("2fa secret 目标是符号链接，拒绝读写：%s", p)
+            return _memory_secret(p)
+    except OSError:
+        pass
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
         secret = str(data.get("secret") or "").strip()

@@ -333,6 +333,7 @@ class TestChecksGate:
         monkeypatch.setattr(update, "acquire_lock", lambda: object())
         monkeypatch.setattr(update, "preflight", lambda: (True, "ok"))
         monkeypatch.setattr(update, "dirty_paths", lambda: [])
+        monkeypatch.setattr(update, "_schema_versions", lambda: ("0001",))
         prev, target = "1" * 40, "2" * 40
         calls = []
 
@@ -377,6 +378,77 @@ class TestChecksGate:
         assert update.main(["--skip-ci-check"]) == 1
         text = (tmp_path / "update.log").read_text(encoding="utf-8")
         assert "跳过 GitHub CI/Checks 门禁" in text
+
+
+class TestSchemaRollbackGuard:
+    """M14：迁移前进后不得自动回滚代码，避免旧代码撞 SchemaTooNew。"""
+
+    def test_refuses_rollback_when_schema_changed(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(update, "ROOT", tmp_path)
+        monkeypatch.setattr(update, "LOG_FILE", tmp_path / "update.log")
+        monkeypatch.setattr(update, "_schema_versions", lambda: ("0001", "0002"))
+        reset = []
+        monkeypatch.setattr(
+            update, "git", lambda *a, **k: (reset.append(a), _proc())[1]
+        )
+        ok, reason = update._rollback(
+            "a" * 40, schema_before=("0001",), verify_schema=True
+        )
+        assert ok is False
+        assert "迁移账本已变化" in reason
+        assert not reset, "schema 前进时绝不能 reset 旧代码"
+
+    def test_refuses_rollback_when_schema_unknown(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(update, "ROOT", tmp_path)
+        monkeypatch.setattr(update, "_schema_versions", lambda: None)
+        reset = []
+        monkeypatch.setattr(
+            update, "git", lambda *a, **k: (reset.append(a), _proc())[1]
+        )
+        ok, reason = update._rollback(
+            "a" * 40, schema_before=("0001",), verify_schema=True
+        )
+        assert ok is False
+        assert "无法确认数据库迁移状态" in reason
+        assert not reset
+
+    def test_allows_rollback_when_schema_unchanged(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(update, "ROOT", tmp_path)
+        monkeypatch.setattr(update, "LOG_FILE", tmp_path / "update.log")
+        monkeypatch.setattr(update, "_schema_versions", lambda: ("0001",))
+        monkeypatch.setattr(update, "_sync_and_smoke", lambda: (True, ""))
+        monkeypatch.setattr(update, "_restart_and_wait", lambda sha: (True, ""))
+        calls = []
+        monkeypatch.setattr(
+            update, "git", lambda *a, **k: (calls.append(a), _proc())[1]
+        )
+        ok, _ = update._rollback("a" * 40, schema_before=("0001",), verify_schema=True)
+        assert ok is True
+        assert any(a[:2] == ("reset", "--hard") for a in calls)
+
+    def test_boot_failure_checks_schema_before_reset(self, monkeypatch, tmp_path):
+        TestChecksGate._patch_main(monkeypatch, tmp_path, ci_ok=True)
+
+        monkeypatch.setattr(update, "_sync_and_smoke", lambda: (True, ""))
+        monkeypatch.setattr(update, "_restart_and_wait", lambda sha: (False, "boom"))
+        reset = []
+
+        def fake_git(*args, **kwargs):
+            reset.append(args)
+            if args[:2] == ("rev-parse", "HEAD"):
+                return _proc(stdout="1" * 40 + "\n")
+            if args[:2] == ("rev-parse", "origin/main"):
+                return _proc(stdout="2" * 40 + "\n")
+            return _proc()
+
+        monkeypatch.setattr(update, "git", fake_git)
+        schemas = iter([("0001",), ("0001", "0002")])
+        monkeypatch.setattr(update, "_schema_versions", lambda: next(schemas))
+        assert update.main([]) == 1
+        assert not any(a[:2] == ("reset", "--hard") for a in reset)
+        state = json.loads((tmp_path / "update.json").read_text(encoding="utf-8"))
+        assert state["status"] == "failed"
+        assert "迁移账本已变化" in state["reason"]
 
 
 class TestBootReady:

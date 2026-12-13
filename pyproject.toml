@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "yunbot"
-version = "1.8.0"
+version = "1.8.1"
 description = "YunBot：模块化、可自托管的 QQ 智能体，NoneBot2 薄适配层 + 平台无关 agentcore"
 readme = "README.md"
 license = "MIT"
@@ -41,6 +41,9 @@ dependencies = [
     "silk-python>=0.2.6",
     "pypdf>=5.0",
     "mcp>=2.3.0,<3",
+    # M16（REVIEW-858afcc..909e19e）：<1.45.2 命中 ReDoS CVE-2026-126360。
+    # 本项目只用 MCP client，未发现 vulnerable server extractor 可达链。
+    "opentelemetry-api>=1.45.2",
 ]
 
 [project.optional-dependencies]

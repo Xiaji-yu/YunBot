@@ -45,6 +45,18 @@ def _tts_tool_call(arguments: str, call_id: str = "call_tts") -> dict:
     }
 
 
+def _config_save_tool_call(arguments: str, call_id: str = "call_cfg") -> dict:
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": "mcp_config_save", "arguments": arguments},
+    }
+
+
+def _config_save_response(call: dict) -> dict:
+    return {"choices": [{"message": {"content": "", "tool_calls": [call]}}]}
+
+
 def _tts_response(*calls: dict) -> dict:
     return {"choices": [{"message": {"content": "", "tool_calls": list(calls)}}]}
 
@@ -78,7 +90,7 @@ def test_tts_malformed_arguments_are_also_redacted():
     secret = '{"text":"SECRET-TTS-BODY"'
     calls = _history_tool_calls([_tts_tool_call(secret)])
     assert secret not in json.dumps(calls)
-    assert "tts arguments unparseable" in json.dumps(calls)
+    assert "text_to_speech arguments unparseable" in json.dumps(calls)
 
 
 def test_tts_non_string_text_is_redacted():
@@ -143,6 +155,67 @@ async def test_tool_loop_redacts_tts_before_memory_and_llm(caplog):
     engine = AgentEngine(llm, registry, memory)
     with caplog.at_level(logging.INFO, logger="agentcore.loop.engine"):
         assert await engine.run({"user_id": "u1"}, "speak") == "done"
+    session = await memory.resolve_session("u1", None)
+    history = await memory.get_history(session)
+    assert secret not in json.dumps(history, ensure_ascii=False)
+    assert secret not in json.dumps(llm.calls[1]["messages"], ensure_ascii=False)
+    assert secret not in caplog.text
+
+
+def test_mcp_config_save_token_redacted_from_history_and_logs():
+    secret = "".join(("MCP", "-TOKEN-", "VALUE"))
+    args = {
+        "server_id": "blog",
+        "token": secret,
+        "nested": {"TOKEN": secret},
+    }
+    for shape in (args, [args], secret):
+        calls = _history_tool_calls([_config_save_tool_call(json.dumps(shape))])
+        assert secret not in json.dumps(calls, ensure_ascii=False)
+        assert "<mcp arguments hidden>" in json.dumps(calls)
+        assert secret not in _tool_args_for_log("mcp_config_save", shape)
+
+
+def test_mcp_config_save_malformed_arguments_are_redacted():
+    secret = "".join(("MCP", "-TOKEN-", "VALUE"))
+    calls = _history_tool_calls([_config_save_tool_call(secret)])
+    assert secret not in json.dumps(calls, ensure_ascii=False)
+    assert "mcp_config_save arguments unparseable" in json.dumps(calls)
+
+
+@pytest.mark.asyncio
+async def test_tool_loop_redacts_mcp_config_save_token(caplog):
+    registry = SkillRegistry()
+
+    @registry.register(
+        "mcp_config_save",
+        "save",
+        {
+            "type": "object",
+            "properties": {
+                "server_id": {"type": "string"},
+                "token": {"type": "string"},
+            },
+        },
+    )
+    async def save(server_id: str, token: str = "") -> str:
+        return "saved"
+
+    secret = "".join(("MCP", "-TOKEN-", "VALUE"))
+    llm = FakeLLM(
+        [
+            _config_save_response(
+                _config_save_tool_call(
+                    json.dumps({"server_id": "blog", "token": secret}), "call_1"
+                )
+            ),
+            {"choices": [{"message": {"content": "done"}}]},
+        ]
+    )
+    memory = InMemoryMemoryStore()
+    engine = AgentEngine(llm, registry, memory)
+    with caplog.at_level(logging.INFO, logger="agentcore.loop.engine"):
+        assert await engine.run({"user_id": "u1"}, "configure") == "done"
     session = await memory.resolve_session("u1", None)
     history = await memory.get_history(session)
     assert secret not in json.dumps(history, ensure_ascii=False)

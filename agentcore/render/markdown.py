@@ -56,6 +56,9 @@ _IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".avif")
 _IMAGE_LINK_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 _LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 _WIKI_RE = re.compile(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]")
+# 未闭合 `[[` 会让正则从每个 `[` 起重扫剩余全文（O(n²)）。只在实际可能成为
+# wiki 链接的位置尝试，并把单次查找限制在固定窗口；超长链接按普通文本保留。
+_MAX_WIKI_LINK_CHARS = 4096
 _TAG_RE = re.compile(r"(?<![\w#])#([\w\u4e00-\u9fff/-]+)")
 _FENCE_RE = re.compile(r"^[ \t]*(```+|~~~+)[ \t]*([\w.+-]*)[ \t]*$")
 _LIST_RE = re.compile(r"^([ \t]*)([-*+]|\d+[.)])[ \t]+(.*)$")
@@ -115,6 +118,11 @@ def parse_inline(text: str) -> tuple[Span, ...]:
 
     i = 0
     n = len(text)
+    # 收尾符位置一次扫描缓存；未闭合 `[[` 不再从每个 `[` 起重扫全文。
+    wiki_closes = (
+        [m.start() for m in re.finditer(r"\]\]", text)] if "[[" in text else []
+    )
+    close_index = 0
     while i < n:
         ch = text[i]
 
@@ -142,14 +150,22 @@ def parse_inline(text: str) -> tuple[Span, ...]:
             i = matched.end()
             continue
 
-        matched = _LINK_RE.match(text, i)
+        # `_LINK_RE` 的 `[^\]]+` 也会在 `[[` 连串上每字符重扫；wiki 已单独处理。
+        matched = None if text.startswith("[[", i) else _LINK_RE.match(text, i)
         if matched:
             flush()
             spans.append(Span(matched.group(1), link=True))
             i = matched.end()
             continue
 
-        matched = _WIKI_RE.match(text, i)
+        matched = None
+        if text.startswith("[[", i):
+            while close_index < len(wiki_closes) and wiki_closes[close_index] <= i + 1:
+                close_index += 1
+            if close_index < len(wiki_closes):
+                close = wiki_closes[close_index]
+                if close < i + 2 + _MAX_WIKI_LINK_CHARS:
+                    matched = _WIKI_RE.match(text, i, close + 2)
         if matched:
             flush()
             label = (matched.group(2) or matched.group(1)).strip()

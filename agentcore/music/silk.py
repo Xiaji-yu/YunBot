@@ -35,6 +35,7 @@ _HEADER_LEN = len(SILK_HEADER)
 # M4：PCM 解码后驻留内存，极端文件（20 MB MP3 解出数十 MB PCM）可耗尽工作线程内存。
 # 50 MB 对应约 300 秒 48 kHz 单声道 16-bit（约 22 分钟），超出即拒绝。
 _MAX_PCM_BYTES = 50 * 1024 * 1024
+_PCM_CHUNK_BYTES = 1024 * 1024
 
 
 def silk_available() -> tuple[bool, str]:
@@ -103,20 +104,39 @@ def _pcm_from_wav(path: Path) -> tuple[bytes, int]:
         rate = w.getframerate()
         channels = w.getnchannels()
         sampwidth = w.getsampwidth()
-        pcm = w.readframes(w.getnframes())
-    if len(pcm) > _MAX_PCM_BYTES:
-        raise RuntimeError(
-            f"PCM 数据过大（{len(pcm)} 字节 > {_MAX_PCM_BYTES}），源文件过长或格式异常"
-        )
-    if rate not in SUPPORTED_RATES:
-        raise RuntimeError(
-            f"wav 采样率 {rate} 不被 silk 支持（须为 {sorted(SUPPORTED_RATES)}）"
-        )
-    if channels != 1:
-        raise RuntimeError(f"wav 声道数 {channels} 须为 1")
-    if sampwidth != 2:
-        raise RuntimeError(f"wav 位宽 {sampwidth} 须为 2（16-bit PCM）")
-    return pcm, rate
+        if rate not in SUPPORTED_RATES:
+            raise RuntimeError(
+                f"wav 采样率 {rate} 不被 silk 支持（须为 {sorted(SUPPORTED_RATES)}）"
+            )
+        if channels != 1:
+            raise RuntimeError(f"wav 声道数 {channels} 须为 1")
+        if sampwidth != 2:
+            raise RuntimeError(f"wav 位宽 {sampwidth} 须为 2（16-bit PCM）")
+        # 头声明的帧数可能极大：先估算拒绝，绝不能把它交给 readframes 整块分配。
+        frames = w.getnframes()
+        estimated = frames * channels * sampwidth
+        if estimated > _MAX_PCM_BYTES:
+            raise RuntimeError(
+                f"PCM 数据过大（头部估算 {estimated} 字节 > {_MAX_PCM_BYTES}），"
+                "源文件过长或格式异常"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        remaining = frames
+        frame_bytes = channels * sampwidth
+        chunk_frames = max(1, _PCM_CHUNK_BYTES // frame_bytes)
+        while remaining > 0:
+            chunk = w.readframes(min(remaining, chunk_frames))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_PCM_BYTES:
+                raise RuntimeError(
+                    f"PCM 数据过大（{total} 字节 > {_MAX_PCM_BYTES}），源文件过长或格式异常"
+                )
+            chunks.append(chunk)
+            remaining -= max(0, len(chunk) // frame_bytes)
+    return b"".join(chunks), rate
 
 
 def _encode_pcm_to_silk(pcm: bytes, rate: int) -> bytes:

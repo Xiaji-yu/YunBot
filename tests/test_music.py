@@ -4,6 +4,7 @@
 """
 
 import json
+import wave
 
 import pytest
 
@@ -769,14 +770,15 @@ class TestSendGroupVoice:
         assert await sender.send_group_voice(456, b"x") == sender.SEND_UNCERTAIN
 
     @pytest.mark.asyncio
-    async def test_http_status_error_returns_failed(self, monkeypatch, ob_env):
+    async def test_http_status_error_returns_uncertain(self, monkeypatch, ob_env):
+        """H6：5xx 可能已有副作用，不能判确定失败后重发。"""
         import httpx
 
         import agentcore.music.sender as sender
 
         err = httpx.HTTPStatusError("500", request=None, response=None)
         self._client(monkeypatch, err)
-        assert await sender.send_group_voice(456, b"x") == sender.SEND_FAILED
+        assert await sender.send_group_voice(456, b"x") == sender.SEND_UNCERTAIN
 
     @pytest.mark.asyncio
     async def test_business_failure_returns_failed(self, monkeypatch, ob_env):
@@ -1127,6 +1129,116 @@ class TestDurationBoundarySubSecond:
         from agentcore.music.client import filter_by_duration
 
         assert len(filter_by_duration(self._songs(299_999), 300)) == 1
+
+
+class TestPcmBounds:
+    def test_huge_header_is_rejected_before_readframes(self, tmp_path, monkeypatch):
+        import struct
+        import wave
+
+        path = tmp_path / "huge.wav"
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(24000)
+            w.writeframes(b"\x00\x00")
+        raw = bytearray(path.read_bytes())
+        # 只改头声明的数据长度/帧数，实际文件仍只有一帧。
+        struct.pack_into("<I", raw, 40, (silk._MAX_PCM_BYTES + 1) * 2)
+        path.write_bytes(raw)
+        reads = []
+        real_open = wave.open
+
+        class _NoRead:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __getattr__(self, name):
+                if name == "readframes":
+
+                    def forbidden(*_args):
+                        reads.append(True)
+                        raise AssertionError("巨量 PCM 头不应进入 readframes")
+
+                    return forbidden
+                return getattr(self._inner, name)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                self._inner.close()
+
+        monkeypatch.setattr(wave, "open", lambda *a, **k: _NoRead(real_open(*a, **k)))
+        with pytest.raises(RuntimeError, match="PCM 数据过大"):
+            silk._pcm_from_wav(path)
+        assert reads == []
+
+    def test_chunk_reads_enforce_actual_byte_limit(self, tmp_path, monkeypatch):
+        class _LyingHeader:
+            def __init__(self, _path, _mode):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                pass
+
+            def getframerate(self):
+                return 24000
+
+            def getnchannels(self):
+                return 1
+
+            def getsampwidth(self):
+                return 2
+
+            def getnframes(self):
+                return 1  # 头部估算很小，实际返回的数据却超限。
+
+            def readframes(self, count):
+                assert 0 < count * 2 <= silk._PCM_CHUNK_BYTES + 2
+                return b"\x00" * (silk._MAX_PCM_BYTES + 1)
+
+        monkeypatch.setattr(wave, "open", _LyingHeader)
+        with pytest.raises(RuntimeError, match="PCM 数据过大"):
+            silk._pcm_from_wav(tmp_path / "lying.wav")
+
+    def test_normal_pcm_is_read_in_bounded_chunks(self, tmp_path, monkeypatch):
+        frames = 600000  # 1.2 MB（2 B/帧），小于总上限但大于单块上限
+        payload = b"\x01\x00" * frames
+        path = tmp_path / "normal.wav"
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(24000)
+            w.writeframes(payload)
+        counts = []
+        real_open = wave.open
+
+        class _Counting:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def readframes(self, count):
+                counts.append(count)
+                return self._inner.readframes(count)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                self._inner.close()
+
+        monkeypatch.setattr(wave, "open", lambda *a, **k: _Counting(real_open(*a, **k)))
+        pcm, rate = silk._pcm_from_wav(path)
+        assert pcm == payload and rate == 24000
+        assert len(counts) > 1, "正常文件也应分块读取"
+        assert max(counts) * 2 <= silk._PCM_CHUNK_BYTES + 2
 
 
 class TestFfmpegHasTimeout:

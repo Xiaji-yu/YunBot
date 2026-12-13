@@ -12,6 +12,7 @@ import io
 import json
 import logging
 import stat
+import threading
 import time
 import wave
 from dataclasses import replace
@@ -35,6 +36,7 @@ from agentcore.tts.service import (
     TTSService,
 )
 from agentcore.tts.text import TextValidationError, prepare_text
+from agentcore.tz import day_key
 
 SILK = b"\x02#!SILK_V3tts-payload"
 MP3 = b"ID3\x04\x00\x00\x00\x00\x00\x00tts-audio"
@@ -443,7 +445,7 @@ class TestLimits:
         first.release()
         assert _usage(path)["last_account_ts"] == 111
 
-    def test_new_day_resets_counts_but_preserves_cooldowns(self, tmp_path):
+    def test_new_day_resets_counts_and_cooldowns(self, tmp_path):
         path = tmp_path / "usage.json"
         store = UsageStore(path)
         now = time.time()
@@ -469,6 +471,99 @@ class TestLimits:
         assert data["global_chars"] == 4
         assert data["group_chars"] == {"789": 4}
         assert data["last_account_ts"] == now + 2 * 86400
+        assert data["last_user_ts"] == {"456": now + 2 * 86400}
+        # 昨天的用户冷却不能带到今天（账号冷却同样按日重置）。
+        store.reserve(1, user_id="123", user_cooldown=100000, now=now + 2 * 86400)
+
+    def test_user_cooldown_entries_are_bounded(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("agentcore.tts.limits._MAX_USER_ENTRIES", 3)
+        path = tmp_path / "usage.json"
+        store = UsageStore(path)
+        for index in range(5):
+            store.reserve(1, user_id=str(index), now=100 + index)
+        users = _usage(path)["last_user_ts"]
+        assert set(users) == {"2", "3", "4"}, "只保留最新的固定数量用户"
+        # 磁盘上已有旧超限数据时，读取侧也要收敛。
+        data = _usage(path)
+        data["last_user_ts"] = {str(i): 1.0 for i in range(10)}
+        path.write_text(json.dumps(data), encoding="utf-8")
+        store._load(day_key(104))
+        assert len(store._load(day_key(104))["last_user_ts"]) == 3
+
+    @pytest.mark.asyncio
+    async def test_async_reserve_and_release_do_not_block_event_loop(
+        self, tmp_path, monkeypatch
+    ):
+        entered = threading.Event()
+        proceed = threading.Event()
+        loop_thread = threading.get_ident()
+        save_threads = []
+        store = UsageStore(tmp_path / "usage.json")
+        real_save = store._save
+
+        def slow_save(data):
+            save_threads.append(threading.get_ident())
+            entered.set()
+            assert proceed.wait(5), "测试未释放工作线程"
+            real_save(data)
+
+        monkeypatch.setattr(store, "_save", slow_save)
+        task = asyncio.create_task(store.reserve_async(1, user_id="123"))
+        try:
+            while not entered.is_set():
+                await asyncio.sleep(0.001)
+            # 若 reserve 同步执行，工作线程会卡在 wait 而循环无法运行到这里。
+            assert threading.get_ident() == loop_thread
+            assert not task.done()
+        finally:
+            proceed.set()
+        reservation = await task
+        assert save_threads and save_threads[0] != loop_thread
+        entered.clear()
+        release_task = asyncio.create_task(store.release_async(reservation))
+        while not entered.is_set():
+            await asyncio.sleep(0.001)
+        proceed.set()
+        await release_task
+        assert _usage(tmp_path / "usage.json")["global_chars"] == 0
+
+    @pytest.mark.asyncio
+    async def test_cancelled_async_reserve_waits_and_rolls_back(
+        self, tmp_path, monkeypatch
+    ):
+        entered = threading.Event()
+        proceed = threading.Event()
+        store = UsageStore(tmp_path / "usage.json")
+        real_save = store._save
+
+        def slow_save(data):
+            entered.set()
+            assert proceed.wait(5)
+            real_save(data)
+
+        monkeypatch.setattr(store, "_save", slow_save)
+        task = asyncio.create_task(store.reserve_async(5, user_id="123"))
+        while not entered.is_set():
+            await asyncio.sleep(0.001)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done(), "取消必须等待后台预留线程写完并回滚"
+        proceed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        data = _usage(tmp_path / "usage.json")
+        assert data["global_chars"] == 0
+        assert data["last_user_ts"] == {}
+
+    @pytest.mark.asyncio
+    async def test_async_reserves_from_distinct_stores_are_atomic(self, tmp_path):
+        path = tmp_path / "usage.json"
+        stores = [UsageStore(path) for _ in range(8)]
+        reservations = await asyncio.gather(
+            *(store.reserve_async(1, user_id=str(i)) for i, store in enumerate(stores))
+        )
+        assert len(reservations) == 8
+        assert _usage(path)["global_chars"] == 8, "跨实例仍由 flock 串行记账"
 
     def test_corrupt_usage_fails_closed(self, tmp_path):
         path = tmp_path / "usage.json"
@@ -717,6 +812,40 @@ class TestService:
         assert second.status == STATUS_REJECTED
         assert calls == 1
         assert _usage(Path(cfg.usage_file))["global_chars"] == 2
+
+    @pytest.mark.asyncio
+    async def test_service_reserve_and_release_run_off_event_loop(
+        self, tmp_path, monkeypatch
+    ):
+        loop_thread = threading.get_ident()
+        save_threads = []
+        store = UsageStore(_config(tmp_path).usage_file)
+        real_save = store._save
+
+        def tracking_save(data):
+            save_threads.append(threading.get_ident())
+            real_save(data)
+
+        async def client(_cfg, _text):
+            raise TTSClientError("rejected", definitely_not_synthesized=True)
+
+        service = TTSService(
+            client=client,
+            usage_file=_config(tmp_path).usage_file,
+        )
+        real_store = service._store
+
+        def tracked_store(_cfg):
+            instance = real_store(_cfg)
+            monkeypatch.setattr(instance, "_save", tracking_save)
+            return instance
+
+        monkeypatch.setattr(service, "_store", tracked_store)
+        result = await service.speak("你好", user_id="123", config=_config(tmp_path))
+        assert result.status == STATUS_FAILED
+        assert len(save_threads) == 2, "预留与回滚都应落盘"
+        assert all(ident != loop_thread for ident in save_threads)
+        assert _usage(Path(_config(tmp_path).usage_file))["global_chars"] == 0
 
     @pytest.mark.asyncio
     async def test_concurrent_call_is_rejected_before_second_provider_call(

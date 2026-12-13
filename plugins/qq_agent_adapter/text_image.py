@@ -26,6 +26,7 @@ from agentcore.render.text_card import (
     MAX_TEXT_CHARS_HARD,
     render_text_card_png,
 )
+from agentcore.skills.delivery_receipts import delivery_allowed, record_delivery
 from agentcore.skills.file_sender import (
     _safe_group_id,
     _safe_user_id,
@@ -169,6 +170,11 @@ async def send_text_image(
     if targets is not None:
         results: list[tuple[str, str, str]] = []
         for target, kind, ident in parsed_targets:
+            # H8/M2：逐目标真实回执；撤目标时不再发送这张已经渲染好的图。
+            if not delivery_allowed(target):
+                results.append((target, "blocked", "target_revoked"))
+                record_delivery(target, "blocked", "target_revoked")
+                continue
             try:
                 await _send_image(
                     bot,
@@ -197,6 +203,11 @@ async def send_text_image(
                     results.append((target, "failed", str(e)))
             else:
                 results.append((target, "sent", ""))
+            record_delivery(
+                target,
+                results[-1][1],
+                "delivery_uncertain" if results[-1][1] == "uncertain" else "",
+            )
         note = "（内容过长，已截断）" if result.truncated else ""
         note = f"{note}{title_note}" if title_note else note
         return _summarize_image_results(results) + note

@@ -1251,7 +1251,10 @@ class TestUsbScriptGuards:
         assert (dest / "MANIFEST.sha256").is_file()
         assert (dest / "db.sql.gz").is_file()
         assert (dest / ".env").is_file()
-        assert (dest / "personas" / "tester" / "SOUL.md").is_file()
+        assert (dest / "data" / "personas" / "tester" / "SOUL.md").is_file()
+        assert not (dest / "personas").exists(), (
+            "L5：人格落点必须与运行时 data/personas 对齐"
+        )
         assert (dest / "data" / "cron" / "jobs.json").is_file()
 
     def test_cron_jobs_json_backed_up_when_present(self, monkeypatch, tmp_path):
@@ -1275,6 +1278,89 @@ class TestUsbScriptGuards:
         backed = dest / "data" / "cron" / "jobs.json"
         assert backed.is_file(), "jobs.json 必须真的被复制进备份包"
         assert json.loads(backed.read_text(encoding="utf-8"))["version"] == 1
+
+    def test_mcp_default_config_is_backed_up(self, monkeypatch, tmp_path):
+        src = self._src(tmp_path)
+        (src / "data" / "state").mkdir()
+        (src / "data" / "state" / "mcp-servers.json").write_text(
+            '{"version": 1, "servers": []}', encoding="utf-8"
+        )
+        usb = tmp_path / "mnt" / "usb"
+        usb.mkdir(parents=True)
+        proc, _ = self._run(tmp_path, monkeypatch, src, usb, mount_ok=True)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        dest = usb / f"yunbot-{__import__('datetime').date.today():%Y-%m-%d}"
+        backed = dest / "data" / "mcp-servers.json"
+        assert backed.is_file()
+        assert "data/mcp-servers.json" in (dest / "MANIFEST.sha256").read_text()
+
+    def test_mcp_custom_config_from_env_is_backed_up(self, monkeypatch, tmp_path):
+        src = self._src(tmp_path)
+        custom = tmp_path / "outside" / "mcp.json"
+        custom.parent.mkdir()
+        custom.write_text('{"version": 1, "servers": []}', encoding="utf-8")
+        usb = tmp_path / "mnt" / "usb"
+        usb.mkdir(parents=True)
+        proc, _ = self._run(
+            tmp_path,
+            monkeypatch,
+            src,
+            usb,
+            mount_ok=True,
+            extra_env={"AGENT_MCP_CONFIG_FILE": str(custom)},
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        dest = usb / f"yunbot-{__import__('datetime').date.today():%Y-%m-%d}"
+        assert (dest / "data" / "mcp-servers.json").read_text() == custom.read_text()
+
+    def test_mcp_custom_config_from_dotenv_is_backed_up(self, monkeypatch, tmp_path):
+        src = self._src(tmp_path)
+        custom = src / "config" / "mcp.json"
+        custom.parent.mkdir()
+        custom.write_text('{"version": 1, "servers": []}', encoding="utf-8")
+        (src / ".env").write_text(
+            'AGENT_MCP_CONFIG_FILE="config/mcp.json"\n', encoding="utf-8"
+        )
+        usb = tmp_path / "mnt" / "usb"
+        usb.mkdir(parents=True)
+        proc, _ = self._run(tmp_path, monkeypatch, src, usb, mount_ok=True)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        dest = usb / f"yunbot-{__import__('datetime').date.today():%Y-%m-%d}"
+        assert (dest / "data" / "mcp-servers.json").is_file()
+
+    def test_mcp_custom_config_from_json_agent_env_is_backed_up(
+        self, monkeypatch, tmp_path
+    ):
+        """复核阻断：JSON 部署只把 AGENT_MCP_CONFIG_FILE 写进 config/agent.env。"""
+        src = self._src(tmp_path, with_env=False)
+        (src / "config").mkdir()
+        (src / "config" / "agent.json").write_text("{}\n", encoding="utf-8")
+        custom = src / "config" / "mcp.json"
+        custom.write_text('{"version": 1, "servers": []}', encoding="utf-8")
+        (src / "config" / "agent.env").write_text(
+            'AGENT_MCP_CONFIG_FILE="config/mcp.json"\n', encoding="utf-8"
+        )
+        usb = tmp_path / "mnt" / "usb"
+        usb.mkdir(parents=True)
+        proc, _ = self._run(tmp_path, monkeypatch, src, usb, mount_ok=True)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        dest = usb / f"yunbot-{__import__('datetime').date.today():%Y-%m-%d}"
+        assert (dest / "data" / "mcp-servers.json").read_text() == custom.read_text()
+
+    def test_missing_custom_mcp_config_fails_loud(self, monkeypatch, tmp_path):
+        src = self._src(tmp_path)
+        usb = tmp_path / "mnt" / "usb"
+        usb.mkdir(parents=True)
+        proc, _ = self._run(
+            tmp_path,
+            monkeypatch,
+            src,
+            usb,
+            mount_ok=True,
+            extra_env={"AGENT_MCP_CONFIG_FILE": str(tmp_path / "missing.json")},
+        )
+        assert proc.returncode != 0
+        assert "拒绝打缺 MCP 配置的冷备" in proc.stdout + proc.stderr
 
     def test_backup_succeeds_without_cron_dir(self, monkeypatch, tmp_path):
         """H1 反向面：没配 cron 时备份照常成功（判定用 $SRC 前缀，不误挂空条件）。"""
@@ -1353,7 +1439,7 @@ class TestUsbScriptGuards:
         assert (dest / "data" / "2fa-secret.json").is_file()
         assert (dest / "data" / "llm-providers.json").is_file()
         assert (dest / "data" / "search-providers.json").is_file()
-        assert "未找到 data/state/" not in proc.stdout + proc.stderr
+        assert "未找到 data/state/2fa-secret.json" not in proc.stdout + proc.stderr
 
     def test_state_files_from_data_root_still_backed_up(self, monkeypatch, tmp_path):
         """宿主机部署（未重定向）的 data/ 根形态不能被这次修复回归丢掉。"""

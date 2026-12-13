@@ -76,6 +76,8 @@ DEFAULT_MAX_WAIT = 10.0
 DEFAULT_MAX_TARGETS = 4096
 # 每条回复最多渲染为图片的表格数（评审 M-1：一条回复 N 张表则渲染耗时 N 倍）
 DEFAULT_MAX_TABLES_PER_REPLY = 5
+# 窗口 history 的硬容量：关闭 per_window 或时钟冻结时也不能无限累积。
+_MAX_HISTORY_ENTRIES = 4096
 
 MODE_SINGLE = "single"
 MODE_FORWARD = "forward"
@@ -333,9 +335,13 @@ class _Bucket:
             return window - (now - self.history[0])
         return 0.0
 
-    def record(self, now: float) -> None:
+    def record(self, now: float, *, window: float = 0.0) -> None:
+        if window > 0:
+            self.prune(now, window)
         self.history.append(now)
         self.last = now
+        while len(self.history) > _MAX_HISTORY_ENTRIES:
+            self.history.popleft()
 
 
 # acquire 的迭代上界：正常时钟下一两次就够；注入时钟（sleep 不推进时间）时靠它兜底，
@@ -470,8 +476,8 @@ class OutboundThrottle:
             return waited
 
     def _record(self, target: str, now: float) -> None:
-        self._global.record(now)
-        self._bucket(target).record(now)
+        self._global.record(now, window=self.window)
+        self._bucket(target).record(now, window=self.window)
         if self.min_interval > 0:
             self._anchors[target] = now
             for key, last in list(self._anchors.items()):

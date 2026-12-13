@@ -2228,6 +2228,53 @@ class TestSettingsWrite:
         assert r2.status_code == 200 and r2.json()["ok"] is True
         assert "LLM_API_KEY=sk-new-secret" in envf.read_text(encoding="utf-8")
 
+    def test_tts_endpoint_change_requires_ssh_pair_edit(self, monkeypatch, tmp_path):
+        """H1（REVIEW-858afcc..909e19e）：独立 endpoint/key 不能经 web 拆开换端点。
+
+        即使已有 TTS key，它也可能属于旧端点；同端点重复写入不受影响。
+        """
+        monkeypatch.setenv("AGENT_TTS_ENABLED", "true")
+        c, envf = self._mount_write(monkeypatch, tmp_path)
+        envf.write_text(
+            "AGENT_VISION=false\nAGENT_TTS_BASE_URL=https://old.invalid/v1\n",
+            encoding="utf-8",
+        )
+        r = self._post(
+            c, {"key": "AGENT_TTS_BASE_URL", "value": "https://tts.invalid/v1"}
+        )
+        assert r.status_code == 400
+        assert r.json()["detail"] == "guard_tts_endpoint_change_requires_ssh"
+        assert "AGENT_TTS_BASE_URL=https://old.invalid/v1" in envf.read_text(
+            encoding="utf-8"
+        )
+
+        first = self._post(
+            c, {"key": "AGENT_TTS_BASE_URL", "value": "https://old.invalid/v1/"}
+        )
+        assert first.status_code == 200 and first.json()["need_confirm"] is True
+        second = self._post(
+            c,
+            {
+                "key": "AGENT_TTS_BASE_URL",
+                "value": "https://old.invalid/v1/",
+                "confirm_token": first.json()["confirm_token"],
+                "confirm_nonce": first.json()["confirm_nonce"],
+            },
+        )
+        assert second.status_code == 200
+
+        same = self._post(
+            c, {"key": "AGENT_TTS_BASE_URL", "value": "https://old.invalid/v1"}
+        )
+        assert same.status_code == 200 and same.json()["need_confirm"] is True
+
+        monkeypatch.setenv("AGENT_TTS_API_KEY", "fake-independent-key")
+        changed = self._post(
+            c, {"key": "AGENT_TTS_BASE_URL", "value": "https://other.invalid/v1"}
+        )
+        assert changed.status_code == 400
+        assert changed.json()["detail"] == "guard_tts_endpoint_change_requires_ssh"
+
     @pytest.mark.parametrize(
         "key,expect",
         [

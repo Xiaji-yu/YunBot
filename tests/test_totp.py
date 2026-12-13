@@ -1,5 +1,6 @@
 """TOTP 双因素认证：secret 管理 / 滚动码生成 / 验证 / 窗口容忍。"""
 
+import json
 import os
 import stat
 import time
@@ -45,6 +46,43 @@ class TestSecret:
         s = totp.load_or_create_secret()
         assert len(s) == 32
         assert totp.load_or_create_secret() == s
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            ".env",
+            ".env.local",
+            "config.env",
+            "settings.yaml",
+            "state.db",
+            "cache.sqlite3",
+        ],
+    )
+    def test_non_dedicated_file_is_never_overwritten(
+        self, secret_file, monkeypatch, name
+    ):
+        """H4（REVIEW-858afcc..909e19e）：Web 曾允许 secret 路径指向配置文件。"""
+        target = secret_file.parent / name
+        original = "do-not-overwrite"
+        target.write_text(original, encoding="utf-8")
+        monkeypatch.setenv("AGENT_2FA_SECRET_FILE", str(target))
+        first = totp.load_or_create_secret()
+        assert len(first) == 32
+        # 危险路径被拒绝后，同一进程内必须稳定：否则 Web 写面与 /2fa 命令
+        # 持有不同 secret，2FA 永久无法匹配且 Web 被锁死。
+        assert totp.load_or_create_secret() == first
+        assert target.read_text(encoding="utf-8") == original
+        assert not target.with_name(f"{name}.{os.getpid()}.tmp").exists()
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX symlink")
+    def test_symlink_target_is_never_read_or_replaced(self, secret_file, monkeypatch):
+        target = secret_file.parent / "real-secret.json"
+        stored = totp.generate_secret()
+        target.write_text(json.dumps({"secret": stored}), encoding="utf-8")
+        secret_file.symlink_to(target)
+        secret = totp.load_or_create_secret()
+        assert len(secret) == 32
+        assert json.loads(target.read_text(encoding="utf-8"))["secret"] == stored
 
     def test_empty_env_falls_back_to_default(self, monkeypatch, tmp_path):
         """M18（REVIEW-1b16fa7..9c2d3c1）：env 空串（`KEY=` 的 dotenv 注入形态）

@@ -364,15 +364,15 @@ class TestAgentTurn:
     @pytest.mark.parametrize(
         ("message", "expected"),
         [
-            ("生成每日 AI 与科技资讯摘要", "required"),
+            ("生成每日 AI 与科技资讯摘要", "auto"),
             ("查询今天的天气并给出建议", "required"),
-            ("总结今天油价", "required"),
-            ("生成今日头条摘要", "required"),
+            ("总结今天油价", "auto"),
+            ("生成今日头条摘要", "auto"),
             ("查询当前气温", "required"),
-            ("最近发生了什么", "required"),
+            ("最近发生了什么", "auto"),
             ("查询今天股市行情并给出建议", "required"),
-            ("将今日头条整理成文件发送", "required"),
-            ("把今天油价整理成文件发给我", "required"),
+            ("将今日头条整理成文件发送", "auto"),
+            ("把今天油价整理成文件发给我", "auto"),
             ("不要联网，把备忘录文件发给我", "off"),
             ("不联网，发送 report.md", "off"),
             ("无需搜索，直接发送文件", "off"),
@@ -399,6 +399,10 @@ class TestAgentTurn:
             ("打开链接并总结内容", "auto"),
             ("发布本地脚本", "auto"),
             ("把更新后的 data.json 发给我", "off"),
+            ("搜索本地最新的日志并发送", "auto"),
+            ("发送最新天气报告", "auto"),
+            ("不要使用搜索，直接发送报告", "off"),
+            ("搜索本地最新的日志并获取最新天气", "required"),
         ],
     )
     def test_search_policy_classification(self, message, expected):
@@ -895,6 +899,61 @@ class TestNotifyBudgetGate:
         assert caplog.text.count("打扰预算") == 1
 
     @pytest.mark.asyncio
+    async def test_budget_warning_reports_again_next_day(self, tmp_path, caplog):
+        """L6：日键去重；跨日重新告警，旧日键被清理。"""
+        import logging
+
+        p = _write_jobs(tmp_path)
+        runner = AgentTurnRunner(
+            _FakeEngine(), _FakeSink(), group_allowed=lambda g: True, jobs_path=p
+        )
+        current_day = ["2026-12-14"]
+
+        class _Exhausted:
+            def day_key(self, now=None):
+                return current_day[0]
+
+            def reserve(self, target, kind):
+                return False, None
+
+            def record_blocked(self, target, kind):
+                pass
+
+        runner._budget = _Exhausted()
+        jobs, _ = jobs_mod.load(p)
+        with caplog.at_level(logging.WARNING, logger="agentcore.scheduler.agent_turn"):
+            await runner.run_job(jobs[0])
+            await runner.run_job(jobs[0])
+            current_day[0] = "2026-12-15"
+            await runner.run_job(jobs[0])
+        assert caplog.text.count("打扰预算") == 2
+        assert runner._budget_warned == {
+            ("j1", "group:123456789", "2026-12-14"),
+            ("j1", "group:123456789", "2026-12-15"),
+        }
+
+    def test_budget_warning_prunes_old_days(self):
+        runner = AgentTurnRunner(_FakeEngine(), _FakeSink())
+        runner._budget.day_key = lambda: "2026-12-14"
+        runner._budget_warned.update(
+            {
+                ("old", "private:1", "2026-12-01"),
+                ("keep", "private:2", "2026-12-12"),
+            }
+        )
+        job = jobs_mod.CronJob(
+            id="j1",
+            name="n",
+            enabled=True,
+            cron="0 0 * * *",
+            message="x",
+            to="private:1",
+        )
+        runner._warn_budget_once(job, "private:1")
+        assert ("old", "private:1", "2026-12-01") not in runner._budget_warned
+        assert ("keep", "private:2", "2026-12-12") in runner._budget_warned
+
+    @pytest.mark.asyncio
     async def test_blocked_is_counted_separately(self, tmp_path, caplog):
         """P4：被拦下的那一轮要单独记账（blocked 段），且不占 spent。"""
         import logging
@@ -1191,6 +1250,9 @@ class _Budget:
         self.reservations: dict[str, _Reservation] = {}
         self.blocked: list[str] = []
 
+    def day_key(self, now=None):
+        return "2026-12-14"
+
     def reserve(self, target, kind):
         if target not in self.allowed:
             return False, None
@@ -1322,7 +1384,7 @@ class TestMultiTarget:
         assert await runner.run_job(jobs[0]) == "ok"
         assert len(engine.contexts) == 1
         ctx = engine.contexts[0]
-        assert ctx["group_id"] == ""
+        assert ctx["group_id"] == "__cron_multi_group__"
         assert ctx["delivery_targets"] == targets
         assert "delivery_user_id" not in ctx and "delivery_group_id" not in ctx
         assert sink.sent == [(target, "同一份正文") for target in targets]
@@ -1360,6 +1422,421 @@ class TestMultiTarget:
         loaded, _ = jobs_mod.load(p)
         assert loaded[0].last_status == expected
         assert loaded[0].last_run["status"] == expected
+
+    @pytest.mark.asyncio
+    async def test_media_partial_receipts_settle_states_and_budget(
+        self, tmp_path, monkeypatch
+    ):
+        """H8：媒体内部 PARTIAL/UNCERTAIN 必须进 lastRun 并按真实结果结算预算。"""
+        from agentcore.scheduler.notify_budget import NotifyBudget
+        from agentcore.skills import file_sender
+        from agentcore.skills.registry import SkillRegistry
+
+        targets = ["private:10000", "private:20000"]
+        p = self._write(tmp_path, targets, deleteAfterRun=True)
+        registry = SkillRegistry()
+        file_sender.register_file_skills(registry)
+        calls = []
+
+        async def fake_send(
+            user_id, content, filename="report.md", *, group_id=None, bot=None
+        ):
+            calls.append(user_id)
+            if user_id == "20000":
+                return file_sender.FILE_SEND_UNCERTAIN_PREFIX + " 超时"
+            return file_sender.FILE_SEND_OK_PREFIX + " 已发送"
+
+        monkeypatch.setattr(file_sender, "send_markdown_file", fake_send)
+
+        class _MediaEngine:
+            async def run(self, context, message):
+                return await registry.execute(
+                    "send_markdown_file",
+                    user_id=context["user_id"],
+                    delivery_targets=context["delivery_targets"],
+                    content="报告",
+                )
+
+        budget = NotifyBudget(tmp_path / "budget.json", daily_limit=8)
+        runner = AgentTurnRunner(_MediaEngine(), _OutcomeSink([]), jobs_path=p)
+        runner._budget = budget
+        jobs, _ = jobs_mod.load(p)
+        assert await runner.run_job(jobs[0]) == "partial"
+        assert calls == ["10000", "20000"]
+        loaded, _ = jobs_mod.load(p)
+        states = loaded[0].last_run["targets"]
+        assert states["private:10000"] == {"status": "sent"}
+        assert states["private:20000"] == {
+            "status": "uncertain",
+            "errorType": "delivery_uncertain",
+        }
+        assert budget.by_kind("private:10000") == {"agent_turn": 1}
+        assert budget.by_kind("private:20000") == {}, "uncertain 媒体必须归还预占"
+        assert loaded[0].enabled is False, "部分/不确定不得留 enabled 等整轮重跑"
+
+    @pytest.mark.asyncio
+    async def test_cancel_settles_media_receipt_and_marks_uncertain(
+        self, tmp_path, monkeypatch
+    ):
+        """复核阻断：engine 取消后已发生的媒体回执必须落盘，未发送目标按 uncertain。"""
+        from agentcore.skills.delivery_receipts import record_delivery
+
+        targets = ["private:10000", "private:20000"]
+        p = self._write(tmp_path, targets, deleteAfterRun=True)
+
+        class _CancelEngine:
+            async def run(self, context, message):
+                record_delivery("private:10000", "uncertain", "delivery_uncertain")
+                raise asyncio.CancelledError
+
+        runner = AgentTurnRunner(_CancelEngine(), _OutcomeSink([]), jobs_path=p)
+        jobs, _ = jobs_mod.load(p)
+        with pytest.raises(asyncio.CancelledError):
+            await runner.run_job(jobs[0])
+        loaded, _ = jobs_mod.load(p)
+        states = loaded[0].last_run["targets"]
+        assert states["private:10000"] == {
+            "status": "uncertain",
+            "errorType": "delivery_uncertain",
+        }
+        assert states["private:20000"] == {
+            "status": "uncertain",
+            "errorType": "agent_turn_cancelled",
+        }
+        assert loaded[0].enabled is False
+
+    @pytest.mark.asyncio
+    async def test_sink_cancel_marks_remaining_targets_uncertain(self, tmp_path):
+        targets = ["private:10000", "private:20000"]
+        p = self._write(tmp_path, targets, deleteAfterRun=True)
+
+        class _CancelSink:
+            def __init__(self):
+                self.calls = []
+
+            async def send_once(self, target, content, *, ref=""):
+                self.calls.append(target)
+                raise asyncio.CancelledError
+
+        sink = _CancelSink()
+        runner = AgentTurnRunner(_FakeEngine(), sink, jobs_path=p)
+        jobs, _ = jobs_mod.load(p)
+        with pytest.raises(asyncio.CancelledError):
+            await runner.run_job(jobs[0])
+        assert sink.calls == ["private:10000"], "取消后不得继续投递后续目标"
+        loaded, _ = jobs_mod.load(p)
+        states = loaded[0].last_run["targets"]
+        assert states["private:10000"]["status"] == "uncertain"
+        assert states["private:20000"] == {
+            "status": "uncertain",
+            "errorType": "agent_turn_cancelled",
+        }
+        assert loaded[0].enabled is False
+
+    @pytest.mark.asyncio
+    async def test_media_revoked_target_is_not_sent(self, tmp_path, monkeypatch):
+        """M2：媒体发送前撤目标，技能内部也必须零投递并记 blocked。"""
+        from agentcore.scheduler.cron_service import apply_update
+        from agentcore.skills import file_sender
+        from agentcore.skills.registry import SkillRegistry
+
+        targets = ["private:10000", "private:20000"]
+        p = self._write(tmp_path, targets)
+        registry = SkillRegistry()
+        file_sender.register_file_skills(registry)
+        calls = []
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def fake_send(
+            user_id, content, filename="report.md", *, group_id=None, bot=None
+        ):
+            calls.append(user_id)
+            if user_id == "10000":
+                started.set()
+                await release.wait()
+            return file_sender.FILE_SEND_OK_PREFIX + " 已发送"
+
+        monkeypatch.setattr(file_sender, "send_markdown_file", fake_send)
+
+        class _MediaEngine:
+            async def run(self, context, message):
+                return await registry.execute(
+                    "send_markdown_file",
+                    user_id=context["user_id"],
+                    delivery_targets=context["delivery_targets"],
+                    content="报告",
+                )
+
+        runner = AgentTurnRunner(_MediaEngine(), _OutcomeSink([]), jobs_path=p)
+        jobs, _ = jobs_mod.load(p)
+        task = asyncio.create_task(runner.run_job(jobs[0]))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        apply_update("j1", {"targets": ["private:10000"]}, jobs_path=p)
+        release.set()
+        assert await task == "partial"
+        assert calls == ["10000"]
+        loaded, _ = jobs_mod.load(p)
+        assert loaded[0].last_run["targets"]["private:20000"] == {
+            "status": "blocked",
+            "errorType": "target_revoked",
+        }
+
+    @pytest.mark.asyncio
+    async def test_image_uncertain_receipt_blocks_text_resend(
+        self, tmp_path, monkeypatch
+    ):
+        """H8：图片内部 uncertain 同样进入 lastRun，不把 IMAGE_UNCERTAIN 当正文重发。"""
+        from agentcore.render.text_card import TextCardResult
+        from plugins.qq_agent_adapter import outbound, text_image
+
+        targets = ["private:10000", "private:20000"]
+        p = self._write(tmp_path, targets, deleteAfterRun=True)
+        monkeypatch.setattr(
+            text_image,
+            "render_text_card_png",
+            lambda *a, **k: TextCardResult(b"\x89PNG-fake"),
+        )
+
+        class _Bot:
+            async def send_private_msg(self, user_id=0, message=None):
+                if user_id == 20000:
+                    raise TimeoutError("websocket timed out")
+
+        monkeypatch.setattr(text_image, "_first_bot", lambda: _Bot())
+
+        class _Throttle:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_exc):
+                return False
+
+            async def acquire(self, _key):
+                return None
+
+        monkeypatch.setattr(outbound, "default_throttle", lambda: _Throttle())
+
+        class _ImageEngine:
+            async def run(self, context, message):
+                return await text_image.send_text_image(
+                    "cron:j1", "正文", targets=context["delivery_targets"]
+                )
+
+        sink = _OutcomeSink([])
+        runner = AgentTurnRunner(_ImageEngine(), sink, jobs_path=p)
+        jobs, _ = jobs_mod.load(p)
+        assert await runner.run_job(jobs[0]) == "partial"
+        assert sink.sent == [], "媒体摘要不得再走文本 sink"
+        loaded, _ = jobs_mod.load(p)
+        assert loaded[0].last_run["targets"]["private:10000"] == {"status": "sent"}
+        assert loaded[0].last_run["targets"]["private:20000"] == {
+            "status": "uncertain",
+            "errorType": "delivery_uncertain",
+        }
+        assert loaded[0].enabled is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("second_outcome", ["sent", "uncertain"])
+    async def test_empty_body_preserves_media_receipts(
+        self, tmp_path, monkeypatch, second_outcome
+    ):
+        """H8：空正文不能把媒体 uncertain/blocked 改成 failed 而触发整轮重跑。"""
+        from agentcore.scheduler.cron_service import apply_update
+        from agentcore.scheduler.notify_budget import NotifyBudget
+        from agentcore.skills import file_sender
+        from agentcore.skills.registry import SkillRegistry
+
+        targets = ["private:10000", "private:20000", "private:30000"]
+        p = self._write(tmp_path, targets, deleteAfterRun=True)
+        registry = SkillRegistry()
+        file_sender.register_file_skills(registry)
+
+        async def fake_send(
+            user_id, content, filename="report.md", *, group_id=None, bot=None
+        ):
+            if user_id == "10000":
+                # 第一个目标媒体已发送；随后撤销第三个目标，使其收到 blocked。
+                apply_update(
+                    "j1", {"targets": ["private:10000", "private:20000"]}, jobs_path=p
+                )
+                return file_sender.FILE_SEND_OK_PREFIX + " 已发送"
+            if second_outcome == "uncertain":
+                return file_sender.FILE_SEND_UNCERTAIN_PREFIX + " 超时"
+            return file_sender.FILE_SEND_OK_PREFIX + " 已发送"
+
+        monkeypatch.setattr(file_sender, "send_markdown_file", fake_send)
+
+        class _MediaEngine:
+            async def run(self, context, message):
+                await registry.execute(
+                    "send_markdown_file",
+                    user_id=context["user_id"],
+                    delivery_targets=context["delivery_targets"],
+                    content="报告",
+                )
+                return ""
+
+        budget = NotifyBudget(tmp_path / "budget.json", daily_limit=8)
+        runner = AgentTurnRunner(_MediaEngine(), _OutcomeSink([]), jobs_path=p)
+        runner._budget = budget
+        jobs, _ = jobs_mod.load(p)
+        assert await runner.run_job(jobs[0]) == "partial"
+        loaded, _ = jobs_mod.load(p)
+        states = loaded[0].last_run["targets"]
+        assert states["private:10000"] == {"status": "sent"}
+        assert states["private:20000"] == {
+            "status": "uncertain" if second_outcome == "uncertain" else "sent",
+            **(
+                {"errorType": "delivery_uncertain"}
+                if second_outcome == "uncertain"
+                else {}
+            ),
+        }
+        assert loaded[0].last_run["status"] == "partial"
+        assert loaded[0].last_status == "partial"
+        assert loaded[0].enabled is False, "partial/uncertain 不得整轮再跑"
+        assert states["private:30000"] == {
+            "status": "blocked",
+            "errorType": "target_revoked",
+        }
+        assert budget.by_kind("private:10000") == {"agent_turn": 1}
+        assert budget.by_kind("private:20000") == (
+            {"agent_turn": 1} if second_outcome == "sent" else {}
+        )
+        assert budget.by_kind("private:30000") == {}
+
+    @pytest.mark.asyncio
+    async def test_sent_receipt_survives_revocation_before_text_phase(
+        self, tmp_path, monkeypatch
+    ):
+        """H8：媒体已 sent 后目标被撤，不得被当前性复核改成 blocked/rollback。"""
+        from agentcore.scheduler.cron_service import apply_update
+        from agentcore.scheduler.notify_budget import NotifyBudget
+        from agentcore.skills import file_sender
+        from agentcore.skills.registry import SkillRegistry
+
+        targets = ["private:10000", "private:20000"]
+        p = self._write(tmp_path, targets)
+        registry = SkillRegistry()
+        file_sender.register_file_skills(registry)
+
+        async def fake_send(
+            user_id, content, filename="report.md", *, group_id=None, bot=None
+        ):
+            if user_id == "20000":
+                apply_update("j1", {"targets": ["private:20000"]}, jobs_path=p)
+            return file_sender.FILE_SEND_OK_PREFIX + " 已发送"
+
+        monkeypatch.setattr(file_sender, "send_markdown_file", fake_send)
+
+        class _MediaEngine:
+            async def run(self, context, message):
+                await registry.execute(
+                    "send_markdown_file",
+                    user_id=context["user_id"],
+                    delivery_targets=context["delivery_targets"],
+                    content="报告",
+                )
+                return "非空正文"
+
+        budget = NotifyBudget(tmp_path / "budget.json", daily_limit=8)
+        sink = _OutcomeSink([])
+        runner = AgentTurnRunner(_MediaEngine(), sink, jobs_path=p)
+        runner._budget = budget
+        jobs, _ = jobs_mod.load(p)
+        assert await runner.run_job(jobs[0]) == "ok"
+        assert sink.sent == [], "已发生媒体回执的目标不得再发文本摘要"
+        loaded, _ = jobs_mod.load(p)
+        assert loaded[0].last_run["targets"] == {
+            target: {"status": "sent"} for target in targets
+        }
+        assert loaded[0].last_run["status"] == "ok"
+        assert budget.by_kind("private:10000") == {"agent_turn": 1}
+        assert budget.by_kind("private:20000") == {"agent_turn": 1}
+
+    @pytest.mark.asyncio
+    async def test_mixed_target_where_axis_hides_private_skill(self, tmp_path):
+        """M1：群私混合多目标不得落入私聊 where 轴，trusted 也不得例外。"""
+        from agentcore.skills.registry import SkillRegistry
+
+        targets = ["group:123456789", "private:10000"]
+        p = self._write(tmp_path, targets, trusted=True, owner="10000")
+        engine = _FakeEngine()
+        runner = AgentTurnRunner(
+            engine, _FakeSink(), group_allowed=lambda g: True, jobs_path=p
+        )
+        jobs, _ = jobs_mod.load(p)
+        assert await runner.run_job(jobs[0]) == "ok"
+        assert engine.contexts[0]["group_id"] == "__cron_multi_group__"
+        reg = SkillRegistry()
+
+        @reg.register(
+            "private_only", "私聊技能", {"type": "object"}, sessions="private"
+        )
+        async def private_only():
+            return "leaked"
+
+        sentinel = engine.contexts[0]["group_id"]
+        assert reg.get_schemas(user_id="cron:j1", group_id=sentinel) == []
+        assert (
+            reg.get_schemas(user_id="cron:j1", group_id=sentinel, perm_user_id="10000")
+            == []
+        )
+        assert "unknown skill" in await reg.execute(
+            "private_only", user_id="cron:j1", group_id=sentinel, perm_user_id="10000"
+        )
+
+    @pytest.mark.asyncio
+    async def test_text_target_revoked_before_sink(self, tmp_path):
+        """M2：文字 sink 发送前撤目标，也必须重读配置后零投递。"""
+        from agentcore.scheduler.cron_service import apply_update
+
+        p = self._write(tmp_path, ["private:10000", "private:20000"])
+
+        class _RevokingSink(_OutcomeSink):
+            async def send_once(self, target, message, *, ref=""):
+                apply_update("j1", {"targets": ["private:10000"]}, jobs_path=p)
+                return await super().send_once(target, message, ref=ref)
+
+        runner = AgentTurnRunner(_FakeEngine(), _RevokingSink(["sent"]), jobs_path=p)
+        jobs, _ = jobs_mod.load(p)
+        assert await runner.run_job(jobs[0]) == "partial"
+        assert runner.sink.sent == [("private:10000", "报告正文")]
+        loaded, _ = jobs_mod.load(p)
+        assert loaded[0].last_run["targets"]["private:20000"]["status"] == "blocked"
+
+    @pytest.mark.asyncio
+    async def test_once_config_change_does_not_disable_new_schedule(self, tmp_path):
+        """M4：旧一次性执行结束不得停用运行中改成周期的新配置。"""
+        p = self._write(
+            tmp_path,
+            ["private:10000"],
+            deleteAfterRun=True,
+            onceAtMs=jobs_mod._now_ms() + 60_000,
+        )
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class _BlockingEngine:
+            async def run(self, context, message):
+                started.set()
+                await release.wait()
+                return "旧执行"
+
+        runner = AgentTurnRunner(_BlockingEngine(), _FakeSink(), jobs_path=p)
+        jobs, _ = jobs_mod.load(p)
+        task = asyncio.create_task(runner.run_job(jobs[0]))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        raw["jobs"][0]["deleteAfterRun"] = False
+        p.write_text(json.dumps(raw), encoding="utf-8")
+        release.set()
+        assert await task == "ok"
+        loaded, _ = jobs_mod.load(p)
+        assert loaded[0].enabled is True
+        assert loaded[0].delete_after_run is False
+        assert loaded[0].last_status == "ok"
 
     @pytest.mark.asyncio
     async def test_acl_blocks_only_denied_target(self, tmp_path):

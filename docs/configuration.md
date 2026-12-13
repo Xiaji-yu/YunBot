@@ -65,7 +65,7 @@ LLM_FALLBACK_NOTIFY=1
 LLM_FALLBACK_NOTIFY_COOLDOWN=1800
 
 # Web 总览与全部设置（默认只读；写面需 AGENT_WEB_WRITE=1 + CIDR）。留空 = 整个 web 面不挂载
-# 写面开启后 .env 的 214 个键与 config.yaml 的 36 个标量**全部可编辑**：凭据只写不回显，
+# 写面开启后 .env 的 215 个键与 config.yaml 的 36 个标量**全部可编辑**：凭据只写不回显，
 # 危险键（自锁 web / ACL / 数据库 / 结构路径等 73 个）保存前先看影响说明，改错只能经 SSH 改回 .env
 AGENT_WEB_TOKEN=
 AGENT_WEB_ALLOW_CIDRS=

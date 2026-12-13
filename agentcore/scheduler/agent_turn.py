@@ -27,6 +27,7 @@ skill（执行脚本、查数据），产出什么就投什么。
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import logging
 import re
 import time
@@ -37,13 +38,14 @@ from typing import Any
 from agentcore import tz
 from agentcore.scheduler.jobs import CronJob, parse_target, update_state
 from agentcore.scheduler.notify_budget import get_notify_budget
+from agentcore.skills.delivery_receipts import DeliverySession
 
 logger = logging.getLogger(__name__)
 
 # 显式指令优先于关键词：用户说“离线/不要搜索”时不能被正文里的“最新”反转。
 # “搜索本地文件”是本地检索，不算联网；匹配后检查限定语，避免误伤。
 _SEARCH_DISABLE_RE = re.compile(
-    r"(?:不要|无需|不用|禁止|别|不|勿)(?:联网|搜索|上网|查网)|"
+    r"(?:不要|无需|不用|禁止|别|不|勿)(?:使用|进行)?(?:联网|搜索|上网|查网)|"
     r"离线|脱机|"
     r"\b(?:do\s+not|don't|without|no)\s+(?:search|web|internet)\b|\boffline\b",
     re.IGNORECASE,
@@ -54,6 +56,10 @@ _SEARCH_ENABLE_RE = re.compile(
     re.IGNORECASE,
 )
 _LOCAL_SEARCH_QUALIFIER_RE = re.compile(r"^(?:本地|文件|记忆|旧)")
+_LOCAL_SEARCH_ONLY_RE = re.compile(
+    r"(?:搜索|检索|查询|查找).{0,12}(?:本地|文件|记忆|旧)"
+    r"|(?:本地|文件|记忆|旧).{0,12}(?:日志|文件|记录|内容)"
+)
 
 # 只把明确指向外部时效信息的词设为 required。发布/更新/网页/链接等词既可能
 # 指本地操作，也可能指外部内容，交给 auto 提示判断，不能再一刀切升级。
@@ -67,6 +73,15 @@ _SEARCH_REQUIRED_RE = re.compile(
     r"\b(?:latest|news|weather|stock|price)\b",
     re.IGNORECASE,
 )
+_LOCAL_SCOPE_RE = re.compile(
+    r"本地|服务器|工作区|数据库|日志|文件系统|local\b", re.IGNORECASE
+)
+_EXTERNAL_QUERY_RE = re.compile(
+    r"查询|搜一下|搜搜|搜索|检索|获取|查一下|查看|播报|推送|发布|"
+    r"\b(?:query|search|fetch|look\s+up)\b",
+    re.IGNORECASE,
+)
+
 _FILE_ACTION_RE = re.compile(
     r"发送|投递|推送|发出|发一下|发给我|发我|发到|分享|给我发|发文件|发附件|给我|"
     r"\b(?:send|deliver|share|attach)\b",
@@ -107,12 +122,30 @@ def _classify_search_task(message: str) -> tuple[str, str]:
         return "auto", "任务为空，由模型根据上下文判断"
     if _has_search_directive(text, _SEARCH_DISABLE_RE):
         return "off", "任务明确要求离线或禁止搜索"
-    if _has_search_directive(text, _SEARCH_ENABLE_RE):
+    external_followup = re.search(
+        r"(?:并|然后|同时)(?:查询|获取|搜索|检索).*(?:天气|新闻|行情|资讯)", text
+    )
+    if re.search(r"联网|上网|查网|\bweb\b|\binternet\b", text, re.IGNORECASE) or (
+        _has_search_directive(text, _SEARCH_ENABLE_RE)
+        and not _LOCAL_SEARCH_ONLY_RE.search(text)
+    ):
         return "required", "任务明确要求联网或搜索"
-    if _is_file_delivery(text):
+    # M3：“最新/天气”本身不是联网指令。只有查询/搜集类动作与外部时效内容
+    # 同时出现才强制联网；本地检索、纯发送与否定句不误升级。
+    if _LOCAL_SEARCH_ONLY_RE.search(text) and not external_followup:
+        return "auto", "搜索限定本地内容，未明确要求联网"
+    if (
+        _is_file_delivery(text)
+        and _FILE_OBJECT_RE.search(text)
+        and not re.search(r"天气|气温|行情|股价|汇率|油价|新闻|资讯", text)
+    ):
         return "off", "任务只投递已有文件，不要求搜集或生成新内容"
-    if _SEARCH_REQUIRED_RE.search(text):
-        return "required", "任务涉及最新或外部时效信息"
+    if _SEARCH_REQUIRED_RE.search(text) and not _EXTERNAL_QUERY_RE.search(text):
+        return "auto", "仅描述时效内容，未明确要求联网查询"
+    if _LOCAL_SCOPE_RE.search(text) and not _EXTERNAL_QUERY_RE.search(text):
+        return "auto", "任务限定本地范围，未明确要求联网"
+    if _EXTERNAL_QUERY_RE.search(text) and _SEARCH_REQUIRED_RE.search(text):
+        return "required", "任务明确查询外部时效信息"
     return "auto", "未发现明确联网要求，由模型根据正文判断"
 
 
@@ -173,7 +206,14 @@ def _next_run_ms(cron: str, tz_name: str | None) -> int:
 
 
 def _schedule_signature(job: CronJob) -> tuple:
-    return (job.cron, job.tz, job.delete_after_run, job.once_at_ms)
+    """配置签名：同时覆盖周期与一次性配置，next_run 等运行态不参与。"""
+    return (
+        job.cron,
+        job.tz,
+        job.delete_after_run,
+        job.once_at_ms,
+        tuple(job.delivery_targets()),
+    )
 
 
 def _target_allowed(to: str, group_allowed) -> bool:
@@ -234,7 +274,7 @@ class AgentTurnRunner:
         self._lock: asyncio.Lock | None = None
         # 打扰预算告警按 job+目标去重：同一个 job 每分钟触发时，同一条预算用尽
         # 也只该出现一次（与 _warn_once 同思路）。
-        self._budget_warned: set[tuple[str, str]] = set()
+        self._budget_warned: set[tuple[str, str, str]] = set()
         # P3：全局打扰预算。agent_turn 原本是四类主动投递里唯一没有上限的——
         # 一条 * * * * * 的 job 就能把一个群每分钟刷一遍。
         self._budget = get_notify_budget()
@@ -270,13 +310,21 @@ class AgentTurnRunner:
         )
 
     def _warn_budget_once(self, job: CronJob, target: str) -> None:
-        """打扰预算用尽按 job+目标去重告警。
+        """打扰预算用尽按 job+目标+日去重告警，跨日可重报并清理旧键。
 
         与 _warn_dead_once 的区别：预算每天会重置，所以恢复后要能重新报，
-        不能像永触发那样只报一次。job+目标作 key 已经够细——同一 job 换个
-        目标仍是另一条。
+        不能像永触发那样只报一次。
         """
-        key = (job.id, target)
+        from agentcore.scheduler.notify_budget import KEEP_DAYS
+
+        day = self._budget.day_key()
+        # L6：按 job+target+日去重，并清掉保留窗口外的旧键，防止长跑实例集合
+        # 无限增长；跨日/预算重置后可以重新告警。
+        low = (
+            dt.date.fromisoformat(day) - dt.timedelta(days=KEEP_DAYS - 1)
+        ).isoformat()
+        self._budget_warned = {key for key in self._budget_warned if key[2] >= low}
+        key = (job.id, target, day)
         if key in self._budget_warned:
             return
         self._budget_warned.add(key)
@@ -295,7 +343,12 @@ class AgentTurnRunner:
         return self._lock
 
     def _disable_once(self, job: CronJob) -> None:
-        """把一次性任务落盘停用；失败只告警，绝不继续执行。"""
+        """停用旧的一次性快照；改成周期/改期或读取失败时保留新配置（M4）。
+
+        运行中只调整 targets 仍属同一次性任务：必须停用，否则 nextRunAtMs 被
+        清空后 tick 会把已完成的媒体任务整轮再跑（H8）。撤目标不会复活已发送
+        目标的真实回执，但会让尚未发送的目标进入 blocked。
+        """
         try:
             from agentcore.scheduler import jobs as jobs_mod
 
@@ -303,6 +356,20 @@ class AgentTurnRunner:
                 loaded, _errs = jobs_mod.load(self._jobs_path)
                 for j in loaded:
                     if j.id == job.id:
+                        schedule_changed = (
+                            j.cron,
+                            j.tz,
+                            j.once_at_ms,
+                        ) != (
+                            job.cron,
+                            job.tz,
+                            job.once_at_ms,
+                        )
+                        if not j.delete_after_run or schedule_changed:
+                            logger.info(
+                                "cron job %s 一次性配置已被更新，旧执行不停用", job.id
+                            )
+                            return
                         j.enabled = False
                 jobs_mod.save(loaded, self._jobs_path)
             logger.info(
@@ -414,6 +481,25 @@ class AgentTurnRunner:
         }
         if multi_target:
             context["delivery_targets"] = list(runnable)
+            # M1：群目标不能退化成空 group_id（where 轴会把空值当私聊全放行）。
+            # 同群取真实群号；不同群/群私混合用明确 unknown 哨兵，使 private
+            # 技能不可见、真实群的白名单授权也不套用。纯私聊多目标仍是私聊轴。
+            group_ids = set()
+            for target in runnable:
+                parsed = parse_target(target)
+                if parsed is not None and parsed[0] == "group":
+                    group_ids.add(str(parsed[1]))
+            has_private = any(
+                (parsed := parse_target(target)) is not None and parsed[0] == "private"
+                for target in runnable
+            )
+            context["group_id"] = (
+                next(iter(group_ids))
+                if len(group_ids) == 1 and not has_private
+                else "__cron_multi_group__"
+                if group_ids
+                else ""
+            )
         else:
             parsed = parse_target(runnable[0])
             assert parsed is not None  # 预检已校验；这里仅收窄类型
@@ -465,15 +551,89 @@ class AgentTurnRunner:
             return "failed"
         job.next_run_at_ms = running_next
 
-        try:
-            text = await self.engine.run(context, job.message)
-        except Exception:
-            logger.exception("cron job %s (%s) agent_turn 执行失败", job.id, job.name)
-            text = ""
+        def target_still_current(target: str) -> bool:
+            """M2：每次媒体/文本发送前重读配置；撤目标或读失败一律零投递。"""
+            from agentcore.scheduler import jobs as jobs_mod
 
-        if not text or not str(text).strip():
+            try:
+                with jobs_mod.write_lock(self._jobs_path):
+                    current, _errs = jobs_mod.load(self._jobs_path)
+                hit = next((j for j in current if j.id == job.id), None)
+                if hit is None or target not in hit.delivery_targets():
+                    return False
+                return _target_allowed(target, self._group_allowed)
+            except Exception:
+                logger.warning(
+                    "cron job %s 发送前复核目标 %s 失败，按撤目标处理",
+                    job.id,
+                    target,
+                    exc_info=True,
+                )
+                return False
+
+        session = DeliverySession(runnable, target_still_current)
+        cancelled = False
+        delivery_cancelled = False
+        try:
+            with session:
+                try:
+                    text = await self.engine.run(context, job.message)
+                except asyncio.CancelledError:
+                    # 取消也属于“已发生投递但结果未知”：必须结算媒体回执，
+                    # 否则 lastRun 永远 running，/cron run 可能整轮重发。
+                    cancelled = True
+                    logger.warning(
+                        "cron job %s (%s) agent_turn 执行被取消，结算已发生回执",
+                        job.id,
+                        job.name,
+                    )
+                    text = ""
+                except Exception:
+                    logger.exception(
+                        "cron job %s (%s) agent_turn 执行失败", job.id, job.name
+                    )
+                    text = ""
+        finally:
+            receipts = session.collect()
+
+        def settle_receipt(target: str, receipt: dict) -> dict | None:
+            """合并已发生的媒体回执并结算预算；无回执返回 None。
+
+            真实回执优先于当前配置复核：目标可能在媒体送达后被撤，但撤权
+            不能把已发送改写成 blocked，也不能把 uncertain 改写成 failed。
+            """
+            if receipt.get("status") not in {"sent", "uncertain", "blocked"}:
+                return None
+            state = dict(receipt)
+            target_states[target] = state
+            reserve = reservations.get(target)
+            if reserve is not None:
+                if state["status"] == "sent":
+                    reserve.commit()
+                else:
+                    reserve.rollback()
+            return state
+
+        if cancelled:
+            logger.warning("cron job %s (%s) 已取消，不再发送正文", job.id, job.name)
+            for target in runnable:
+                if settle_receipt(target, receipts.get(target, {})) is not None:
+                    continue
+                target_states[target] = {
+                    "status": "uncertain",
+                    "errorType": "agent_turn_cancelled",
+                }
+                reserve = reservations.get(target)
+                if reserve is not None:
+                    reserve.rollback()
+        elif not text or not str(text).strip():
             logger.warning("cron job %s (%s) 产出为空，不投递", job.id, job.name)
             for target in runnable:
+                # 媒体可能已经内部投递；即使 LLM 最终正文为空也必须保留
+                # sent/uncertain/blocked 真实回执，否则 uncertain 会被改写成
+                # failed，/cron run 的防重跑判断失效并重复投递媒体（H8）。
+                if settle_receipt(target, receipts.get(target, {})) is not None:
+                    continue
                 target_states[target] = {
                     "status": "failed",
                     "errorType": "empty_output",
@@ -483,12 +643,24 @@ class AgentTurnRunner:
                     reserve.rollback()
         else:
             for index, target in enumerate(runnable):
-                # 配置可能在引擎运行期间变化；发送前再次复核 ACL，撤回的
-                # 目标零投递。已经发送成功的目标绝不因后续失败而重发。
-                if not _target_allowed(target, self._group_allowed):
+                # H8：先处理媒体已发生的回执，再复核无回执目标的当前性。
+                # 已送达后撤权不能掩盖真实成功；媒体确定失败仍走文本 sink，
+                # 保留文件内容预览等文本降级契约。
+                if settle_receipt(target, receipts.get(target, {})) is not None:
+                    update_state(
+                        job.id,
+                        status="running",
+                        next_run_ms=None,
+                        last_run=summary("running"),
+                        path=self._jobs_path,
+                    )
+                    continue
+
+                # M2：文本也复读当前 targets；媒体在技能内部发送前同样过闸。
+                if not target_still_current(target):
                     target_states[target] = {
                         "status": "blocked",
-                        "errorType": "target_denied",
+                        "errorType": "target_revoked",
                     }
                     reserve = reservations.get(target)
                     if reserve is not None:
@@ -513,10 +685,13 @@ class AgentTurnRunner:
                         "errorType": "state_write_failed",
                     }
                     for pending in runnable[index + 1 :]:
-                        target_states[pending] = {
-                            "status": "not_attempted",
-                            "errorType": "state_write_failed",
-                        }
+                        # 后续目标可能已经发生媒体投递；真实回执不能被
+                        # “本次状态写失败”覆盖成 not_attempted（H8）。
+                        if settle_receipt(pending, receipts.get(pending, {})) is None:
+                            target_states[pending] = {
+                                "status": "not_attempted",
+                                "errorType": "state_write_failed",
+                            }
                     reserve = reservations.get(target)
                     if reserve is not None:
                         reserve.rollback()
@@ -530,6 +705,15 @@ class AgentTurnRunner:
                     outcome = await self.sink.send_once(
                         target, str(text), ref=str(job.id)
                     )
+                except asyncio.CancelledError:
+                    # 发送可能已到达对端但调用方被取消；不能确定失败后重发。
+                    logger.warning(
+                        "cron job %s 投递目标 %s 时被取消，按结果不确定处理",
+                        job.id,
+                        target,
+                    )
+                    outcome = "uncertain"
+                    delivery_cancelled = True
                 except Exception:
                     logger.exception(
                         "cron job %s 投递目标 %s 时异常，按结果不确定处理",
@@ -577,6 +761,18 @@ class AgentTurnRunner:
                     path=self._jobs_path,
                 )
 
+                if delivery_cancelled:
+                    for pending in runnable[index + 1 :]:
+                        if settle_receipt(pending, receipts.get(pending, {})) is None:
+                            target_states[pending] = {
+                                "status": "uncertain",
+                                "errorType": "agent_turn_cancelled",
+                            }
+                            reserve = reservations.get(pending)
+                            if reserve is not None:
+                                reserve.rollback()
+                    break
+
         statuses = [entry["status"] for entry in target_states.values()]
         sent = statuses.count("sent")
         if sent == len(statuses):
@@ -612,6 +808,8 @@ class AgentTurnRunner:
         )
         if job.delete_after_run and status in {"ok", "uncertain", "partial"}:
             self._disable_once(job)
+        if cancelled or delivery_cancelled:
+            raise asyncio.CancelledError
         return status
 
     async def tick(self) -> None:

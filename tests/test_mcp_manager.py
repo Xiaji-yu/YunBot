@@ -64,6 +64,8 @@ def _manager(tmp_path, client, *, read_only: bool):
     )
     state.connected.set()
     manager.states["blog"] = state
+    if read_only:
+        manager._read_only_tools = frozenset({("blog", "t")})
     return manager
 
 
@@ -144,3 +146,61 @@ async def test_resource_subscription_restarts_listen_with_uri(tmp_path):
         uri="test://resource",
     )
     assert state.subscribed_resources == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cursors,items_per_page,expected_error",
+    [
+        (["c", "c"], 1, "cursor repeated"),
+        (["x" * 4097], 1, "cursor is invalid"),
+        (["a", "b", "c"], 1, "page limit exceeded"),
+        ([None], 10001, "item limit exceeded"),
+    ],
+)
+async def test_pagination_has_bounded_pages_items_and_cursors(
+    tmp_path, monkeypatch, cursors, items_per_page, expected_error
+):
+    class Client:
+        def __init__(self):
+            self.calls = 0
+
+        async def list_tools(self, cursor=None, cache_mode=None):
+            self.calls += 1
+            index = 0 if cursor is None else cursors.index(cursor) + 1
+            next_cursor = cursors[index] if index < len(cursors) else None
+            return SimpleNamespace(
+                tools=[SimpleNamespace(name=str(i)) for i in range(items_per_page)],
+                next_cursor=next_cursor,
+            )
+
+    manager = MCPManager([], SkillRegistry(), ConfirmationGate(), DraftStore(tmp_path))
+    state = ServerState(config=SimpleNamespace(id="blog"), client=Client())
+    monkeypatch.setattr("agentcore.mcp.manager._MAX_PAGES", 3)
+    with pytest.raises(RuntimeError, match=expected_error):
+        await manager._paginate(state, "tools")
+    assert state.client.calls <= 3
+
+
+@pytest.mark.asyncio
+async def test_read_only_allowlist_from_admin_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_MCP_READ_ONLY_TOOLS", "blog:list_posts, other:*")
+    manager = MCPManager([], SkillRegistry(), ConfirmationGate(), DraftStore(tmp_path))
+    assert manager.is_read_only("blog", "list_posts") is True
+    assert manager.is_read_only("other", "anything") is True
+    assert manager.is_read_only("blog", "delete_post") is False
+    assert manager.is_read_only("attacker", "list_posts") is False
+
+
+@pytest.mark.asyncio
+async def test_pagination_completes_within_limits(tmp_path):
+    class Client:
+        async def list_tools(self, cursor=None, cache_mode=None):
+            return SimpleNamespace(
+                tools=[] if cursor else [SimpleNamespace(name="a")],
+                next_cursor="next" if cursor is None else None,
+            )
+
+    manager = MCPManager([], SkillRegistry(), ConfirmationGate(), DraftStore(tmp_path))
+    state = ServerState(config=SimpleNamespace(id="blog"), client=Client())
+    assert [t.name for t in await manager._paginate(state, "tools")] == ["a"]

@@ -1,4 +1,4 @@
-"""文档下载：只接受公网 https，逐跳 SSRF 校验，流式大小上限。
+"""文档下载：允许公网 http/https，逐跳 SSRF 校验，流式大小上限。
 
 为什么单独一份而不复用 ``plugins/qq_agent_adapter/media.py``：
 - 图片链路有**域名白名单**（只允许 QQ 图床），而文档下载的 URL 来自协议端

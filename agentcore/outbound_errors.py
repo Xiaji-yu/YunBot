@@ -23,6 +23,10 @@ def is_uncertain_send_error(err: BaseException) -> bool:
     唯二例外是「请求根本没发出去」的两类，判确定失败才准确（可安全重发）：
     ``ConnectError``（TCP/TLS 连接未建立）与 ``UnsupportedProtocol``（base_url 非法，
     典型是配置错误）。二者一旦归入不确定，只会白丢一次本可成功的降级重发。
+
+    H6（REVIEW-858afcc..909e19e）：HTTP 非 2xx（至少含 5xx）也归不确定。
+    服务端可能已经落文件/发消息后才返回错误状态，此时降级重发全文会造成双发；
+    只有上述“请求从未离开本机”的明确例外允许按确定失败处理。
     """
     if isinstance(err, TimeoutError):  # 3.11+ asyncio.TimeoutError 即 TimeoutError
         return True
@@ -34,6 +38,10 @@ def is_uncertain_send_error(err: BaseException) -> bool:
     # 「未发出」先于「传输层失败」判定：这两类请求从未离开本机
     if isinstance(err, httpx.ConnectError | httpx.UnsupportedProtocol):
         return False
+    # 非 2xx 只证明响应失败，不证明服务端没有执行副作用；5xx 尤其可能已落库
+    # 却回包失败。raise_for_status() 只会对非 2xx 抛此异常，故统一按不确定处理。
+    if isinstance(err, httpx.HTTPStatusError):
+        return True
     # 其余传输层失败（NetworkError / ProtocolError / ProxyError 全家族）都无法
     # 区分"请求有没有抵达"，一律归不确定
     if isinstance(err, httpx.TransportError):
