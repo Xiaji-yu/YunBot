@@ -37,6 +37,8 @@ ENV_DOC_EXEMPTIONS = {
     # sudo 注入的标准调用者环境变量，仅用于 systemd unit 选择非 root 运行用户；
     # 不是应用配置，也不应写进 .env.example / settings_spec。
     "SUDO_USER",
+    # 标准进程搜索路径，用于探测 ffmpeg 等外部工具，不是应用配置。
+    "PATH",
 }
 
 # AGENTS.md §4 路由不变量：越界拒绝统一走 acl.deny，不允许各命令自行 finish 掉
@@ -229,8 +231,58 @@ def find_env_names(root: Path) -> set[str]:
 
 
 def undocumented_envs(root: Path, doc_text: str) -> set[str]:
-    """代码读取但 .env.example 未出现的 env（扣除已入档豁免）。"""
-    return {n for n in find_env_names(root) if n not in doc_text} - ENV_DOC_EXEMPTIONS
+    """代码读取但 .env.example 未定义的 env（扣除已入档豁免）。
+
+    只认整行的键赋值（允许 `.env.example` 的注释配置），避免注释散文或更长的
+    键名把实际缺失的键误判为已文档化。
+    """
+    documented = set(re.findall(r"^\s*(?:#\s*)?([A-Z][A-Z0-9_]*)=", doc_text, re.M))
+    return {n for n in find_env_names(root) if n not in documented} - ENV_DOC_EXEMPTIONS
+
+
+def find_uncertain_send_defs(root: Path) -> list[str]:
+    """返回定义出站不确定判据的文件；全仓只能有唯一实现。"""
+    return [
+        path.relative_to(root).as_posix()
+        for base in (root / "agentcore", root / "plugins")
+        for path in sorted(base.rglob("*.py"))
+        if any(
+            isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+            and node.name == "is_uncertain_send_error"
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        )
+    ]
+
+
+class TestAgentsSizeBudget:
+    """根指令只保留判断性内容，防止历史细节重新堆积。"""
+
+    @staticmethod
+    def exceeds_budget(text: str) -> bool:
+        return len(text.encode("utf-8")) > 12 * 1024
+
+    def test_budget_detector(self):
+        assert self.exceeds_budget("x" * (12 * 1024 + 1))
+        assert not self.exceeds_budget("x" * (12 * 1024))
+
+    def test_agents_within_budget(self):
+        assert not self.exceeds_budget(
+            (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        ), "AGENTS.md 超过 12KB；把可执行细节移入测试或主题文档"
+
+
+class TestSingleSendErrorDefinition:
+    """五种出站通道必须共享同一个不确定判据，不能各自复制实现。"""
+
+    def test_detector_flags_duplicate_definition(self, tmp_path: Path):
+        for rel in ("agentcore/a.py", "plugins/b.py"):
+            path = tmp_path / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("def is_uncertain_send_error(err):\n    return True\n")
+        assert find_uncertain_send_defs(tmp_path) == ["agentcore/a.py", "plugins/b.py"]
+
+    def test_real_tree_has_single_definition(self):
+        assert find_uncertain_send_defs(REPO_ROOT) == ["agentcore/outbound_errors.py"]
 
 
 class TestLayering:
@@ -391,6 +443,33 @@ class TestEnvDocs:
         doc = tmp_path / ".env.example"
         doc.write_text("# 注释\nAGENT_TOTALLY_NEW=1\n", encoding="utf-8")
         assert undocumented_envs(tmp_path, doc.read_text(encoding="utf-8")) == set()
+
+    def test_detector_accepts_commented_config_line(self, tmp_path: Path):
+        pkg = tmp_path / "agentcore"
+        pkg.mkdir()
+        (pkg / "m.py").write_text(
+            'import os\nV = os.getenv("AGENT_OPTIONAL")\n', encoding="utf-8"
+        )
+        doc = tmp_path / ".env.example"
+        doc.write_text("# 可选配置\n# AGENT_OPTIONAL=1\n", encoding="utf-8")
+        assert undocumented_envs(tmp_path, doc.read_text(encoding="utf-8")) == set()
+
+    def test_detector_rejects_comment_and_longer_key_as_documentation(
+        self, tmp_path: Path
+    ):
+        pkg = tmp_path / "agentcore"
+        pkg.mkdir()
+        (pkg / "m.py").write_text(
+            'import os\nV = os.getenv("AGENT_TOTALLY_NEW")\n', encoding="utf-8"
+        )
+        doc = tmp_path / ".env.example"
+        doc.write_text(
+            "# 注释提到 AGENT_TOTALLY_NEW，但不是配置行\nAGENT_TOTALLY_NEW_EXTRA=1\n",
+            encoding="utf-8",
+        )
+        assert undocumented_envs(tmp_path, doc.read_text(encoding="utf-8")) == {
+            "AGENT_TOTALLY_NEW"
+        }
 
     def test_detector_flags_constant_indirect(self, tmp_path: Path):
         """常量间接读取必须检出（AGENT_ENV_FILE 漏文档的成因，2026-10-18）。"""
@@ -627,22 +706,11 @@ class TestDocumentationDriftGuards:
         from plugins.qq_agent_adapter.config_yaml import YAML_SPECS
         from plugins.qq_agent_adapter.settings_spec import CLUSTERS, ENV_SPECS
 
-        agents = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
         interaction = (REPO_ROOT / "docs" / "features-interaction.md").read_text(
             encoding="utf-8"
         )
         secret_count = sum(spec.secret for spec in ENV_SPECS)
         danger_count = sum(1 for spec in ENV_SPECS if spec.risk == "danger")
-        assert (
-            f"`ENV_SPECS`（`.env`，{len(ENV_SPECS)} 键，{len(CLUSTERS)} 个设置簇）"
-            in agents
-        )
-        # 2026-12-11 起全部键可写，文档计数必须跟着 schema 走（漂移即红）
-        assert f"{len(ENV_SPECS)} env + {len(YAML_SPECS)} yaml 全部可写" in agents
-        assert (
-            f"**危险键**（{danger_count} 个，`settings_spec._DANGER` 集中映射表）"
-            in agents
-        )
         assert f"`.env` 的 {len(ENV_SPECS)} 个键" in interaction
         assert f"（{secret_count} 个 secret）" in interaction
         assert f"按 {len(CLUSTERS)} 个设置簇" in interaction
