@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import logging
+from types import SimpleNamespace
 
 import pytest
 
@@ -88,10 +89,17 @@ class TestItalicFonts:
         from agentcore.render import fonts
 
         regular = fonts.font(tc.BODY_SIZE)
-        italic_path = "/usr/share/fonts/opentype/urw-base35/NimbusMonoPS-Italic.otf"
+        # CI 镜像不保证装有任一斜体字面；用桩验证选择逻辑，不依赖本机字体路径。
+        italic_path = "/test-fonts/Italic.ttf"
         monkeypatch.setattr(tc, "_ITALIC_CANDIDATES", (italic_path,))
         monkeypatch.setattr(tc, "_italic_font_cache", {})
         monkeypatch.setattr(tc, "_italic_unsupported_warned", False)
+        monkeypatch.setattr(tc, "_font_covers", lambda *_a, **_k: True)
+        monkeypatch.setattr(
+            tc.ImageFont,
+            "truetype",
+            lambda *_a, **_k: SimpleNamespace(path=italic_path),
+        )
         monkeypatch.setattr(tc, "font_for", lambda *_a, **_k: regular)
         chosen = tc._font_for_span("Abc", tc.BODY_SIZE, bold=False, italic=True)
         assert chosen is not regular, "斜体必须换用真正的 italic 字面"
