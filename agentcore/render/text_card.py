@@ -35,7 +35,16 @@ from agentcore.render import markdown as md
 from agentcore.render.branding import draw_brand_label
 from agentcore.render.fonts import ensure_font_probed, font_for
 from agentcore.render.fonts import font as _font
-from agentcore.render.style import INK, INK_SOFT, MUTED, PAPER, PAPER_2, hatch
+from agentcore.render.style import (
+    INK,
+    INK_SOFT,
+    MUTED,
+    PAPER,
+    PAPER_2,
+    font_scale,
+    hatch,
+    scale_px,
+)
 from agentcore.render.table import (
     _SEP_LINE,
     _TABLE_LINE,
@@ -53,27 +62,32 @@ MAX_IMAGE_HEIGHT = 4000  # 画布高度上限（手机长图可读范围）
 MAX_PIXELS = 8_000_000  # 兜底：900×4000 远低于此，防未来改宽后失控
 
 # ---------------------------------------------------------------- 画布与排版
+# 字号倍率来自 AGENT_RENDER_FONT_SCALE（1.0 / 1.25 / 1.5）。在 import 期算成
+# 常量：渲染线程直接读固定值，不存在运行中改常量与并发渲染竞争的问题。画布宽
+# 度 W 与 MAX_* 门禁不缩放——放大字号只让图更高，不产生超宽图。
+_SCALE = font_scale()
+
 W = 900
-PAD = 32
-GAP = 14
-HEADER_H = 26
-TITLE_SIZE = 30
-TITLE_LINE_H = 44
-HEADING_SIZE = 24
-HEADING_LINE_H = 38
-BODY_SIZE = 19
-BODY_LINE_H = 32
-BODY_PAD_X = 24
-BODY_PAD_Y = 22
-FOOT_SIZE = 13
-FOOT_LINE_H = 18
-TABLE_GAP = 10
-LIST_INDENT = 18
-CODE_SIZE = 16
-CODE_LINE_H = 26
-QUOTE_PAD = 10
+PAD = scale_px(32, _SCALE)
+GAP = scale_px(14, _SCALE)
+HEADER_H = scale_px(26, _SCALE)
+TITLE_SIZE = scale_px(30, _SCALE)
+TITLE_LINE_H = scale_px(44, _SCALE)
+HEADING_SIZE = scale_px(24, _SCALE)
+HEADING_LINE_H = scale_px(38, _SCALE)
+BODY_SIZE = scale_px(19, _SCALE)
+BODY_LINE_H = scale_px(32, _SCALE)
+BODY_PAD_X = scale_px(24, _SCALE)
+BODY_PAD_Y = scale_px(22, _SCALE)
+FOOT_SIZE = scale_px(13, _SCALE)
+FOOT_LINE_H = scale_px(18, _SCALE)
+TABLE_GAP = scale_px(10, _SCALE)
+LIST_INDENT = scale_px(18, _SCALE)
+CODE_SIZE = scale_px(16, _SCALE)
+CODE_LINE_H = scale_px(26, _SCALE)
+QUOTE_PAD = scale_px(10, _SCALE)
 CALLOUT_TITLE_H = BODY_LINE_H
-CALLOUT_PAD = 8
+CALLOUT_PAD = scale_px(8, _SCALE)
 _MAX_PLAIN_COLS = 8
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0e-\x1f\x7f]")
@@ -710,7 +724,7 @@ def _render(
     body_w = W - 2 * PAD - 2 * BODY_PAD_X
 
     has_title = bool(title)
-    title_h = (TITLE_LINE_H + GAP + 6) if has_title else 0
+    title_h = (TITLE_LINE_H + GAP + scale_px(6, _SCALE)) if has_title else 0
     fixed = PAD + HEADER_H + GAP + title_h + BODY_PAD_Y * 2 + GAP + FOOT_LINE_H + PAD
     body_budget = MAX_IMAGE_HEIGHT - fixed
     blocks = _body_blocks(text, f_body, body_w, body_budget - 2 * TABLE_GAP)
@@ -789,21 +803,21 @@ def _render(
         PAD,
         PAD,
         max_width=W - 2 * PAD - 120,
-        size=14,
+        size=scale_px(14, _SCALE),
     )
     draw.text(
         (W - PAD, PAD + 1),
         _clock(now),
-        font=_font(12),
+        font=_font(scale_px(12, _SCALE)),
         fill=MUTED,
         anchor="ra",
     )
-    hatch_y = PAD + HEADER_H + (GAP - 6) // 2
-    hatch(img, (PAD, hatch_y, W - PAD, hatch_y + 6), step=5)
+    hatch_y = PAD + HEADER_H + (GAP - scale_px(6, _SCALE)) // 2
+    hatch(img, (PAD, hatch_y, W - PAD, hatch_y + scale_px(6, _SCALE)), step=5)
 
     y = PAD + HEADER_H + GAP
     if has_title:
-        y += 6  # 标题与页眉斜纹条留出呼吸间距
+        y += scale_px(6, _SCALE)  # 标题与页眉斜纹条留出呼吸间距
         f_title = font_for(title, TITLE_SIZE, bold=True)
         draw.text(
             (PAD, y),

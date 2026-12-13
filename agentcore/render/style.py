@@ -15,9 +15,20 @@ Pillow 没有 alpha 混合与图案填充：半透明用"已知底色预混实�
 
 from __future__ import annotations
 
+import logging
+import os
+
 from PIL import Image, ImageDraw
 
+logger = logging.getLogger(__name__)
+
 RGB = tuple[int, int, int]
+
+# 图片字号倍率（AGENT_RENDER_FONT_SCALE）：1.0 标准，最大 1.5。
+# 只影响文字卡片 / 表格 / 帮助菜单的字号与间距；画布宽度和高度门禁不变。
+FONT_SCALE_MIN = 1.0
+FONT_SCALE_MAX = 1.5
+_FONT_SCALE_WARNED = False
 
 # web.py :root —— 改 web 配色时同步这里
 PAPER = (0xF5, 0xF4, 0xF1)  # --paper 底色
@@ -31,6 +42,41 @@ ALERT = (0xB2, 0x3C, 0x2A)  # --alert 仅错误；状态一律黑白表达
 # 曲线/数据系列色：webui 无彩色，主线墨色、副线弱灰（如网速的下载/上传）
 SERIES = INK
 SERIES_ALT = MUTED
+
+
+def font_scale() -> float:
+    """图片字号倍率：读 ``AGENT_RENDER_FONT_SCALE``，非法值回落 1.0。
+
+    设置页把它标成"重启生效"，但这里每次调用都读环境变量：文字卡片/表格在
+    import 期调用一次（常量随之固定），帮助菜单在每次渲染时调用。范围外的值
+    （含 0、负数、NaN）一律按 1.0 处理，避免把画布算成 0 宽。
+    """
+    global _FONT_SCALE_WARNED
+    raw = os.getenv("AGENT_RENDER_FONT_SCALE")
+    if raw is None or not raw.strip():
+        return 1.0
+    try:
+        value = float(raw)
+    except ValueError:
+        value = float("nan")
+    if not (FONT_SCALE_MIN <= value <= FONT_SCALE_MAX):
+        if not _FONT_SCALE_WARNED:
+            _FONT_SCALE_WARNED = True
+            logger.warning(
+                "AGENT_RENDER_FONT_SCALE=%r 无效，按 1.0 处理（有效范围 %.1f–%.1f）",
+                raw,
+                FONT_SCALE_MIN,
+                FONT_SCALE_MAX,
+            )
+        return 1.0
+    return value
+
+
+def scale_px(value: int | float, scale: float | None = None) -> int:
+    """按字号倍率放大像素值；四舍五入（Python round 是银行家舍入，易差 1px）。"""
+    if scale is None:
+        scale = font_scale()
+    return int(value * scale + 0.5)
 
 
 def hatch(

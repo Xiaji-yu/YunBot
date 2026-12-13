@@ -216,7 +216,7 @@ B 步的 `os.execve` 只带启动时抓的出生环境快照，不会重读文�
 
 全部配置项、默认值与语义见 [docs/configuration.md](docs/configuration.md)；`.env.example` 是**全量事实源**（每个键一行注释，含「值内出现 `#` 需加引号」的写法约定）。启动只需 [`.env.minimal.example`](.env.minimal.example) 里的 6 个核心键（LLM 三件套、`SUPERUSERS`、`ALLOWED_GROUPS`、协议端 token），其余都有默认值。
 
-> **Web 写面覆盖全部配置**（2026-12-11 起）：`/agent-web` 的「设置」页可编辑 `.env` 的 213 个键与 `config.yaml` 的 36 个标量。
+> **Web 写面覆盖全部配置**（2026-12-11 起）：`/agent-web` 的「设置」页可编辑 `.env` 的 214 个键与 `config.yaml` 的 36 个标量。
 > 凭据只写不回显（值永不进响应体与审计）；73 个危险键（自锁 web / ACL / 数据库 / 结构路径 / 数据保留期等）
 > 保存前先看影响说明，并有后端护栏（CIDR 必须含当前 IP、`DATABASE_URL` 先测连通、`SUPERUSERS` 拒 `*` 等）。
 > **把写面改坏（CIDR 不含自己、token 改错、`AGENT_WEB_WRITE=0`、DSN 写错）后只能经 SSH 改回 `.env` 并重启**，
@@ -251,7 +251,7 @@ B 步的 `os.execve` 只带启动时抓的出生环境快照，不会重读文�
 | 记忆与知识库 | 长期事实（按会话作用域） / 历史裁剪与滚动摘要 / 对话时间线警示 / 公共知识库（摄取·蒸馏·检索） / MediaWiki 直查 |
 | 群组与社区 | 群发言榜与词云（opt-in） / 群消息原文归档（opt-in、仅 PG） / 定时提醒 / 定时内容推送 / 主动联系（沉默检测器，默认关闭） |
 | 工具、沙箱与权限 | skills 工具集 / 工作区与命令白名单 / SSH 只读诊断 / 权限级别（low/medium/high）与管理员动作类 / run_shell / db_query / 自定义 *.py 工具技能（data/skills） / 通用 MCP 客户端（含 Web 配置页） |
-| 人格、语音与总览面 | 人格系统与 per-user 成长层 / 群人格（每群独立、群内共享） / 人格 Web 导入（`/agent-web`「人格」标签） / 点歌放歌 / TTS 文字转语音（`text_to_speech` + 0–100% 自动语音概率，`/tts on|off|N`，默认关闭，群独立白名单 + 私聊超管） / Web 总览与全部设置（`/agent-web`，含「模型」provider 管理 + Embedding/搜索配置标签 + 「语音」TTS 配置页 + 「记忆」星云视图 + 「定时」cron/提醒表单；设置写面覆盖全部 213 env + 36 yaml、凭据只写不回显、危险键带护栏；移动端 ≤640px 横滑导航 / 表格卡片化 / 全屏弹窗） / 本机概览（戳一戳出图） |
+| 人格、语音与总览面 | 人格系统与 per-user 成长层 / 群人格（每群独立、群内共享） / 人格 Web 导入（`/agent-web`「人格」标签） / 点歌放歌 / TTS 文字转语音（`text_to_speech` + 0–100% 自动语音概率，`/tts on|off|N`，默认关闭，群独立白名单 + 私聊超管） / Web 总览与全部设置（`/agent-web`，含「模型」provider 管理 + Embedding/搜索配置标签 + 「语音」TTS 配置页 + 「记忆」星云视图 + 「定时」cron/提醒表单；设置写面覆盖全部 214 env + 36 yaml、凭据只写不回显、危险键带护栏；移动端 ≤640px 横滑导航 / 表格卡片化 / 全屏弹窗） / 本机概览（戳一戳出图） |
 
 ## 运维速查
 

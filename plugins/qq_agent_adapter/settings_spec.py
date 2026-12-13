@@ -187,6 +187,7 @@ OPTIONS: dict[str, tuple[str, ...]] = {
     "AGENT_BUDGET_DAILY_TOKENS": ("0", "500000", "1000000", "2000000"),
     "AGENT_KB_MAX_CHUNKS_PER_SOURCE": ("200", "500", "1000", "2000"),
     "AGENT_MUSIC_MAX_SECONDS": ("60", "180", "300", "600"),
+    "AGENT_RENDER_FONT_SCALE": ("1.0", "1.25", "1.5"),
 }
 
 
@@ -1608,6 +1609,18 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         cluster="outbound",
     ),
     EnvSpec(
+        "AGENT_RENDER_FONT_SCALE",
+        "float",
+        "出站投递",
+        "图片字号",
+        "文字卡片 / 表格 / 帮助菜单的字号倍率：1.0 标准、1.25 大、1.5 特大。"
+        "只放大字号与间距，不放大画布宽度；**重启后生效**。",
+        "1.0",
+        min_value=1.0,
+        max_value=1.5,
+        cluster="outbound",
+    ),
+    EnvSpec(
         "AGENT_BOT_NICKNAME",
         "str",
         "出站投递",
@@ -2444,7 +2457,7 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
 # ---------------------------------------------------------------------------
 # P3（2026-12-11）：危险键集中映射表 + 全部键开放 web 受控写入
 #
-# 定稿口径：213 个 env 全部可编辑，**只对可能锁死 web 或让 bot 起不来的键**做
+# 定稿口径：214 个 env 全部可编辑，**只对可能锁死 web 或让 bot 起不来的键**做
 # 前置校验/提示。护栏分两层——
 #   1. 纯函数护栏（config_write.validate_value）：格式类（URL/路径/枚举/CIDR/
 #      token 长度/CSV 数字），落盘前就拒；
