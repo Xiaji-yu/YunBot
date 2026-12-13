@@ -1,3 +1,5 @@
+import inspect
+
 import pytest
 
 from agentcore.skills.registry import SkillRegistry
@@ -36,6 +38,11 @@ class TestSkillRegistry:
         )(lambda: "secret")
         schemas = reg_with_checker.get_schemas("111", None)
         assert len(schemas) == 1
+
+    def test_execute_name_is_positional_only(self):
+        """技能参数不能与分发器的 name 关键字参数冲突。"""
+        name = inspect.signature(SkillRegistry.execute).parameters["name"]
+        assert name.kind is inspect.Parameter.POSITIONAL_ONLY
 
     @pytest.mark.asyncio
     async def test_execute_unknown(self, reg):
