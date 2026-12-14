@@ -1788,6 +1788,48 @@ class TestMultiTarget:
         )
 
     @pytest.mark.asyncio
+    async def test_mixed_target_where_axis_keeps_public_skills(self, tmp_path):
+        """多目标群私混合只收窄 private 技能，不能把 search/render 一起清空。"""
+        from agentcore.skills.registry import SkillRegistry
+
+        targets = ["group:123456789", "private:10000"]
+        p = self._write(tmp_path, targets)
+        engine = _FakeEngine()
+        runner = AgentTurnRunner(
+            engine, _FakeSink(), group_allowed=lambda g: True, jobs_path=p
+        )
+        jobs, _ = jobs_mod.load(p)
+        assert await runner.run_job(jobs[0]) == "ok"
+        sentinel = engine.contexts[0]["group_id"]
+        assert sentinel == "__cron_multi_group__"
+        reg = SkillRegistry()
+
+        for name in ("search_web", "search_multi", "render_text_image"):
+
+            @reg.register(name, "公开技能", {"type": "object"})
+            async def public_skill():
+                return "ok"
+
+        @reg.register(
+            "private_only", "私聊技能", {"type": "object"}, sessions="private"
+        )
+        async def private_only():
+            return "leaked"
+
+        names = {
+            schema["function"]["name"]
+            for schema in reg.get_schemas(user_id="cron:j1", group_id=sentinel)
+        }
+        assert {"search_web", "search_multi", "render_text_image"} <= names
+        assert "private_only" not in names
+        assert "ok" == await reg.execute(
+            "search_web", user_id="cron:j1", group_id=sentinel
+        )
+        assert "unknown skill" in await reg.execute(
+            "private_only", user_id="cron:j1", group_id=sentinel
+        )
+
+    @pytest.mark.asyncio
     async def test_text_target_revoked_before_sink(self, tmp_path):
         """M2：文字 sink 发送前撤目标，也必须重读配置后零投递。"""
         from agentcore.scheduler.cron_service import apply_update

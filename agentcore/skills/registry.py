@@ -276,6 +276,10 @@ class SkillRegistry:
         """
         if group_id == "__cron_multi_group__":
             # M1：多目标群/群私混合上下文的 where 轴哨兵，绝不是私聊放行。
+            # 公开技能仍可见（资讯 cron 必须能 search/render）；只有 private
+            # 技能继续走显式白名单，避免把整轮工具面清空。
+            if skill.sessions != "private":
+                return True
             from agentcore.skills.registry import _group_extra_skills
 
             return skill.name in _group_extra_skills()
