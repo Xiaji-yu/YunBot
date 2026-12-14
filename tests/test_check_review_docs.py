@@ -214,3 +214,61 @@ def test_agents_does_not_copy_generated_test_counts():
     text = (root / "AGENTS.md").read_text(encoding="utf-8")
     assert "DOCS-STATS" not in text
     assert "收集：" not in text
+
+
+def test_artifact_regex_covers_audit_and_disposition_docs():
+    mod = _load()
+    for name in (
+        "REVIEW-aaaaaaaa..bbbbbbbb.md",
+        "FIX-topic-20260101.md",
+        "AC-topic.md",
+        "INSTRUCTION-AUDIT.md",
+        "PR6-disposition.md",
+    ):
+        assert mod._ARTIFACT_RE.match(name), name
+    for name in ("README.md", "INSTRUCTION-AUDIT-inventory.csv", "notes.md"):
+        assert not mod._ARTIFACT_RE.match(name), name
+
+
+def test_check_index_requires_same_directory_link(tmp_path, monkeypatch):
+    """仅在正文提及文件名不算登记；索引必须是同目录 Markdown 链接。"""
+    mod = _load()
+    review = tmp_path / "review"
+    review.mkdir()
+    workflow = review / "REVIEW-WORKFLOW.md"
+    names = (
+        "REVIEW-aaaaaaaa..bbbbbbbb.md",
+        "INSTRUCTION-AUDIT.md",
+        "PR6-disposition.md",
+    )
+    for name in names:
+        (review / name).write_text("# 产物\n", encoding="utf-8")
+    workflow.write_text(" ".join(names) + "\n", encoding="utf-8")
+    monkeypatch.setattr(mod, "REVIEW_DIR", review)
+    monkeypatch.setattr(mod, "WORKFLOW", workflow)
+
+    problems = mod.check_index()
+    for name in names:
+        assert any(name in p for p in problems), problems
+
+    workflow.write_text(
+        "\n".join(f"- [{name}]({name})" for name in names) + "\n",
+        encoding="utf-8",
+    )
+    assert mod.check_index() == []
+
+
+def test_check_placement_flags_stray_audit_artifacts(tmp_path, monkeypatch):
+    mod = _load()
+    review = tmp_path / "review"
+    review.mkdir()
+    (review / "INSTRUCTION-OK.md").write_text("# 归档\n", encoding="utf-8")
+    (tmp_path / "INSTRUCTION-AUDIT.md").write_text("# 散落\n", encoding="utf-8")
+    (tmp_path / "PR7-disposition.md").write_text("# 散落\n", encoding="utf-8")
+    monkeypatch.setattr(mod, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(mod, "REVIEW_DIR", review)
+
+    problems = mod.check_placement()
+    assert any("INSTRUCTION-AUDIT.md" in p for p in problems), problems
+    assert any("PR7-disposition.md" in p for p in problems), problems
+    assert not any("INSTRUCTION-OK.md" in p for p in problems), problems
