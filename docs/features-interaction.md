@@ -339,7 +339,7 @@ fragment 不进服务器日志，页面读到手**预填** token 输入框（2FA
 输入框 16px（防 iOS 聚焦自动放大）、可点目标 ≥44px；`viewport-fit=cover` +
 `env(safe-area-inset-top/bottom)` 适配刘海与手势条；星云画布降到 `min(56dvh,480px)`，
 详情改成**可折叠底部区**（默认收起，点一个点自动展开）。契约由
-`tests/test_web.py::TestMobileLayout` 锁住（CSS/JS 断言）。
+`tests/test_web_layout.py::TestMobileLayout` 锁住（CSS/JS 断言）。
 
 - **LLM 线路**：当前生效型号、主/备线路（降级中会标红）、主备型号
 - **协议端连接**：reverse-WS 是否连上（`driver.bots` 为空即未连接）

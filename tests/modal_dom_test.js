@@ -1,5 +1,5 @@
 // modal 弹窗行为断言：node tests/modal_dom_test.js <提取后的页面 JS>
-// 由 tests/test_web.py::TestModalJs 调用（无 node 的环境 skip）。
+// 由 tests/test_web_layout.py::TestModalJs 调用（无 node 的环境 skip）。
 // 覆盖：点蒙层不关 / ESC 脏检查 / 取消防手滑 / 确认取消恢复编辑框（带值）/ 无残留。
 // 背景：页面 JS 的引号/语法错误 pytest 抓不到（实测进过一次 main），
 // node --check + DOM shim 是唯一防线，故固化在此。
