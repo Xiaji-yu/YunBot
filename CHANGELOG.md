@@ -3,6 +3,17 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
+## [1.9.1] - 2026-12-14
+
+### 文档
+
+- **评审流程精简**：`review/REVIEW-WORKFLOW.md` 正文重写为无历史注记版本，修正「评审不改受版本控制文件」与评审产物本身的矛盾，写明子代理/Workflow 两种分线编排与归档闸的真实检查项；报告索引与修复索引改为一目一行的短结论，文件体积从 94 KB 降到 25 KB。
+- **消除重复规范**：`docs/GENERAL-GUIDELINES.md` §4 不再维护评审流程副本，改为通用原则摘要并链接唯一事实源；同时移除文档头部易漂移的行数与测试计数快照。
+
+### 修复
+
+- **归档门禁覆盖缺口**：`scripts/check_review_docs.py` 把 `INSTRUCTION-*.md`、`PR<N>-disposition.md` 纳入索引登记与散落检查，索引登记要求同目录 Markdown 链接（仅正文提及不再算数），并补 3 条回归用例。
+
 ## [1.9.0] - 2026-12-14
 
 ### 新增
