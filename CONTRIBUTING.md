@@ -87,4 +87,6 @@ data/          # 示例语料/测试数据
 ## Issue / PR
 
 - Issue 请描述预期行为、实际行为、复现步骤
-- PR 请先开 Issue 讨论，再提交代码
+- **每次开 PR 之前必须先开一个对应的 Issue**（`feat/`、`fix/`、`docs/`、`refactor/`、`release/` 分支都一样），先在 Issue 里说清要做什么、为什么做
+- PR 描述里写上对应 Issue 的编号（如 `关联 #123`；Issue 随该 PR 关闭时写 `Closes #123`），没有对应 Issue 的 PR 不合并
+- 例外：Dependabot 自动开的依赖升级 PR 不需要对应 Issue，照旧以全量 CI（含 PG 套件）通过为准才能合并
