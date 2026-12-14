@@ -35,6 +35,7 @@ ADMIN_ONLY = frozenset(
         "/reboot",
         "/reset",
         "/update",
+        "/skill",
     }
 )
 
@@ -44,7 +45,7 @@ ADMIN_ONLY = frozenset(
 # 仍逐名严格匹配——避免为满足字符串匹配把菜单写成 skillcatalog / skillinfo /
 # … 这种难读形态。
 COMPACT_FAMILIES: dict[str, tuple[str, ...]] = {
-    "skill": ("catalog", "info", "install", "list", "uninstall"),
+    "skill": ("catalog", "info", "install", "list", "uninstall", "rm"),
 }
 
 # (节标题, [(命令, 说明), ...])
@@ -78,7 +79,6 @@ SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         "技能与知识库",
         (
             ("/skills", "查看可用技能"),
-            ("/skill", "skill catalog / info / install / list / uninstall"),
             ("/kb", "search 语义检索（/kb help 看全部子命令）"),
         ),
     ),
@@ -100,6 +100,11 @@ SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("/reboot", "重启 bot"),
             ("/reset", "重置当前会话（清自己的历史）"),
             ("/update", "更新代码并重启（失败自动回滚；/update status 查看）"),
+            (
+                "/skill",
+                "管理员私聊：<URL> 安装 SKILL.md / <名称> 改范围 / rm 卸载；"
+                "skill catalog / info / install / list / uninstall",
+            ),
         ),
     ),
 )

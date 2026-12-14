@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from nonebot import on_command, on_message
@@ -23,6 +24,7 @@ from agentcore.personas.backup import (
 )
 from agentcore.skills.catalog import CATALOG
 from agentcore.skills.installer import SkillInstaller
+from agentcore.skills.market import download_skill, parse_skill_cmd
 from agentcore.workspace.utils import is_superuser
 
 from . import _get_driver, help_menu
@@ -273,10 +275,113 @@ async def handle_skills(event: MessageEvent):
     await skills_cmd.finish("\n".join(lines))
 
 
+market_cmd = on_command(
+    "skill",
+    aliases={"技能管理"},
+    priority=5,
+    block=True,
+    rule=_not_self_message,
+)
+
+
+@market_cmd.handle()
+async def handle_market(event: MessageEvent):
+    """第三方 SKILL.md 一键安装/卸载/范围管理：仅超级管理员私聊。"""
+    if not is_allowed(event):
+        await deny(market_cmd, event, "无权限")
+    if not is_superuser(str(event.get_user_id())):
+        await market_cmd.finish("只有管理员能管理技能。")
+    if getattr(event, "group_id", None) is not None:
+        await market_cmd.finish("技能管理只支持超级管理员私聊。")
+    try:
+        action, target, permission, group = parse_skill_cmd(str(event.get_message()))
+    except ValueError as exc:
+        await market_cmd.finish(str(exc))
+        return
+
+    installer = _get_installer(event)
+    registry = _live_registry()
+    if action == "install":
+        try:
+            manifest = await download_skill(target, installer.skills_dir)
+            # URL 本身不是 skill 名；必须在解析后按名称查重，否则远端可以用
+            # 同名 prompt 静默覆盖本地技能（包括管理员已经审过的内容）。
+            if (
+                installer.get(manifest.name) is not None
+                or manifest.name in registry.skills
+            ):
+                await market_cmd.finish(
+                    f"skill 已存在：{manifest.name}；拒绝覆盖。"
+                    "如需更新请先卸载，或用 /skill <名称> 修改范围。"
+                )
+                return
+            manifest = replace(
+                manifest, permission=permission or "private", guest=bool(group)
+            )
+            registry.install(manifest)
+            try:
+                installer.install(manifest)
+            except Exception:
+                registry.uninstall(manifest.name)
+                raise
+        except Exception as exc:
+            logger.exception("third-party skill install failed")
+            await market_cmd.finish(f"安装失败：{exc}")
+            return
+        scope = "public" if manifest.permission == "public" else "private"
+        where = "私聊与群聊" if manifest.guest else "仅私聊"
+        await market_cmd.finish(
+            f"已安装 skill：{manifest.name}\n描述：{manifest.description}\n"
+            f"当前范围：{scope}，{where}"
+        )
+        return
+
+    if not target or target == "installed":
+        await market_cmd.finish("未找到该 skill。")
+        return
+    manifest = installer.get(target)
+    if manifest is None or manifest.type != "prompt":
+        await market_cmd.finish(f"未找到可管理的 prompt skill：{target}")
+        return
+    if action == "rm":
+        installer.uninstall(target)
+        registry.uninstall(target)
+        await market_cmd.finish(f"已卸载 skill：{target}")
+        return
+
+    if permission is None and group is None:
+        scope = "public" if manifest.permission == "public" else "private"
+        where = "私聊与群聊" if manifest.guest else "仅私聊"
+        await market_cmd.finish(
+            f"{target} 当前范围：{scope}，{where}\n未指定权限参数，未做修改。"
+        )
+        return
+    updated = replace(
+        manifest,
+        permission=permission or manifest.permission,
+        guest=bool(group) if group is not None else manifest.guest,
+    )
+    try:
+        registry.install(updated)
+        try:
+            installer.install(updated)
+        except Exception:
+            registry.install(manifest)
+            raise
+    except Exception as exc:
+        logger.exception("third-party skill scope update failed")
+        await market_cmd.finish(f"修改失败：{exc}")
+        return
+    scope = "public" if updated.permission == "public" else "private"
+    where = "私聊与群聊" if updated.guest else "仅私聊"
+    await market_cmd.finish(f"已更新 {target} 范围：{scope}，{where}")
+
+
 catalog_cmd = on_command(
     "skillcatalog",
     aliases={"skill catalog", "技能目录"},
-    priority=5,
+    # 高于 /skill 市场入口，保留既有 /skill catalog 子命令语义。
+    priority=6,
     block=True,
     rule=_not_self_message,
 )
@@ -297,7 +402,7 @@ async def handle_catalog(event: MessageEvent):
 install_cmd = on_command(
     "skillinstall",
     aliases={"skill install", "安装技能"},
-    priority=5,
+    priority=6,
     block=True,
     rule=_not_self_message,
 )
@@ -343,7 +448,7 @@ async def handle_install(event: MessageEvent):
 uninstall_cmd = on_command(
     "skilluninstall",
     aliases={"skill uninstall", "卸载技能"},
-    priority=5,
+    priority=6,
     block=True,
     rule=_not_self_message,
 )
@@ -373,7 +478,7 @@ async def handle_uninstall(event: MessageEvent):
 info_cmd = on_command(
     "skillinfo",
     aliases={"skill info", "技能信息"},
-    priority=5,
+    priority=6,
     block=True,
     rule=_not_self_message,
 )
@@ -420,7 +525,7 @@ def _get_installer(event: MessageEvent) -> SkillInstaller:
 list_cmd = on_command(
     "skilllist",
     aliases={"skill list", "已装技能"},
-    priority=5,
+    priority=6,
     block=True,
     rule=_not_self_message,
 )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import tempfile
 from pathlib import Path
 
 from agentcore.skills.manifest import RE_NAME, SkillManifest
@@ -41,8 +42,20 @@ class SkillInstaller:
     def install(self, manifest: SkillManifest) -> None:
         manifest.validate()
         target = self.skills_dir / f"{manifest.name}.yaml"
-        target.write_text(manifest.to_yaml(), encoding="utf-8")
-        os.chmod(target, 0o600)
+        # 同目录临时文件 + 原子替换：写盘失败不截断既有技能，也不留下半个 YAML。
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".skill-", suffix=".tmp", dir=self.skills_dir
+        )
+        tmp = Path(tmp_name)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(manifest.to_yaml())
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, target)
+        finally:
+            tmp.unlink(missing_ok=True)
         self._cache[manifest.name] = manifest
         logger.info("Installed skill: %s -> %s", manifest.name, target)
 

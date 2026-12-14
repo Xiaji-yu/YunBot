@@ -355,7 +355,33 @@ WARNING 跳过，不阻断启动；④ 默认 `read_only=False`（引擎据此�
 - 只允许 `type=prompt`，不接受聊天内容写 `data/skills/*.py`（那等于任意代码执行）。
 - `permission` 只允许 `public` / `superuser`；`guest=true` 只能用于 `public`。
 - 名字按 `RE_NAME` 校验，描述 ≤500 字、提示词 ≤20000 字；不能覆盖代码注册的内置工具。
-- 仍不支持「发链接自动安装」：prompt 正文会进 system prompt，必须由超管主动要求写入。
+- 聊天内自然语言配置不下载远端文件；第三方链接安装只走下方确定性的 `/skill <URL>` 命令，不能由模型自行发起。
+
+## 第三方 SKILL.md 一键安装（超管私聊）
+
+超管私聊发送单个 `SKILL.md` 的公网地址即可安装。机器人只解析 YAML frontmatter 中的
+`name` / `description`，把 Markdown 正文转成项目自己的 prompt 型技能；**不执行
+scripts/、不安装依赖、不解压目录**。来源文件里的 `permission` / `guest` 声明会被忽略，
+实际范围只由安装命令决定。
+
+```text
+/skill https://example.com/SKILL.md                          # 默认 private，仅私聊
+/skill https://example.com/SKILL.md --public                 # 所有用户私聊可用
+/skill https://example.com/SKILL.md --public --group         # 并群聊可用
+/skill <名称>                                                # 只查看当前范围
+/skill <名称> --public --group                               # 修改生效范围
+/skill rm <名称>                                             # 卸载
+```
+
+- 安装、卸载、改范围都只允许**超级管理员私聊**；群聊里的超管同样拒绝。
+- `--private` = 仅超级管理员私聊；`--public` = 所有用户私聊。`--group` 必须显式指定，
+  不会随 `--public` 自动放开群聊。
+- 修改范围时不带权限参数只显示现状，不修改任何配置。
+- 名称统一为小写，连字符转下划线（最长 64）；描述 ≤500 字、正文 ≤20,000 字、
+  文件 ≤256KB。安装失败不留下半个文件，热加载失败会回滚。
+- 下载复用文档下载器的逐跳 SSRF 校验与 DNS pinning；临时文件自动清理，落盘 YAML 为 0600。
+- 信任模型：安装者默认已人工评审内容。但安装器仍不信任文件自封权限，也不把远端内容
+  当可执行代码；链接本身必须指向公网地址。
 
 ## 技能管理命令
 
@@ -367,10 +393,11 @@ WARNING 跳过，不阻断启动；④ 默认 `read_only=False`（引擎据此�
 | `/skill list` | superuser | **已安装清单**：按介质分两组——prompt 型（`*.yaml`，含名称/描述，即时生效）与代码型（`*.py`，仅文件名，重启后生效） |
 | `/skill uninstall <name>` | superuser | 卸载 prompt 型技能（`.py` 请直接删文件 + 重启） |
 | `/skill info <name>` | superuser | 已安装 prompt 型技能的详情（含权限串） |
+| `/skill <URL> [--public\|--private] [--group]` | superuser 私聊 | 一键安装第三方 SKILL.md，默认 private、仅私聊 |
+| `/skill <名称> [--public\|--private] [--group]` | superuser 私聊 | 不带参数查看范围；带参数修改生效范围 |
+| `/skill rm <名称>` | superuser 私聊 | 卸载已安装的 prompt 型技能 |
 
-**没有「链接安装」**：聊天里发一个 skill 链接让机器人自己装上——这条链刻意不做。
-LLM 的输入含群聊不可信内容，让它「决定装什么」等于让不可信内容驱动持久配置；
-远端 yaml 的 `prompt` 字段还会原样进 system prompt（`agentcore/skills/registry.py`
-的 `_run_prompt_skill` 不过围栏），远端服务器改一次内容就等于改写机器人行为；
-`.py` 链接更直接等于启动即任意代码执行。安装入口保持为确定性命令（可审计、
-superuser 门禁），代码型技能的「管理界面就是文件系统」。
+第三方链接安装只接受上节的单个 `SKILL.md` 地址，并由超管在私聊主动发出确定性命令；
+不允许 `.py` 链接、目录包或自动依赖安装。远端 prompt 会进入 system prompt，因此
+安装者必须先评审内容。既有 `/skill catalog/install/list/uninstall/info` 子命令继续可用，
+`/skill <URL>` 与 `/skill rm <名称>` 为新增入口。
