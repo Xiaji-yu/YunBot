@@ -6,7 +6,7 @@
 各比对一次，对不上就 409 ``stale_revision``。
 
 本机 Windows 上写路由的第二段过不了 TOTP 落盘（``agentcore/totp.py:74`` 裸用
-``os.O_NOFOLLOW``），因此正向两段写走的回归仍由 ``tests/test_web.py`` 的
+``os.O_NOFOLLOW``），因此正向两段写走的回归仍由 ``tests/test_web_settings_write.py`` 的
 ``test_happy_path_two_phase`` 在 CI 承担；这里覆盖新增的判据本身，以及
 「确认通过了但版本已过期」这条必须在本地也能验的拒写路径。
 """
@@ -29,7 +29,7 @@ def _mount(monkeypatch, tmp_path, env_text="AGENT_VISION=false\n"):
     monkeypatch.setenv("AGENT_WEB_WRITE", "1")
     # 数据面只认登录签发的会话凭证：上游 ``_auth`` 明确拒绝原始 web token
     # （否则持 token 者绕过 2FA 直连写面，登录门形同虚设）⇒ 必须先走
-    # /api/login 换 session，再拿 session 打写路由。范式同 tests/test_web.py。
+    # /api/login 换 session，再拿 session 打写路由。范式同 tests/test_web_settings_write.py。
     web._sessions.clear()
     web._used_confirms.clear()
     app = FastAPI()

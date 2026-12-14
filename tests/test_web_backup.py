@@ -1,0 +1,367 @@
+"""Web 面板备份 API。公共脚手架见 ``tests/web_support.py``。"""
+
+import gzip
+import hashlib
+import os
+import time
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from plugins.qq_agent_adapter import web
+from tests.web_support import _clean_env as _clean_env
+from tests.web_support import _client_ip as _client_ip
+
+
+class TestBackupAPI:
+    """备份面：只读列表 + 显式动作（校验/删除/下载/立即备份）。
+
+    重点与其余 web 用例一致：门禁、白名单（不许 ``../``）、2FA 单次消费、
+    最新一份保护、响应不含路径/密钥。
+    """
+
+    BACKUP = f"{web.PREFIX}/api/backup"
+    RUN = f"{web.PREFIX}/api/backup/run"
+    VERIFY = f"{web.PREFIX}/api/backup/verify"
+    DELETE = f"{web.PREFIX}/api/backup/delete"
+    DOWNLOAD = f"{web.PREFIX}/api/backup/download"
+
+    def _mount_write(self, monkeypatch, tmp_path, write="1", cidrs="10.0.0.0/8"):
+        import asyncio
+
+        d = tmp_path / "backups"
+        d.mkdir()
+        # mtime 显式错开：list_backups 按 mtime 倒序，同值则保持名字升序
+        # （sorted 稳定）⇒ 两个文件背靠背写可能拿到同一个时间戳（WSL ext4
+        # 实测必然相同、CI 上偶发），「最新一份是谁」会变成时钟粒度的函数。
+        for i, day in enumerate(("22", "23")):
+            p = d / f"agent-demo-2026-10-{day}.sql.gz"
+            p.write_bytes(gzip.compress(b"-- fake dump\n"))
+            stamp = time.time() - (2 - i) * 60
+            os.utime(p, (stamp, stamp))
+            p.with_name(p.name + ".sha256").write_text(
+                hashlib.sha256(p.read_bytes()).hexdigest(), encoding="utf-8"
+            )
+        monkeypatch.setenv("AGENT_BACKUP_DIR", str(d))
+        monkeypatch.setenv("AGENT_BACKUP_KEEP", "7")
+        # conftest 会把 .env 注入的 DATABASE_URL 剥掉；立即备份需要它存在
+        # （backup_database 已被 mock，不会真连库）。
+        monkeypatch.setenv("DATABASE_URL", "postgresql://fake/db")
+        monkeypatch.setenv("AGENT_WEB_TOKEN", "t0ken")
+        monkeypatch.setenv("AGENT_WEB_ALLOW_CIDRS", cidrs)
+        if write is None:
+            monkeypatch.delenv("AGENT_WEB_WRITE", raising=False)
+        else:
+            monkeypatch.setenv("AGENT_WEB_WRITE", write)
+        # 模块级 job/锁在测试间会串：job 清空，Lock 重建（避免绑定旧事件循环）。
+        web._backup_job.update(
+            running=False, started_at=0.0, last=None, last_error=None
+        )
+        web._backup_job.pop("_task", None)
+        monkeypatch.setattr(web, "_backup_op_lock", asyncio.Lock())
+        monkeypatch.setattr(web, "_verify_lock", asyncio.Lock())
+        app = FastAPI()
+        assert web.mount_web(app) is True
+        # 走真实登录门（token+2FA）换会话；源 IP 落在白名单网段内
+        c = _client_ip(app)
+        return c, d
+
+    def _post(self, c, url, body):
+        return c.post(url, json=body)
+
+    def _fake_backup(self, d):
+        async def fake(db_url, out_dir, *, keep=7, mirror_dir=None):
+            return {
+                "path": str(d / "agent-demo-2026-10-24.sql.gz"),
+                "strategy": "fake",
+                "bytes": 10,
+                "pruned": [],
+                "mirrored": False,
+            }
+
+        return fake
+
+    def test_status_requires_auth_and_hides_paths(self, monkeypatch, tmp_path):
+        c, d = self._mount_write(monkeypatch, tmp_path)
+        anon = TestClient(c.app, client=("10.1.2.3", 5000))
+        assert anon.get(self.BACKUP).status_code == 401
+        r = c.get(self.BACKUP)
+        assert r.status_code == 200
+        data = r.json()
+        names = [i["name"] for i in data["items"]]
+        assert names == [
+            "agent-demo-2026-10-23.sql.gz",
+            "agent-demo-2026-10-22.sql.gz",
+        ], "列表必须按 mtime 最新在前"
+        assert data["latest"]["name"] == "agent-demo-2026-10-23.sql.gz"
+        assert data["write_enabled"] is True
+        assert data["items"][0]["has_sha256"] is True
+        assert data["disk"]["free"] > 0
+        assert "path" not in data["items"][0], "响应不得带绝对路径"
+        assert "DATABASE_URL" not in r.text
+
+    def test_write_gate_hides_actions_but_download_works(self, monkeypatch, tmp_path):
+        c, _ = self._mount_write(monkeypatch, tmp_path, write=None)
+        assert self._post(c, self.RUN, {}).status_code == 404, "写面未开启时路由不挂载"
+        assert (
+            self._post(
+                c, self.DELETE, {"name": "agent-demo-2026-10-22.sql.gz"}
+            ).status_code
+            == 404
+        )
+        assert c.get(self.BACKUP).status_code == 200
+        # 下载是只读面 + 独立 2FA，不依赖 AGENT_WEB_WRITE
+        r = self._post(c, self.DOWNLOAD, {"name": "agent-demo-2026-10-22.sql.gz"})
+        assert r.status_code == 200 and r.json()["need_confirm"] is True
+
+    def test_run_two_step_completes_and_audits(self, monkeypatch, tmp_path):
+        c, d = self._mount_write(monkeypatch, tmp_path)
+        import agentcore.backup as backup_mod
+
+        monkeypatch.setattr(backup_mod, "backup_database", self._fake_backup(d))
+        r1 = self._post(c, self.RUN, {})
+        assert r1.status_code == 200 and r1.json()["need_confirm"] is True
+        r2 = self._post(
+            c,
+            self.RUN,
+            {
+                "confirm_token": r1.json()["confirm_token"],
+                "confirm_nonce": r1.json()["confirm_nonce"],
+            },
+        )
+        assert r2.status_code == 200, r2.text
+        data = c.get(self.BACKUP).json()
+        for _ in range(40):
+            if not data["job"]["running"]:
+                break
+            time.sleep(0.05)
+            data = c.get(self.BACKUP).json()
+        assert data["job"]["running"] is False
+        assert data["job"]["last"]["name"] == "agent-demo-2026-10-24.sql.gz"
+        assert data["job"]["last_error"] is None
+        assert any(e["kind"] == "backup_run" for e in web._recent_events(50))
+
+    def test_run_rejects_replay(self, monkeypatch, tmp_path):
+        """challenge 单次消费：同 nonce 重放拒绝（2FA 已前移到登录，
+        totp_code 字段被忽略也不影响防重放）。"""
+        c, d = self._mount_write(monkeypatch, tmp_path)
+        import agentcore.backup as backup_mod
+
+        monkeypatch.setattr(backup_mod, "backup_database", self._fake_backup(d))
+        r1 = self._post(c, self.RUN, {})
+        body = {
+            "confirm_token": r1.json()["confirm_token"],
+            "confirm_nonce": r1.json()["confirm_nonce"],
+        }
+        assert self._post(c, self.RUN, body).status_code == 200
+        replay = self._post(c, self.RUN, body)
+        assert replay.status_code == 400
+        assert replay.json()["detail"] == "confirm_reused"
+
+    def test_delete_protects_latest_and_removes_sidecar(self, monkeypatch, tmp_path):
+        c, d = self._mount_write(monkeypatch, tmp_path)
+        latest = "agent-demo-2026-10-23.sql.gz"
+        r1 = self._post(c, self.DELETE, {"name": latest})
+        assert r1.status_code == 200 and r1.json()["need_confirm"] is True
+        r2 = self._post(
+            c,
+            self.DELETE,
+            {
+                "name": latest,
+                "confirm_token": r1.json()["confirm_token"],
+                "confirm_nonce": r1.json()["confirm_nonce"],
+            },
+        )
+        assert r2.status_code == 409
+        assert r2.json()["detail"] == "latest_protected"
+
+        old = "agent-demo-2026-10-22.sql.gz"
+        r3 = self._post(c, self.DELETE, {"name": old})
+        r4 = self._post(
+            c,
+            self.DELETE,
+            {
+                "name": old,
+                "confirm_token": r3.json()["confirm_token"],
+                "confirm_nonce": r3.json()["confirm_nonce"],
+            },
+        )
+        assert r4.status_code == 200, r4.text
+        assert not (d / old).exists()
+        assert not (d / f"{old}.sha256").exists(), "sidecar 必须一起删"
+        assert any(e["kind"] == "backup_delete" for e in web._recent_events(50))
+
+    def test_verify_good_and_bad(self, monkeypatch, tmp_path):
+        c, d = self._mount_write(monkeypatch, tmp_path)
+        good = self._post(c, self.VERIFY, {"name": "agent-demo-2026-10-22.sql.gz"})
+        assert good.status_code == 200
+        assert good.json()["ok"] is True
+        assert good.json()["checksum"] == "verified"
+
+        bad = d / "agent-demo-2026-10-21.sql.gz"
+        bad.write_bytes(b"not gzip")
+        bad.with_name(bad.name + ".sha256").write_text(
+            hashlib.sha256(b"not gzip").hexdigest(), encoding="utf-8"
+        )
+        r = self._post(c, self.VERIFY, {"name": bad.name})
+        assert r.status_code == 200
+        assert r.json()["ok"] is False
+
+    def test_download_two_step_headers_and_body(self, monkeypatch, tmp_path):
+        c, d = self._mount_write(monkeypatch, tmp_path)
+        name = "agent-demo-2026-10-22.sql.gz"
+        r1 = self._post(c, self.DOWNLOAD, {"name": name})
+        assert r1.status_code == 200
+        assert r1.json()["need_confirm"] is True
+        assert r1.json()["bytes"] == (d / name).stat().st_size
+        r2 = self._post(
+            c,
+            self.DOWNLOAD,
+            {
+                "name": name,
+                "confirm_token": r1.json()["confirm_token"],
+                "confirm_nonce": r1.json()["confirm_nonce"],
+            },
+        )
+        assert r2.status_code == 200, r2.text
+        data = r2.json()
+        assert data["ok"] is True and data["name"] == name
+        assert data["download_url"] == f"{web.PREFIX}/api/backup/download/file"
+        ticket = r2.cookies.get(web._DOWNLOAD_COOKIE)
+        assert ticket, "必须下发一次性下载票据 cookie"
+        # 第二段只回票据，文件由浏览器原生 GET 取（不再走 fetch+Blob）
+        r3 = c.get(data["download_url"])
+        assert r3.status_code == 200, r3.text
+        assert r3.headers["content-type"].startswith("application/gzip")
+        assert name in r3.headers["content-disposition"]
+        assert r3.headers["cache-control"] == "no-store"
+        assert r3.content == (d / name).read_bytes()
+        assert any(e["kind"] == "backup_download" for e in web._recent_events(50))
+        # 票据单次有效：把同一 ticket 重新塞回 cookie 再取一次，必须 403
+        c.cookies.set(web._DOWNLOAD_COOKIE, ticket)
+        assert c.get(data["download_url"]).status_code == 403
+
+    def test_download_file_requires_valid_ticket(self, monkeypatch, tmp_path):
+        c, _ = self._mount_write(monkeypatch, tmp_path)
+        url = f"{web.PREFIX}/api/backup/download/file"
+        assert c.get(url).status_code == 403
+        c.cookies.set(web._DOWNLOAD_COOKIE, "forged")
+        assert c.get(url).status_code == 403
+
+    def test_download_ticket_expires_and_binds_ip(self, monkeypatch, tmp_path):
+        c, d = self._mount_write(monkeypatch, tmp_path)
+        name = "agent-demo-2026-10-22.sql.gz"
+        r1 = self._post(c, self.DOWNLOAD, {"name": name})
+        r2 = self._post(
+            c,
+            self.DOWNLOAD,
+            {
+                "name": name,
+                "confirm_token": r1.json()["confirm_token"],
+                "confirm_nonce": r1.json()["confirm_nonce"],
+            },
+        )
+        ticket = r2.cookies.get(web._DOWNLOAD_COOKIE)
+        assert ticket
+        # 过期票据：改成 1 秒前过期，必须拒绝
+        web._download_tickets[ticket]["exp"] = time.time() - 1
+        assert c.get(r2.json()["download_url"]).status_code == 403
+        # 换来源 IP 的票据：即便拿着合法 ticket 也不能下
+        ticket2 = web._issue_download_ticket(name, "10.99.99.99")
+        c.cookies.set(web._DOWNLOAD_COOKIE, ticket2)
+        assert c.get(r2.json()["download_url"]).status_code == 403
+
+    def test_download_ticket_ip_binding_has_negative_cases(self):
+        """M13（REVIEW-4d5c1b8..63f9444）：IP 绑定必须逐个形态钉死。
+
+        上轮把条件从「双侧都非空且不等」改成严格相等，但引用的回归用例
+        （上面那条）在旧实现下同样通过——加固处于无回归保护状态。这里直接打
+        `_consume_download_ticket`，一空一非空两种混合态都必须拒。
+        """
+        name = "agent-demo-2026-10-22.sql.gz"
+        # 签发时无 IP、消费时有 IP → 拒
+        t1 = web._issue_download_ticket(name, "")
+        assert web._consume_download_ticket(t1, "10.99.99.99") is None
+        # 签发时有 IP、消费时无 IP → 拒
+        t2 = web._issue_download_ticket(name, "10.99.99.99")
+        assert web._consume_download_ticket(t2, "") is None
+        # 双侧同空：双方都拿不到 client 地址，属「无信息」而非绕过
+        t3 = web._issue_download_ticket(name, "")
+        assert web._consume_download_ticket(t3, "") == name
+        # 双侧同非空且相同 → 放行
+        t4 = web._issue_download_ticket(name, "10.99.99.99")
+        assert web._consume_download_ticket(t4, "10.99.99.99") == name
+        # 票据一次性：消费过一次再消费必须 None
+        assert web._consume_download_ticket(t4, "10.99.99.99") is None
+
+    def test_download_accepts_challenge_after_2fa_dm_roundtrip(
+        self, monkeypatch, tmp_path
+    ):
+        """线上回归（2026-10-25）：私聊取码花几分钟，challenge 不能先过期。
+
+        原 30s 窗口小于 2FA 的 5 分钟滚动码：用户点下载拿到 challenge，再去
+        QQ 私聊 bot 发 /2fa 取码，回来提交时已过期 → 400
+        confirm_invalid_or_expired（线上日志实证提交间隔 35s）。窗口须覆盖
+        这段往返，因此这里模拟 4 分钟后用同一 nonce 提交。"""
+        c, d = self._mount_write(monkeypatch, tmp_path)
+        name = "agent-demo-2026-10-22.sql.gz"
+        r1 = self._post(c, self.DOWNLOAD, {"name": name})
+        assert r1.status_code == 200
+        token = web._confirm_token(
+            r1.json()["confirm_nonce"],
+            f"backup:download:{name}",
+            name,
+            ts=int(time.time()) - 240,
+        )
+        r2 = self._post(
+            c,
+            self.DOWNLOAD,
+            {
+                "name": name,
+                "confirm_token": token,
+                "confirm_nonce": r1.json()["confirm_nonce"],
+            },
+        )
+        assert r2.status_code == 200, r2.text
+        assert c.get(r2.json()["download_url"]).content == (d / name).read_bytes()
+
+    def test_download_rejects_traversal(self, monkeypatch, tmp_path):
+        c, _ = self._mount_write(monkeypatch, tmp_path)
+        for bad in (
+            "../.env",
+            "/etc/passwd",
+            "agent-demo-2026-10-22.sql.gz.sha256",
+            "..",
+            "",
+        ):
+            r = self._post(c, self.DOWNLOAD, {"name": bad})
+            assert r.status_code == 404, f"{bad!r} 不应被接受"
+
+    def test_download_replay_rejected(self, monkeypatch, tmp_path):
+        """下载的两段确认仍在（challenge 单次消费）；2FA 已前移到登录。"""
+        c, _ = self._mount_write(monkeypatch, tmp_path)
+        name = "agent-demo-2026-10-22.sql.gz"
+        r1 = self._post(c, self.DOWNLOAD, {"name": name})
+        body = {
+            "name": name,
+            "confirm_token": r1.json()["confirm_token"],
+            "confirm_nonce": r1.json()["confirm_nonce"],
+        }
+        r2 = self._post(c, self.DOWNLOAD, body)
+        assert r2.status_code == 200
+        assert c.get(r2.json()["download_url"]).status_code == 200
+        assert self._post(c, self.DOWNLOAD, body).status_code == 400
+
+    def test_page_has_backup_ui(self):
+        for marker in (
+            'id="tabBackup"',
+            'id="backupView"',
+            "function renderBackup",
+            "function backupRun",
+            "function backupVerify",
+            "function backupDelete",
+            "function backupDownload",
+            "确认：下载备份",
+            "a.href = data.download_url",
+        ):
+            assert marker in web._PAGE, marker

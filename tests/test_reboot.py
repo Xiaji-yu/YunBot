@@ -791,7 +791,7 @@ class TestRebootWebFace:
         app = FastAPI()
         assert web.mount_web(app) is True
         # 走真实登录门（token+2FA）换会话；写面用例不再逐个带 totp_code
-        from tests.test_web import _client_ip
+        from tests.web_support import _client_ip
 
         return _client_ip(app), envf
 

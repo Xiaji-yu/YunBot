@@ -109,7 +109,7 @@ class TestPersonaCmdParse:
         admin.py 的 persona confirm 分支跑在 NoneBot 事件流里、无现成测试
         夹具，退而以源码护栏钉住关键顺序：persona_backup_path 必须先于
         manager.save 出现（旧实现直接覆盖且回执谎称「备份见审计记录」——
-        审计里只有 body_len）。web 侧同一套助手的行为级测试见 test_web.py。
+        审计里只有 body_len）。web 侧同一套助手的行为级测试见 test_web_personas.py。
         """
         from pathlib import Path
 

@@ -35,6 +35,7 @@
 | [docs/memory-and-persona.md](docs/memory-and-persona.md) | 记忆与人格详解（当前状态）：七路数据来源、system prompt 组装顺序即优先级 |
 | [docs/memory-architecture-table.md](docs/memory-architecture-table.md) | 记忆架构速查表：数据→存储→注入位置、表结构与索引、每轮时序、衰减、配置 |
 | [docs/GENERAL-GUIDELINES.md](docs/GENERAL-GUIDELINES.md) | 从本仓库纪律提炼的通用工程规范（可迁移到其它项目） |
+| [docs/PITFALLS.md](docs/PITFALLS.md) | 踩坑记录：按「你看到的现象」查线上真实发生过的问题、原因与处置（配置不生效 / 模型 / 记忆与人格 / 定时任务 / Web / 容器部署） |
 | [AGENTS.md](AGENTS.md) / [CONTRIBUTING.md](CONTRIBUTING.md) / [BACKLOG.md](BACKLOG.md) | 接手者边界与不变量 / 提交流程 / 待办与已实证缺陷 |
 | [review/REVIEW-WORKFLOW.md](review/REVIEW-WORKFLOW.md) | 增量评审规范与历史评审/修复索引 |
 
@@ -287,6 +288,29 @@ B 步的 `os.execve` 只带启动时抓的出生环境快照，不会重读文�
   [docs/operations.md](docs/operations.md) 的「Schema 迁移」。
 
 - **日志**：`AGENT_LOG_DIR`（默认 `data/logs`，保留策略见 [docs/operations.md](docs/operations.md)）。`AGENT_LOG_CONTENT`（默认 `1`）置 `0` 后 `[msg]`/`[reply]` 等适配层日志**以及引擎侧内容日志**（LLM 输出、技能参数、事实/蒸馏原始输出、提醒与主动消息正文）只记 `<len=N>` 与段类型、不落正文。web 的 `/api/logs*` 是「响应体不含消息正文」的**唯一显式例外**（含正文前 200 字）——**勿分享截图**。
+
+### 敏感数据边界
+
+哪些东西**只存在于你自己的服务器上、永远不会进仓库**，以 [`.gitignore`](.gitignore) 为准（它每个条目都带注释）：
+
+| 类别 | 位置 | 说明 |
+|---|---|---|
+| 凭据 | `.env`、`.env.bak-*`、`.env.local`、`config/agent.json`、`config/agent.env` | 协议端 token、LLM key、数据库口令。仓库只提供 `.env.example` / `.env.minimal.example` 模板 |
+| 运行期生成的配置 | `data/llm-providers.json`、`data/search-providers.json`、`data/state/mcp-servers.json`、`data/state/mcp-drafts/` | 含 API key / token / MCP 返回正文 |
+| 2FA 与访问范围 | `data/2fa-secret.json`、`data/state/` | TOTP 密钥等 |
+| 聊天与使用痕迹 | `data/archive/`、`data/backups/`、`data/budget/`、`data/logs/`、`data/sessions/`、`data/cache/` | 含聊天明文、投递目标、成本账本 |
+| 个人内容 | `data/personas/`、`data/cron/`、`data/privacy/`、`data/nudge.json`、`data/nudge-hotspot.json`、`data/docs/`、`data/kb_samples/`、`data/workspace/` | 个人人格、定时任务里的真实 QQ 号、脱敏词表、上传的文档、沙箱工作区 |
+| 自定义人格 | `agentcore/personas/*.md` | 只跟踪内置的 `assistant.md` 与 `fortune_teller.md`，其余一律不入库 |
+
+**当前状态（2026-12-15 核查）**：
+
+- 当前受跟踪文件里没有 `.env`、`config/agent.*`、`data/` 下的运行期目录，也没有形似密钥的字符串。
+- 全部 507 个提交的历史里，凭据形态的命中只有 2 处，都是测试代码里用来断言「密钥不得出现在输出中」的占位值，不是真实凭据；历史上也从未添加过 `.env`、`config/agent.*` 或 `data/` 下的运行期文件。
+- 核查方法：对当前树与 `git log --all -p` 按常见密钥形态（`sk-…`、AWS `AKIA…`、GitHub token、Slack token、Google API key、PEM 私钥头）和 `key/secret/token/password = "<长串>"` 赋值形态做正则匹配，只统计数量。**这只覆盖有固定形态的密钥**：没有固定前缀的密钥、QQ 号、聊天内容不在此列，所以不能把这一条当成「历史绝对干净」的证明。
+
+**如果你曾经把凭据提交进仓库**：改掉文件再提交并不能清除历史，密钥仍留在旧的提交里。正确顺序是**先在服务商后台轮换密钥，再处理历史**（重写历史需要所有协作者重新克隆，并且已经推送过的提交可能已被他人或 CI 缓存获取）。
+
+**提交前自查**：`git status` 里出现 `.env`、`data/*.json`、`config/` 下的文件时先停下；`git check-ignore -v <文件>` 可以告诉你某个文件是被哪条规则忽略的。
 
 ## 目录结构
 

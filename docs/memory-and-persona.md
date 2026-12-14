@@ -77,7 +77,7 @@ flowchart TB
 > knowledge → growth + 回锚句 → 提问者/self_id 身份）统一置尾。
 > 因此下面编号描述的是**数据块的逻辑先后与相对优先级**，不再是 prompt 里的字面位置；
 > 两条关键相对顺序未变：人格仍在最前且带主权声明，成长层仍在 facts/KB 之后且段后有回锚。
-> `tests/test_engine.py::TestPromptCacheablePrefix` 锁住「静态段必须全部先于动态段」。
+> `tests/test_engine_prompt.py::TestPromptCacheablePrefix` 锁住「静态段必须全部先于动态段」。
 
 ```
  1  当前人格设定（persona_text）

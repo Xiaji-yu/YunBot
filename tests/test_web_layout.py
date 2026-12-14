@@ -1,0 +1,246 @@
+"""Web 面板布局与前端 JS：移动端布局、弹窗委托脚本、星云图脚本。公共脚手架见 ``tests/web_support.py``。"""
+
+import re
+from pathlib import Path
+
+import pytest
+
+from plugins.qq_agent_adapter import web
+from tests.web_support import _clean_env as _clean_env
+
+
+class TestMobileLayout:
+    """P1 移动端契约：窄屏不出现页面级横向滚动、输入不触发 iOS 放大、触控目标 ≥44px。
+
+    没有浏览器可跑，验收只能落在「CSS/JS 里必须存在这些判据」上——手工验收
+    （390×844 / 360×640 逐 tab）另记在 review/FIX-web-mobile-full-settings.md。
+    """
+
+    @staticmethod
+    def _css() -> str:
+        return re.search(r"<style>(.*?)</style>", web._PAGE, re.DOTALL).group(1)
+
+    @staticmethod
+    def _narrow() -> str:
+        css = TestMobileLayout._css()
+        i = css.index("@media (max-width:640px){")
+        j = css.index("@media (max-width:360px){")
+        return css[i:j]
+
+    def test_viewport_and_safe_area(self):
+        assert "viewport-fit=cover" in web._PAGE
+        css = self._css()
+        assert "env(safe-area-inset-top" in css
+        assert "env(safe-area-inset-bottom" in css
+
+    def test_narrow_tabs_scroll_instead_of_wrapping(self):
+        block = self._narrow()
+        # 导航单行横滚（不换行、不撑出页面级横向滚动）
+        assert ".tabs{" in block and "flex-wrap:nowrap" in block
+        assert "overflow-x:auto" in block
+        assert "scroll-snap-type" in block
+        # 触控目标与防 iOS 聚焦缩放
+        assert "min-height:44px" in block
+        assert "font-size:16px" in block
+        # 弹窗按动态视口高度铺满、簇导航同样横滚
+        assert "100dvh" in block
+        assert ".cnav{" in block and "flex-wrap:nowrap" in block
+
+    def test_tables_cardify_on_narrow_screens(self):
+        css = self._css()
+        # 桌面兜底：表格自己横滚，不撑破页面
+        assert ".tbl__wrap{overflow-x:auto" in css
+        block = self._narrow()
+        # ≤640px 卡片化（>6 列的 .tbl--wide 保留横滚兜底）
+        assert ".tbl:not(.tbl--wide)" in block
+        assert "attr(data-label)" in block
+        # JS 侧必须真的装饰（包滚动盒 + 写 data-label）
+        assert "function decorateTables(" in web._PAGE
+        assert 'className = "tbl__wrap"' in web._PAGE
+        assert 'setAttribute("data-label"' in web._PAGE
+
+    def test_setting_rows_reflow_and_tab_follows(self):
+        css = self._css()
+        # P1 删除的旧规则：窄屏把值挤到右下角，读起来像另一行
+        assert ".wrow>span:last-child" not in css
+        assert ".wrow--set" in css
+        # 切 tab 后当前项滚进可视区（否则窄屏切到第 8 个 tab 看不到高亮）
+        assert 'scrollIntoView({ inline: "center", block: "nearest" })' in web._PAGE
+
+    def test_row_actions_collapse_into_menu(self):
+        """列表行多按钮收进右侧「⋯」菜单，窄屏不再把按钮挤出右边界。"""
+        css = self._css()
+        assert ".rowacts__toggle{" in css
+        assert (
+            ".rowacts__menu{" in css
+            and ".rowacts--open .rowacts__menu{display:flex}" in css
+        )
+        # 菜单项全宽，长标签（设为主/测试/编辑/排序/删除）不再横向撑破
+        assert ".rowacts__menu .btn{width:100%" in css
+        block = self._narrow()
+        assert ".rowacts{width:100%}" in block
+        assert ".rowacts__menu{min-width:min(220px,calc(100vw - 40px))}" in block
+        # 定义 + 五处列表行（LLM Providers / 搜索源 / MCP / 人格 / 备份）
+        assert web._PAGE.count("rowActsMenu(") >= 6
+        assert "function bindRowActsMenus(" in web._PAGE
+        assert "bindRowActsMenus();" in web._PAGE
+        # 旧的裸按钮行容器不应再出现（否则窄屏仍可能横向溢出）
+        assert '<span style="display:flex;gap:6px;align-items:center">' not in web._PAGE
+        assert (
+            '<span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">'
+            not in web._PAGE
+        )
+
+    def test_row_actions_menu_behavior(self):
+        """node + DOM shim：点「⋯」展开、点外部/Esc/菜单项收起。"""
+        import re as _re
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node 不可用")
+        js = _re.findall(r"<script>(.*?)</script>", web._PAGE, _re.DOTALL)[-1]
+
+        def fn(name):
+            start = js.index(f"function {name}(")
+            following = _re.search(r"\n(?:async )?function ", js[start + 1 :])
+            end = start + 1 + following.start() if following else len(js)
+            return js[start:end]
+
+        code = "\n".join(
+            fn(name) for name in ("rowActsMenu", "closeRowActs", "bindRowActsMenus")
+        )
+        script = r"""
+const vm = require("vm");
+const code = require("fs").readFileSync(0, "utf8");
+const listeners = {};
+const classes = new Set();
+const menu = { closest(sel) { return sel === ".rowacts__menu" ? this : null; } };
+const toggle = {
+  attrs: { "aria-expanded": "false" },
+  closest(sel) {
+    if (sel === "[data-rowacts-toggle]") return toggle;
+    if (sel === ".rowacts") return acts;
+    return null;
+  },
+  setAttribute(k, v) { this.attrs[k] = v; },
+};
+const acts = {
+  toggle,
+  classList: {
+    add: c => classes.add(c),
+    remove: c => classes.delete(c),
+    contains: c => classes.has(c),
+  },
+  querySelector(sel) { return sel === "[data-rowacts-toggle]" ? toggle : null; },
+};
+const menuBtn = {
+  closest(sel) {
+    if (sel === ".rowacts__menu") return menu;
+    if (sel === ".rowacts__menu button") return menuBtn;
+    return null;
+  },
+};
+const outside = { closest() { return null; } };
+const document = {
+  addEventListener(type, cb) { listeners[type] = cb; },
+  querySelectorAll(sel) {
+    return sel === ".rowacts--open" && classes.has("rowacts--open") ? [acts] : [];
+  },
+};
+const ctx = { document };
+vm.createContext(ctx);
+vm.runInContext(code, ctx);
+ctx.bindRowActsMenus();
+const html = ctx.rowActsMenu('<button class="btn"><span>A</span></button>');
+if (!html.includes("data-rowacts-toggle")) throw new Error("menu toggle missing");
+if (!html.includes('class="rowacts__menu"')) throw new Error("menu list missing");
+if (html.includes("onclick=")) throw new Error("toggle must not use inline handler");
+const click = target => listeners.click({ target });
+click(toggle);
+if (!classes.has("rowacts--open")) throw new Error("toggle did not open");
+if (toggle.attrs["aria-expanded"] !== "true") throw new Error("aria-expanded not set");
+click(outside);
+if (classes.has("rowacts--open")) throw new Error("outside click did not close");
+click(toggle);
+click(menuBtn);
+if (classes.has("rowacts--open")) throw new Error("menu action did not close");
+click(toggle);
+listeners.keydown({ key: "Escape" });
+if (classes.has("rowacts--open")) throw new Error("Escape did not close");
+"""
+        r = subprocess.run(
+            [node, "-e", script], input=code, capture_output=True, text=True
+        )
+        assert r.returncode == 0, r.stderr
+
+
+class TestModalJs:
+    """modal 弹窗交互（2026-10-31 改造）的 JS 行为验证。
+
+    页面 JS 的语法/行为错误 pytest 完全看不到（`tests/test_web_layout.py` 的源码
+    护栏只查 marker 子串；实测有过引号错配进 main、只有 node --check 抓
+    得到）。有 node 的环境跑「整页语法 + DOM shim 行为断言」，没有则跳过
+    （CI 无 node，本地与沙箱是主防线）。
+    """
+
+    @staticmethod
+    def _page_js_path(tmp_path) -> Path:
+        import re as _re
+
+        js = _re.findall(r"<script>(.*?)</script>", web._PAGE, _re.DOTALL)[-1]
+        p = tmp_path / "page.js"
+        p.write_text(js, encoding="utf-8")
+        return p
+
+    def test_page_js_syntax(self, tmp_path):
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node 不可用：页面 JS 语法检查跳过")
+        p = self._page_js_path(tmp_path)
+        r = subprocess.run([node, "--check", str(p)], capture_output=True, text=True)
+        assert r.returncode == 0, f"页面 JS 语法错误（浏览器会白屏）：\n{r.stderr}"
+
+    def test_modal_guard_behaviors(self, tmp_path):
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node 不可用：modal DOM 行为断言跳过")
+        p = self._page_js_path(tmp_path)
+        script = Path(__file__).parent / "modal_dom_test.js"
+        r = subprocess.run([node, str(script), str(p)], capture_output=True, text=True)
+        assert r.returncode == 0, "modal 行为断言失败：\n" + r.stdout + r.stderr
+        assert "0 failed" in r.stdout, r.stdout
+
+
+class TestNebulaJs:
+    """记忆星云的多指手势（移动端双指缩放）行为验证。
+
+    pytest 看不到页面 JS 的行为。这里把 ``_PAGE`` 的 JS 落盘，用 node + 最小 shim
+    跑一串 pointer 事件，锁住「单指旋转 / 双指按距离比缩放 / 捏合不算点击 /
+    松开一指重新锚定 / pointercancel 清理」——2026-11-03 的 bug 正是第二根手指
+    直接覆盖 drag、双指只会乱转。
+    """
+
+    def test_nebula_pointer_gestures(self, tmp_path):
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node 不可用：星云手势 JS 检查跳过")
+        js = re.findall(r"<script>(.*?)</script>", web._PAGE, re.DOTALL)[-1]
+        page = tmp_path / "page.js"
+        page.write_text(js, encoding="utf-8")
+        script = Path(__file__).parent / "nebula_dom_test.js"
+        r = subprocess.run(
+            [node, str(script), str(page)], capture_output=True, text=True
+        )
+        assert r.returncode == 0, "星云手势断言失败：\n" + r.stdout + r.stderr
+        assert "0 failed" in r.stdout, r.stdout

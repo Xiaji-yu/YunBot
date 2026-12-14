@@ -1,5 +1,5 @@
 // 记忆星云的多指手势断言：node tests/nebula_dom_test.js <提取后的页面 JS>
-// 由 tests/test_web.py::TestNebulaJs 调用（无 node 的环境 skip）。
+// 由 tests/test_web_layout.py::TestNebulaJs 调用（无 node 的环境 skip）。
 // 覆盖移动端双指缩放的真实回归面：单指旋转 / 双指按距离比缩放 / 捏合不算点击 /
 // 松开一指后重新锚定 / pointercancel 清理。
 const fs = require("fs");

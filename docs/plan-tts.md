@@ -152,7 +152,7 @@ QQ 命令（仅 superuser，常驻加载）：
 - `tests/test_tts_route.py`：条件注册、查重、schema、群白名单、私聊 ACL、cron、插件接线。
 - `tests/test_mcp_engine.py`：TTS 整个入参历史/日志脱敏、重复调用日志、uncertain 连调/同一步熔断、unattended 硬拒。
 - `tests/test_music.py`：私聊发送、严格 ASCII ID、三态与共享判据（发送层子任务）。
-- `tests/test_web.py`：TTS 设置簇与 env/schema 一致性、独立语音页状态块/接线/JS 委托。
+- `tests/test_web_settings.py` / `tests/test_web_settings_write.py`：TTS 设置簇与 env/schema 一致性、独立语音页状态块/接线/JS 委托。
 - `tests/test_tts_cmd.py`：`/tts` 解析、权限、两键持久化、回滚、审计、动态注册/注销与预检。
 - `tests/test_matcher.py`：自动语音 ok/uncertain/failed/rejected 的投递语义。
 
@@ -163,7 +163,7 @@ pytest tests/test_tts.py tests/test_tts_route.py tests/test_mcp_engine.py \
        tests/test_music.py tests/test_file_sender.py tests/test_music_route.py -q
 354 passed, 17 warnings
 
-pytest tests/test_web.py -k 'schema_covers_env_example_and_invariants or TestClusters' -q
+pytest tests/test_web_settings.py tests/test_web_settings_write.py -k 'schema_covers_env_example_and_invariants or TestClusters' -q
 9 passed, 235 deselected
 
 scripts/check_review_docs.py --write-stats（内部执行全量 pytest）

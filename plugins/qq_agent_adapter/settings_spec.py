@@ -20,7 +20,7 @@
   拿不准时一律 False（保守：多提示一次重启，好过谎报已生效）。
 
 本文件**手工维护**（初版由 `.env.example` 引导生成）：新增/删除 env 时同步改
-``ENV_SPECS``，`tests/test_web.py::test_schema_covers_env_example_and_invariants`
+``ENV_SPECS``，`tests/test_web_settings_write.py::test_schema_covers_env_example_and_invariants`
 会核对两边集合完全一致——这是防漂移的主闸，别绕过。
 """
 
