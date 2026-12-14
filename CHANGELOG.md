@@ -3,6 +3,18 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
+## [1.9.0] - 2026-12-14
+
+### 新增
+
+- **第三方 SKILL.md 一键安装**：超级管理员私聊发送 `/skill <URL>` 即可安装单个 prompt 型 SKILL.md，默认仅管理员私聊；支持 `--public`、`--private`、显式 `--group` 调整范围，`/skill <名称>` 查看或修改范围，`/skill rm <名称>` 卸载。
+- **安装安全边界**：只解析 frontmatter 的 `name` / `description` 与 Markdown 正文，不执行脚本、不安装依赖、不解压目录；忽略来源文件自封权限。下载复用逐跳 SSRF 校验与 DNS pinning，临时文件自动清理，落盘 YAML 为 0600。
+- **防覆盖与原子写入**：按解析后的技能名查重，拒绝静默覆盖本地同名技能；安装改同目录临时文件 + fsync + 原子替换，热加载失败回滚。
+
+### 修复
+
+- **旧技能子命令冲突**：`/skill catalog/install/uninstall/info/list` 优先级提高到新市场入口之上，保留既有命令语义。
+
 ## [1.8.2] - 2026-12-14
 
 ### 修复
