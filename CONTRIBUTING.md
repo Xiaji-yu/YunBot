@@ -41,7 +41,7 @@ python bot.py
   ```
   `tests/test_store_contract.py` 把内存与 PG 两套实现用**同一批断言**参数化锁死；改任一侧都要跑它
 - 性能门禁：`python scripts/perf_baseline.py`（与 `perf/baseline.json` 比对，劣化退出码 1；因机器抖动存在假阳，**建议只在夜间/专用机器上作为参考门禁**）
-- 评审产物自检（归档 `review/` 报告前必跑，pre-commit/CI 同款）：`python scripts/check_review_docs.py`；测试数变化后跑一次 `--write-stats` 重新生成 BACKLOG 头部计数块（该块机器生成，勿手改）
+- 评审产物自检（归档 `review/` 报告前必跑，pre-commit/CI 同款）：`.venv/bin/python scripts/check_review_docs.py`；测试数变化后跑一次 `--write-stats` 重新生成 BACKLOG 头部计数块（该块机器生成，勿手改）
 - 性能/泄漏基线：`RUN_PERF=1 pytest tests/test_perf.py -s`（默认跳过；阈值宽松，只抓 O(n²) 与无界增长）
   - 新增热路径函数 → 补一条延迟用例；新增缓存/缓冲 → 补一条有界性用例
 - 性能基准存档/劣化对比：`python scripts/perf_baseline.py`（劣化退出码 1）；有意优化或换机器后 `--update` 重建基线
@@ -65,7 +65,7 @@ data/          # 示例语料/测试数据
 
 - **`main`**：始终保持可发布（CI 绿）；不直接在 `main` 上堆未完成的改动。
 - **版本分支**：每个版本从 `main` 切一条 `release/<version>`，在其上完成该版本的收尾与修复。
-  当前版本分支：**`release/1.9.0`**（版本号 `1.9.0`，正式稳定版，以 `pyproject.toml` 为准）。
+  当前版本分支：**`release/1.9.1`**（版本号 `1.9.1`，正式稳定版，以 `pyproject.toml` 为准）。
 - **后续更新**：每次更新（功能 / 修复 / 文档）都**开新分支**——`feat/<主题>`、`fix/<主题>`，
   或下一个版本的 `release/<version>`——经 PR 合回 `main`；**不要在 `main` 或已发布的 release 分支上继续开发**。
 - **分支命名**：`release/1.0.0-beta`、`release/1.1.0`、`feat/group-stats`、`fix/runner-whitelist`。

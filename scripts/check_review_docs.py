@@ -2,16 +2,19 @@
 
 用法::
 
-    python scripts/check_review_docs.py                  # 结构自检（秒级）
-    python scripts/check_review_docs.py --check-stats    # 追加实跑 pytest 核对 BACKLOG 计数
-    python scripts/check_review_docs.py --write-stats    # 用当前实测重写 BACKLOG 计数块
+    .venv/bin/python scripts/check_review_docs.py                  # 结构自检（秒级）
+    .venv/bin/python scripts/check_review_docs.py --check-stats    # 追加实跑 pytest 核对 BACKLOG 计数
+    .venv/bin/python scripts/check_review_docs.py --write-stats    # 用当前实测重写 BACKLOG 计数块
 
-机械执行 ``review/REVIEW-WORKFLOW.md`` 的硬性约定，抓四类历史上以 M 级复发的问题：
+（CI 中等价使用 ``uv run --no-sync python scripts/check_review_docs.py``。）
 
-* **索引断裂（M14 类）**：``review/`` 下的 REVIEW/FIX 产物未登记进 WORKFLOW §9/§9.1
-  索引——增量评审链入口断裂，已在 4 轮评审里重复出现（M4/M14/L3 补录）；
-* **产物散落（§7 类）**：REVIEW/FIX/AC 文档出现在 ``review/`` 之外（早期四份
-  FIX 曾在仓库根目录，靠人工 ``git ls-files`` 自检，没有闸门）；
+机械执行 ``review/REVIEW-WORKFLOW.md`` 的硬性约定，抓五类历史上以 M 级复发的问题：
+
+* **索引断裂（M14 类）**：``review/`` 下的 REVIEW/FIX/AC/INSTRUCTION/PR 处置产物未以
+  同目录链接登记进 WORKFLOW §9/§9.1 索引——增量评审链入口断裂，已在 4 轮评审里重复出现
+  （M4/M14/L3 补录）；
+* **产物散落（§7 类）**：REVIEW/FIX/AC/INSTRUCTION/PR 处置文档出现在 ``review/`` 之外
+  （早期四份 FIX 曾在仓库根目录，靠人工 ``git ls-files`` 自检，没有闸门）；
 * **索引断链**：WORKFLOW 正文/索引引用的产物文件名在磁盘上不存在；
 * **计数漂移（M13 类）**：BACKLOG 头部的测试计数与 ``pytest -q`` 实测不符
   （手写估算；已多次以「记账失真」立案）；
@@ -61,11 +64,13 @@ _PRUNE_DIRS = {
     "data",
     "node_modules",
 }
-_ARTIFACT_RE = re.compile(r"^(REVIEW-|FIX-|AC-).*\.md$")
+_ARTIFACT_RE = re.compile(
+    r"^(REVIEW-|FIX-|AC-|INSTRUCTION-).*\.md$|^PR\d+-disposition\.md$"
+)
 
 
 def check_index() -> list[str]:
-    """REVIEW/FIX 产物必须登记进 WORKFLOW 索引；索引引用不得断链。"""
+    """REVIEW/FIX/AC/INSTRUCTION/PR 处置产物必须链接登记进 WORKFLOW 索引；索引引用不得断链。"""
     problems: list[str] = []
     if not WORKFLOW.is_file():
         return [f"缺少 {WORKFLOW.relative_to(REPO_ROOT)}（评审规范本体）"]
@@ -73,9 +78,9 @@ def check_index() -> list[str]:
     for path in sorted(REVIEW_DIR.glob("*.md")):
         if path.name == "REVIEW-WORKFLOW.md" or not _ARTIFACT_RE.match(path.name):
             continue
-        if path.name not in text:
+        if f"]({path.name})" not in text:
             problems.append(
-                f"索引断裂（M14 类）：{path.name} 未登记进 REVIEW-WORKFLOW.md 的 §9/§9.1 索引"
+                f"索引断裂（M14 类）：{path.name} 未以同目录链接登记进 REVIEW-WORKFLOW.md 的 §9/§9.1 索引"
             )
     for ref in sorted(set(re.findall(r"\]\(([^)]+\.md)\)", text))):
         if (
@@ -91,7 +96,7 @@ def check_index() -> list[str]:
 
 
 def check_placement() -> list[str]:
-    """REVIEW/FIX/AC 产物只能位于 review/（WORKFLOW §7 硬性约束）。"""
+    """评审/修复/审计产物只能位于 review/（WORKFLOW §7 硬性约束）。"""
     problems: list[str] = []
     for dirpath, dirnames, filenames in os.walk(REPO_ROOT):
         dirnames[:] = [d for d in dirnames if d not in _PRUNE_DIRS]
@@ -347,7 +352,9 @@ def main(argv: list[str] | None = None) -> int:
     for line in problems:
         print(f"[FAIL] {line}")
     if not problems:
-        print("[ok] 索引完整 / 产物均在 review/ / README 文档索引无断链且全覆盖")
+        print(
+            "[ok] 索引完整 / 产物均在 review/ / README 文档索引无断链且全覆盖 / CHANGELOG 无发布漏记"
+        )
 
     stats_problems: list[str] = []
     if args.write_stats:
