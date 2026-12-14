@@ -765,19 +765,18 @@ def _as_dict(obj) -> dict:
     return {}
 
 
-def _forward_child_group_ids(payload) -> list[str]:
-    """合并转发子消息里显式带发源群号的节点（M-3）。"""
-    out: list[str] = []
-    for item in _messages_of_forward(payload):
-        child = _as_dict(item)
-        gid = str(child.get("group_id") or "")
-        if gid:
-            out.append(gid)
-    return out
-
-
 def _session_mismatch(data, *, group_id=None, user_id=None, message_type=None) -> str:
-    """校验回捞结果归属；响应未提供的字段保持兼容，显式不一致即拒绝。"""
+    """校验回捞结果归属；响应未提供的字段保持兼容，显式不一致即拒绝。
+
+    只比对**响应顶层**的会话字段。合并转发子消息的 ``group_id`` 是**内容来源群**
+    （provenance），不是转发载体的会话归属：一条聊天记录可以聚合多个群的原始消息；
+    NapCat 更会把子节点 ``group_id`` 写成内部占位值 ``284840486``（NapCatQQ#1788），
+    与真实来源群无关。拿它和当前群比较会把合法聊天记录整条丢掉（线上 2026-12-14：
+    群 868****** 引用聊天记录，拒绝值正是 ``284840486``，模型只看到「引用了一条
+    消息，但其中没有可读取的文字或图片」）。载体归属由 ``get_msg`` 顶层字段
+    （引用消息）或事件本身所在的会话（直发转发）负责校验；子节点内容仍按不可信
+    数据进围栏。子消息的 ``user_id`` 是**发送者**语义，同理不参与比对。
+    """
     payload = _as_dict(data)
     expected_type = str(message_type or "")
     actual_type = str(payload.get("message_type") or "")
@@ -787,13 +786,6 @@ def _session_mismatch(data, *, group_id=None, user_id=None, message_type=None) -
         actual_group = str(payload.get("group_id") or "")
         if actual_group and actual_group != str(group_id):
             return f"group_id={actual_group}!={group_id}"
-        # M-3（REVIEW-4aa677a..7553fa1）：标准 OneBot 11 的 get_forward_msg 顶层
-        # 只有 messages、不带归属字段——旧实现只看顶层，对转发通道恒过。顶层缺失
-        # 时退到子消息的发源群号（合并转发节点通常带）；任一节点不一致即拒绝。
-        # 子消息的 user_id 是**发送者**语义，不拿它比对私聊预期，避免误拒。
-        for child_group in _forward_child_group_ids(payload):
-            if child_group != str(group_id):
-                return f"group_id={child_group}!={group_id}"
     elif user_id:
         actual_user = str(payload.get("user_id") or "")
         if actual_user and actual_user != str(user_id):
