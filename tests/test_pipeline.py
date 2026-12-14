@@ -1582,6 +1582,41 @@ class TestQuotedForwardResolution:
         assert "第一条" in p["text"] and "第二条" in p["text"]
 
     @pytest.mark.asyncio
+    async def test_quoted_forward_accepts_foreign_child_group(self, monkeypatch):
+        """线上 2026-12-14：聊天记录子节点来自其他群时，引用正文仍要可见。
+
+        复现生产日志：群 g1 引用合并转发，``get_msg`` 顶层归属是 g1（载体合法），
+        但 ``get_forward_msg`` 的子节点 ``group_id`` 是聊天记录原始来源群。
+        子节点群号是内容来源而非会话归属，不能据此拒绝整条记录。
+        """
+        bot = self._Bot(
+            quoted={
+                "message_type": "group",
+                "group_id": "g1",
+                "message": [{"type": "forward", "data": {"id": "res-6"}}],
+            },
+            forward={
+                "messages": [
+                    {
+                        "group_id": "origin-group",
+                        "message": [
+                            {"type": "text", "data": {"text": "跨群聊天记录正文"}}
+                        ],
+                    }
+                ]
+            },
+        )
+        monkeypatch.setattr(pl, "_try_get_bot", lambda self_id=None: bot)
+        r = _Reply([])
+        r.message_id = 987654324
+        ev = _Ev([_txt("评价一下")], reply=r)
+        p = await build_payload(ev, "u1", "g1")
+
+        assert bot.get_msg_calls == 1
+        assert "跨群聊天记录正文" in p["text"]
+        assert "引用了一条消息" not in p["text"], "跨群来源不应再被当成空引用"
+
+    @pytest.mark.asyncio
     async def test_forward_api_failure_still_announces_quote(self, monkeypatch):
         """二段解析失败时也要明确告知"引用了但读不到"，不能让模型拿历史瞎猜。"""
         bot = self._Bot(forward=None, boom_forward=True)

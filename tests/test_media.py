@@ -728,11 +728,15 @@ class TestQuoteForward:
         assert "resolve forward rejected" in caplog.text
 
     @pytest.mark.asyncio
-    async def test_forward_rejects_cross_group_child_node(self, caplog):
-        """M-3（REVIEW-4aa677a..7553fa1）：标准 OneBot 响应顶层只有 messages。
+    async def test_forward_accepts_cross_group_child_nodes(self):
+        """子消息 ``group_id`` 是内容来源群，不是载体会话归属。
 
-        旧实现只看顶层归属字段 → 转发通道对标准响应恒过（CHANGELOG「引用转发
-        会话归属校验」在主流协议端不生效）。子消息带发源群号时必须拒绝。
+        NapCat 的 ``get_forward_msg`` 会把子节点 ``group_id`` 写成内部占位值
+        ``284840486``（NapCatQQ#1788），与真实来源群无关。线上 2026-12-14：
+        群 868****** 里引用一条聊天记录，拒绝值正是 ``284840486``，旧实现拿它
+        和当前群比较后整条拒绝，模型只看到「引用了一条消息，但其中没有可读取的
+        文字或图片」。合法的群聊记录也本就可以聚合多个群的原始消息，不能因此丢内容。
+        顶层归属校验仍然保留（见 ``test_forward_rejects_cross_group_response``）。
         """
         bot = FakeBot(
             forward={
@@ -741,22 +745,24 @@ class TestQuoteForward:
                         "message_type": "group",
                         "group_id": "other-group",
                         "user_id": "u9",
-                        "message": [{"type": "text", "data": {"text": "跨群秘密"}}],
-                    }
+                        "message": [{"type": "text", "data": {"text": "别的群记录一"}}],
+                    },
+                    {
+                        "group_id": "third-group",
+                        "message": [{"type": "text", "data": {"text": "别的群记录二"}}],
+                    },
                 ]
             }
         )
-        with caplog.at_level("WARNING", logger="plugins.qq_agent_adapter.media"):
-            out = await resolve_forward_content(
-                bot,
-                "f1",
-                group_id="expected-group",
-                user_id="u1",
-                message_type="group",
-            )
-        assert out["error"] == "session mismatch"
-        assert out["texts"] == []
-        assert "resolve forward rejected" in caplog.text
+        out = await resolve_forward_content(
+            bot,
+            "f1",
+            group_id="expected-group",
+            user_id="u1",
+            message_type="group",
+        )
+        assert out["error"] == ""
+        assert out["texts"] == ["别的群记录一", "别的群记录二"]
 
     @pytest.mark.asyncio
     async def test_forward_accepts_same_group_child_node(self):
