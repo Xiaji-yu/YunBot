@@ -3,6 +3,12 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
+## [1.8.2] - 2026-12-14
+
+### 修复
+
+- **定时资讯任务静默失败**：修复群聊＋私聊多目标 cron 使用混合 where 轴哨兵时，公开技能被一并过滤、导致请求不携带任何工具声明；模型只能输出 DSML 伪工具调用，被强制联网保护判定为空产出而不投递。现在公开技能（含 `search_web`、`search_multi`、`render_text_image`）继续可见，private 技能仍只按显式白名单放行。
+
 ## [1.8.1] - 2026-12-14
 
 ### 修复
