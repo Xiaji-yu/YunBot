@@ -35,6 +35,7 @@ ADMIN_ONLY = frozenset(
         "/reboot",
         "/reset",
         "/update",
+        "/export",
         "/skill",
     }
 )
@@ -99,6 +100,7 @@ SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("/tts", "语音合成开关与概率（on/off/0–100；温度 N 同义）"),
             ("/reboot", "重启 bot"),
             ("/reset", "重置当前会话（清自己的历史）"),
+            ("/export", "导出当前会话为 Markdown 文件"),
             ("/update", "更新代码并重启（失败自动回滚；/update status 查看）"),
             (
                 "/skill",
