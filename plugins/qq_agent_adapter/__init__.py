@@ -21,6 +21,7 @@ poke_route = None
 reboot_route = None
 stats_route = None
 memory_route = None
+export_route = None
 update_route = None
 mcp_route = None
 
@@ -267,7 +268,7 @@ def _revoke_tts_group_grants(checker) -> None:
 
 def _load_plugin_modules():
     global matcher, admin, music_route, tts_route, poke_route, reboot_route, stats_route
-    global memory_route, update_route, outbox_notice, mcp_route
+    global memory_route, export_route, update_route, outbox_notice, mcp_route
     if matcher is None:
         import importlib
 
@@ -299,6 +300,11 @@ def _load_plugin_modules():
             memory_route = importlib.import_module(".memory_route", __name__)
         except Exception:
             logger.exception("记忆管理命令模块加载失败，/memory 不可用")
+        # /export 当前会话导出：与 memory_route 同口径隔离装载。
+        try:
+            export_route = importlib.import_module(".export_route", __name__)
+        except Exception:
+            logger.exception("会话导出命令模块加载失败，/export 不可用")
         # 戳一戳 → 本机概览图（纯增量：不配看板令牌就只是不响应，见 poke 模块 docstring）。
         # 单独 try：依赖都是硬依赖，但"新功能装载失败"不该拖垮整个 bot 启动。
         try:
