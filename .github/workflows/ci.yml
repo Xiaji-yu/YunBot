@@ -80,6 +80,11 @@ jobs:
       # 阈值取整到 80%；每个 release 视情况 +2%，目标 75% 以上持续上探。
       # 只要求覆盖率下限，不改任何测试断言。
       - name: Test
+        # agentcore.tz 的业务日键固定 Asia/Shanghai；UTC runner 只在北京时间
+        # 00:00–08:00 与上海不同日，平时会掩盖裸 date.today()/datetime.now()。
+        # UTC-11 让每次 CI 都跑在错位日上（BACKLOG 2.7）。
+        env:
+          TZ: Pacific/Midway
         run: uv run --no-sync pytest -q --cov=agentcore --cov-report=term-missing --cov-fail-under=80
 
       # 元流程门禁（2026-10-11）：评审产物索引/位置/文档地图 + BACKLOG 计数与实测一致。
