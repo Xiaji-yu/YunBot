@@ -684,6 +684,23 @@ class TestReminderParsing:
             2026, 9, 12, 7, 30, tzinfo=self._zone()
         )
 
+    @pytest.mark.parametrize("hint", ["夜里", "半夜", "凌晨"])
+    def test_early_morning_hints_keep_three_oclock(self, hint):
+        # 「夜里3点」不是下午15点：只有明确映射到12的时段词才加12小时。
+        assert self._at(self._when(f"明天{hint}3点")["run_at"]) == dt.datetime(
+            2026, 9, 11, 3, 0, tzinfo=self._zone()
+        )
+
+    def test_evening_three_oclock_stays_afternoon(self):
+        assert self._at(self._when("明天晚上3点")["run_at"]) == dt.datetime(
+            2026, 9, 11, 15, 0, tzinfo=self._zone()
+        )
+
+    def test_night_twelve_oclock_is_next_midnight(self):
+        assert self._at(self._when("今天夜里12点")["run_at"]) == dt.datetime(
+            2026, 9, 11, 0, 0, tzinfo=self._zone()
+        )
+
     def test_daily_and_weekly_cron(self):
         assert self._when("每天9点")["cron"] == "0 9 * * *"
         assert self._when("每天早上8点")["cron"] == "0 8 * * *"
