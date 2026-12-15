@@ -397,10 +397,10 @@ class TestPersonaDeleteGuard:
             Path(__file__).resolve().parents[1]
             / "plugins"
             / "qq_agent_adapter"
-            / "web.py"
+            / "web_routes_personas.py"
         ).read_text(encoding="utf-8")
         # 源码护栏：删除守卫的判定必须是 pm.default() 同源，而非仅 target.default
-        guard_start = src.rindex('f"{PREFIX}/api/personas/delete"')
+        guard_start = src.rindex('f"{ctx.PREFIX}/api/personas/delete"')
         guard = src[guard_start : guard_start + 2500]
         assert "pm.default()" in guard, "删除守卫必须用 pm.default() 同源判定"
         # 只查代码行（守卫区注释里就有「只查 target.default 会漏判」的说明文字）
