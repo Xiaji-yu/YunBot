@@ -1182,7 +1182,13 @@ else:
         # 挂了也没有任何写接口。细节与安全模型见 web.py 模块 docstring。
         from . import web as _web
 
-        _web.mount_web()
+        # None = 未配置 Web（不是故障）；False = 配置了但挂载失败（健康检查应报错）。
+        web_enabled = bool(os.getenv("AGENT_WEB_TOKEN"))
+        setattr(
+            _driver,
+            "_agent_web_mounted",
+            bool(_web.mount_web()) if web_enabled else None,
+        )
 
         from agentcore.personas import load_manager
 
@@ -1268,8 +1274,18 @@ else:
 
         write_boot_marker()
 
+        # 本地健康心跳：不监听端口，只写 data/state/health.json（0600）。
+        from .health import HealthMonitor
+
+        health = HealthMonitor(driver=_driver, memory=memory, scheduler=scheduler)
+        await health.start()
+        setattr(_driver, "_agent_health", health)
+
     @_driver.on_shutdown
     async def _shutdown_agent():
+        health = getattr(_driver, "_agent_health", None)
+        if health is not None:
+            await health.stop()
         # H5：NoneBot 的停机钩子按注册顺序**逆序**执行，所以这里也必须"先 flush
         # 再 aclose"（顺序由 lifecycle.shutdown_agent 固定，不依赖注册先后）
         from .lifecycle import shutdown_agent

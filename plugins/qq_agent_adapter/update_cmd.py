@@ -47,7 +47,7 @@ STATE_DIR = ROOT / "data" / "state"
 BOOT_STATE = STATE_DIR / "boot.json"
 UPDATE_STATE = STATE_DIR / "update.json"
 
-_TERMINAL = {"up_to_date", "refused", "failed", "rolled_back", "ok"}
+_TERMINAL = {"up_to_date", "refused", "failed", "rolled_back", "ok", "unhealthy"}
 _RUNNING = {"restarting", "rolling_back"}
 # 旧进程 watcher 的时间预算：必须覆盖脚本在「重启之前」能合法花掉的最长链——
 # fetch 180s + merge 120s + uv sync 900s + import bot 180s = 1380s（M3：原值
@@ -100,6 +100,10 @@ def format_notice(data: dict) -> str:
         return f"已是最新，未重启（{dst}）"
     if status == "rolled_back":
         return f"⚠️ 更新失败，已自动回滚到 {src}。原因：{reason or '启动校验未通过'}"
+    if status == "unhealthy":
+        return (
+            f"⚠️ 更新后健康检查未通过，需要人工处理。原因：{reason or '健康稳定期超时'}"
+        )
     if status == "failed":
         return f"❌ 更新失败：{reason or '未知原因'}"
     if status == "refused":
@@ -394,7 +398,9 @@ async def _watch_result(target: str) -> None:
 
 async def _notify_after_boot(bot) -> None:
     """新进程侧的回执：等脚本把 restarting 改成终态再发。"""
-    deadline = time.time() + 60.0
+    # boot marker 最坏 90s + 默认健康稳定窗 30s；旧 60s 会在健康失败回滚完成前
+    # 静默退出，导致 unhealthy 没有回执。
+    deadline = time.time() + 120.0
     data = _read(UPDATE_STATE)
     while time.time() < deadline and str(data.get("status") or "") in _RUNNING:
         await asyncio.sleep(_NOTIFY_POLL)

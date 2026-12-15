@@ -277,6 +277,11 @@ docker compose -p yunbot-test up -d
 | `.env` | `/home/xiaji/apps/yunbot/.env` | 生产独有，与开发目录各一份 |
 | 开发 | `~/code/yunbot` | 只写代码、跑测试，不再启动 bot |
 
+**现有生产数据库项目名暂时保留为 `agent-demo`**：生产 `.env` 显式设置
+`COMPOSE_PROJECT_NAME=agent-demo`，以便代码目录迁至 `yunbot` 后仍复用现有
+`agent-demo-db-1` 容器和数据卷。除非单独完成备份、停库、卷迁移与校验，不要删除或改成
+`yunbot`；Compose 项目名变化会指向另一组卷。
+
 `config.yaml` 必须搬出仓库：它是**被 git 跟踪**的文件，而 web 写面会改它——
 留在生产 clone 里，一次设置保存就把工作树弄脏，`git merge --ff-only` 直接失效。
 `deploy.py systemd` 渲染 unit 时会读取 `.env`（或当前环境）的 `AGENT_CONFIG`，把其**父目录**
@@ -292,7 +297,7 @@ docker compose -p yunbot-test up -d
 
 **命令面**（superuser 直执行，与 `/reboot` 同口径）：
 
-- `/update`：拉 `main` → `uv sync --locked` → `import bot` 冒烟 → 重启 → 等 boot marker
+- `/update`：拉 `main` → CI/工作树/migration 门禁 → `uv sync --locked` → `import bot` 冒烟 → 重启 → 等新 boot marker → 连续健康稳定 30s
 - `/update status`：当前提交/版本/启动时间 + 上次更新结果（只读）
 
 脚本 `scripts/self_update.py` 的前置检查全部 fail-closed：`AGENT_UPDATE_OK=1`
@@ -301,11 +306,12 @@ docker compose -p yunbot-test up -d
 （web 编辑人格）是运行时可写的，允许有改动——真正的门是「本次上游改动的文件集」
 与这些改动有没有交集，有交集才拒绝（否则 `merge --ff-only` 会覆盖运行态文件）。
 **自动回滚只回滚代码/依赖，不包含数据库迁移**。重启前脚本只读记录
-`schema_migrations` 的版本账本；只有「依赖同步或冒烟失败」与「重启后 90 秒内没等到新
-boot marker」会尝试 `git reset --hard <更新前提交>` + 重建依赖 + 再重启。启动失败时若
-迁移账本已前进，或无法连接数据库确认账本，则**禁止自动回滚代码**（旧代码会因
-schema 较新 fail-closed，假回滚只会扩大故障），状态记为 `failed` 并给出人工恢复指引。
-结果写进 `data/state/update.json`（0600），由新进程在 `on_bot_connect` 时回执。
+`schema_migrations` 的版本账本；只有「依赖同步或冒烟失败」、「重启后 90 秒内没等到新
+boot marker」或「新进程健康连续 30s 不达标」会尝试 `git reset --hard <更新前提交>` +
+重建依赖 + 再重启。启动失败时若迁移账本已前进，或无法连接数据库确认账本，则**禁止
+自动回滚代码**（旧代码会因 schema 较新 fail-closed，假回滚只会扩大故障）；回滚也失败
+时状态记为 `unhealthy` 并给出人工恢复指引。结果写进 `data/state/update.json`（0600），
+由新进程在 `on_bot_connect` 时回执。
 
 此时请保持当前代码，先核对数据库迁移账本与启动日志；需要退回旧版本时，按备份流程
 恢复数据库快照后再回退代码。自更新**不自动创建/恢复数据库快照**，上线含迁移的版本前
@@ -345,6 +351,32 @@ QQ `/reboot` 与 web 重启一律拒绝——`os.execve` 自替换 **PID 不变*
 **`data/state/boot.json`**：每次启动写 `{pid, sha, branch, version, started_at}`（0600）。
 它是「现在跑的是哪个提交」的唯一权威答案——`/reboot` 走 `os.execve`，PID 与 systemd
 的启动时间都不变，看进程启动时间会被骗。
+
+**健康心跳与本地探测**：插件启动后每 `AGENT_HEALTH_INTERVAL`（默认 5s）原子写
+`data/state/health.json`（0600），记录 PID/SHA、OneBot 连接、Web 挂载、DB `SELECT 1`、
+scheduler 状态与错误。`python scripts/health_check.py --expected-sha <sha>` 会校验心跳
+新鲜度（`AGENT_HEALTH_MAX_AGE`，默认 15s）、PID 归属、SHA、组件状态，并在
+`DATABASE_URL` 存在时独立复核 DB；退出码 0 才健康。停机时先写 `shutting_down=true`
+再收尾，避免把正常停机误判为崩溃。
+
+**更新 runner（check-only 影子模式）**：`scripts/update_runner.py` 每天低峰执行
+`preflight → fetch → 比较 main → GitHub Checks → 工作树 → migration`，**不 merge、不
+同步依赖、不重启**，也不写 `data/state/update.json`。结果写
+`data/state/update-runner.json`（0600）；`update_available`、`ci_failed`、
+`migration_required`、`dirty`、`refused`、`failed` 会写
+`update-runner-notice.json`。它与手动 `/update` 共用 `data/state/update.lock`，锁被占用
+时记 `skipped` 且不通知。systemd 模板见 `scripts/systemd/yunbot-update-runner.{service,timer}`
+（每日 04:20，`Persistent=true`，`RandomizedDelaySec=300`）；安装后仍只是检查，不会自动
+应用更新：
+
+```bash
+sudo cp scripts/systemd/yunbot-update-runner.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now yunbot-update-runner.timer
+systemctl list-timers yunbot-update-runner.timer
+```
+
+模板内路径按当前生产布局 `/home/xiaji/apps/yunbot` 写死；迁移目录时须同步修改 service。
 
 **重启目标的前置探测**（2026-11 评审 M1）：`main_pid()` 先查 system 总线、再查 user
 总线（`deploy.py --user` 的 unit 装在用户管理器里），且按 `/proc/<pid>/cmdline` 校验
@@ -483,22 +515,23 @@ python scripts/backup_db.py restore-archive --yes                # 真回灌
 python scripts/backup_db.py restore-archive --since 2026-09-08 --yes   # 只恢复某天之后
 ```
 
-**恢复演练（强烈建议定期跑）**：没真恢复过的备份等于信仰。`scripts/drill_restore.py` 把整条链
-固化成一条命令：选最新备份 → verify（SHA256）→ 灌进固定名临时库 `yunbot_scratch` → 行数对比
+**恢复演练（标准流程）**：没真恢复过的备份等于信仰。`scripts/drill_restore.py` 把整条链
+固化为一条命令：选最新备份 → verify（SHA256）→ 灌进固定名临时库 `yunbot_scratch` → 行数对比
 （容忍备份后增量，`--max-drift-pct` 默认 10%）→ 向量抽查（等距样本 md5 + 非空率 + 列类型维度，
 空表也校验）→ `migrate` + `repair_schema` 自愈（备份排除 `schema_migrations`，恢复库必须能从空账本
 重建并通过启动修复）→ 清场。restore 的 stdout 抽水与进程退出共用 600s 总超时；异常输出不携带
-连接密码。源库全程只读，写面只有
-一次性临时库；失败保留现场退出非 0（排查后 `python scripts/scratch_db.py drop --yes`）：
+连接密码。源库全程只读，写面只有一次性临时库；失败保留现场退出非 0。
+
+完整的前置检查、命令、通过判据、证据模板、失败清场、合成备份与 cadence 见
+[恢复演练标准流程](restore-drill.md)。快速执行：
 
 ```bash
-export $(grep -E '^DATABASE_URL=' .env | head -1)   # 源库（只读对比基准，须与备份同源）
-python scripts/drill_restore.py                     # 全流程；成功清场退出 0
+# 必须在部署目录下运行；脚本自行从当前目录向上加载 .env，无需 export DATABASE_URL
 python scripts/drill_restore.py --dry-run           # 只选最新备份 + verify
+python scripts/drill_restore.py                     # 全流程；成功清场退出 0
 ```
 
-注意要在**部署目录**下运行：脚本从当前目录向上找 `.env` 确定源库，跨目录调用会拿到另一份部署
-的库、演练必然红。可挂 systemd timer / crontab 每周跑一次。三条使用限制：
+三条使用限制：
 
 - **只演练非加密的 pg_dump 备份**：开了 `AGENT_BACKUP_ENCRYPT=age` 的部署备份目录里只有
   `.sql.gz.age`，脚本会 fail-loud 提示「没有可演练的（非加密）pg_dump 备份」——加密备份需先

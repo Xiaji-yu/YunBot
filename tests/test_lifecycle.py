@@ -7,7 +7,10 @@ REVIEW-679c9b3..c472e56 L3（test_review_5_fixes，已并入）。
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
+import stat
 
 import pytest
 
@@ -287,8 +290,10 @@ class TestShutdownFlushDeadline:
         assert flushed == [5.0] and closed == ["memory"]
 
     @pytest.mark.asyncio
-    async def test_zero_timeout_means_unlimited_legacy(self, monkeypatch):
-        """<=0 显式退回旧行为：不设 deadline，慢 flush 也不被打断。"""
+    async def test_zero_timeout_and_zero_budget_means_unlimited_legacy(
+        self, monkeypatch
+    ):
+        """总预算也为 0 时不设 deadline；单步 0 只表示“只用剩余总预算”。"""
         flushed: list[str] = []
         closed: list[str] = []
 
@@ -304,7 +309,10 @@ class TestShutdownFlushDeadline:
 
         monkeypatch.setenv("AGENT_SHUTDOWN_FLUSH_TIMEOUT", "0")
         await shutdown_agent(
-            debouncer=FakeDebouncer(), memory=FakeMemory(), scheduler=None
+            debouncer=FakeDebouncer(),
+            memory=FakeMemory(),
+            scheduler=None,
+            budget=0,
         )
         assert flushed == ["ok"] and closed == ["memory"]
 
@@ -353,8 +361,10 @@ class TestShutdownFlushDeadline:
         )
 
     @pytest.mark.asyncio
-    async def test_stats_archive_flush_zero_timeout_unlimited(self, monkeypatch):
-        """0 = 不限时（与 debounce 口径一致）：慢 flush 也不被打断。"""
+    async def test_stats_archive_flush_zero_timeout_and_budget_unlimited(
+        self, monkeypatch
+    ):
+        """总预算 0 + 单步 0 = 真不限时；有限总预算下单步 0 仍受剩余预算约束。"""
         done: list[str] = []
 
         async def slow_flush():
@@ -367,9 +377,87 @@ class TestShutdownFlushDeadline:
 
         monkeypatch.setenv("AGENT_SHUTDOWN_FLUSH_TIMEOUT", "0")
         await shutdown_agent(
-            debouncer=None, memory=FakeMemory(), scheduler=None, stats_flush=slow_flush
+            debouncer=None,
+            memory=FakeMemory(),
+            scheduler=None,
+            stats_flush=slow_flush,
+            budget=0,
         )
         assert done == ["ok", "aclose"]
+
+    @pytest.mark.asyncio
+    async def test_total_budget_reserves_time_for_memory_close(self, monkeypatch):
+        """总预算共享：stats 吃满工作预算后，memory.aclose 仍应有 close reserve。"""
+        import time
+
+        events: list[tuple[str, float]] = []
+
+        async def slow_stats():
+            events.append(("stats:start", time.monotonic()))
+            await asyncio.sleep(5)
+
+        class FakeMemory:
+            async def aclose(self):
+                events.append(("memory:start", time.monotonic()))
+                await asyncio.sleep(0.01)
+                events.append(("memory:end", time.monotonic()))
+
+        monkeypatch.setenv("AGENT_SHUTDOWN_FLUSH_TIMEOUT", "5")
+        started = time.monotonic()
+        await shutdown_agent(
+            debouncer=None,
+            memory=FakeMemory(),
+            scheduler=None,
+            stats_flush=slow_stats,
+            budget=1.0,
+            close_reserve=0.2,
+        )
+        total = time.monotonic() - started
+        by_label = dict(events)
+        assert 0.6 <= total < 1.5, total
+        assert by_label["memory:start"] - started >= 0.55
+        assert by_label["memory:end"] - by_label["memory:start"] < 0.25
+
+    @pytest.mark.asyncio
+    async def test_shutdown_report_is_json_and_0600(self, monkeypatch, tmp_path):
+        report = tmp_path / "shutdown.json"
+        monkeypatch.setenv("AGENT_SHUTDOWN_REPORT", str(report))
+
+        class FakeMemory:
+            async def aclose(self):
+                return None
+
+        await shutdown_agent(
+            debouncer=None,
+            memory=FakeMemory(),
+            scheduler=None,
+            budget=2.0,
+            close_reserve=0.5,
+        )
+
+        payload = json.loads(report.read_text(encoding="utf-8"))
+        assert payload["schema"] == 1
+        assert payload["budget"] == 2.0
+        assert payload["close_reserve"] == 0.5
+        assert payload["total_seconds"] >= 0
+        assert any(step["label"] == "memory.aclose" for step in payload["steps"])
+        assert all(step["status"] == "ok" for step in payload["steps"])
+        assert stat.S_IMODE(os.stat(report).st_mode) == 0o600
+
+    def test_invalid_budget_falls_back_to_60(self, monkeypatch):
+        from plugins.qq_agent_adapter.lifecycle import _shutdown_budget
+
+        monkeypatch.setenv("AGENT_SHUTDOWN_BUDGET", "abc")
+        assert _shutdown_budget() == 60.0
+        monkeypatch.setenv("AGENT_SHUTDOWN_BUDGET", "-3")
+        assert _shutdown_budget() == 0.0
+
+    @pytest.mark.parametrize("dirty", ["nan", "inf", "-inf"])
+    def test_non_finite_budget_falls_back_to_60(self, monkeypatch, dirty):
+        from plugins.qq_agent_adapter.lifecycle import _shutdown_budget
+
+        monkeypatch.setenv("AGENT_SHUTDOWN_BUDGET", dirty)
+        assert _shutdown_budget() == 60.0
 
     def test_invalid_timeout_falls_back_to_30(self, monkeypatch):
         from plugins.qq_agent_adapter.lifecycle import _flush_timeout

@@ -3,6 +3,23 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
+## [未发布]
+
+### 新增
+
+- **健康心跳与本地探测**：插件周期写入 0600 `data/state/health.json`，覆盖 OneBot 连接、Web 挂载、DB、scheduler 与停机标记；`scripts/health_check.py` 校验心跳新鲜度、PID 归属、SHA 与组件状态，并独立复核 DB。
+- **更新 runner 影子模式**：新增 `scripts/update_runner.py` 与 systemd service/timer 模板，每日低峰只读检查 `main`、GitHub Checks、工作树与 migration，不合并、不同步依赖、不重启；状态与通知分别写 `update-runner.json` / `update-runner-notice.json`（0600）。
+
+### 修复
+
+- **停机总预算**：所有 flush/drain/aclose 改为共享绝对 monotonic deadline，默认总预算 60s 并为最后关闭预留 10s；单步超时后继续后续步骤，避免四段各等 30s 超过 systemd 90s 停机超时。
+- **更新健康门禁**：`/update` 重启后除等待新 boot marker，还要求健康连续稳定 30s；健康失败且无法安全回滚时记为 `unhealthy`，不再误报普通 `failed`。
+- **unit 停机基线**：`deploy.py` 渲染的 systemd unit 显式设置 `TimeoutStopUSec=90s`，与内部 60s 总预算 + 10s 关闭预留对齐。
+
+### 文档
+
+- 补充健康心跳、更新 runner、停机预算与恢复演练标准流程的运维说明。
+
 ## [1.9.5] - 2026-12-15
 
 ### 新增
