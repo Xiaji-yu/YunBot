@@ -3,6 +3,13 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
+## [1.9.3] - 2026-12-15
+
+### 重构
+
+- **Web 管理端模块化**：将原 8542 行的 `plugins/qq_agent_adapter/web.py` 拆分为静态页面、共享状态、数据装配与按域路由模块；`web.py` 收敛为安全内核、兼容门面与 `mount_web` 装配入口，代码从 8542 行降到约 774 行。
+- **行为零变化**：37 条路由、鉴权豁免、确认令牌/会话/TOTP 流程与页面字节保持不变；路由通过门面运行时回查保留现有 monkeypatch 语义。
+
 ## [1.9.2] - 2026-12-14
 
 ### 修复
