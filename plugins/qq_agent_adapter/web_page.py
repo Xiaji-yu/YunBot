@@ -80,15 +80,38 @@ input,button{font:inherit;color:inherit}
 .wrow__act{display:flex;align-items:center}
 .wrow__warn{display:block;margin-top:2px;color:var(--alert);font-size:11px;line-height:1.45}
 /* 列表行操作收进右侧「⋯」菜单：按钮不再挤成一排撑破窄屏。
-   按钮保留在 .rowacts__menu 内，事件委托与两段确认流程都不变。 */
+   按钮保留在 .rowacts__menu 内，事件委托与两段确认流程都不变。
+   触发器是 40px 圆形图标钮（展开态反色）；菜单项是平铺整行——不要胶囊外形、
+   也不要 .btn 那套 0.55s 横向填充（整行菜单里读起来像一排药丸），改瞬时反色；
+   危险项用 --alert 单独标色。菜单展开期间轮询会停（见 doLoad），所以它必须
+   撑得住「开着不动」：有 max-height + 自滚，不会被视口底边切掉够不着。 */
 .rowacts{position:relative;display:flex;align-items:center;justify-content:flex-end;flex:0 0 auto}
-.rowacts__toggle{width:44px;min-width:44px;padding:0;font-size:17px;line-height:1;letter-spacing:.02em}
-.rowacts__menu{display:none;position:absolute;right:0;top:calc(100% + 6px);z-index:40;
-  min-width:168px;max-width:calc(100vw - 40px);flex-direction:column;align-items:stretch;gap:4px;
-  padding:6px;background:var(--paper);border:1px solid var(--line);
-  box-shadow:0 12px 32px rgba(17,17,17,.16)}
+.rowacts__toggle{width:40px;min-width:40px;height:40px;padding:0;font-size:18px;line-height:1;
+  border:1px solid var(--line-soft);background:transparent;color:var(--ink);
+  transition:border-color var(--ease),background-color var(--ease),color var(--ease)}
+.rowacts__toggle::before{display:none}
+.rowacts__toggle:hover,.rowacts__toggle:focus-visible{border-color:var(--ink);
+  background:var(--paper-2);color:var(--ink)}
+.rowacts--open .rowacts__toggle,.rowacts--open .rowacts__toggle:hover{border-color:var(--ink);
+  background:var(--ink);color:var(--paper)}
+.rowacts__menu{display:none;position:absolute;right:0;top:calc(100% + 8px);z-index:40;
+  min-width:176px;max-width:calc(100vw - 40px);max-height:min(60vh,420px);overflow-y:auto;
+  flex-direction:column;align-items:stretch;gap:0;padding:4px;background:var(--paper);
+  border:1px solid var(--line);box-shadow:0 1px 0 var(--line-soft),0 18px 40px -14px rgba(17,17,17,.34)}
 .rowacts--open .rowacts__menu{display:flex}
-.rowacts__menu .btn{width:100%;justify-content:flex-start;text-align:left;padding:0 14px;font-size:13px}
+.rowacts__menu .btn{width:100%;height:38px;justify-content:flex-start;text-align:left;padding:0 12px;
+  border:0;border-radius:0;background:transparent;font-size:13px;
+  transition:background-color .16s var(--ease),color .16s var(--ease)}
+.rowacts__menu .btn::before{display:none}
+.rowacts__menu .btn:hover,.rowacts__menu .btn:focus-visible{background:var(--ink);color:var(--paper)}
+.rowacts__menu .btn--danger{color:var(--alert)}
+.rowacts__menu .btn--danger:hover,.rowacts__menu .btn--danger:focus-visible{background:var(--alert);
+  color:var(--paper)}
+.rowacts__menu .chip{margin:4px 8px}
+@media (prefers-reduced-motion:no-preference){
+  .rowacts--open .rowacts__menu{animation:rowactsIn .18s var(--ease)}
+  @keyframes rowactsIn{from{opacity:0;transform:translateY(-5px)}to{opacity:1;transform:none}}
+}
 .sel,.inp{font-family:var(--mono);font-size:11px;letter-spacing:.06em;background:var(--white);
   border:1px solid var(--line-soft);color:var(--ink);padding:7px 10px}
 .sel:focus,.inp:focus{border-color:var(--line);outline:none}
@@ -619,6 +642,9 @@ input,button{font:inherit;color:inherit}
   /* 行操作菜单在窄屏贴右展开，按钮全宽；菜单本身不参与行内挤压 */
   .rowacts{width:100%}
   .rowacts__menu{min-width:min(220px,calc(100vw - 40px))}
+  /* 触控目标回到 ≥44px（桌面 40px 是给鼠标的密度） */
+  .rowacts__toggle{width:44px;min-width:44px;height:44px}
+  .rowacts__menu .btn{height:44px}
   .chartrange{min-height:44px;padding:0 14px}
   /* 两张用量图在窄屏改为上下堆叠，各自占满一行 */
   .usagecharts__grid{grid-template-columns:1fr}
@@ -1098,6 +1124,9 @@ function syncTabsHint() {
 }
 function setView(v) {
   view = v;
+  // 切 tab 前收起「⋯」菜单：留在隐藏面板里的展开态会让新视图的轮询一直跳过
+  // （doLoad 的 rowActsOpen 守卫只看文档里有没有展开菜单，不看可见性）
+  closeRowActs();
   const tabs = [["overview", "Overview", "overviewView"], ["settings", "Settings", "settingsView"], ["model", "Model", "modelView"], ["tts", "Tts", "ttsView"], ["mcp", "Mcp", "mcpView"], ["persona", "Persona", "personaView"], ["memory", "Memory", "memoryView"], ["backup", "Backup", "backupView"], ["stats", "Stats", "statsView"], ["nudge", "Nudge", "nudgeView"], ["cron", "Cron", "cronView"], ["logs", "Logs", "logsView"]];
   let target = null;
   for (const [key, tab, div] of tabs) {
@@ -1141,6 +1170,10 @@ async function load() {
   }
 }
 async function doLoad() {
+  // 行操作菜单展开期间不轮询：各视图渲染是整体重写 innerHTML，展开的「⋯」菜单
+  // 会连同展开态一起被换掉（实测：点开后什么都不做，5s 后菜单自己关掉）；重渲染
+  // 落在 mousedown/mouseup 之间还会吞掉那一下点击。菜单收起后下个 tick 自会补刷。
+  if (rowActsOpen()) return;
   // 日志视图：自动刷新关闭时轮询不取数也不推进游标（手动刷新置 dirty）
   if (view === "logs" && !document.getElementById("logAuto").checked && !logState.dirty) return;
   logState.dirty = false;
@@ -1525,6 +1558,11 @@ function closeRowActs() {
     if (t) t.setAttribute("aria-expanded", "false");
   });
 }
+// 只认仍在文档里的展开菜单：节点被别处重写掉后 querySelector 自然落空，
+// 不会让轮询永久停摆。
+function rowActsOpen() {
+  return Boolean(document.querySelector(".rowacts--open"));
+}
 function bindRowActsMenus() {
   document.addEventListener("click", (event) => {
     const toggle = event.target.closest("[data-rowacts-toggle]");
@@ -1568,7 +1606,7 @@ function providerPanel(d) {
         '<button type="button" class="btn" data-provider-action="edit" data-pid="' + pid + '"><span>编辑</span></button>' +
         (i > 0 ? '<button type="button" class="btn" data-provider-action="move" data-pid="' + pid + '" data-dir="-1"><span>↑</span></button>' : '') +
         (i < ps.length - 1 ? '<button type="button" class="btn" data-provider-action="move" data-pid="' + pid + '" data-dir="1"><span>↓</span></button>' : '') +
-        '<button type="button" class="btn" data-provider-action="delete" data-pid="' + pid + '"><span>删除</span></button>') +
+        '<button type="button" class="btn btn--danger" data-provider-action="delete" data-pid="' + pid + '"><span>删除</span></button>') +
       "</div>";
   }).join("");
   return '<div class="sgrp-h">LLM Providers（' + ps.length + '）</div>' +
@@ -1878,7 +1916,7 @@ function searchProviderPanel(d) {
         '<button type="button" class="btn" data-search-action="edit" data-pid="' + pid + '"><span>编辑</span></button>' +
         (i > 0 ? '<button type="button" class="btn" data-search-action="move" data-pid="' + pid + '" data-dir="-1"><span>↑</span></button>' : '') +
         (i < ps.length - 1 ? '<button type="button" class="btn" data-search-action="move" data-pid="' + pid + '" data-dir="1"><span>↓</span></button>' : '') +
-        '<button type="button" class="btn" data-search-action="delete" data-pid="' + pid + '"><span>删除</span></button>') +
+        '<button type="button" class="btn btn--danger" data-search-action="delete" data-pid="' + pid + '"><span>删除</span></button>') +
       "</div>";
   }).join("");
   return '<div class="sgrp-h">搜索源（' + ps.length + '，按顺序 fallback）</div>' +
@@ -2355,7 +2393,7 @@ function mcpPanel(d) {
       rowActsMenu(
         '<button type="button" class="btn" data-mcp-action="test" data-mid="' + pid + '"><span>测试</span></button>' +
         '<button type="button" class="btn" data-mcp-action="edit" data-mid="' + pid + '"><span>编辑</span></button>' +
-        '<button type="button" class="btn" data-mcp-action="delete" data-mid="' + pid + '"><span>删除</span></button>') +
+        '<button type="button" class="btn btn--danger" data-mcp-action="delete" data-mid="' + pid + '"><span>删除</span></button>') +
       "</div>";
   }).join("");
   return degraded + '<div class="sgrp-h">MCP Servers（' + ps.length + '）</div>' +
@@ -2623,7 +2661,7 @@ function renderPersonaList(d) {
       (p.mtime ? " · " + new Date(p.mtime * 1000).toLocaleString() : "") + "</span></span>" +
       rowActsMenu(
         '<button class="btn" onclick="personaEdit(\'' + esc(p.name) + '\')"><span>编辑</span></button>' +
-        (p.default ? "" : '<button class="btn" onclick="personaDelete(\'' + esc(p.name) + '\')"><span>删除</span></button>')) +
+        (p.default ? "" : '<button class="btn btn--danger" onclick="personaDelete(\'' + esc(p.name) + '\')"><span>删除</span></button>')) +
       "</div>").join("");
   box.innerHTML = panel("Personas", ps.length + " 个",
     gate + (rows || '<div class="row row__v--muted">目录下没有可用的人格文件</div>'));
@@ -4044,7 +4082,7 @@ function renderBackup(d) {
         '<button type="button" class="btn" data-backup-action="verify" data-name="' + nameArg + '"><span>校验</span></button>' +
         '<button type="button" class="btn" data-backup-action="download" data-name="' + nameArg + '"><span>下载</span></button>' +
         (d.write_enabled && !isLatest
-          ? '<button type="button" class="btn" data-backup-action="delete" data-name="' + nameArg + '"><span>删除</span></button>'
+          ? '<button type="button" class="btn btn--danger" data-backup-action="delete" data-name="' + nameArg + '"><span>删除</span></button>'
           : "")) +
       "</div>";
   }).join("");
