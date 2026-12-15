@@ -91,6 +91,75 @@ class TestMobileLayout:
             not in web._PAGE
         )
 
+    def test_row_actions_menu_survives_poll(self):
+        """菜单展开期间 5s 轮询不得取数/重渲染（否则菜单会被 innerHTML 重写掉）。
+
+        回归的是 2026-12-15 的反馈：点开「⋯」后什么都不做，3–5 秒子菜单自己关掉
+        ——``setInterval(load, 5000)`` 重进 ``renderModelView`` 整体重写 innerHTML，
+        展开态（class）随旧节点一起消失；顺带 mousedown/mouseup 落在新旧两个节点
+        上还会吞掉点击。菜单收起后下一次轮询必须照常渲染。
+        """
+        import re as _re
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node 不可用")
+        js = _re.findall(r"<script>(.*?)</script>", web._PAGE, _re.DOTALL)[-1]
+
+        def fn(name):
+            start = js.index(f"function {name}(")
+            # doLoad 是 async function：只截 "function …" 会丢掉 async，node 直接报语法错
+            if js[max(0, start - 6) : start] == "async ":
+                start -= 6
+            following = _re.search(r"\n(?:async )?function ", js[start + 1 :])
+            end = start + 1 + following.start() if following else len(js)
+            return js[start:end]
+
+        code = "\n".join(fn(name) for name in ("rowActsOpen", "doLoad"))
+        script = r"""
+const vm = require("vm");
+const code = require("fs").readFileSync(0, "utf8");
+let open = true;
+let fetched = 0;
+let rendered = 0;
+const el = { hidden: false, textContent: "", innerHTML: "", checked: true };
+const document = {
+  getElementById() { return el; },
+  querySelector(sel) { return sel === ".rowacts--open" && open ? {} : null; },
+};
+const ctx = {
+  document,
+  view: "model",
+  logState: { dirty: false },
+  nebState: { dirty: false, force: false },
+  statsState: { at: 0 },
+  tok: () => "t",
+  gateErr: () => { throw new Error("gateErr must not be called"); },
+  fetch: async () => { fetched++; return { status: 200, json: async () => ({ generated_at: 1 }) }; },
+  renderModelView: () => { rendered++; },
+};
+vm.createContext(ctx);
+vm.runInContext(code, ctx);
+(async () => {
+  await ctx.doLoad();
+  if (fetched !== 0 || rendered !== 0) {
+    throw new Error("poll ran while a row menu was open: fetched=" + fetched + " rendered=" + rendered);
+  }
+  open = false;
+  await ctx.doLoad();
+  if (fetched !== 1 || rendered !== 1) {
+    throw new Error("poll did not resume after menu closed: fetched=" + fetched + " rendered=" + rendered);
+  }
+  console.log("ok");
+})().catch((e) => { console.error(e.message); process.exit(1); });
+"""
+        r = subprocess.run(
+            [node, "-e", script], input=code, capture_output=True, text=True
+        )
+        assert r.returncode == 0, r.stderr or r.stdout
+
     def test_row_actions_menu_behavior(self):
         """node + DOM shim：点「⋯」展开、点外部/Esc/菜单项收起。"""
         import re as _re
