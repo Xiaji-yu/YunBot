@@ -210,7 +210,9 @@ class TestAuth:
         """
         from pathlib import Path
 
-        src = Path("plugins/qq_agent_adapter/web.py").read_text(encoding="utf-8")
+        src = Path("plugins/qq_agent_adapter/web_routes_core.py").read_text(
+            encoding="utf-8"
+        )
         assert "secrets.compare_digest" in src
         assert "supplied != token" not in src
 
@@ -251,7 +253,7 @@ class TestAuth:
         """
         from pathlib import Path
 
-        src = Path("plugins/qq_agent_adapter/web.py").read_text(encoding="utf-8")
+        src = Path("plugins/qq_agent_adapter/web_page.py").read_text(encoding="utf-8")
         assert '_PAGE = r"""' in src, "必须用 raw string 声明"
         assert 'join("\\n")' in web._PAGE, "JS 转义必须原样到浏览器"
 

@@ -1,0 +1,430 @@
+"""web routes core 路由实现。
+
+路由通过 ``ctx`` 延迟访问 web 门面，保留运行时 monkeypatch 语义；
+本模块不反向 import web，避免循环导入。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import secrets
+import time
+from pathlib import Path
+from typing import Any
+
+from plugins.qq_agent_adapter.web_common import (
+    Depends,
+    FileResponse,
+    HTMLResponse,
+    HTTPException,
+    JSONResponse,
+    Query,
+    Request,
+)
+
+
+def mount(app, _auth, ctx) -> None:
+    """只读路由：页面/总览/备份状态/设置/群统计/日志/人格/nudge。"""
+
+    # 认证依赖放 decorator 的 dependencies=（而非参数默认值）：既是 FastAPI
+    # 对"只做鉴权的依赖"的惯用法，也避开 bugbear B008。
+    #
+    # **页面故意不挂 _auth**：它只是登录表单 + JS，本身零机密。若连页面也锁，
+    # 未认证用户拿到的就是 401 JSON，永远看不到输入框（鸡生蛋，线上实测）。
+    # 数据面（api/overview）仍然强制鉴权。
+    @app.get(f"{ctx.PREFIX}/", response_class=HTMLResponse)
+    async def _page() -> HTMLResponse:
+        return HTMLResponse(ctx._PAGE)
+
+    # ---- 登录/登出：原始 web token 唯一能敲的门 ----
+    # 无鉴权依赖（本来就用来换会话）；IP 白名单同样约束登录，否则白名单形同
+    # 虚设。写面开启时 token + TOTP 双要素；只读部署维持纯 token（2FA 的
+    # 引入动机就是保护写面，别给只读部署平添取码负担）。
+    @app.post(f"{ctx.PREFIX}/api/login")
+    async def _login(request: Request) -> JSONResponse:
+        from agentcore.diagnostics import record as _record
+
+        peer_ip = ctx._client_ip(request)
+        ip = ctx._login_client_ip(request)
+        if not (ctx._ip_allowed(peer_ip) or ctx._ip_allowed(ip)):
+            raise HTTPException(status_code=403, detail="source ip not allowed")
+        now = int(time.time())
+        # 线3-L3（REVIEW-63f9444..858afcc）：失败 IP 键的过期清理（对照
+        # _used_confirms 的 stale 清理），防 IPv6 轮换/伪造源下键无界增长
+        stale = [
+            k
+            for k, v in ctx._login_fails.items()
+            if v and max(v) <= now - ctx._LOGIN_FAIL_WINDOW_S
+        ]
+        for k in stale:
+            ctx._login_fails.pop(k, None)
+            ctx._login_lock_notified.discard(k)
+        if len(ctx._login_fails) > ctx._LOGIN_FAIL_MAX_KEYS:
+            overflow = len(ctx._login_fails) - ctx._LOGIN_FAIL_MAX_KEYS
+            oldest = sorted(
+                ctx._login_fails.items(), key=lambda kv: max(kv[1]) if kv[1] else 0
+            )[:overflow]
+            for k, _v in oldest:
+                ctx._login_fails.pop(k, None)
+                ctx._login_lock_notified.discard(k)
+
+        def _fail_list() -> list:
+            fails = [
+                t
+                for t in ctx._login_fails.get(ip, [])
+                if t > now - ctx._LOGIN_FAIL_WINDOW_S
+            ]
+            ctx._login_fails[ip] = fails
+            return fails
+
+        header = request.headers.get("authorization") or ""
+        supplied = header[7:].strip() if header[:7].lower() == "bearer " else ""
+        token = ctx._web_token()
+        token_ok = bool(
+            supplied
+            and supplied.isascii()
+            and token
+            and secrets.compare_digest(supplied, token)
+        )
+        # 线3-L2：无效 token 也计数限速（旧实现可线速刷且逐笔进 recent 面板
+        # 刷屏）；锁定（15 分钟 5 次）后统一 429，不再逐笔 record。
+        # M10：登录失败/锁定审计必须带来源 IP——锁定本按 IP 记账，事件不带
+        # IP 等于取证断链。
+        if len(_fail_list()) >= ctx._LOGIN_FAIL_LIMIT:
+            # 已在锁定态：静默 429（线3-L2）。首次进入锁定态的那一次记取证
+            # 事件（H4 语义不变），后续尝试不再逐笔 record。
+            if ip not in ctx._login_lock_notified:
+                ctx._login_lock_notified.add(ip)
+                _record("web_login", ok=False, reason="locked", source_ip=ip)
+            raise HTTPException(status_code=429, detail="too_many_attempts")
+        if not token_ok:
+            _fail_list().append(now)
+            _record("web_login", ok=False, reason="invalid_token", source_ip=ip)
+            raise HTTPException(status_code=401, detail="invalid token")
+        if ctx._write_enabled():
+            try:
+                payload = await request.json()
+            except Exception:
+                payload = {}
+            code = str((payload or {}).get("totp_code") or "").strip()
+            if not code:
+                # 没填码不算失败尝试（不计数），只提示需要 2FA
+                raise HTTPException(status_code=401, detail="totp_required")
+            from agentcore import totp
+
+            if not totp.verify(totp.load_or_create_secret(), code):
+                _fail_list().append(now)
+                _record("web_login", ok=False, reason="totp_invalid", source_ip=ip)
+                raise HTTPException(status_code=401, detail="totp_invalid")
+        # 成功登录不进事件流：每次打开页面都会登一次，recent() 面板容量
+        # 有限，日常登录会盖掉真正要看的异常（失败/锁定仍记，那是取证信号）。
+        # 成功即清零失败计数（含只读部署——旧实现只在写面分支清，typo 几次
+        # 后哪怕改对了也会被自己的残留计数锁进 429）。
+        ctx._login_fails.pop(ip, None)
+        ctx._login_lock_notified.discard(ip)
+        sid, ttl = ctx._create_session(ip)
+        return JSONResponse({"session": sid, "expires_in": ttl})
+
+    @app.post(f"{ctx.PREFIX}/api/logout", dependencies=[Depends(_auth)])
+    async def _logout(request: Request) -> JSONResponse:
+        header = request.headers.get("authorization") or ""
+        supplied = header[7:].strip() if header[:7].lower() == "bearer " else ""
+        ctx._sessions.pop(supplied, None)
+        return JSONResponse({"ok": True})
+
+    @app.get(f"{ctx.PREFIX}/api/overview", dependencies=[Depends(_auth)])
+    async def _overview() -> JSONResponse:
+        return JSONResponse(await ctx.build_overview())
+
+    # 记忆星云：只读聚合 + 确定性布局；refresh=1 绕过 60 s 缓存（手动刷新按钮）
+    @app.get(f"{ctx.PREFIX}/api/memory/nebula", dependencies=[Depends(_auth)])
+    async def _nebula(refresh: int = 0) -> JSONResponse:
+        return JSONResponse(await ctx.build_nebula(bool(refresh)))
+
+    # 记忆星云·单条详情：点开某个点时才走这里（聚合面不含正文）
+    @app.get(f"{ctx.PREFIX}/api/memory/nebula/item", dependencies=[Depends(_auth)])
+    async def _nebula_item(kind: str = "", id: int = 0) -> JSONResponse:
+        item = await ctx.build_nebula_item(kind, id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="not_found")
+        return JSONResponse(item)
+
+    # ---- 备份面（只读 + 显式动作；下载含聊天明文，必须 TOTP 两段确认）----
+    @app.get(f"{ctx.PREFIX}/api/backup", dependencies=[Depends(_auth)])
+    async def _backup_status() -> JSONResponse:
+        return JSONResponse(await ctx.build_backup())
+
+    @app.post(f"{ctx.PREFIX}/api/backup/verify", dependencies=[Depends(_auth)])
+    async def _backup_verify(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+        except Exception as e:
+            raise HTTPException(status_code=422, detail="invalid json") from e
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="not_an_object")
+        name = str(payload.get("name") or "")
+        cfg = ctx._backup_settings()
+        path = ctx._find_backup(ctx._resolve_dir(cfg["dir"]), name)
+        if path is None:
+            raise HTTPException(status_code=404, detail="backup_not_found")
+        if ctx._verify_lock.locked():
+            raise HTTPException(status_code=409, detail="verify_running")
+        async with ctx._verify_lock:
+            from agentcore.backup import verify_backup
+
+            result = await asyncio.to_thread(verify_backup, path)
+        from agentcore.diagnostics import record as _record
+
+        _record("backup_verify", name=name, ok=bool(result.get("ok")))
+        return JSONResponse({"name": name, **result})
+
+    @app.post(f"{ctx.PREFIX}/api/backup/download", dependencies=[Depends(_auth)])
+    async def _backup_download(request: Request) -> Any:
+        try:
+            payload = await request.json()
+        except Exception as e:
+            raise HTTPException(status_code=422, detail="invalid json") from e
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="not_an_object")
+        name = str(payload.get("name") or "")
+        cfg = ctx._backup_settings()
+        path = ctx._find_backup(ctx._resolve_dir(cfg["dir"]), name)
+        if path is None:
+            raise HTTPException(status_code=404, detail="backup_not_found")
+        token = str(payload.get("confirm_token") or "")
+        nonce = str(payload.get("confirm_nonce") or "")
+        if not token or not nonce:
+            nonce = secrets.token_hex(8)
+            st = path.stat()
+            return JSONResponse(
+                {
+                    "need_confirm": True,
+                    "confirm_token": ctx._confirm_token(
+                        nonce, f"backup:download:{name}", name
+                    ),
+                    "confirm_nonce": nonce,
+                    "expires_in": ctx._WRITE_WINDOW,
+                    "name": name,
+                    "bytes": st.st_size,
+                    "mtime": st.st_mtime,
+                }
+            )
+        err = ctx._consume_confirm(
+            nonce,
+            token,
+            f"backup:download:{name}",
+            name,
+        )
+        if err:
+            raise HTTPException(status_code=400, detail=err)
+        # 第二段再查一次白名单：第一段到确认之间文件可能已被删/替换。
+        path = ctx._find_backup(ctx._resolve_dir(cfg["dir"]), name)
+        if path is None:
+            raise HTTPException(status_code=404, detail="backup_not_found")
+        # 不再在本响应里回文件体：发一次性票据，由浏览器原生 GET 下载。
+        ticket = ctx._issue_download_ticket(name, ctx._client_ip(request))
+        resp = JSONResponse(
+            {
+                "ok": True,
+                "name": name,
+                "bytes": path.stat().st_size,
+                "download_url": f"{ctx.PREFIX}/api/backup/download/file",
+                "expires_in": ctx._DOWNLOAD_TICKET_TTL,
+            }
+        )
+        resp.set_cookie(
+            ctx._DOWNLOAD_COOKIE,
+            ticket,
+            max_age=ctx._DOWNLOAD_TICKET_TTL,
+            httponly=True,
+            samesite="lax",
+            secure=request.url.scheme == "https"
+            or (request.headers.get("x-forwarded-proto") or "").lower() == "https",
+            path=f"{ctx.PREFIX}/api/backup",
+        )
+        return resp
+
+    @app.get(f"{ctx.PREFIX}/api/backup/download/file")
+    async def _backup_download_file(request: Request) -> Any:
+        """一次性票据换文件流：浏览器原生导航下载，不经过 JS Blob。
+
+        故意不加 ``Depends(_auth)``——导航带不上 Authorization 头。票据本身
+        由已鉴权会话内确认过的 POST 下发（HttpOnly/单次/90s/绑定文件名与 IP），
+        这里仍复核 CIDR 白名单。
+        """
+        ip = ctx._client_ip(request)
+        no_store = {"Cache-Control": "no-store"}
+        if not ctx._ip_allowed(ip):
+            raise HTTPException(
+                status_code=403,
+                detail="source ip not allowed",
+                headers=no_store,
+            )
+        ticket = request.cookies.get(ctx._DOWNLOAD_COOKIE) or ""
+        name = ctx._consume_download_ticket(ticket, ip) if ticket else None
+        if not name:
+            raise HTTPException(
+                status_code=403,
+                detail="download_ticket_invalid",
+                headers=no_store,
+            )
+        path = ctx._find_backup(ctx._resolve_dir(ctx._backup_settings()["dir"]), name)
+        if path is None:
+            raise HTTPException(
+                status_code=404,
+                detail="backup_not_found",
+                headers=no_store,
+            )
+        from agentcore.diagnostics import record as _record
+
+        _record(
+            "backup_download",
+            name=name,
+            bytes=path.stat().st_size,
+            source_ip=ip,
+        )
+        resp = FileResponse(
+            path,
+            media_type="application/octet-stream"
+            if name.endswith(".age")
+            else "application/gzip",
+            filename=name,
+            headers={"Cache-Control": "no-store"},
+        )
+        resp.delete_cookie(ctx._DOWNLOAD_COOKIE, path=f"{ctx.PREFIX}/api/backup")
+        return resp
+
+    @app.get(f"{ctx.PREFIX}/api/settings", dependencies=[Depends(_auth)])
+    async def _settings() -> JSONResponse:
+        return JSONResponse(await ctx.build_settings())
+
+    @app.get(f"{ctx.PREFIX}/api/group-stats", dependencies=[Depends(_auth)])
+    async def _group_stats() -> JSONResponse:
+        return JSONResponse(await ctx.build_group_stats())
+
+    @app.get(f"{ctx.PREFIX}/api/logs/files", dependencies=[Depends(_auth)])
+    async def _log_files() -> JSONResponse:
+        return JSONResponse(ctx.list_log_files())
+
+    @app.get(f"{ctx.PREFIX}/api/logs", dependencies=[Depends(_auth)])
+    async def _logs(
+        file: str = "agent.log",
+        bytes: int | None = Query(default=None, alias="bytes"),
+        after: int = 0,
+        level: str = "",
+        module: str = "",
+        grep: str = "",
+    ) -> JSONResponse:
+        if len(grep) > ctx._LOG_GREP_MAX:
+            raise HTTPException(status_code=400, detail="grep too long")
+        levels = tuple(
+            lv
+            for lv in (x.strip().upper() for x in level.split(","))
+            if lv in ctx._LOG_LEVELS
+        )
+        return JSONResponse(
+            ctx.read_log_window(
+                file,
+                window=bytes if bytes else ctx._LOG_WINDOW_DEFAULT,
+                after=after,
+                levels=levels,
+                module=module.strip()[:80],
+                grep=grep.strip(),
+            )
+        )
+
+    @app.get(f"{ctx.PREFIX}/api/logs/download", dependencies=[Depends(_auth)])
+    async def _log_download(file: str = "agent.log"):
+        safe = ctx._safe_log_name(file)
+        if safe is None:
+            raise HTTPException(status_code=400, detail="invalid log file name")
+        path = ctx._log_dir() / safe
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="log file not found")
+        size = path.stat().st_size
+        if size > ctx._LOG_DOWNLOAD_MAX:
+            raise HTTPException(
+                status_code=400,
+                detail=f"log file too large: {size} bytes",
+            )
+        # 下载是显著动作且含消息正文：留审计（只记文件名与字节数）
+        from agentcore.diagnostics import record as _record
+
+        _record("logs_downloaded", file=safe, size=size)
+        return FileResponse(
+            path,
+            filename=safe,
+            media_type="text/plain; charset=utf-8",
+        )
+
+    @app.get(f"{ctx.PREFIX}/api/personas", dependencies=[Depends(_auth)])
+    async def _personas() -> JSONResponse:
+        pm = ctx._persona_manager()
+        mem = ctx._memory_store()
+        items = []
+        for p in pm.list() if pm is not None else []:
+            try:
+                mtime = Path(p.file).stat().st_mtime
+            except OSError:
+                mtime = None
+            items.append(
+                {
+                    "name": p.name,
+                    "description": p.description,
+                    "default": p.default,
+                    "mtime": mtime,
+                }
+            )
+        groups: list[dict] = []
+        known: set[str] = set()
+        if mem is not None:
+            try:
+                gp = await mem.list_group_personas()
+                groups = [
+                    {"group_id": g, "persona": per} for g, per in sorted(gp.items())
+                ]
+            except Exception:
+                groups = []
+            try:
+                known.update(await mem.list_known_group_ids())
+            except Exception:
+                pass
+        # 群统计白名单里的群也作为建议（可能还没有会话记录）
+        try:
+            from agentcore.groupstats.config import allowed_groups
+
+            known.update(allowed_groups())
+        except Exception:
+            pass
+        return JSONResponse(
+            {
+                "personas": items,
+                "dir": str(pm.dir) if pm is not None else None,
+                "write_enabled": ctx._write_enabled(),
+                "group_personas": groups,
+                "known_groups": sorted(known),
+            }
+        )
+
+    @app.get(
+        f"{ctx.PREFIX}/api/personas/detail/{{name}}", dependencies=[Depends(_auth)]
+    )
+    async def _persona_detail(name: str) -> JSONResponse:
+        pm = ctx._persona_manager()
+        # get 内部过 _NAME_RE：非法名（含路径字符）直接 None → 404，不碰盘
+        p = pm.get(name) if pm is not None else None
+        if p is None:
+            raise HTTPException(status_code=404, detail="persona_not_found")
+        return JSONResponse(
+            {
+                "name": p.name,
+                "description": p.description,
+                "default": p.default,
+                "body": p.body,
+            }
+        )
+
+    # ---- 主动联系（nudge）只读状态：与 overview/backup 同口径，不随写面门禁 ----
+    @app.get(f"{ctx.PREFIX}/api/nudge", dependencies=[Depends(_auth)])
+    async def _nudge_status() -> JSONResponse:
+        return JSONResponse(await ctx.build_nudge())
