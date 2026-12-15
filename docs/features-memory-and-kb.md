@@ -105,6 +105,12 @@ EMBEDDING_TIMEOUT=30      # 单次请求超时（秒）；纯 CPU 推理必须�
 `tests/test_store_contract.py` 锁定（`user_id` 是删除的硬约束）。运维侧仍可用
 SQL 批量清理（见上），但单个用户自助操作优先用 `/memory`，避免误删他人数据。
 
+**导出当前会话（`/export`）**：仅 superuser 可用（私聊或白名单群均可触发）。
+导出目标严格等于命令所在的当前会话，只包含该会话的 `user` / `assistant` 对话，
+不含 system prompt、tool 调用、其它会话或长期事实。内容按 Asia/Shanghai 时间戳
+渲染为 Markdown 文件，单次最多读取最近 5000 条存储消息；私聊发私聊文件，群里发群文件。
+文件发送结果不确定时只说明情况，不重复发送。
+
 ## 历史裁剪与滚动摘要
 
 单轮对话携带的历史默认按 `agent.history_token_budget`（3000 token，保守估算：

@@ -256,6 +256,7 @@ class TestSuperuserGatedReverseLock:
         "/reboot",
         "/reset",
         "/update",
+        "/export",
         "/skill",
     }
     # 子命令级分权：整命令可用、部分子命令 superuser-only（紧凑族/子命令形态）

@@ -41,7 +41,7 @@
   启动时读取，改后需重启进程。非黑名单的越界消息（不在白名单群/非 superuser 私聊）
   仍按原样回复「你没有权限使用这个功能。」
 - **管理指令**：`/help`（发「帮助」/ `/aihelp` 同效，返回图片版指令菜单）、`/reset`、`/status`、
-  `/skills`、`/kb`、`/usage`、`/push`、`/growth`、`/model`、`/reboot`，以及 skill 管理命令
+  `/skills`、`/kb`、`/usage`、`/push`、`/growth`、`/model`、`/reboot`、`/export`，以及 skill 管理命令
   `/skill catalog|install|list|uninstall|info`
   （群聊中带 `/` 前缀即可触发，**无需**先 @机器人 或带唤醒词——`on_command`
   只做命令名匹配；ACL 仍会校验群白名单与黑名单，未授权群静默不理）；
