@@ -125,6 +125,7 @@ class TestParsing:
 
 class TestNotice:
     def test_formats_each_status(self):
+        assert "unhealthy" in update_mod._TERMINAL
         assert "更新完成" in update_mod.format_notice(
             {"status": "ok", "from": "aaa", "to": "bbb"}
         )
@@ -139,6 +140,10 @@ class TestNotice:
         )
         assert "已自动回滚" in rolled and "import 失败" in rolled
         assert "更新失败" in update_mod.format_notice({"status": "failed"})
+        unhealthy = update_mod.format_notice(
+            {"status": "unhealthy", "reason": "健康稳定期超时"}
+        )
+        assert "健康检查未通过" in unhealthy and "健康稳定期超时" in unhealthy
         assert "未更新" in update_mod.format_notice(
             {"status": "refused", "reason": "脏树"}
         )

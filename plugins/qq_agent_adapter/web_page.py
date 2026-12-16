@@ -1019,19 +1019,27 @@ function usageAxisMax(v) {
   return Math.max(4, k * p);
 }
 function usageAxisText(v) {
-  if (v >= 1e6) return (v / 1e6).toFixed(v % 1e6 ? 1 : 0) + "M";
-  if (v >= 1e3) return (v / 1e3).toFixed(v % 1e3 ? 1 : 0) + "k";
-  return String(Math.round(v));
+  const unit = v >= 1e6 ? 1e6 : v >= 1e3 ? 1e3 : 1;
+  const suffix = unit === 1e6 ? "M" : unit === 1e3 ? "k" : "";
+  // 保留 37.5 / 12.5 / 1.25k 这类精确刻度，不用 toFixed(1) 把非整刻度读成相邻值。
+  const scaled = Number((v / unit).toFixed(2));
+  return String(scaled) + suffix;
 }
-function usageChart(rows, series) {
-  const W = 420, H = 180, L = 42, R = 8, T = 12, B = 24;
+function usageChart(rows, series, secondaryAxis) {
+  // 各轴按自身峰值取整；只有明确有 embedding 数据的轴才打开，避免把 0 画成一条独立的线。
+  const primaryPeak = Math.max(0, ...series.filter(s => !s.embedding).flatMap(s => s.values));
+  const secondaryPeak = Math.max(0, ...series.filter(s => s.embedding).flatMap(s => s.values));
+  const primary = { peak: primaryPeak, max: usageAxisMax(primaryPeak) };
+  const secondary = secondaryAxis && secondaryPeak > 0
+    ? { peak: secondaryPeak, max: usageAxisMax(secondaryPeak) }
+    : null;
+  // 右轴是否真正打开必须与右轴对象同源；embedding 全零时不能预留 38/48px 空白。
+  const W = 420, H = 180, L = 42, R = secondary ? 48 : 8, T = 12, B = 24;
   const iw = W - L - R, ih = H - T - B;
   const n = rows.length;
-  let peak = 0;
-  series.forEach(s => s.values.forEach(v => { if (v > peak) peak = v; }));
-  const max = usageAxisMax(peak);
+  const max = primary.max;
   const X = i => (n <= 1 ? L + iw / 2 : L + iw * i / (n - 1));
-  const Y = v => T + ih - ih * (max > 0 ? v / max : 0);
+  const Y = (v, axis) => T + ih - ih * (axis.max > 0 ? v / axis.max : 0);
   let g = "";
   for (let k = 0; k <= 4; k++) {
     const yy = T + ih * k / 4;
@@ -1040,6 +1048,11 @@ function usageChart(rows, series) {
       '<text x="' + (L - 7) + '" y="' + (yy + 4) + '" text-anchor="end" ' +
       'font-family="ui-monospace,monospace" font-size="11" fill="#8a8782">' +
       usageAxisText(max * (1 - k / 4)) + "</text>";
+    if (secondary) {
+      g += '<text x="' + (W - R + 7) + '" y="' + (yy + 4) + '" text-anchor="start" ' +
+        'font-family="ui-monospace,monospace" font-size="11" fill="#8a8782">' +
+        usageAxisText(secondary.max * (1 - k / 4)) + "</text>";
+    }
   }
   let idxs;
   if (n <= 7) idxs = rows.map((_, i) => i);
@@ -1050,20 +1063,34 @@ function usageChart(rows, series) {
       esc((rows[i].date || "").slice(5)) + "</text>";
   });
   series.forEach(s => {
-    const pts = s.values.map((v, i) => X(i) + "," + Y(v)).join(" ");
+    const axis = secondary && s.embedding ? secondary : primary;
+    const pts = s.values.map((v, i) => X(i) + "," + Y(v, axis)).join(" ");
     g += '<polyline points="' + pts + '" fill="none" stroke="' + s.color +
       '" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"' +
       (s.dash ? ' stroke-dasharray="4 4"' : "") + "/>";
     s.values.forEach((v, i) => {
-      g += '<circle cx="' + X(i) + '" cy="' + Y(v) + '" r="2.6" fill="' + s.color + '">' +
+      g += '<circle cx="' + X(i) + '" cy="' + Y(v, axis) + '" r="2.6" fill="' + s.color + '">' +
         "<title>" + esc(rows[i].date) + " · " + esc(s.label) + " " + num(v) + "</title></circle>";
     });
   });
-  return '<svg class="spark" viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="用量趋势">' + g + "</svg>";
+  const axisLabels = secondary
+    ? "；左轴：" + esc(series.filter(s => !s.embedding).map(s => s.label).join("、")) +
+      "；右轴：" + esc(series.filter(s => s.embedding).map(s => s.label).join("、"))
+    : "";
+  return '<svg class="spark" viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="用量趋势' +
+    axisLabels + '">' + g + "</svg>";
 }
-function usageLegend(series) {
-  return '<div class="chartlegend">' + series.map(s =>
-    "<span><i style=\"background:" + s.color + '"></i>' + esc(s.label) + "</span>").join("") + "</div>";
+function usageHasSecondaryAxis(series) {
+  return series.some(s => s.embedding && s.values.some(v => v > 0));
+}
+function usageChartForSeries(rows, series) {
+  return usageChart(rows, series, usageHasSecondaryAxis(series));
+}
+function usageLegend(series, secondaryAxis) {
+  return '<div class="chartlegend">' + series.map(s => {
+    const axis = secondaryAxis ? (s.embedding ? "（右轴）" : "（左轴）") : "";
+    return "<span><i style=\"background:" + s.color + '"></i>' + esc(s.label) + axis + "</span>";
+  }).join("") + "</div>";
 }
 function row(k, v, cls) {
   return '<div class="row"><span class="row__k">' + k + '</span><span class="row__v ' + (cls || "") + '">' + v + "</span></div>";
@@ -1252,12 +1279,15 @@ async function doLoad() {
       const rows = all.slice(-usageRange);
       const tokSeries = [
         { label: "对话 token", color: "#111111", values: rows.map(x => Number(x.total) || 0) },
-        { label: "embedding token", color: "#8a8782", dash: true, values: rows.map(x => Number(x.embedding_tokens) || 0) },
+        { label: "embedding token", color: "#8a8782", dash: true, embedding: true, values: rows.map(x => Number(x.embedding_tokens) || 0) },
       ];
       const reqSeries = [
         { label: "对话请求", color: "#111111", values: rows.map(x => Number(x.chat_requests) || 0) },
-        { label: "embedding 请求", color: "#8a8782", dash: true, values: rows.map(x => Number(x.embedding_requests) || 0) },
+        { label: "embedding 请求", color: "#8a8782", dash: true, embedding: true, values: rows.map(x => Number(x.embedding_requests) || 0) },
       ];
+      // 对话与 embedding 差三四个数量级，共用纵轴会把 embedding 压成贴底的零线。
+      // embedding 有数据时独立一轴（含刻度），避免数值被读成 0。
+      const embedChart = series => usageChartForSeries(rows, series);
       const rangeBtn = n => '<button type="button" class="chartrange' +
         (usageRange === n ? " is-on" : "") + '" onclick="setUsageRange(' + n + ')">' +
         "<span>近 " + n + " 天</span></button>";
@@ -1266,9 +1296,9 @@ async function doLoad() {
         rangeBtn(7) + rangeBtn(15) + "</div></div>" +
         '<div class="usagecharts__grid">' +
           panel("TOKEN 用量", null,
-            usageChart(rows, tokSeries) + usageLegend(tokSeries)) +
+            embedChart(tokSeries) + usageLegend(tokSeries, usageHasSecondaryAxis(tokSeries))) +
           panel("请求数", null,
-            usageChart(rows, reqSeries) + usageLegend(reqSeries)) +
+            embedChart(reqSeries) + usageLegend(reqSeries, usageHasSecondaryAxis(reqSeries))) +
         "</div>";
     }
     document.getElementById("usageCharts").innerHTML = charts;

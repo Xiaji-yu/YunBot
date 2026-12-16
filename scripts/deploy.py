@@ -213,6 +213,8 @@ Environment=AGENT_UPDATE_OK=1
 ExecStart={venv_py} bot.py
 Restart=always
 RestartSec=3
+# 内部停机总预算默认 60s + 10s 关闭预留；systemd 超时必须大于两者之和。
+TimeoutStopUSec=90s
 # —— 以下为建议硬化值，按部署环境增删 ——
 NoNewPrivileges=true
 PrivateTmp=true

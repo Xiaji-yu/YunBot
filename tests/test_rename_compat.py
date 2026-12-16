@@ -26,7 +26,17 @@ def test_compose_uses_explicit_yunbot_project_and_image():
         "模板必须保留空值自动探测，旧项目名升级才不会被新容器名锁死"
     )
     assert not list((root / "scripts" / "systemd").glob("agent-demo-*"))
-    assert len(list((root / "scripts" / "systemd").glob("yunbot-*"))) == 7
+    assert {p.name for p in (root / "scripts" / "systemd").glob("yunbot-*")} == {
+        "yunbot-backup-failure.service",
+        "yunbot-mirror.service",
+        "yunbot-mirror.timer",
+        "yunbot-update-runner.service",
+        "yunbot-update-runner.timer",
+        "yunbot-usb-backup.service",
+        "yunbot-usb-backup.timer",
+        "yunbot-vps-mirror.service",
+        "yunbot-vps-mirror.timer",
+    }
 
 
 def test_list_backups_includes_new_and_legacy_prefixes(tmp_path):

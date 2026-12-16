@@ -447,8 +447,63 @@ class TestSchemaRollbackGuard:
         assert update.main([]) == 1
         assert not any(a[:2] == ("reset", "--hard") for a in reset)
         state = json.loads((tmp_path / "update.json").read_text(encoding="utf-8"))
-        assert state["status"] == "failed"
+        assert state["status"] == "unhealthy"
         assert "迁移账本已变化" in state["reason"]
+
+
+class TestHealthStable:
+    @staticmethod
+    def _clock():
+        state = {"now": 0.0}
+
+        def tick(_seconds):
+            state["now"] += 1.0
+
+        return state, lambda: state["now"], tick
+
+    def test_requires_continuous_stable_window(self):
+        state, clock, tick = self._clock()
+        outcomes = [False, True, True, True]
+
+        def probe(_sha, **_kw):
+            return outcomes.pop(0), "boom" if not outcomes else ""
+
+        ok, reason = update._wait_health_stable(
+            "abc123",
+            stable_sec=2,
+            clock=clock,
+            sleep=tick,
+            probe=probe,
+        )
+        assert ok, reason
+        assert state["now"] == 3.0
+
+    def test_failure_resets_stability_window(self):
+        _state, clock, tick = self._clock()
+        outcomes = [True, True, False, True, True]
+
+        def probe(_sha, **_kw):
+            return outcomes.pop(0), "boom" if not outcomes else ""
+
+        ok, reason = update._wait_health_stable(
+            "abc123",
+            stable_sec=2,
+            clock=clock,
+            sleep=tick,
+            probe=probe,
+        )
+        assert not ok
+        assert "健康未连续稳定" in reason
+
+    def test_zero_means_boot_marker_only(self):
+        calls = []
+
+        def probe(*_args, **_kw):
+            calls.append(1)
+            return False, "boom"
+
+        ok, _ = update._wait_health_stable("abc123", stable_sec=0, probe=probe)
+        assert ok and not calls
 
 
 class TestBootReady:

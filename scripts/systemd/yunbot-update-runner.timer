@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily YunBot update check (low peak)
+
+[Timer]
+# 04:20 错开 03:30 备份、03:45 镜像与周日 04:30 USB 备份。
+OnCalendar=*-*-* 04:20:00
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

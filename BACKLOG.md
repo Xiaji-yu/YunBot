@@ -2,7 +2,7 @@
 
 > **基线**：`main @ ba0b33f`（A2 已提交）+ DDL 笔误修复；M0–M5 已落地；M6 仍为空壳；
 > **M7 已全部落地**（调度面五个 job + 成本预算 + 日志归档 + 定时内容推送）
-> **规模**：<!-- DOCS-STATS:BEGIN（机器生成勿手改：scripts/check_review_docs.py --write-stats 维护 / --check-stats 核对） -->测试 149 个文件（**5353 收集：5263 通过 + 90 跳过**——`pytest -q` 实测 2026-12-15）<!-- DOCS-STATS:END -->；上一基线 2026-10-07 REVIEW-de09478..workdir 全量修复
+> **规模**：<!-- DOCS-STATS:BEGIN（机器生成勿手改：scripts/check_review_docs.py --write-stats 维护 / --check-stats 核对） -->测试 152 个文件（**5392 收集：5302 通过 + 90 跳过**——`pytest -q` 实测 2026-12-15）<!-- DOCS-STATS:END -->；上一基线 2026-10-07 REVIEW-de09478..workdir 全量修复
 > （本机 Windows 同套件实测收集 3896 条：3700 通过 + 105 跳过 + 91 条 Windows 存量环境失败〔须 `PYTHONUTF8=1`
 > + O_NOFOLLOW/fcntl shim 才测得：`os.O_NOFOLLOW` 缺失、GBK locale 读 UTF-8、缺 docker/systemctl/cat/ps/df、
 > WinError1314、st_mode 无 POSIX 权限位、负时间戳 OSError〕；本机 105 条跳过里 28 条是 Windows 专属（POSIX
@@ -30,7 +30,7 @@
 > 原「建议落地顺序」已作废。旧版内容保留在 git 历史（`git show c0978c9:BACKLOG.md`）。
 > 本版分两部分：§1–§4 是**还没做的事**，§6 是**评审已实证、属于必修而非新功能**的缺陷。
 
-优先级图例：**P0** 影响正确性/数据/安全 → 立刻做；**P1** 影响可用性/可维护性 → 近期做；**P2** 锦上添花。
+优先级图例：**P0** 影响正确性/数据/安全 → 立刻做；**P1** 影响可用性/可维护性 → 近期做；**P2** 锦上添花；**low** 低优先级方案/未排期，仅供可行性评估。
 
 ---
 
@@ -80,7 +80,7 @@
 
 ---
 
-## 1. 下一步必要项（P0/P1）
+## 1. 下一步候选项（P0/P1 必要项 + low 方案）
 
 ### A 组：钱与容量 —— 生产可用性的门槛
 
@@ -277,6 +277,72 @@ key-value override，动 store 双实现契约）；"动 .env" 触碰"全部 env
 - **做**：先出设计文档（含迁移与回滚方案）评审，**不与 G1 混做**——G1 落地后
   重新评估 G2 是否还有必要（G1 大概率覆盖真实需求的大头）。
 
+### H 组：prod 自动化更新（2026-12-15 可行性评估，low，未排期）
+
+**H1（low）定时检查 main + 受控自动更新**
+
+- **结论**：**可行，无需更换部署架构**。现有 superuser `/update` 已在生产跑通，
+  可复用其门禁与回滚能力；建议先做「定时检查 + 有门禁才更新 + 人工兜底」，
+  **不采用每次 main 合并都上线**。当前只做评估，未改配置、未触发生产更新。
+- **现状证据**：
+  - **verified**：生产是宿主机 systemd `yunbot.service`（`User=xiaji`，
+    `WorkingDirectory=/home/xiaji/apps/yunbot`，`.venv/bin/python bot.py`，
+    `Restart=always`，`TimeoutStopUSec=90s`）；代码是独立 clone，`.env` 同目录，
+    `config.yaml` 在仓库外 `/home/xiaji/apps/yunbot-state/`。更新标记
+    `AGENT_UPDATE_OK=1` 只在 unit 中。数据库为 `agent-demo-db-1`（pgvector/pg16）。
+  - **verified**：`data/state/update.json` 最近一次更新成功；每日备份存在且
+    `scripts/backup_db.py verify` 通过；目标提交 GitHub Checks 查询成功。
+    更新相关回归 `tests/test_self_update.py`、`tests/test_deploy.py`、
+    `test_migrations.py::test_production_registry_is_valid` 共 **104 passed**；
+    `/update` 命令测试 `tests/test_update_cmd.py` **34 passed**，合计 **138 passed**。
+    本地全量 pytest 为 **5285 passed / 90 skipped**（PG 门控用例跳过），
+    但本轮未提交、未进 CI，不能宣称 CI 通过。
+  - **high（静态阅读）**：`scripts/self_update.py` 已有 flock、preflight、
+    CI 门禁（至少一个 check 为 `success`，允许 `skipped/neutral`）、脏改动冲突检查、
+    `git merge --ff-only`、`uv sync --locked`、`import bot` 冒烟、SIGTERM 重启与 boot 校验。
+    preflight/CI/fetch/merge 失败只写 `refused`/`failed`；仅依赖同步、冒烟或重启后
+    启动校验失败会回滚代码/依赖，且迁移账本变化时拒绝自动回滚。回滚**不包含数据库迁移**。
+    `plugins/qq_agent_adapter/update_cmd.py` 通过
+    `systemd-run --user --property=Type=oneshot` 获得独立 cgroup，并由重启后的
+    新进程发送 QQ 终态通知——直接定时执行脚本没有这层通知。
+- **落地范围（按顺序）**：
+  1. **更新前备份**：每次更新先 `scripts/backup_db.py backup` + `verify`，
+     备份失败即拒绝更新；每日 03:34 的备份不能替代升级前快照。`verify` 只证明
+     dump 可读且哈希一致，不等于可恢复；有迁移时还必须用 `scripts/drill_restore.py`
+     在隔离库完成恢复演练。备份按设计排除 `schema_migrations` 与统计/原文归档四表，
+     群聚合历史灾难后不可再生，验收口径不得写成“全库可恢复”。
+  2. **健康门禁**：当前 boot 标记早于 OneBot `on_bot_connect`，只证明进程与版本。
+     增加「协议端已连接 + Web 探活 + DB 可查 + 稳定 30–60s」综合确认后再报成功；
+     该检查必须由更新脚本在提交后执行，不达标写 `failed`/`unhealthy` 并触发回滚决策
+     或人工恢复告警。需要 `/healthz` 时与 2.4 合并，不另造探测面。
+  3. **调度与通知**：新增独立 systemd service + timer，以 `xiaji` 运行，
+     复用 `data/state/update.lock` 与现有更新脚本；**不要**用 bot 内部 scheduler。
+     轻量 runner 读取终态并向 superuser 发 QQ 通知（含 up_to_date / skipped /
+     failed / unhealthy / rolled_back），避免重启前失败只留在 JSON 里。
+  4. **更新策略**：首期每天固定低峰检查 `main`，批量追上；无新提交只报检查结果。
+     CI 未完成/非成功、脏树冲突、备份失败发生在提交前，记 `skipped` 并告警；
+     `ff-only` merge、依赖同步或重启后的健康不达标属于**提交后失败**，必须记
+     `failed`/`unhealthy`，由更新脚本决定回滚或明确人工恢复责任，不能报 `skipped`。
+     第二阶段再考虑只跟踪 release tag 或稳定分支。
+  5. **迁移策略**：比较目标提交是否新增 migration；当前只有 `0001 baseline`、
+     无 pending。无新迁移才允许无人值守；有迁移须升级前备份 + 人工审批，
+     破坏性迁移禁止自动执行。现有自动代码回滚遇到迁移账本变化会拒绝回滚
+     （旧代码对未知 schema fail-closed），不要把它当成 DB 回滚能力。
+  6. **停机预算（已知冲突）**：`lifecycle.shutdown_agent` 的 scheduler drain、
+     debounce、stats、archive 四段默认各 30s deadline，串行上限约 **120s**，
+     尚未计 MCP/成长/memory 关闭，已大于 unit 的 **90s** `TimeoutStopUSec`。
+     落地前必须改为共享总 deadline，或调大 unit 超时，并给无 deadline 的 closer 限时；
+     本方案未修改生产 unit，实际停机时长仍为 `unknown`。
+- **验收**：
+  - 隔离环境演练「成功 / CI 失败 / 备份失败 / 健康失败 / 新迁移」五种路径，
+    断言失败路径不进入不可回滚的提交状态，且每种结果都有通知；
+  - 定时触发后更新不被 bot 重启清理，锁与 `/reboot`、web 重启互斥；
+  - 升级前备份可 `verify`，有迁移时经 `drill_restore.py` 在隔离库恢复并核对行数/向量；
+    空库/新迁移场景单独审批演练，且验收明确备份不含统计四表；
+  - 更新后协议端连接、Web、DB 均可用，停机时长低于 unit 超时。
+- **遗留 / 未验证**：完整定时链路、故障演练、停机最坏时长均**未实测**
+  （`unknown`）；生产 unit 尚无 `ProtectSystem`/`ReadWritePaths` 硬化，
+  落地时再单独评估，不与本方案捆绑。低优先级，等 P0/P1 与稳定性治理稳定后再排期。
 
 ---
 

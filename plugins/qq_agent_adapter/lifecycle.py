@@ -8,18 +8,212 @@
 
 修法**不依赖钩子顺序**：两个钩子都调用本函数，函数内部固定顺序，并且幂等
 （`PgMemoryStore.aclose` 二次调用是 no-op，空防抖窗口的 flush 也是 no-op）。
+
+P1（2026-12-15）：所有 flush/drain/aclose 共用一个**绝对 monotonic deadline**，
+避免四段各等 30s 的串行预算超过 systemd `TimeoutStopUSec`。每步耗时、超时与异常
+可写 JSON 报告（`AGENT_SHUTDOWN_REPORT`，0600），用于上线前停机实测。
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import os
+import tempfile
+import time
 from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+def _env_float(name: str, default: float) -> float:
+    """读取有限非负浮点；脏值按 default 回退（负数视为 0=不限时）。"""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("%s=%r 不是数字，按 %ss 处理", name, raw, default)
+        return default
+    if not math.isfinite(value):
+        logger.warning("%s=%r 非有限数值，按 %ss 处理", name, raw, default)
+        return default
+    return max(0.0, value)
+
+
+def _flush_timeout() -> float:
+    """停机 flush 的单步等待上限（秒）。``<=0`` 表示不设单步上限。
+
+    总预算由 ``AGENT_SHUTDOWN_BUDGET`` 控制；只有总预算也为 0 时才真正无限等待。
+    """
+    return _env_float("AGENT_SHUTDOWN_FLUSH_TIMEOUT", 30.0)
+
+
+def _shutdown_budget() -> float:
+    """停机总预算（秒）。默认 60s；0 = 不限时（仅用于受控诊断）。"""
+    return _env_float("AGENT_SHUTDOWN_BUDGET", 60.0)
+
+
+def _report_path() -> Path | None:
+    raw = (os.getenv("AGENT_SHUTDOWN_REPORT") or "").strip()
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    return path if path.is_absolute() else Path.cwd() / path
+
+
+@dataclass
+class ShutdownReport:
+    """停机步骤埋点：最终可原子写 0600 JSON，不含业务正文或凭据。"""
+
+    path: Path | None = None
+    pid: int = field(default_factory=os.getpid)
+    started_at: float = field(default_factory=time.time)
+    budget: float = 0.0
+    close_reserve: float = 0.0
+    steps: list[dict[str, Any]] = field(default_factory=list)
+
+    def begin(self, label: str) -> str:
+        step_id = f"{len(self.steps)}-{label}"
+        self.steps.append(
+            {
+                "id": step_id,
+                "label": label,
+                "started_at": time.monotonic(),
+                "status": "running",
+            }
+        )
+        return step_id
+
+    def finish(
+        self,
+        step_id: str,
+        *,
+        status: str,
+        timeout: float | None = None,
+        error: str | None = None,
+    ) -> None:
+        step = self.steps[-1]
+        ended_at = time.monotonic()
+        step.update(
+            {
+                "ended_at": ended_at,
+                "duration": round(ended_at - step["started_at"], 3),
+                "status": status,
+                "timeout": timeout,
+                "error": error,
+            }
+        )
+
+    def write(self) -> None:
+        if self.path is None:
+            return
+        payload = {
+            "schema": 1,
+            "pid": self.pid,
+            "started_at": self.started_at,
+            "finished_at": time.time(),
+            "total_seconds": round(time.monotonic() - self.steps[0]["started_at"], 3)
+            if self.steps
+            else 0.0,
+            "budget": self.budget,
+            "close_reserve": self.close_reserve,
+            "steps": self.steps,
+        }
+        tmp: str | None = None
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(
+                dir=str(self.path.parent), prefix=".shutdown-report-"
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.path)
+        except Exception:
+            logger.warning("shutdown report write failed", exc_info=True)
+        finally:
+            if tmp is not None and os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
+
+@dataclass
+class _ShutdownContext:
+    report: ShutdownReport
+    deadline: float | None
+    work_deadline: float | None
+    flush_timeout: float
+    close_reserve: float
+
+    @staticmethod
+    def _remaining(deadline: float | None) -> float | None:
+        if deadline is None:
+            return None
+        return max(0.0, deadline - time.monotonic())
+
+    def _timeout(self, deadline: float | None, per_step: float | None) -> float | None:
+        """把绝对 deadline 换算成当前步骤的等待上限。
+
+        - deadline=None + per_step=None/0 => 真无限（旧诊断行为）；
+        - deadline 有限 + per_step=0 => 只用剩余总预算；
+        - 否则取 min(剩余总预算, 单步上限)。
+        """
+        remaining = self._remaining(deadline)
+        if deadline is None:
+            return None if per_step in (None, 0) else per_step
+        if remaining is not None and remaining <= 0:
+            return 0.0
+        if per_step is None or per_step <= 0:
+            return remaining
+        return min(remaining, per_step) if remaining is not None else per_step
+
+    async def run(
+        self,
+        label: str,
+        factory: Callable[..., Awaitable[Any]],
+        *,
+        deadline: float | None,
+        per_step: float | None = None,
+        native_param: str | None = None,
+    ) -> Any:
+        """执行单步；超时/异常都记账后继续。native_param 用于 debounce/drain。"""
+        timeout = self._timeout(deadline, per_step)
+        step_id = self.report.begin(label)
+        if timeout is not None and timeout <= 0:
+            self.report.finish(step_id, status="timeout", timeout=timeout)
+            logger.error("shutdown step %s 超出总预算，跳过", label)
+            return None
+        try:
+            if native_param is not None:
+                result = await factory(**{native_param: timeout})
+            elif timeout is None:
+                result = await factory()
+            else:
+                result = await asyncio.wait_for(factory(), timeout)
+        except TimeoutError:
+            self.report.finish(step_id, status="timeout", timeout=timeout)
+            hint = "，AGENT_SHUTDOWN_FLUSH_TIMEOUT" if per_step is not None else ""
+            logger.error(
+                "shutdown step %s 超时（%.3fs%s）", label, timeout or 0.0, hint
+            )
+        except Exception as exc:
+            self.report.finish(
+                step_id, status="error", error=f"{type(exc).__name__}: {exc}"
+            )
+            logger.exception("shutdown step failed: %s", label)
+        else:
+            self.report.finish(step_id, status="ok", timeout=timeout)
+            return result
+        return None
 
 
 async def shutdown_agent(
@@ -35,106 +229,125 @@ async def shutdown_agent(
     # MCP 必须活到 debounce flush 之后、memory 关闭之前；确认中的工具调用可能仍在飞。
     mcp_aclose: Callable[[], Awaitable[None]] | None = None,
     extra_closers: Iterable[Callable[[], Awaitable[None]]] = (),
+    budget: float | None = None,
+    close_reserve: float = 10.0,
+    report_path: Path | None = None,
 ) -> None:
-    """停机收尾：停调度 → flush 防抖 → **flush 群统计 → flush 原文归档** → 关 memory 池 → 关闭共享连接。
+    """停机收尾：停调度 → flush 防抖 → MCP → 统计 → 归档 → 成长 → memory → 共享连接。
 
-    每一步都单独容错：任一步失败都不能阻断后续步骤（否则会退回到"消息丢失"
-    或"连接池泄漏"）。
-
-    群统计/原文归档 flush 的位置：必须在 memory.aclose **之前**、scheduler 停
-    **之后**——它们写自己的 PG 表（与 memory 池独立的连接），但要赶在事件循环
-    停止前做完；放 extra_closers 里就太晚了（那是在 memory 关闭之后）。
+    每一步都单独容错：任一步失败/超时都不能阻断后续步骤。``budget`` 是总预算
+    （默认读 ``AGENT_SHUTDOWN_BUDGET=60``）；``close_reserve`` 为最后 memory/extra
+    aclose 预留的时间。0 = 不限时，仅用于受控诊断。
     """
-    await _drain_scheduler(scheduler)
-    await _flush_debouncer(debouncer)
-    await _run_closer(mcp_aclose, "mcp")
-    await _run_flush(stats_flush)
-    await _run_flush(archive_flush)
-    await _run_growth_aclose(growth_aclose)
-    await _close_memory(memory)
-    for closer in extra_closers:
-        try:
-            await closer()
-        except Exception:
-            logger.exception("shutdown closer failed: %r", closer)
+    total_budget = _shutdown_budget() if budget is None else max(0.0, float(budget))
+    reserve = (
+        min(max(0.0, close_reserve), total_budget / 2) if total_budget > 0 else 0.0
+    )
+    deadline = time.monotonic() + total_budget if total_budget > 0 else None
+    work_deadline = deadline - reserve if deadline is not None else None
+    report = ShutdownReport(
+        path=report_path if report_path is not None else _report_path(),
+        budget=total_budget,
+        close_reserve=reserve,
+    )
+    ctx = _ShutdownContext(
+        report=report,
+        deadline=deadline,
+        work_deadline=work_deadline,
+        flush_timeout=_flush_timeout(),
+        close_reserve=reserve,
+    )
 
-
-async def _run_closer(closer: Callable[[], Awaitable[None]] | None, label: str) -> None:
-    if closer is None:
-        return
     try:
-        await closer()
-    except Exception:
-        logger.exception("shutdown closer failed: %s", label)
+        if scheduler is not None:
+            drain = getattr(scheduler, "drain", None)
+            if drain is not None:
+                await ctx.run(
+                    "scheduler.drain",
+                    lambda **kw: drain(**kw),
+                    deadline=work_deadline,
+                    per_step=ctx.flush_timeout,
+                    native_param="timeout",
+                )
+            else:
+                shutdown = getattr(scheduler, "shutdown", None)
+                if shutdown is not None:
 
+                    async def stop_scheduler() -> None:
+                        shutdown(wait=False)
 
-async def _run_flush(flush: Callable[[], Awaitable[None]] | None) -> None:
-    """把群统计/原文归档内存里未落库的聚合写进去（幂等：空缓冲 = no-op）。
+                    await ctx.run(
+                        "scheduler.shutdown",
+                        stop_scheduler,
+                        deadline=work_deadline,
+                    )
 
-    失败只记日志：统计是增益功能，不能阻断停机后续步骤（memory aclose）。
-    L10（REVIEW-1e0f5ae..a0a6bb4）：flush 带 deadline（与 debounce flush 共用
-    ``AGENT_SHUTDOWN_FLUSH_TIMEOUT``）——TCP 黑洞/慢库场景下无界等待会挂到
-    systemd SIGKILL，反而全丢；到点放弃未落库批次（下一周期 cron 仍会 flush）。
-    0 = 不限时（与 debounce 口径一致）。
-    """
-    if flush is None:
-        return
-    timeout = _flush_timeout()
-    try:
-        if timeout > 0:
-            await asyncio.wait_for(flush(), timeout)
-        else:
-            await flush()
-    except TimeoutError:
-        logger.error(
-            "stats/archive flush on shutdown 超过 %.0fs，放弃未落库批次"
-            "（保住停机窗口；0 = 可经 AGENT_SHUTDOWN_FLUSH_TIMEOUT 设为不限时）",
-            timeout,
+        if debouncer is not None:
+            flush_all = getattr(debouncer, "flush_all", None)
+            if flush_all is not None and _supports_deadline(flush_all):
+                result = await ctx.run(
+                    "debounce.flush",
+                    flush_all,
+                    deadline=work_deadline,
+                    per_step=ctx.flush_timeout,
+                    native_param="deadline",
+                )
+            elif flush_all is not None:
+                result = await ctx.run(
+                    "debounce.flush",
+                    flush_all,
+                    deadline=work_deadline,
+                    per_step=ctx.flush_timeout,
+                )
+            else:
+                result = None
+            if isinstance(result, tuple) and len(result) == 2 and result[1]:
+                logger.error(
+                    "shutdown debounce 放弃 %d 个未完成窗口"
+                    "（AGENT_SHUTDOWN_FLUSH_TIMEOUT）",
+                    result[1],
+                )
+
+        await ctx.run("mcp.aclose", mcp_aclose or _noop, deadline=work_deadline)
+        await ctx.run(
+            "stats.flush",
+            stats_flush or _noop,
+            deadline=work_deadline,
+            per_step=ctx.flush_timeout,
         )
-    except Exception:
-        logger.exception("shutdown flush failed")
+        await ctx.run(
+            "archive.flush",
+            archive_flush or _noop,
+            deadline=work_deadline,
+            per_step=ctx.flush_timeout,
+        )
+        await ctx.run("growth.aclose", growth_aclose or _noop, deadline=work_deadline)
+        await ctx.run("memory.aclose", _memory_aclose(memory), deadline=deadline)
+        for closer in extra_closers:
+            await ctx.run("extra.aclose", closer, deadline=deadline)
+    finally:
+        report.write()
+        if report.steps:
+            logger.info(
+                "shutdown finished in %.3fs（budget=%ss reserve=%ss，%d steps）",
+                time.monotonic() - report.steps[0]["started_at"],
+                total_budget or "∞",
+                reserve or "0",
+                len(report.steps),
+            )
 
 
-async def _drain_scheduler(scheduler: Any) -> None:
-    """先停新触发并等在飞任务落库，超时后才取消。"""
-    if scheduler is None:
-        return
-    drain = getattr(scheduler, "drain", None)
-    if drain is not None:
-        try:
-            await drain(timeout=_flush_timeout())
-            return
-        except Exception:
-            logger.exception("scheduler drain failed")
-    try:
-        scheduler.shutdown(wait=False)
-    except Exception:
-        logger.exception("scheduler shutdown failed")
+async def _noop() -> None:
+    return None
 
 
-def _flush_timeout() -> float:
-    """停机 flush 的等待上限（秒）。``<=0`` 表示不设限（退回无限等待的旧行为）。
+def _memory_aclose(memory: Any) -> Callable[[], Awaitable[None]]:
+    async def close() -> None:
+        aclose = getattr(memory, "aclose", None)
+        if aclose is not None:
+            await aclose()
 
-    L3（REVIEW-679c9b3..c472e56）：flush 出去的每个窗口都要过全局 LLM 并发闸门
-    （``matcher._answer``）；4 个在途回复各挂 60s 读超时时，flush 首个窗口就要排队
-    数十秒——systemd 短超时下进程会被 SIGKILL，反而连已排到的 flush 都丢。
-    给一个确定性的 deadline：到点放弃剩余窗口（记 ERROR），保证后续 aclose 干净执行。
-
-    M3（REVIEW-c472e56..733f57e）：deadline 由 `Debouncer.flush_all(deadline=)`
-    **原生**执行——此前用外层 `wait_for` 限时，会被 flush_all 逐窗口的
-    `asyncio.shield` 吞掉取消而完全失效（已复现：0.5s 限时实等 2.10s）。
-    L6（同报告）：nan/inf 等非有限值不再静默退化为 0（=不限时），按脏值回退 30s。
-    """
-    raw = (os.getenv("AGENT_SHUTDOWN_FLUSH_TIMEOUT") or "30").strip()
-    try:
-        value = float(raw)
-    except ValueError:
-        logger.warning("AGENT_SHUTDOWN_FLUSH_TIMEOUT=%r 不是数字，按 30s 处理", raw)
-        return 30.0
-    if not math.isfinite(value):
-        logger.warning("AGENT_SHUTDOWN_FLUSH_TIMEOUT=%r 非有限数值，按 30s 处理", raw)
-        return 30.0
-    return max(0.0, value)
+    return close
 
 
 def _supports_deadline(func) -> bool:
@@ -148,54 +361,3 @@ def _supports_deadline(func) -> bool:
     if "deadline" in params:
         return True
     return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-
-
-async def _flush_debouncer(debouncer: Any) -> None:
-    """把防抖窗口中未到期的消息立即处理掉——必须早于 memory.aclose()。"""
-    if debouncer is None:
-        return
-    flush_all = getattr(debouncer, "flush_all", None)
-    if flush_all is None:
-        return
-    timeout = _flush_timeout()
-    try:
-        if timeout > 0 and _supports_deadline(flush_all):
-            result = await flush_all(deadline=timeout)
-            # 兼容返回 None 的旧式替身：视为「无放弃计数」
-            flushed, abandoned = result if isinstance(result, tuple) else (0, 0)
-            if abandoned:
-                logger.error(
-                    "debounce flush on shutdown 超过 %.0fs，放弃 %d 个未完成窗口"
-                    "（已执行 %d 个；在途回复占满 AGENT_MAX_CONCURRENT_TURNS 闸门时"
-                    "会排队；确需等完可把 AGENT_SHUTDOWN_FLUSH_TIMEOUT 设为 0）",
-                    timeout,
-                    abandoned,
-                    flushed,
-                )
-        else:
-            await flush_all()
-    except Exception:
-        logger.exception("debounce flush on shutdown failed")
-
-
-async def _run_growth_aclose(closer: Callable[[], Awaitable[None]] | None) -> None:
-    """E4（REVIEW 2026-11-02）：取消人格成长层的在飞回顾任务。
-
-    幂等（空任务集 = no-op）；失败只记日志——停机窗口内丢一次成长提议
-    是有界代价，不能阻断 memory.aclose。
-    """
-    if closer is None:
-        return
-    try:
-        await closer()
-    except Exception:
-        logger.exception("growth aclose on shutdown failed")
-
-
-async def _close_memory(memory: Any) -> None:
-    if memory is None or not hasattr(memory, "aclose"):
-        return
-    try:
-        await memory.aclose()
-    except Exception:
-        logger.exception("memory aclose failed")
