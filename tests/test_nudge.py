@@ -52,6 +52,13 @@ from agentcore.scheduler.nudge import (
     save_nudge_config,
 )
 
+
+def _admin_domain(name):
+    import importlib
+
+    return importlib.import_module(f"plugins.qq_agent_adapter.admin_{name}")
+
+
 TARGET = "private:2224513919"
 USER_ID = "2224513919"
 
@@ -1135,13 +1142,13 @@ class TestNudgeCommand:
             raise FinishedException()
 
         monkeypatch.setattr(admin.nudge_cmd, "finish", fake_finish)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: False)
+        monkeypatch.setattr(_admin_domain("nudge"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("nudge"), "is_superuser", lambda uid: False)
 
         def _boom():
             raise AssertionError("非管理员不应触达主动联系服务")
 
-        monkeypatch.setattr(admin, "_get_nudge", _boom)
+        monkeypatch.setattr(_admin_domain("nudge"), "_get_nudge", _boom)
 
         class _Ev:
             def get_message(self):
@@ -1167,13 +1174,13 @@ class TestNudgeCommand:
             raise FinishedException()
 
         monkeypatch.setattr(admin.nudge_cmd, "finish", fake_finish)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("nudge"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("nudge"), "is_superuser", lambda uid: True)
 
         store = InMemoryMemoryStore()
         await _user_said(store, "早", _at(9, 0))
         svc, _sink, _eng = await _service(store)
-        monkeypatch.setattr(admin, "_get_nudge", lambda: svc)
+        monkeypatch.setattr(_admin_domain("nudge"), "_get_nudge", lambda: svc)
 
         class _Ev:
             def get_message(self):
@@ -1201,13 +1208,13 @@ class TestNudgeCommand:
             raise FinishedException()
 
         monkeypatch.setattr(admin.nudge_cmd, "finish", fake_finish)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("nudge"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("nudge"), "is_superuser", lambda uid: True)
 
         store = InMemoryMemoryStore()
         await _user_said(store, "早", _at(9, 0))
         svc, _sink, _eng = await _service(store)
-        monkeypatch.setattr(admin, "_get_nudge", lambda: svc)
+        monkeypatch.setattr(_admin_domain("nudge"), "_get_nudge", lambda: svc)
 
         class _Ev:
             def __init__(self, text):
@@ -1255,13 +1262,13 @@ class TestNudgeCommand:
             raise FinishedException()
 
         monkeypatch.setattr(admin.nudge_cmd, "finish", fake_finish)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("nudge"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("nudge"), "is_superuser", lambda uid: True)
         monkeypatch.setenv("AGENT_NUDGE_ENABLED", "0")
 
         store = InMemoryMemoryStore()
         svc, _sink, _eng = await _service(store)
-        monkeypatch.setattr(admin, "_get_nudge", lambda: svc)
+        monkeypatch.setattr(_admin_domain("nudge"), "_get_nudge", lambda: svc)
 
         import tempfile
 
@@ -1284,14 +1291,14 @@ class TestNudgeCommand:
             raise FinishedException()
 
         monkeypatch.setattr(admin.nudge_cmd, "finish", fake_finish)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("nudge"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("nudge"), "is_superuser", lambda uid: True)
         monkeypatch.setenv("AGENT_NUDGE_ENABLED", "1")
 
         store = InMemoryMemoryStore()
         await _user_said(store, "早", _at(9, 0))
         svc, _sink, _eng = await _service(store)
-        monkeypatch.setattr(admin, "_get_nudge", lambda: svc)
+        monkeypatch.setattr(_admin_domain("nudge"), "_get_nudge", lambda: svc)
 
         class _EvOff:
             def get_message(self):
@@ -1323,9 +1330,9 @@ class TestNudgeCommand:
             raise FinishedException()
 
         monkeypatch.setattr(admin.nudge_cmd, "finish", fake_finish)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
-        monkeypatch.setattr(admin, "_get_nudge", lambda: None)
+        monkeypatch.setattr(_admin_domain("nudge"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("nudge"), "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("nudge"), "_get_nudge", lambda: None)
         # 显式给路径：默认路径是运行时产物 data/nudge.json，本地有、CI 没有
         cfg_path = tmp_path / "nudge.json"
         monkeypatch.setenv("AGENT_NUDGE_CONFIG", str(cfg_path))
