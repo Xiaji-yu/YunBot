@@ -13,13 +13,13 @@
 
 ### 新增
 
-- **健康心跳与本地探测**：插件周期写入 0600 `data/state/health.json`，覆盖 OneBot 连接、Web 挂载、DB、scheduler 与停机标记；`scripts/health_check.py` 校验心跳新鲜度、PID 归属、SHA 与组件状态，并独立复核 DB。
+- **健康心跳与本地探测**：插件周期写入 0600 `data/state/health.json`，覆盖 OneBot 连接、Web 挂载、DB、scheduler 与停机标记；`scripts/health_check.py` 校验心跳新鲜度、PID 归属、SHA 与组件状态，并独立复核 DB。新增 `AGENT_HEALTH_INTERVAL`（默认 5s）与 `AGENT_HEALTH_MAX_AGE`（默认 15s）配置。
 - **更新 runner 影子模式**：新增 `scripts/update_runner.py` 与 systemd service/timer 模板，每日低峰只读检查 `main`、GitHub Checks、工作树与 migration，不合并、不同步依赖、不重启；状态与通知分别写 `update-runner.json` / `update-runner-notice.json`（0600）。
 
 ### 修复
 
-- **停机总预算**：所有 flush/drain/aclose 改为共享绝对 monotonic deadline，默认总预算 60s 并为最后关闭预留 10s；单步超时后继续后续步骤，避免四段各等 30s 超过 systemd 90s 停机超时。
-- **更新健康门禁**：`/update` 重启后除等待新 boot marker，还要求健康连续稳定 30s；健康失败且无法安全回滚时记为 `unhealthy`，不再误报普通 `failed`。
+- **停机总预算**：所有 flush/drain/aclose 改为共享绝对 monotonic deadline，默认总预算 60s 并为最后关闭预留 10s；单步超时后继续后续步骤，避免四段各等 30s 超过 systemd 90s 停机超时。新增 `AGENT_SHUTDOWN_BUDGET`（默认 60s）与 `AGENT_SHUTDOWN_REPORT`（可写 0600 JSON 报告文件）配置。
+- **更新健康门禁**：`/update` 重启后除等待新 boot marker，还要求健康连续稳定 30s；健康失败且无法安全回滚时记为 `unhealthy`，不再误报普通 `failed`。新增 `AGENT_UPDATE_HEALTH_STABLE_SEC`（默认 30s）配置。
 - **unit 停机基线**：`deploy.py` 渲染的 systemd unit 显式设置 `TimeoutStopUSec=90s`，与内部 60s 总预算 + 10s 关闭预留对齐。
 
 ### 文档
