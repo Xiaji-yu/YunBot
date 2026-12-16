@@ -126,9 +126,20 @@ class TestParsing:
 class TestNotice:
     def test_formats_each_status(self):
         assert "unhealthy" in update_mod._TERMINAL
+        assert (
+            update_mod.format_notice(
+                {
+                    "status": "ok",
+                    "from": "aaa",
+                    "to": "bbb123456789",
+                    "version": "1.9.6",
+                }
+            )
+            == "✅ 已升级成 1.9.6 版本（bbb123456789）"
+        )
         assert "更新完成" in update_mod.format_notice(
             {"status": "ok", "from": "aaa", "to": "bbb"}
-        )
+        ), "旧状态缺版本时必须保留可读兜底"
         assert "已是最新" in update_mod.format_notice({"status": "up_to_date"})
         rolled = update_mod.format_notice(
             {

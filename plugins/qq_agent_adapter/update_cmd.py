@@ -95,6 +95,9 @@ def format_notice(data: dict) -> str:
     dst = str(data.get("to") or "?")
     reason = str(data.get("reason") or "").strip()
     if status == "ok":
+        version = str(data.get("version") or "").strip()
+        if version:
+            return f"✅ 已升级成 {version} 版本（{dst}）"
         return f"✅ 更新完成：{src} → {dst}（已重启并校验）"
     if status == "up_to_date":
         return f"已是最新，未重启（{dst}）"

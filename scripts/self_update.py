@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import urllib.parse
 from pathlib import Path
 
@@ -66,6 +67,20 @@ LOG_FILE = ROOT / "data" / "logs" / "update.log"
 
 
 # ---------------------------------------------------------------- 基础设施
+
+
+def project_version() -> str:
+    """读取当前 checkout 的包版本；供成功回执显示目标版本。
+
+    只在 merge 之后读取，确保拿到的是新代码的 pyproject。读取失败不阻断更新，
+    回执侧会退回旧文案。
+    """
+    try:
+        with (ROOT / "pyproject.toml").open("rb") as fh:
+            value = tomllib.load(fh).get("project", {}).get("version")
+        return str(value).strip() if value else ""
+    except Exception:
+        return ""
 
 
 def log(msg: str) -> None:
@@ -810,12 +825,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0 if rb_ok else 1
 
+    version = project_version()
     write_state(
         {
             **base,
             "status": "restarting",
             "from": prev[:12],
             "to": target[:12],
+            "version": version,
         }
     )
     ok, reason = _restart_and_wait(target[:12])
@@ -827,6 +844,7 @@ def main(argv: list[str] | None = None) -> int:
                 "status": "ok",
                 "from": prev[:12],
                 "to": target[:12],
+                "version": version,
                 "finished_at": time.time(),
             }
         )
