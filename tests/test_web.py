@@ -244,18 +244,27 @@ class TestAuth:
         assert c.get(f"{web.PREFIX}/api/overview").status_code == 200
 
     def test_page_literal_is_raw_string(self):
-        """页面常量必须是 raw string —— 这不是风格问题。
+        """页面模板与内联资源片段必须是 raw string —— 这不是风格问题。
 
-        ``_PAGE`` 里是 CSS/JS，普通三引号会把 ``join("\\n")`` 的转义吃成**真实
-        换行** → 整个 <script> 语法错误 → 页面白屏；而 pytest 只拿到一个字符串、
-        完全看不到（实测踩过一次，只有浏览器/node --check 报错）。故钉住声明形式
-        与那个必须活到浏览器的转义。
+        普通三引号会把 JS 里的 ``join("\\n")`` 转义吃成**真实换行** → 整个
+        <script> 语法错误 → 页面白屏；而 pytest 只拿到一个字符串、完全看不到
+        （实测踩过一次，只有浏览器/node --check 报错）。模板和各资源片段都必须
+        用 raw string，钉住声明形式与那个必须活到浏览器的转义。
         """
+        import re
         from pathlib import Path
 
         src = Path("plugins/qq_agent_adapter/web_page.py").read_text(encoding="utf-8")
         assert '_PAGE = r"""' in src, "必须用 raw string 声明"
         assert 'join("\\n")' in web._PAGE, "JS 转义必须原样到浏览器"
+        parts = Path("plugins/qq_agent_adapter/web_page_parts")
+        fragments = [p for p in parts.glob("*.py") if p.name != "__init__.py"]
+        assert fragments, "页面资源片段不能为空"
+        for path in fragments:
+            fragment = path.read_text(encoding="utf-8")
+            assert re.search(r"(?m)^_[A-Z_]+ = r\"\"\"", fragment), (
+                f"{path} 的页面片段必须用 raw string 声明"
+            )
 
     def test_css_and_markup_class_names_stay_in_sync(self):
         """类名双向一致：用到的都有定义、定义的都被用到。
