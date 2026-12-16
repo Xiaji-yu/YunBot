@@ -379,6 +379,37 @@ class TestChecksGate:
         text = (tmp_path / "update.log").read_text(encoding="utf-8")
         assert "跳过 GitHub CI/Checks 门禁" in text
 
+    def test_success_state_records_target_version(self, monkeypatch, tmp_path):
+        """成功回执要显示目标版本，不能在重启后从旧 pyproject 或运行包猜。"""
+        self._patch_main(monkeypatch, tmp_path, ci_ok=True)
+        monkeypatch.setattr(update, "_sync_and_smoke", lambda: (True, ""))
+        monkeypatch.setattr(update, "_restart_and_wait", lambda _sha: (True, ""))
+        monkeypatch.setattr(update, "project_version", lambda: "2.0.0")
+
+        def fake_git(*args, **_kwargs):
+            if args[:2] == ("rev-parse", "HEAD"):
+                return _proc(stdout="1" * 40 + "\n")
+            if args[:2] == ("rev-parse", "origin/main"):
+                return _proc(stdout="2" * 40 + "\n")
+            return _proc()
+
+        monkeypatch.setattr(update, "git", fake_git)
+        assert update.main([]) == 0
+        state = json.loads((tmp_path / "update.json").read_text(encoding="utf-8"))
+        assert state["status"] == "ok"
+        assert state["version"] == "2.0.0"
+
+    def test_project_version_reads_pyproject(self, tmp_path, monkeypatch):
+        (tmp_path / "pyproject.toml").write_text(
+            '[project]\nname = "yunbot"\nversion = "2.0.0"\n', encoding="utf-8"
+        )
+        monkeypatch.setattr(update, "ROOT", tmp_path)
+        assert update.project_version() == "2.0.0"
+
+    def test_project_version_missing_is_nonfatal(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(update, "ROOT", tmp_path)
+        assert update.project_version() == ""
+
 
 class TestSchemaRollbackGuard:
     """M14：迁移前进后不得自动回滚代码，避免旧代码撞 SchemaTooNew。"""
