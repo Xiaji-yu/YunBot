@@ -31,6 +31,7 @@
 | [docs/features-interaction.md](docs/features-interaction.md) | 人格系统与成长层、点歌/放歌、TTS 文字转语音、Web 总览与全部设置、本机概览（戳一戳） |
 | [docs/plan-tts.md](docs/plan-tts.md) | TTS 云 MVP 实施记录、配置/权限/验收与本地模型备选 |
 | [docs/operations.md](docs/operations.md) | 日志归档与耗时排查（`LLM step` / `skill done` / `[reply]` 三层耗时）、记录保全（归档 + 备份 + 恢复）、性能/内存基线 |
+| [docs/restore-drill.md](docs/restore-drill.md) | 恢复演练标准流程：非空备份预检、真实灌入隔离库、行数/向量/迁移自愈判据、证据模板、失败清场与 cadence |
 | [docs/deploy-nas.md](docs/deploy-nas.md) | NAS 容器部署实操版（DX4600 实测：端口规划、一条命令自举、绿联 Docker UI 兼容、反向 WS 切换、验收清单） |
 | [docs/memory-and-persona.md](docs/memory-and-persona.md) | 记忆与人格详解（当前状态）：七路数据来源、system prompt 组装顺序即优先级 |
 | [docs/memory-architecture-table.md](docs/memory-architecture-table.md) | 记忆架构速查表：数据→存储→注入位置、表结构与索引、每轮时序、衰减、配置 |
@@ -259,7 +260,8 @@ B 步的 `os.execve` 只带启动时抓的出生环境快照，不会重读文�
 
 - **重启**：私聊 `/reboot`（superuser）；或 web `/api/reboot`（写门禁 + 两段确认）。systemd 部署改了 `.env` 需 `systemctl restart`（部署假设见[平台支持与移植边界](#平台支持与移植边界)）。
 - **Web 写面自锁恢复**：设置页现在能改全部配置（含 `AGENT_WEB_ALLOW_CIDRS` / `AGENT_WEB_TOKEN` / `AGENT_WEB_WRITE` / `DATABASE_URL`）。写入时有护栏（CIDR 必须含当前 IP、DSN 先测连通），但改坏后**只能经 SSH 改回 `.env` 并重启**；`data/backups/config/` 留有改前备份可对照。详见 [docs/operations.md](docs/operations.md) 的「Web 设置写面：自锁与 SSH 恢复」。
-- **在线更新**：私聊 `/update`（superuser，拉 `main` → 同步依赖 → 重启，失败自动回滚；`/update status` 只看状态）。生产代码与开发目录分离、`config.yaml` 在仓库外、`AGENT_UPDATE_OK` 门禁与回滚细节见 [docs/operations.md](docs/operations.md) 的「生产/开发分离与在线更新」。
+- **在线更新**：私聊 `/update`（superuser，拉 `main` → CI/工作树/migration 门禁 → 同步依赖 → 重启 → 连续健康稳定 30s，失败按 schema 状态回滚或转人工；`/update status` 只看状态）。生产代码与开发目录分离、`config.yaml` 在仓库外、`AGENT_UPDATE_OK` 门禁与回滚细节见 [docs/operations.md](docs/operations.md) 的「生产/开发分离与在线更新」。
+- **更新巡检 / 健康检查**：`scripts/update_runner.py` 是每日低峰的 check-only 影子模式（不合并、不重启）；`scripts/health_check.py` 校验心跳、PID/SHA、OneBot/Web/DB/scheduler。模板与安装边界见 [docs/operations.md](docs/operations.md)。
 - **备份 / 恢复**（数据库只有一份副本时，一次误删就全没了；三层保全与异地镜像见 [docs/operations.md](docs/operations.md)）：
 
   ```bash

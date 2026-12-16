@@ -774,8 +774,13 @@ class TestUsageCharts:
         assert "let usageRange = 7;" in page
         assert 'onclick="setUsageRange(' in page
         assert "rangeBtn(7)" in page and "rangeBtn(15)" in page
-        assert "usageChart(rows, tokSeries)" in page
-        assert "usageChart(rows, reqSeries)" in page
+        assert "function usageChartForSeries(" in page
+        assert "function usageHasSecondaryAxis(" in page
+        assert "const embedChart = series => usageChartForSeries(rows, series);" in page
+        assert "embedChart(tokSeries)" in page
+        assert "embedChart(reqSeries)" in page
+        assert "usageLegend(tokSeries, usageHasSecondaryAxis(tokSeries))" in page
+        assert "usageLegend(reqSeries, usageHasSecondaryAxis(reqSeries))" in page
         assert "b.series" in page
         # 两张图并排放在 hero（当前模型/协议端）下面、正文 sections 上面
         hero = page.index('<div class="hero__grid" id="hero">')
@@ -824,6 +829,8 @@ class TestUsageCharts:
                 "usageAxisMax",
                 "usageAxisText",
                 "usageChart",
+                "usageHasSecondaryAxis",
+                "usageChartForSeries",
                 "usageLegend",
             )
         )
@@ -840,11 +847,11 @@ const rows = [
 ];
 const tok = [
   { label: "对话 token", color: "#111111", values: rows.map(r => r.total) },
-  { label: "embedding token", color: "#8a8782", dash: true, values: rows.map(r => r.embedding_tokens) },
+  { label: "embedding token", color: "#8a8782", dash: true, embedding: true, values: rows.map(r => r.embedding_tokens) },
 ];
 const req = [
   { label: "对话请求", color: "#111111", values: rows.map(r => r.chat_requests) },
-  { label: "embedding 请求", color: "#8a8782", dash: true, values: rows.map(r => r.embedding_requests) },
+  { label: "embedding 请求", color: "#8a8782", dash: true, embedding: true, values: rows.map(r => r.embedding_requests) },
 ];
 const svg = ctx.usageChart(rows, tok);
 if (!svg.includes("<svg") || !svg.includes("</svg>")) throw new Error("svg missing");
@@ -854,12 +861,75 @@ if (!svg.includes("12-01") || !svg.includes("12-03")) throw new Error("x labels 
 if (ctx.usageAxisMax(0) !== 4) throw new Error("zero series should keep a 4-unit axis");
 if (ctx.usageAxisMax(1200) < 1200) throw new Error("axis max below peak");
 if (ctx.usageAxisText(1200) !== "1.2k") throw new Error("compact axis label broken");
+if (ctx.usageAxisText(37.5) !== "37.5") throw new Error("half tick must stay exact");
+if (ctx.usageAxisText(12.5) !== "12.5") throw new Error("small half tick must stay exact");
+if (ctx.usageAxisText(1250) !== "1.25k") throw new Error("compact label must keep two decimals");
 const legend = ctx.usageLegend(tok);
 if (!legend.includes("对话 token") || !legend.includes("embedding token")) throw new Error("legend missing");
 const reqSvg = ctx.usageChart(rows, req);
 if ((reqSvg.match(/<polyline/g) || []).length !== 2) throw new Error("request chart series missing");
+// embedding 有明显值时走双轴：右轴保留自己的峰值刻度，不能把 embedding 压到左轴底边。
+const wideRows = [
+  { date: "2026-12-01", total: 120000000, chat_requests: 100000, embedding_tokens: 1200, embedding_requests: 30 },
+  { date: "2026-12-02", total: 90000000, chat_requests: 80000, embedding_tokens: 300, embedding_requests: 10 },
+];
+const wideTok = [
+  { label: "对话 token", color: "#111111", values: wideRows.map(r => r.total) },
+  { label: "embedding token", color: "#8a8782", dash: true, embedding: true, values: wideRows.map(r => r.embedding_tokens) },
+];
+const shared = ctx.usageChart(wideRows, wideTok);
+const dual = ctx.usageChartForSeries(wideRows, wideTok);
+const pointsOf = (svg, expected) => {
+  const points = Array.from(svg.matchAll(/<circle[^>]*cy="([^"]+)"/g)).map(m => Number(m[1]));
+  if (points.length !== expected) throw new Error("expected " + expected + " point markers, got " + points.length);
+  return points;
+};
+const sharedPoints = pointsOf(shared, 4);
+const dualPoints = pointsOf(dual, 4);
+// 圆点顺序：对话第 1/2 天、embedding 第 1/2 天。
+if (!(sharedPoints[1] >= sharedPoints[0])) throw new Error("shared axis should flatten embedding");
+// 同一天 embedding 的峰值点在双轴下应离开共用轴底部。
+if (!(dualPoints[2] < sharedPoints[2])) throw new Error("secondary axis should lift embedding");
+if (!dual.includes("2k")) throw new Error("secondary axis label missing");
+if (!dual.includes("200M")) throw new Error("primary axis label missing");
+if (!dual.includes("stroke-dasharray=\"4 4\"")) throw new Error("embedding series must stay dashed");
+const rightX = Number(dual.match(/<text x="(\d+)"[^>]*text-anchor="start"/)[1]);
+if (420 - rightX < 40) throw new Error("right axis label can overflow the svg");
+const dualLegend = ctx.usageLegend(wideTok, true);
+if (!dualLegend.includes("对话 token（左轴）") || !dualLegend.includes("embedding token（右轴）")) throw new Error("legend must identify axes");
+if (!dual.includes('aria-label="用量趋势；左轴：对话 token；右轴：embedding token"')) throw new Error("svg must expose axis mapping");
+// 主序列有数、embedding 全零：页面自动判断与显式 secondaryAxis 都不应画右轴或预留右边距。
+const emptyEmbedding = wideTok.map(s => ({ ...s, values: s.embedding ? [0, 0] : s.values }));
+const emptyExplicit = ctx.usageChart(wideRows, emptyEmbedding, true);
+const emptyAuto = ctx.usageChartForSeries(wideRows, emptyEmbedding);
+if (ctx.usageHasSecondaryAxis(emptyEmbedding)) throw new Error("zero embedding must not advertise a second axis");
+const emptyLegend = ctx.usageLegend(emptyEmbedding, ctx.usageHasSecondaryAxis(emptyEmbedding));
+if (emptyLegend.includes("（左轴）") || emptyLegend.includes("（右轴）")) throw new Error("single-axis legend must not label axes");
+for (const [name, candidate] of [["explicit", emptyExplicit], ["auto", emptyAuto]]) {
+  if (candidate.includes('text-anchor="start"')) throw new Error(name + " zero embedding should not open a second axis");
+  const xs = Array.from(candidate.matchAll(/<circle[^>]*cx="([^"]+)"/g)).map(m => Number(m[1]));
+  const baseXs = Array.from(shared.matchAll(/<circle[^>]*cx="([^"]+)"/g)).map(m => Number(m[1]));
+  if (xs[0] !== baseXs[0] || xs[1] !== baseXs[1]) throw new Error(name + " empty secondary axis must not reserve margin");
+}
+const oneRow = [{ date: "2026-12-01", total: 10, embedding_tokens: 0 }];
+const oneTok = [
+  { label: "对话 token", color: "#111111", values: [10] },
+  { label: "embedding token", color: "#8a8782", dash: true, embedding: true, values: [0] },
+];
+const oneAuto = ctx.usageChartForSeries(oneRow, oneTok);
+if (oneAuto.includes('text-anchor="start"')) throw new Error("single-point zero embedding should not open a second axis");
+// 零值必须严格落在零刻度线上，不能抬成正用量或制造假趋势。
+const zeroRows = [{ date: "2026-12-01" }, { date: "2026-12-02" }];
+const tinyThenZero = [{ label: "对话 token", color: "#111111", values: [0.01, 0] }];
+const tinyPoints = pointsOf(ctx.usageChart(zeroRows, tinyThenZero), 2);
+if (Math.abs(tinyPoints[1] - 156) > 1e-6) throw new Error("zero point must sit on the zero gridline");
+if (!(tinyPoints[1] > tinyPoints[0])) throw new Error("zero must not be drawn above a positive value");
+const allZeroPoints = pointsOf(ctx.usageChart(zeroRows, [{ label: "对话 token", color: "#111111", values: [0, 0] }]), 2);
+if (allZeroPoints.some(y => Math.abs(y - 156) > 1e-6)) throw new Error("all-zero points must sit on the zero gridline");
+const singleZero = pointsOf(ctx.usageChart([zeroRows[0]], [{ label: "对话 token", color: "#111111", values: [0] }]), 1);
+if (Math.abs(singleZero[0] - 156) > 1e-6) throw new Error("single zero point must sit on the zero gridline");
 """
         r = subprocess.run(
             [node, "-e", script], input=code, capture_output=True, text=True
         )
-        assert r.returncode == 0, r.stderr
+        assert r.returncode == 0, r.stderr + "\nSTDOUT:\n" + r.stdout

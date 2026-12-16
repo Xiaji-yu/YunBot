@@ -133,6 +133,7 @@ class TestUnitRendering:
         # 首启不被 mount namespace 搭建失败卡死）
         assert "ReadWritePaths=-/srv/yunbot/data\n" in unit
         assert "Restart=always" in unit  # /reboot 执行链末端依赖它
+        assert "TimeoutStopUSec=90s\n" in unit  # > 内部 60s 预算 + 10s 关闭预留
         for secret in ("API_KEY", "BASE_URL", "TOKEN", "PASSWORD"):
             assert secret not in unit, (
                 f"unit 不得出现 {secret}——密钥只走 EnvironmentFile"

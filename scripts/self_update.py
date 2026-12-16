@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import math
 import os
 import shutil
 import signal
@@ -128,7 +129,14 @@ def find_uv() -> str | None:
 # 终态集合（与 bot 侧 update_cmd._TERMINAL 一致）。写这些状态时自动补
 # finished_at——bot 侧的 stale 判定（M2：判据从 started_at 改成终态落盘时刻）
 # 与 /update status 展示都读它，漏一处就回到「慢更新永远无回执」。
-TERMINAL_STATUSES = {"up_to_date", "refused", "failed", "rolled_back", "ok"}
+TERMINAL_STATUSES = {
+    "up_to_date",
+    "refused",
+    "failed",
+    "rolled_back",
+    "ok",
+    "unhealthy",
+}
 
 
 def write_state(payload: dict) -> None:
@@ -414,6 +422,71 @@ def _sync_and_smoke() -> tuple[bool, str]:
     return True, ""
 
 
+def _health_stable_sec() -> float:
+    """重启后的健康连续稳定秒数；0 = 只等 boot marker（受控诊断）。"""
+    raw = (os.getenv("AGENT_UPDATE_HEALTH_STABLE_SEC") or "").strip()
+    if not raw:
+        return 30.0
+    try:
+        value = float(raw)
+    except ValueError:
+        return 30.0
+    if not math.isfinite(value):
+        return 30.0
+    return max(0.0, value)
+
+
+def _health_probe(target_sha: str, timeout: float = 10.0) -> tuple[bool, str]:
+    """调用本 checkout 的 health_check；失败输出已脱敏，可直接写进状态。"""
+    proc = _run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "health_check.py"),
+            "--expected-sha",
+            target_sha,
+        ],
+        timeout=timeout,
+    )
+    if proc.returncode == 0:
+        return True, ""
+    detail = (proc.stderr or proc.stdout).strip()[-_ROLLBACK_TAIL:]
+    return False, f"健康检查失败：{detail or f'exit {proc.returncode}'}"
+
+
+def _wait_health_stable(
+    target_sha: str,
+    *,
+    stable_sec: float | None = None,
+    clock=time.monotonic,
+    sleep=time.sleep,
+    probe=_health_probe,
+) -> tuple[bool, str]:
+    """新进程启动后，连续 ``stable_sec`` 秒每次探测都健康才放行。"""
+    wanted = _health_stable_sec() if stable_sec is None else max(0.0, stable_sec)
+    if wanted <= 0:
+        return True, ""
+    # 首次成功采样可能发生在窗口起点之后；多留一个 poll 周期做最终判定。
+    deadline = clock() + wanted + 1.0
+    stable_since: float | None = None
+    last_reason = ""
+    while True:
+        ok, reason = probe(target_sha, timeout=max(0.1, deadline - clock()))
+        if ok:
+            if stable_since is None:
+                stable_since = clock()
+            elif clock() - stable_since >= wanted:
+                return True, ""
+        else:
+            stable_since = None
+            last_reason = reason
+        if clock() >= deadline:
+            return (
+                False,
+                f"{wanted:g} 秒内健康未连续稳定：{last_reason or '探测未完成'}",
+            )
+        sleep(min(1.0, max(0.0, deadline - clock())))
+
+
 def _restart_and_wait(target_sha: str) -> tuple[bool, str]:
     pid = main_pid()
     if pid is None:
@@ -427,9 +500,12 @@ def _restart_and_wait(target_sha: str) -> tuple[bool, str]:
         pass  # 已经退出：systemd 会按 Restart=always 拉起，直接等 marker
     except PermissionError:
         return False, f"无权限向 PID {pid} 发送 SIGTERM"
-    if boot_ready(target_sha, pid):
-        return True, ""
-    return False, f"{int(BOOT_TIMEOUT)} 秒内未等到新进程的 boot marker"
+    if not boot_ready(target_sha, pid):
+        return False, f"{int(BOOT_TIMEOUT)} 秒内未等到新进程的 boot marker"
+    health_ok, health_reason = _wait_health_stable(target_sha)
+    if not health_ok:
+        return False, health_reason
+    return True, ""
 
 
 def _backup_runtime_changes(prev: str) -> str:
@@ -770,7 +846,7 @@ def main(argv: list[str] | None = None) -> int:
     write_state(
         {
             **base,
-            "status": "rolled_back" if rb_ok else "failed",
+            "status": "rolled_back" if rb_ok else "unhealthy",
             "from": prev[:12],
             "to": target[:12],
             "reason": reason if rb_ok else f"{reason}；回滚失败：{rb_reason}",
