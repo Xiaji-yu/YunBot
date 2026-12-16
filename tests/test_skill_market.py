@@ -17,6 +17,13 @@ from agentcore.skills.market import (
 )
 from agentcore.skills.registry import SkillRegistry
 
+
+def _admin_domain(name):
+    import importlib
+
+    return importlib.import_module(f"plugins.qq_agent_adapter.admin_{name}")
+
+
 MARKDOWN = """---
 name: Code-Reviewer
 description: 代码审查助手
@@ -211,15 +218,17 @@ class TestSkillCommand:
             raise FinishedException()
 
         monkeypatch.setattr(self.admin.market_cmd, "finish", fake_finish)
-        monkeypatch.setattr(self.admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(self.admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("skills"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("skills"), "is_superuser", lambda uid: True)
+        monkeypatch.setattr(
+            _admin_domain("skills"), "_live_registry", lambda: self.registry
+        )
 
     @pytest.fixture(autouse=True)
     def _setup(self, monkeypatch, tmp_path):
         self.admin = self._admin()
         monkeypatch.setenv("AGENT_SKILLS_DIR", str(tmp_path / "skills"))
         self.registry = SkillRegistry()
-        monkeypatch.setattr(self.admin, "_live_registry", lambda: self.registry)
 
     async def _run(self, text, group_id=None):
         with pytest.raises(FinishedException):
@@ -228,28 +237,26 @@ class TestSkillCommand:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("group_id", ["123", None])
     async def test_non_superuser_never_reaches_installer(self, monkeypatch, group_id):
-        admin = self._admin()
         calls = []
         self._stub(monkeypatch, calls)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: False)
+        monkeypatch.setattr(_admin_domain("skills"), "is_superuser", lambda uid: False)
 
         def boom(*a, **k):
             raise AssertionError("不应触达安装器")
 
-        monkeypatch.setattr(admin, "_get_installer", boom)
+        monkeypatch.setattr(_admin_domain("skills"), "_get_installer", boom)
         await self._run("/skill https://example.com/SKILL.md", group_id)
         assert calls == ["只有管理员能管理技能。"]
 
     @pytest.mark.asyncio
     async def test_group_admin_rejected_before_download(self, monkeypatch):
-        admin = self._admin()
         calls = []
         self._stub(monkeypatch, calls)
 
         async def boom(*a, **k):
             raise AssertionError("群聊不应触发下载")
 
-        monkeypatch.setattr(admin, "download_skill", boom)
+        monkeypatch.setattr(_admin_domain("skills"), "download_skill", boom)
         await self._run("/skill https://example.com/SKILL.md", "123")
         assert calls == ["技能管理只支持超级管理员私聊。"]
 
@@ -262,7 +269,7 @@ class TestSkillCommand:
         async def fake_download(url, skills_dir):
             return parse_skill_markdown(MARKDOWN)
 
-        monkeypatch.setattr(admin, "download_skill", fake_download)
+        monkeypatch.setattr(_admin_domain("skills"), "download_skill", fake_download)
         await self._run("/skill https://example.com/SKILL.md")
         skill = self.registry.skills["code_reviewer"]
         assert skill.permission == "private"
@@ -285,7 +292,7 @@ class TestSkillCommand:
         async def fake_download(url, skills_dir):
             return parse_skill_markdown(MARKDOWN)
 
-        monkeypatch.setattr(admin, "download_skill", fake_download)
+        monkeypatch.setattr(_admin_domain("skills"), "download_skill", fake_download)
         await self._run("/skill https://example.com/SKILL.md")
         assert "拒绝覆盖" in calls[0]
         assert installer.get("code_reviewer").prompt == "original local prompt"
@@ -296,14 +303,13 @@ class TestSkillCommand:
 
     @pytest.mark.asyncio
     async def test_public_group_install(self, monkeypatch):
-        admin = self._admin()
         calls = []
         self._stub(monkeypatch, calls)
 
         async def fake_download(url, skills_dir):
             return parse_skill_markdown(MARKDOWN)
 
-        monkeypatch.setattr(admin, "download_skill", fake_download)
+        monkeypatch.setattr(_admin_domain("skills"), "download_skill", fake_download)
         await self._run("/skill https://example.com/SKILL.md --public --group")
         skill = self.registry.skills["code_reviewer"]
         assert skill.permission == "public"
@@ -374,7 +380,7 @@ class TestSkillCommand:
         def boom(manifest):
             raise ValueError("同名冲突")
 
-        monkeypatch.setattr(admin, "download_skill", fake_download)
+        monkeypatch.setattr(_admin_domain("skills"), "download_skill", fake_download)
         monkeypatch.setattr(self.registry, "install", boom)
         await self._run("/skill https://example.com/SKILL.md")
         assert admin._get_installer(self._event("")).get("code_reviewer") is None

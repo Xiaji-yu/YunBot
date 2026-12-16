@@ -1222,7 +1222,7 @@ else:
             growth=growth,
         )
         # 成长确认命令（「确认成长 XXXXXX」）挂在 admin 模块上
-        admin.growth = growth
+        admin.set_growth(growth)
 
         # M10（REVIEW-de09478..workdir）：cron 必须用进程统一时区（agentcore.tz，
         # AGENT_SCHEDULER_TZ 可覆盖）。APScheduler 不传 timezone 时按宿主机

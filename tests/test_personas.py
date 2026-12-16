@@ -106,7 +106,7 @@ class TestPersonaCmdParse:
     def test_qq_persona_edit_has_pre_save_backup_guard(self):
         """M7（REVIEW-63f9444..858afcc）源码护栏：QQ 通道 edit 落盘前必须留改前备份。
 
-        admin.py 的 persona confirm 分支跑在 NoneBot 事件流里、无现成测试
+        admin_persona.py 的 persona confirm 分支跑在 NoneBot 事件流里、无现成测试
         夹具，退而以源码护栏钉住关键顺序：persona_backup_path 必须先于
         manager.save 出现（旧实现直接覆盖且回执谎称「备份见审计记录」——
         审计里只有 body_len）。web 侧同一套助手的行为级测试见 test_web_personas.py。
@@ -117,7 +117,7 @@ class TestPersonaCmdParse:
             Path(__file__).resolve().parents[1]
             / "plugins"
             / "qq_agent_adapter"
-            / "admin.py"
+            / "admin_persona.py"
         ).read_text(encoding="utf-8")
         start = src.index('action == "confirm"')
         block = src[start : src.index('action == "use"', start)]

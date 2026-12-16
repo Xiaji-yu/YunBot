@@ -10,6 +10,12 @@ import pytest
 from nonebot.exception import FinishedException
 
 
+def _admin_domain(name):
+    import importlib
+
+    return importlib.import_module(f"plugins.qq_agent_adapter.admin_{name}")
+
+
 @pytest.fixture(scope="module")
 def nb_driver():
     import nonebot
@@ -83,7 +89,7 @@ class TestConfirmDeleteRule:
 
         admin = _il.import_module("plugins.qq_agent_adapter.admin")
 
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("persona"), "is_allowed", lambda ev: True)
         assert admin._confirm_delete_rule(self._event("确认删除 ABC123"))
         assert not admin._confirm_delete_rule(self._event("确认删除短"))
         assert not admin._confirm_delete_rule(self._event("hello"))
@@ -94,7 +100,7 @@ class TestConfirmDeleteRule:
 
         admin = _il.import_module("plugins.qq_agent_adapter.admin")
 
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: False)
+        monkeypatch.setattr(_admin_domain("persona"), "is_allowed", lambda ev: False)
         assert not admin._confirm_delete_rule(self._event("确认删除 ABC123"))
 
 
@@ -123,7 +129,9 @@ class TestStatusLines:
             _agent_engine = FakeEngine()
             _agent_persona_manager = None
 
-        monkeypatch.setattr(admin, "_get_driver", lambda: FakeDriver())
+        monkeypatch.setattr(
+            _admin_domain("general"), "_get_driver", lambda: FakeDriver()
+        )
         monkeypatch.setenv("LLM_MODEL", "test-model-x")
 
         class FakeLLM:
@@ -155,7 +163,9 @@ class TestStatusLines:
             _agent_engine = None
             _agent_persona_manager = None
 
-        monkeypatch.setattr(admin, "_get_driver", lambda: FakeDriver())
+        monkeypatch.setattr(
+            _admin_domain("general"), "_get_driver", lambda: FakeDriver()
+        )
         monkeypatch.setenv("LLM_MODEL", "env-model-y")
         import sys
 
@@ -177,7 +187,9 @@ class TestStatusLines:
             _agent_engine = None
             _agent_persona_manager = None
 
-        monkeypatch.setattr(admin, "_get_driver", lambda: FakeDriver())
+        monkeypatch.setattr(
+            _admin_domain("general"), "_get_driver", lambda: FakeDriver()
+        )
         lines = admin._build_status_lines()
         assert "未初始化" in "\n".join(lines)
 
@@ -250,13 +262,13 @@ class TestChangeCommandRequiresSuperuser:
         admin = self._admin()
         calls = []
         self._stub_finish(monkeypatch, admin.reset, calls)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: False)
+        monkeypatch.setattr(_admin_domain("general"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("general"), "is_superuser", lambda uid: False)
 
         def _boom():
             raise AssertionError("非 superuser 不应触达会话重置逻辑")
 
-        monkeypatch.setattr(admin, "_get_driver", _boom)
+        monkeypatch.setattr(_admin_domain("general"), "_get_driver", _boom)
         with pytest.raises(FinishedException):
             await admin.handle_reset(self._event())
         assert calls == ["只有管理员能重置会话。"]
@@ -266,13 +278,13 @@ class TestChangeCommandRequiresSuperuser:
         admin = self._admin()
         calls = []
         self._stub_finish(monkeypatch, admin.reset, calls)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("general"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("general"), "is_superuser", lambda uid: True)
 
         class _Driver:
             _agent_memory = None  # 走到「无可清记忆」分支并正常结束
 
-        monkeypatch.setattr(admin, "_get_driver", lambda: _Driver())
+        monkeypatch.setattr(_admin_domain("general"), "_get_driver", lambda: _Driver())
         with pytest.raises(FinishedException):
             await admin.handle_reset(self._event())
         assert calls and "会话已重置" in calls[0]
@@ -282,8 +294,8 @@ class TestChangeCommandRequiresSuperuser:
         admin = self._admin()
         calls = []
         self._stub_finish(monkeypatch, admin.reset, calls)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("general"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("general"), "is_superuser", lambda uid: True)
 
         class _Memory:
             async def resolve_session(self, user_id, group_id):
@@ -295,7 +307,7 @@ class TestChangeCommandRequiresSuperuser:
         class _Driver:
             _agent_memory = _Memory()
 
-        monkeypatch.setattr(admin, "_get_driver", lambda: _Driver())
+        monkeypatch.setattr(_admin_domain("general"), "_get_driver", lambda: _Driver())
         with pytest.raises(FinishedException):
             await admin.handle_reset(self._event())
         assert ("reset", "session-1") in calls
@@ -305,14 +317,14 @@ class TestChangeCommandRequiresSuperuser:
         admin = self._admin()
         calls = []
         self._stub_finish(monkeypatch, admin.install_cmd, calls)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: False)
-        monkeypatch.setattr(admin, "CATALOG", {"boom": object()})
+        monkeypatch.setattr(_admin_domain("skills"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("skills"), "is_superuser", lambda uid: False)
+        monkeypatch.setattr(_admin_domain("skills"), "CATALOG", {"boom": object()})
 
         def _boom_installer(*a, **k):
             raise AssertionError("非 superuser 不应触达安装逻辑")
 
-        monkeypatch.setattr(admin, "_get_installer", _boom_installer)
+        monkeypatch.setattr(_admin_domain("skills"), "_get_installer", _boom_installer)
         with pytest.raises(FinishedException):
             await admin.handle_install(self._event(text="/skill install boom"))
         assert calls == ["只有管理员能安装技能。"]
@@ -322,13 +334,13 @@ class TestChangeCommandRequiresSuperuser:
         admin = self._admin()
         calls = []
         self._stub_finish(monkeypatch, admin.uninstall_cmd, calls)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: False)
+        monkeypatch.setattr(_admin_domain("skills"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("skills"), "is_superuser", lambda uid: False)
 
         def _boom_installer(*a, **k):
             raise AssertionError("非 superuser 不应触达卸载逻辑")
 
-        monkeypatch.setattr(admin, "_get_installer", _boom_installer)
+        monkeypatch.setattr(_admin_domain("skills"), "_get_installer", _boom_installer)
         with pytest.raises(FinishedException):
             await admin.handle_uninstall(self._event(text="/skill uninstall calc"))
         assert calls == ["只有管理员能卸载技能。"]
@@ -376,7 +388,7 @@ class TestHelpAndSkillsDisclosure:
         admin = self._admin()
         calls = []
         self._stub_finish(monkeypatch, admin.help_cmd, calls)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: False)
+        monkeypatch.setattr(_admin_domain("general"), "is_allowed", lambda ev: False)
         monkeypatch.delenv("SUPERUSERS", raising=False)
         monkeypatch.delenv("BLOCKED_USERS", raising=False)
         # is_blocked 内会读 NoneBot driver 的 superusers；测试里没有 driver，
@@ -400,8 +412,8 @@ class TestHelpAndSkillsDisclosure:
         admin = self._admin()
         calls = []
         self._stub_finish(monkeypatch, admin.skills_cmd, calls)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: False)
+        monkeypatch.setattr(_admin_domain("skills"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("skills"), "is_superuser", lambda uid: False)
 
         class _Reg:
             skills = {"calc": None, "log_tail": None, "run_shell": None}
@@ -409,7 +421,7 @@ class TestHelpAndSkillsDisclosure:
             def is_allowed(self, name, uid, gid):
                 return name == "calc"
 
-        monkeypatch.setattr(admin, "_live_registry", lambda: _Reg())
+        monkeypatch.setattr(_admin_domain("skills"), "_live_registry", lambda: _Reg())
         with pytest.raises(FinishedException):
             await admin.handle_skills(self._event(text="/skills"))
         listed = "\n".join(calls)
@@ -425,8 +437,8 @@ class TestHelpAndSkillsDisclosure:
         admin = self._admin()
         calls = []
         self._stub_finish(monkeypatch, admin.skills_cmd, calls)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("skills"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("skills"), "is_superuser", lambda uid: True)
 
         class _Reg:
             skills = {"calc": None, "log_tail": None}
@@ -434,7 +446,7 @@ class TestHelpAndSkillsDisclosure:
             def is_allowed(self, name, uid, gid):
                 return name == "calc"
 
-        monkeypatch.setattr(admin, "_live_registry", lambda: _Reg())
+        monkeypatch.setattr(_admin_domain("skills"), "_live_registry", lambda: _Reg())
         with pytest.raises(FinishedException):
             await admin.handle_skills(self._event(text="/skills"))
         listed = "\n".join(calls)
@@ -446,13 +458,13 @@ class TestHelpAndSkillsDisclosure:
         admin = self._admin()
         calls = []
         self._stub_finish(monkeypatch, admin.info_cmd, calls)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: False)
+        monkeypatch.setattr(_admin_domain("skills"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("skills"), "is_superuser", lambda uid: False)
 
         def _boom_installer(*a, **k):
             raise AssertionError("非 superuser 不应触达 manifest 读取")
 
-        monkeypatch.setattr(admin, "_get_installer", _boom_installer)
+        monkeypatch.setattr(_admin_domain("skills"), "_get_installer", _boom_installer)
         with pytest.raises(FinishedException):
             await admin.handle_info(self._event(text="/skill info log_tail"))
         assert calls == ["只有管理员能查看技能详情。"]
@@ -493,8 +505,8 @@ class TestKbDisabledGuardsDeleteM3:
             raise FinishedException()
 
         monkeypatch.setattr(admin.kb_cmd, "finish", fake_finish)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("kb"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("kb"), "is_superuser", lambda uid: True)
 
         class _DisabledKB:
             enabled = False
@@ -502,7 +514,7 @@ class TestKbDisabledGuardsDeleteM3:
             async def delete_source(self, sid):
                 raise AssertionError("关闭态下不应触达删除逻辑")
 
-        monkeypatch.setattr(admin, "_get_kb", lambda: _DisabledKB())
+        monkeypatch.setattr(_admin_domain("kb"), "_get_kb", lambda: _DisabledKB())
         with pytest.raises(FinishedException):
             await admin.handle_kb(self._event())
         assert calls and "已关闭" in calls[0]
@@ -543,7 +555,7 @@ class TestKbSearchMissHint:
             raise FinishedException()
 
         monkeypatch.setattr(admin.kb_cmd, "finish", fake_finish)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("kb"), "is_allowed", lambda ev: True)
 
         class _KB:
             enabled = True
@@ -551,7 +563,7 @@ class TestKbSearchMissHint:
             async def retrieve(self, query):
                 return []  # 零命中
 
-        monkeypatch.setattr(admin, "_get_kb", lambda: _KB())
+        monkeypatch.setattr(_admin_domain("kb"), "_get_kb", lambda: _KB())
 
     @pytest.mark.asyncio
     async def test_typo_subcommand_gets_suggestion(self, monkeypatch):
@@ -584,13 +596,13 @@ class TestKbSearchMissHint:
         calls = []
         seen = []
         self._patch(monkeypatch, admin, calls)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("kb"), "is_superuser", lambda uid: True)
 
         async def fake_start(kb, samples_dir, notify, *, confirm=False):
             seen.append(confirm)
             return "已在后台开始导入 0 个新文档"
 
-        monkeypatch.setattr(admin, "_start_samples_job", fake_start)
+        monkeypatch.setattr(_admin_domain("kb"), "_start_samples_job", fake_start)
 
         with pytest.raises(FinishedException):
             await admin.handle_kb(self._event("/kb/samples"))
@@ -605,13 +617,13 @@ class TestKbSearchMissHint:
         calls = []
         seen = []
         self._patch(monkeypatch, admin, calls)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("kb"), "is_superuser", lambda uid: True)
 
         async def fake_start(kb, samples_dir, notify, *, confirm=False):
             seen.append(confirm)
             return "已启动"
 
-        monkeypatch.setattr(admin, "_start_samples_job", fake_start)
+        monkeypatch.setattr(_admin_domain("kb"), "_start_samples_job", fake_start)
 
         with pytest.raises(FinishedException):
             await admin.handle_kb(self._event("/kb samples confirm"))
@@ -639,8 +651,8 @@ class TestKbSearchMissHint:
             captured["notify"] = notify
             return "已启动"
 
-        monkeypatch.setattr(admin, "_start_samples_job", fake_start)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("kb"), "_start_samples_job", fake_start)
+        monkeypatch.setattr(_admin_domain("kb"), "is_superuser", lambda uid: True)
 
         with pytest.raises(FinishedException):
             await admin.handle_kb(self._event("/kb samples"))
@@ -839,24 +851,30 @@ class TestGrowthConfirmRequiresSuperuser:
         import importlib
 
         admin = importlib.import_module("plugins.qq_agent_adapter.admin")
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)  # ACL 放过群成员
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: uid == "9001")
+        monkeypatch.setattr(
+            _admin_domain("growth"), "is_allowed", lambda ev: True
+        )  # ACL 放过群成员
+        monkeypatch.setattr(
+            _admin_domain("growth"), "is_superuser", lambda uid: uid == "9001"
+        )
         assert admin._growth_confirm_rule(self._event(12345)) is False
 
     def test_superuser_is_accepted(self, nb_driver, monkeypatch):
         import importlib
 
         admin = importlib.import_module("plugins.qq_agent_adapter.admin")
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: uid == "9001")
+        monkeypatch.setattr(_admin_domain("growth"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(
+            _admin_domain("growth"), "is_superuser", lambda uid: uid == "9001"
+        )
         assert admin._growth_confirm_rule(self._event(9001)) is True
 
     def test_self_message_still_filtered(self, nb_driver, monkeypatch):
         import importlib
 
         admin = importlib.import_module("plugins.qq_agent_adapter.admin")
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("growth"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("growth"), "is_superuser", lambda uid: True)
         assert admin._growth_confirm_rule(self._event(1)) is False  # self_id == 1
 
 
@@ -1069,9 +1087,11 @@ class TestGrowthCmdRule:
         import importlib
 
         admin = importlib.import_module("plugins.qq_agent_adapter.admin")
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("growth"), "is_allowed", lambda ev: True)
         monkeypatch.setattr(
-            admin, "is_superuser", lambda uid: uid == str(self.SUPERUSER)
+            _admin_domain("growth"),
+            "is_superuser",
+            lambda uid: uid == str(self.SUPERUSER),
         )
         return admin._growth_cmd_rule
 
@@ -1177,9 +1197,13 @@ class TestGrowthCmdHandler:
         import importlib
 
         admin = importlib.import_module("plugins.qq_agent_adapter.admin")
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: uid == self.SUPERUSER)
-        monkeypatch.setattr(admin, "_get_driver", lambda: _FakeDriver(memory))
+        monkeypatch.setattr(_admin_domain("growth"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(
+            _admin_domain("growth"), "is_superuser", lambda uid: uid == self.SUPERUSER
+        )
+        monkeypatch.setattr(
+            _admin_domain("growth"), "_get_driver", lambda: _FakeDriver(memory)
+        )
         sent = []
 
         async def fake_finish(msg=None, **kwargs):
@@ -1274,9 +1298,11 @@ class TestModelCmdRule:
         import importlib
 
         admin = importlib.import_module("plugins.qq_agent_adapter.admin")
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("model"), "is_allowed", lambda ev: True)
         monkeypatch.setattr(
-            admin, "is_superuser", lambda uid: uid == str(self.SUPERUSER)
+            _admin_domain("model"),
+            "is_superuser",
+            lambda uid: uid == str(self.SUPERUSER),
         )
         return admin._model_cmd_rule
 
@@ -1368,9 +1394,11 @@ class TestModelCmdHandler:
         from plugins.qq_agent_adapter import model_switch
 
         admin = importlib.import_module("plugins.qq_agent_adapter.admin")
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("model"), "is_allowed", lambda ev: True)
         monkeypatch.setattr(
-            admin, "is_superuser", lambda uid: superuser and uid == self.SUPERUSER
+            _admin_domain("model"),
+            "is_superuser",
+            lambda uid: superuser and uid == self.SUPERUSER,
         )
         calls = {}
 
@@ -1436,8 +1464,10 @@ class TestModelCmdHandler:
         from plugins.qq_agent_adapter import model_switch
 
         admin = importlib.import_module("plugins.qq_agent_adapter.admin")
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: uid == self.SUPERUSER)
+        monkeypatch.setattr(_admin_domain("model"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(
+            _admin_domain("model"), "is_superuser", lambda uid: uid == self.SUPERUSER
+        )
 
         async def boom(spec, *, by_uid):
             raise RuntimeError("probe down")
@@ -1510,13 +1540,13 @@ class TestSkillListCommand:
         admin = self._admin()
         calls = []
         self._stub_finish(monkeypatch, admin.list_cmd, calls)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: False)
+        monkeypatch.setattr(_admin_domain("skills"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("skills"), "is_superuser", lambda uid: False)
 
         def _boom_installer(*a, **k):
             raise AssertionError("非 superuser 不应触达已安装列表查询")
 
-        monkeypatch.setattr(admin, "_get_installer", _boom_installer)
+        monkeypatch.setattr(_admin_domain("skills"), "_get_installer", _boom_installer)
         with pytest.raises(FinishedException):
             await admin.handle_list(self._event())
         assert calls == ["只有管理员能查看已安装技能列表。"]
@@ -1526,12 +1556,12 @@ class TestSkillListCommand:
         admin = self._admin()
         calls = []
         self._stub_finish(monkeypatch, admin.list_cmd, calls)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: False)
+        monkeypatch.setattr(_admin_domain("skills"), "is_allowed", lambda ev: False)
 
         def _boom_installer(*a, **k):
             raise AssertionError("未授权用户不应触达已安装列表查询")
 
-        monkeypatch.setattr(admin, "_get_installer", _boom_installer)
+        monkeypatch.setattr(_admin_domain("skills"), "_get_installer", _boom_installer)
         with pytest.raises(FinishedException):
             await admin.handle_list(self._event())
         assert calls == ["无权限"], calls
@@ -1541,8 +1571,8 @@ class TestSkillListCommand:
         admin = self._admin()
         calls = []
         self._stub_finish(monkeypatch, admin.list_cmd, calls)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("skills"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("skills"), "is_superuser", lambda uid: True)
         d = self._skills_dir(tmp_path, monkeypatch)
 
         with pytest.raises(FinishedException):
@@ -1554,8 +1584,8 @@ class TestSkillListCommand:
         admin = self._admin()
         calls = []
         self._stub_finish(monkeypatch, admin.list_cmd, calls)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("skills"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("skills"), "is_superuser", lambda uid: True)
         d = self._skills_dir(tmp_path, monkeypatch)
         (d / "translator.yaml").write_text(
             "name: translator\ndescription: 中英互译专家\ntype: prompt\n"
@@ -1583,8 +1613,8 @@ class TestSkillListCommand:
         admin = self._admin()
         calls = []
         self._stub_finish(monkeypatch, admin.list_cmd, calls)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("skills"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("skills"), "is_superuser", lambda uid: True)
         d = self._skills_dir(tmp_path, monkeypatch, name="mine")
         other = tmp_path / "other"
         other.mkdir()
@@ -1670,10 +1700,10 @@ class TestPersonaGroupCommand:
         admin = self._admin()
         calls = []
         self._stub_finish(monkeypatch, admin.persona_cmd, calls)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: False)
+        monkeypatch.setattr(_admin_domain("persona"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("persona"), "is_superuser", lambda uid: False)
         driver, memory, _ = self._driver(monkeypatch, tmp_path)
-        monkeypatch.setattr(admin, "_get_driver", lambda: driver)
+        monkeypatch.setattr(_admin_domain("persona"), "_get_driver", lambda: driver)
 
         with caplog.at_level(logging.WARNING, logger="plugins.qq_agent_adapter.admin"):
             # 不抛 FinishedException：静默 return
@@ -1691,10 +1721,10 @@ class TestPersonaGroupCommand:
         admin = self._admin()
         calls = []
         self._stub_finish(monkeypatch, admin.persona_cmd, calls)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("persona"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("persona"), "is_superuser", lambda uid: True)
         driver, memory, _ = self._driver(monkeypatch, tmp_path)
-        monkeypatch.setattr(admin, "_get_driver", lambda: driver)
+        monkeypatch.setattr(_admin_domain("persona"), "_get_driver", lambda: driver)
 
         with pytest.raises(FinishedException):
             await admin.handle_persona(
@@ -1709,10 +1739,10 @@ class TestPersonaGroupCommand:
         admin = self._admin()
         calls = []
         self._stub_finish(monkeypatch, admin.persona_cmd, calls)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("persona"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("persona"), "is_superuser", lambda uid: True)
         driver, memory, _ = self._driver(monkeypatch, tmp_path)
-        monkeypatch.setattr(admin, "_get_driver", lambda: driver)
+        monkeypatch.setattr(_admin_domain("persona"), "_get_driver", lambda: driver)
 
         await memory.set_group_persona("999", "group_x")
         with pytest.raises(FinishedException):
@@ -1725,10 +1755,10 @@ class TestPersonaGroupCommand:
         admin = self._admin()
         calls = []
         self._stub_finish(monkeypatch, admin.persona_cmd, calls)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("persona"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("persona"), "is_superuser", lambda uid: True)
         driver, memory, _ = self._driver(monkeypatch, tmp_path)
-        monkeypatch.setattr(admin, "_get_driver", lambda: driver)
+        monkeypatch.setattr(_admin_domain("persona"), "_get_driver", lambda: driver)
 
         await memory.set_group_persona("999", "group_x")
         with pytest.raises(FinishedException):
@@ -1741,10 +1771,10 @@ class TestPersonaGroupCommand:
         admin = self._admin()
         calls = []
         self._stub_finish(monkeypatch, admin.persona_cmd, calls)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: False)
+        monkeypatch.setattr(_admin_domain("persona"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("persona"), "is_superuser", lambda uid: False)
         driver, memory, _ = self._driver(monkeypatch, tmp_path)
-        monkeypatch.setattr(admin, "_get_driver", lambda: driver)
+        monkeypatch.setattr(_admin_domain("persona"), "_get_driver", lambda: driver)
 
         with pytest.raises(FinishedException):
             await admin.handle_persona(self._event("/persona use group_x"))
@@ -1756,10 +1786,10 @@ class TestPersonaGroupCommand:
         admin = self._admin()
         calls = []
         self._stub_finish(monkeypatch, admin.persona_cmd, calls)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("persona"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("persona"), "is_superuser", lambda uid: True)
         driver, memory, _ = self._driver(monkeypatch, tmp_path)
-        monkeypatch.setattr(admin, "_get_driver", lambda: driver)
+        monkeypatch.setattr(_admin_domain("persona"), "_get_driver", lambda: driver)
 
         with pytest.raises(FinishedException):
             await admin.handle_persona(self._event("/persona use nope", group_id="999"))
@@ -1816,7 +1846,9 @@ class TestTwoFaCommandPrivacy:
         import importlib as _il
 
         admin = _il.import_module("plugins.qq_agent_adapter.admin")
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: uid == self.SUPERUSER)
+        monkeypatch.setattr(
+            _admin_domain("general"), "is_superuser", lambda uid: uid == self.SUPERUSER
+        )
         calls = []
 
         async def fake_finish(msg=None, **kw):
