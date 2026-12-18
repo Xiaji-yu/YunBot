@@ -376,7 +376,7 @@ def _reminder_tick_seconds() -> int:
     return max(5, value)
 
 
-async def _init_memory(db_url: str, dim: int):
+async def _init_memory(db_url: str, dim: int, *, dim_verified: bool = False):
     """初始化存储：**迁移/版本错误 fail-closed**，其余 PG 故障回退内存。
 
     schema 版本高于代码、checksum 不符或有破坏性迁移待执行时，继续跑（无论连 PG
@@ -394,7 +394,7 @@ async def _init_memory(db_url: str, dim: int):
 
     if not db_url:
         return InMemoryMemoryStore()
-    memory = PgMemoryStore(db_url, dim=dim)
+    memory = PgMemoryStore(db_url, dim=dim, dim_verified=dim_verified)
     try:
         await memory.init()
     except MigrationError as exc:
@@ -951,7 +951,10 @@ else:
 
         import yaml
 
-        from agentcore.embedding import load_embedding_client_from_env
+        from agentcore.embedding import (
+            dim_is_verified,
+            load_embedding_client_from_env,
+        )
         from agentcore.loop.engine import AgentEngine
         from agentcore.skills.registry import get_shared_llm_client
 
@@ -1014,22 +1017,29 @@ else:
             embedding_dim = await asyncio.wait_for(
                 embedding.probe_dim(), timeout=_probe_timeout_seconds()
             )
+            # 只有探测真的成功（或本地确定性来源）才算"维度可信"；回落值不得
+            # 用于破坏性维度迁移（TRUNCATE facts/kb_chunks），见 schema_repair。
+            dim_verified = dim_is_verified(getattr(embedding, "dim_source", None))
         except TimeoutError:
             embedding_dim = embedding.dim
+            dim_verified = False
             logger.warning(
-                "embedding probe 超时（>%ss），回退配置维度 dim=%s；不阻塞启动",
+                "embedding probe 超时（>%ss），回退配置维度 dim=%s；不阻塞启动"
+                "（维度未证实：禁止破坏性维度迁移）",
                 _probe_timeout_seconds(),
                 embedding_dim,
             )
         except Exception:
             embedding_dim = embedding.dim
+            dim_verified = False
             logger.exception(
-                "embedding probe failed, fallback dim=%s; facts recall may degrade",
+                "embedding probe failed, fallback dim=%s; facts recall may degrade"
+                "（维度未证实：禁止破坏性维度迁移）",
                 embedding_dim,
             )
 
         db_url = os.getenv("DATABASE_URL", "")
-        memory = await _init_memory(db_url, embedding_dim)
+        memory = await _init_memory(db_url, embedding_dim, dim_verified=dim_verified)
         # 群发言统计（/发言榜、/词云 + 周报）：opt-in，默认关闭。
         # store 挂 driver 供命令与 web 只读页查询；collector 供停机 flush。
         stats_store, stats_collector = await _init_group_stats(db_url)

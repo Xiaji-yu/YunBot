@@ -251,6 +251,64 @@ async def test_facts_detailed_delete_clear_contract(store):
 
 
 @pytest.mark.asyncio
+async def test_facts_detailed_offset_contract(store):
+    """分页契约：/memory 只列 20 条，第 21 条起必须能翻页定位并删除。
+
+    双实现必须同口径：不重不漏、越界为空、负 offset 归零、不得跨用户/跨会话。
+    """
+    sid = await store.resolve_session("u1", "g1")
+    other_sid = await store.resolve_session("u1", None)
+    for i in range(5):
+        await store.save_fact("u1", f"事实{i}", onehot(i), session_id=sid)
+    await store.save_fact("u1", "私聊事实", onehot(7), session_id=other_sid)
+    await store.save_fact("u2", "别人的事实", onehot(7), session_id=sid)
+
+    page1 = await store.list_facts_detailed("u1", limit=2, session_id=sid)
+    page2 = await store.list_facts_detailed("u1", limit=2, session_id=sid, offset=2)
+    page3 = await store.list_facts_detailed("u1", limit=2, session_id=sid, offset=4)
+    cursor_page2 = await store.list_facts_detailed(
+        "u1", limit=2, session_id=sid, before_id=page1[-1]["id"]
+    )
+
+    assert [d["content"] for d in page1] == ["事实4", "事实3"], "最新优先"
+    assert [d["content"] for d in cursor_page2] == ["事实2", "事实1"], (
+        "before_id 必须与 offset 翻页同口径（严格早于游标）"
+    )
+    assert [d["content"] for d in page2] == ["事实2", "事实1"]
+    assert [d["content"] for d in page3] == ["事实0"]
+    seen = [d["content"] for page in (page1, page2, page3) for d in page]
+    assert len(seen) == len(set(seen)) == 5, "分页不重不漏"
+
+    assert (
+        await store.list_facts_detailed("u1", limit=2, session_id=sid, offset=99) == []
+    )
+    assert [
+        d["content"]
+        for d in await store.list_facts_detailed(
+            "u1", limit=1, session_id=sid, offset=-5
+        )
+    ] == ["事实4"], "负 offset 归零"
+    assert (
+        await store.list_facts_detailed("u1", limit=0, session_id=sid, offset=1) == []
+    )
+    assert [
+        d["content"] for d in await store.list_facts_detailed("u2", limit=5, offset=0)
+    ] == ["别人的事实"], "offset 不得越用户：u2 只看得到自己的"
+    assert [
+        d["content"]
+        for d in await store.list_facts_detailed(
+            "u1", limit=5, offset=0, session_id=sid
+        )
+    ] == ["事实4", "事实3", "事实2", "事实1", "事实0"], "offset 不得越过会话作用域"
+    assert [
+        d["content"]
+        for d in await store.list_facts_detailed(
+            "u1", limit=5, offset=0, session_id=other_sid
+        )
+    ] == ["私聊事实"]
+
+
+@pytest.mark.asyncio
 async def test_recall_facts_contract(store):
     sid = await store.resolve_session("u1", "g1")
     await store.save_fact("u1", "喜欢猫", onehot(0), source="chat", session_id=sid)

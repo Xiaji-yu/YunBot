@@ -915,3 +915,144 @@ class TestEnvLoaderRobustness:
         client = load_embedding_client_from_env()
         assert client.dim == 100000
         assert client.batch == 1
+
+
+# ==========================================================================
+# 记忆删除任务：维度来源必须可判定（热更 fail-closed 的前提）
+#
+# probe_dim 失败会静默回落配置维度。旧实现里这个"猜出来的维度"与真实探测到的
+# 维度不可区分，一旦 AGENT_MIGRATE_VECTOR=1 就会把 facts/kb_chunks TRUNCATE
+# 到错误维度——热更/重启即清空已有记忆。dim_source + dim_is_verified 让
+# schema_repair 能拒绝在维度未证实时做破坏性迁移。
+# ==========================================================================
+
+
+class TestDimSource:
+    def test_fresh_remote_client_is_unverified(self):
+        from agentcore.embedding import dim_is_verified
+
+        client = EmbeddingClient(base_url="https://api.test", api_key="k", dim=2048)
+        assert client.dim_source == "unverified"
+        assert dim_is_verified(client.dim_source) is False
+
+    @pytest.mark.asyncio
+    async def test_local_probe_marks_config(self):
+        """未配置远程：本地确定性 hash 维度就是配置维度，可用于破坏性迁移。"""
+        from agentcore.embedding import dim_is_verified
+
+        client = EmbeddingClient(dim=1024)
+        assert await client.probe_dim() == 1024
+        assert client.dim_source == "config"
+        assert dim_is_verified(client.dim_source) is True
+
+    @pytest.mark.asyncio
+    async def test_remote_probe_success_marks_probe(self, monkeypatch):
+        from agentcore.embedding import dim_is_verified
+
+        async def fake_remote(self, texts, **_kw):
+            return [[0.0] * 64]
+
+        monkeypatch.setattr(EmbeddingClient, "_remote_embed", fake_remote)
+        client = EmbeddingClient(base_url="https://api.test", api_key="k", dim=2048)
+        assert await client.probe_dim() == 64
+        assert client.dim_source == "probe"
+        assert dim_is_verified(client.dim_source) is True
+
+    @pytest.mark.asyncio
+    async def test_remote_probe_failure_marks_fallback(self, monkeypatch):
+        """探测失败回落配置维度：必须标成未证实，破坏性迁移要据此拒绝。"""
+        from agentcore.embedding import dim_is_verified
+
+        async def boom(self, texts, **_kw):
+            raise httpx.ConnectError("down")
+
+        monkeypatch.setattr(EmbeddingClient, "_remote_embed", boom)
+        client = EmbeddingClient(base_url="https://api.test", api_key="k", dim=2048)
+        assert await client.probe_dim() == 2048
+        assert client.dim_source == "fallback"
+        assert dim_is_verified(client.dim_source) is False
+
+    @pytest.mark.asyncio
+    async def test_remote_probe_empty_result_marks_fallback(self, monkeypatch):
+        """远程返回空：维度同样未证实（不能当成"探测成功"）。"""
+        from agentcore.embedding import dim_is_verified
+
+        async def empty(self, texts, **_kw):
+            return []
+
+        monkeypatch.setattr(EmbeddingClient, "_remote_embed", empty)
+        client = EmbeddingClient(base_url="https://api.test", api_key="k", dim=2048)
+        assert await client.probe_dim() == 2048
+        assert client.dim_source == "fallback"
+        assert dim_is_verified(client.dim_source) is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"data": [{"index": 0, "embedding": "abcdefgh"}]},
+            {"data": [{"index": 0, "embedding": {}}]},
+            {"data": [{"index": 0, "embedding": []}]},
+            {"data": [{"index": 0, "embedding": [1.0, float("nan")]}]},
+            {"data": [{"index": 0, "embedding": [1.0, "x"]}]},
+            {
+                "data": [
+                    {"index": 0, "embedding": [1.0]},
+                    {"index": 1, "embedding": [1.0, 2.0]},
+                ]
+            },
+            {"data": []},
+            {"data": "not-a-list"},
+        ],
+        ids=[
+            "string",
+            "object",
+            "empty",
+            "nan",
+            "non-numeric",
+            "ragged",
+            "empty-data",
+            "bad-data",
+        ],
+    )
+    async def test_malformed_remote_probe_marks_fallback(self, payload):
+        """REVIEW-410762e..workdir H1：畸形响应不得被标成已验证维度。"""
+        from agentcore.embedding import dim_is_verified
+
+        def handler(_request):
+            return httpx.Response(200, json=payload)
+
+        client = EmbeddingClient(base_url="https://api.test", api_key="k", dim=2048)
+        client._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            assert await client.probe_dim() == 2048
+            assert client.dim_source == "fallback"
+            assert dim_is_verified(client.dim_source) is False
+        finally:
+            await client.aclose()
+
+    @pytest.mark.asyncio
+    async def test_malformed_remote_embed_fails_loudly(self):
+        """正常 embed 路径同样不能把字符串/对象响应当成向量返回。"""
+
+        def handler(_request):
+            return httpx.Response(
+                200,
+                json={"data": [{"index": 0, "embedding": "abcdefgh"}]},
+            )
+
+        client = EmbeddingClient(base_url="https://api.test", api_key="k", dim=8)
+        client._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            with pytest.raises(RuntimeError, match="invalid embedding"):
+                await client.embed_many(["hello"])
+        finally:
+            await client.aclose()
+
+    def test_dim_is_verified_rejects_unknown_values(self):
+        from agentcore.embedding import dim_is_verified
+
+        for bad in (None, "", "unverified", "fallback", "probe-failed", "PROBE"):
+            assert dim_is_verified(bad) is False, bad
+        assert dim_is_verified("probe") is True
+        assert dim_is_verified("config") is True

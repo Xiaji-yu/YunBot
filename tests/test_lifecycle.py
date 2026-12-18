@@ -578,16 +578,21 @@ class TestInitMemoryFallback:
     async def test_pg_init_success_returns_pg(self, monkeypatch):
         from plugins.qq_agent_adapter import _init_memory
 
+        captured = {}
+
         class FakePg:
             def __init__(self, *a, **kw):
-                pass
+                captured.update(kw)
 
             async def init(self):
                 pass
 
         monkeypatch.setattr("agentcore.memory.store.PgMemoryStore", FakePg)
-        memory = await _init_memory("postgresql://x", dim=64)
+        memory = await _init_memory("postgresql://x", dim=64, dim_verified=True)
         assert isinstance(memory, FakePg)
+        assert captured == {"dim": 64, "dim_verified": True}, (
+            "REVIEW-410762e..workdir L3：启动必须传播探测验证状态"
+        )
 
     @pytest.mark.asyncio
     async def test_no_db_url_returns_inmemory(self):
