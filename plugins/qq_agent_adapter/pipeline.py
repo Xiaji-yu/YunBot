@@ -64,6 +64,9 @@ from .wakewords import strip_wake_word
 logger = logging.getLogger(__name__)
 
 _MAX_QUOTED_TEXT = 300
+# 线上 2026-12-19：用户常引用“对原帖的总结”，只取一层会丢掉结论指向的对象。
+# 递归取引用链，但限制层数并记录已访问 id，防止畸形消息形成无限链/环。
+_MAX_NESTED_QUOTE_DEPTH = 3
 # NapCat 把引用消息的图片段文本化后的占位痕迹（正文里没有它就不是图消息）
 _IMAGE_PLACEHOLDER_RE = re.compile(r"\[图片\]|\[CQ:image")
 
@@ -582,6 +585,107 @@ async def _at_names_for(bot, group_id, segs) -> dict[str, str]:
     return await resolve_at_names(bot, group_id, ids)
 
 
+def _nested_reply_ids(segs) -> list[str]:
+    """取出段列表中的 reply id（兼容 CQ 字符串与分段对象）。"""
+    ids: list[str] = []
+    for seg in _coerce_segments(segs):
+        kind, data = _seg_info(seg)
+        if kind == "reply":
+            value = str(data.get("id") or "").strip()
+            if value and value not in ids:
+                ids.append(value)
+    return ids
+
+
+async def _expand_nested_quotes(
+    segs,
+    bot,
+    group_id=None,
+    user_id=None,
+    message_type=None,
+    depth: int = 0,
+    seen: frozenset[str] = frozenset(),
+) -> tuple[str, list[MediaItem], list[dict]]:
+    """递归展开引用中的引用，返回应插在当前引用正文前的上下文。
+
+    所有结果仍由调用方放进同一个不可信围栏；深度和已访问 id 双重限界，
+    避免平台回传的环状/超长引用链耗尽请求预算。
+    """
+    if bot is None or depth >= _MAX_NESTED_QUOTE_DEPTH:
+        return "", [], []
+    parts: list[str] = []
+    images: list[MediaItem] = []
+    files: list[dict] = []
+    for reply_id in _nested_reply_ids(segs):
+        if reply_id in seen:
+            continue
+        quoted = await resolve_quoted_media(
+            bot,
+            reply_id,
+            group_id=group_id,
+            user_id=user_id,
+            message_type=message_type,
+            include_raw=True,
+        )
+        nested_segs = quoted.get("message") or []
+        child_text, child_images, child_files = await _expand_nested_quotes(
+            nested_segs,
+            bot,
+            group_id=group_id,
+            user_id=user_id,
+            message_type=message_type,
+            depth=depth + 1,
+            seen=seen | {reply_id},
+        )
+        own_text = quoted.get("text") or ""
+        if not (own_text or child_text):
+            continue
+        sender_desc = _quoted_sender_desc(quoted.get("sender"))
+        label = f"（引用链：{sender_desc}）" if sender_desc else "（引用链）"
+        block = "\n".join(
+            part
+            for part in (child_text, f"{label}\n{own_text}" if own_text else "")
+            if part
+        )
+        parts.append(block)
+        for image in child_images + (quoted.get("images") or []):
+            if image.kind == "image" and all(image.key != item.key for item in images):
+                images.append(image)
+        for file in child_files + (quoted.get("files") or []):
+            if file not in files:
+                files.append(file)
+    return "\n\n".join(parts), images, files
+
+
+async def _prepend_nested_quotes(
+    text: str,
+    images: list[MediaItem],
+    files: list[dict],
+    segs,
+    bot,
+    group_id=None,
+    user_id=None,
+    message_type=None,
+) -> tuple[str, list[MediaItem], list[dict]]:
+    """把嵌套引用上下文拼到当前引用正文前，并合并其媒体。"""
+    nested_text, nested_images, nested_files = await _expand_nested_quotes(
+        segs, bot, group_id, user_id, message_type
+    )
+    merged_images = list(images)
+    for image in nested_images:
+        if all(image.key != item.key for item in merged_images):
+            merged_images.append(image)
+    merged_files = list(files)
+    for file in nested_files:
+        if file not in merged_files:
+            merged_files.append(file)
+    return (
+        "\n\n".join(part for part in (nested_text, text) if part),
+        merged_images,
+        merged_files,
+    )
+
+
 async def _resolve_reply(
     event, bot, group_id=None
 ) -> tuple[str, list[MediaItem], list[dict]]:
@@ -643,13 +747,24 @@ async def _resolve_reply(
                         reply_id,
                         len(g_imgs),
                     )
-                    return (quoted.get("text") or text), g_imgs, files
+                    return await _prepend_nested_quotes(
+                        quoted.get("text") or text,
+                        images + g_imgs,
+                        files,
+                        segs,
+                        bot,
+                        group_id,
+                        user_id,
+                        message_type,
+                    )
                 # get_msg 也无图（旧消息被 NapCat 文本化后无法还原）：
                 # build_payload 会在引用上下文里显式告知模型引导用户重发
                 logger.info(
                     "引用文本带图片占位，get_msg 兜底仍未取得图片：id=%s", reply_id
                 )
-            return text, images, files
+            return await _prepend_nested_quotes(
+                text, images, files, segs, bot, group_id, user_id, message_type
+            )
         # M12：适配器解析出的段为空/不可识别时，本地其实还有一份原始 CQ 串
         # （实测形如 '[CQ:file,file=shot.jpg]'，此前从未被使用）。先解析它，
         # 能取到内容就不必再打一次 get_msg。
@@ -670,7 +785,16 @@ async def _resolve_reply(
                     len(raw_text),
                     len(raw_images),
                 )
-                return raw_text, raw_images, raw_files
+                return await _prepend_nested_quotes(
+                    raw_text,
+                    raw_images,
+                    raw_files,
+                    raw_segs,
+                    bot,
+                    group_id,
+                    user_id,
+                    message_type,
+                )
         # M13：段里只有 forward（合并转发的 resid）→ 二段解析拿正文
         fwd_id = extract_forward_id(segs) or extract_forward_id(raw_segs)
         if fwd_id:
@@ -693,12 +817,23 @@ async def _resolve_reply(
         group_id=group_id,
         user_id=user_id,
         message_type=message_type,
+        include_raw=True,
     )
     text = quoted.get("text", "")
     images = quoted.get("images", [])
     files = quoted.get("files") or []
-    if text or images or files:
-        return text, images, files
+    quoted_segs = quoted.get("message") or []
+    if text or images or files or _nested_reply_ids(quoted_segs):
+        return await _prepend_nested_quotes(
+            text,
+            images,
+            files,
+            quoted_segs,
+            bot,
+            group_id,
+            user_id,
+            message_type,
+        )
     # M13：get_msg 对被转发消息同样只回 forward 段，按其中的 id 二段解析
     fwd_id = quoted.get("forward_id") or ""
     if fwd_id:

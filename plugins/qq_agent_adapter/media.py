@@ -818,8 +818,12 @@ async def resolve_quoted_media(
     group_id=None,
     user_id=None,
     message_type=None,
+    include_raw: bool = False,
 ) -> dict:
     """通过 get_msg 取被引用消息的内容与图片。异常返回空结构。
+
+    ``include_raw=True`` 时额外返回 ``sender`` 与解析后的 ``message`` 段，供
+    pipeline 递归展开嵌套引用；默认不返回，保持既有调用方契约不变。
 
     ``forward_id`` 非空表示**被引用的是一条合并转发**：段里只有 ``forward``
     （resid），正文要再调 ``get_forward_msg`` 才拿得到。线上实测（2026-09-21）：
@@ -859,6 +863,9 @@ async def resolve_quoted_media(
     result["images"] = images[:max_images]
     result["files"] = file_segments(segs)
     result["forward_id"] = extract_forward_id(segs) or ""
+    if include_raw:
+        result["sender"] = _as_dict(data.get("sender"))
+        result["message"] = segs
     if not result["text"] and not result["images"] and not result["forward_id"]:
         # 定位「引用群文件图片」等形状的直接证据；只记形状不记内容（隐私约束 M4）
         logger.warning(
