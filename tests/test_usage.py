@@ -7,6 +7,12 @@ import pytest
 import agentcore.tz as tz_mod
 
 
+def _admin_domain(name):
+    import importlib
+
+    return importlib.import_module(f"plugins.qq_agent_adapter.admin_{name}")
+
+
 @pytest.fixture(scope="module")
 def nb_driver():
     import nonebot
@@ -283,8 +289,8 @@ class TestUsageHandlerOffload:
             return await real_to_thread(fn, *args, **kwargs)
 
         monkeypatch.setattr(admin.asyncio, "to_thread", spy_to_thread)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("usage"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("usage"), "is_superuser", lambda uid: True)
 
         class _B:
             def today(self):
@@ -347,8 +353,8 @@ class TestUsageHandlerOffload:
         admin = self._admin()
         calls = []
 
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("usage"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("usage"), "is_superuser", lambda uid: True)
 
         def boom(_table, **kw):
             raise RuntimeError("pillow exploded")
@@ -396,8 +402,8 @@ class TestUsageHandlerOffload:
     async def test_ledger_read_failure_replies_error(self, nb_driver, monkeypatch):
         admin = self._admin()
         calls = []
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("usage"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("usage"), "is_superuser", lambda uid: True)
 
         def boom():
             raise RuntimeError("ledger broken")
@@ -498,7 +504,7 @@ class TestHelpRenderOffloaded:
             return await real(fn, *a, **kw)
 
         monkeypatch.setattr(admin.asyncio, "to_thread", spy)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("general"), "is_allowed", lambda ev: True)
 
         calls = []
 
@@ -688,8 +694,8 @@ class TestNonAdminRouteVisibility:
         b = CostBudget(root=tmp_path)
         b.record("chat", 10, 5, model="m", route="private:456789")
 
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: False)
+        monkeypatch.setattr(_admin_domain("usage"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("usage"), "is_superuser", lambda uid: False)
         monkeypatch.setattr("agentcore.budget.get_budget", lambda: b)
         # 渲染必然失败 → 直接回退文本，便于检查文本内容
         monkeypatch.setattr(
@@ -749,8 +755,8 @@ class TestNonAdminRouteVisibility:
         b = CostBudget(root=tmp_path)
         b.record("chat", 10, 5, model="m", route="group:456")
 
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("usage"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("usage"), "is_superuser", lambda uid: True)
         monkeypatch.setattr("agentcore.budget.get_budget", lambda: b)
         monkeypatch.setattr(
             "agentcore.render.table.render_table_png", lambda *a, **k: None

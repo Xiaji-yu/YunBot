@@ -24,6 +24,12 @@ from agentcore.scheduler.push import (
 )
 
 
+def _admin_domain(name):
+    import importlib
+
+    return importlib.import_module(f"plugins.qq_agent_adapter.admin_{name}")
+
+
 class _FakeSink:
     """测试桩：outcome 三态（"sent"/"failed"/"uncertain"）+ 旧布尔接口。"""
 
@@ -716,13 +722,13 @@ class TestPushAdminCommand:
             raise FinishedException()
 
         monkeypatch.setattr(admin.push_cmd, "finish", fake_finish)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: False)
+        monkeypatch.setattr(_admin_domain("push"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("push"), "is_superuser", lambda uid: False)
 
         def _boom():
             raise AssertionError("非管理员不应触达推送服务")
 
-        monkeypatch.setattr(admin, "_get_push", _boom)
+        monkeypatch.setattr(_admin_domain("push"), "_get_push", _boom)
 
         class _Ev:
             def get_message(self):
@@ -749,8 +755,8 @@ class TestPushAdminCommand:
             raise FinishedException()
 
         monkeypatch.setattr(admin.push_cmd, "finish", fake_finish)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("push"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("push"), "is_superuser", lambda uid: True)
 
         store = InMemoryMemoryStore()
         service, _sink, _llm = _service(store)
@@ -766,7 +772,7 @@ class TestPushAdminCommand:
             def get_user_id(self):
                 return "10000"
 
-        monkeypatch.setattr(admin, "_get_push", lambda: service)
+        monkeypatch.setattr(_admin_domain("push"), "_get_push", lambda: service)
 
         with pytest.raises(FinishedException):
             await admin.handle_push(_Ev("/push list"))
@@ -798,9 +804,9 @@ class TestPushAdminCommand:
             raise FinishedException()
 
         monkeypatch.setattr(admin.push_cmd, "finish", fake_finish)
-        monkeypatch.setattr(admin, "is_allowed", lambda ev: True)
-        monkeypatch.setattr(admin, "is_superuser", lambda uid: True)
-        monkeypatch.setattr(admin, "_get_push", lambda: None)
+        monkeypatch.setattr(_admin_domain("push"), "is_allowed", lambda ev: True)
+        monkeypatch.setattr(_admin_domain("push"), "is_superuser", lambda uid: True)
+        monkeypatch.setattr(_admin_domain("push"), "_get_push", lambda: None)
 
         class _Ev:
             def get_message(self):
