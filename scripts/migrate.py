@@ -80,28 +80,34 @@ def _probe_timeout_seconds() -> float:
     return value if value > 0 else 10.0
 
 
-async def _resolve_dim() -> int:
+async def _resolve_dim() -> tuple[int, bool]:
     """与运行时同源解析维度：探测 provider 的真实输出维度。
 
     只读 `EMBEDDING_DIM` 会与运行时分叉——运行时用 ``probe_dim()``（远程模型
     实际维度为准），CLI 用配置值；两者不一致时 `up/repair --allow-destructive`
     会把表 TRUNCATE 到**错误维度**（REVIEW-ee39c8e..e55cab5 M4）。探测失败由
     ``probe_dim`` 内部回落配置维度，这里再兜一层超时。
+
+    返回 ``(dim, verified)``：``verified`` 只在探测真正成功（或本地确定性来源）
+    时为 True。回落/超时的维度一律未证实——破坏性维度迁移会 TRUNCATE
+    facts/kb_chunks，绝不能按猜出来的维度执行（记忆删除任务的热更安全闸门）。
     """
     try:
-        from agentcore.embedding import load_embedding_client_from_env
+        from agentcore.embedding import dim_is_verified, load_embedding_client_from_env
 
         client = load_embedding_client_from_env()
-        return await asyncio.wait_for(
+        dim = await asyncio.wait_for(
             client.probe_dim(), timeout=_probe_timeout_seconds()
         )
+        return int(dim), dim_is_verified(getattr(client, "dim_source", None))
     except Exception as exc:
         value = _config_dim()
         print(
-            f"⚠ embedding 维度探测失败（{type(exc).__name__}），使用配置维度 {value}",
+            f"⚠ embedding 维度探测失败（{type(exc).__name__}），使用配置维度 {value}"
+            "（维度未证实：破坏性维度迁移将被拒绝）",
             file=sys.stderr,
         )
-        return value
+        return value, False
 
 
 async def _pool(url: str):
@@ -150,15 +156,20 @@ async def _status(url: str) -> None:
 
 
 async def _up(url: str, allow_destructive: bool) -> None:
-    dim = await _resolve_dim()
+    dim, dim_verified = await _resolve_dim()
     pool = await _pool(url)
     try:
         result = await migrate(pool, dim=dim, allow_destructive=allow_destructive)
         repaired = await repair_schema(
-            pool, dim=dim, allow_destructive=allow_destructive
+            pool,
+            dim=dim,
+            allow_destructive=allow_destructive,
+            dim_verified=dim_verified,
         )
     finally:
         await pool.close()
+    # 被拒绝时 stdout 不能先出现成功字样；退出码为 1，避免巡检 wrapper 误记成功。
+    _report_blocked(repaired)
     if result.applied:
         print("✅ 已应用：" + ", ".join(result.applied))
     else:
@@ -171,15 +182,36 @@ async def _up(url: str, allow_destructive: bool) -> None:
 
 
 async def _repair(url: str, allow_destructive: bool) -> None:
-    dim = await _resolve_dim()
+    dim, dim_verified = await _resolve_dim()
     pool = await _pool(url)
     try:
         repaired = await repair_schema(
-            pool, dim=dim, allow_destructive=allow_destructive
+            pool,
+            dim=dim,
+            allow_destructive=allow_destructive,
+            dim_verified=dim_verified,
         )
     finally:
         await pool.close()
+    _report_blocked(repaired)
     print("✅ 修复完成：" + str(repaired))
+
+
+def _report_blocked(repaired: dict) -> None:
+    """破坏性 vector 维度迁移被拒时必须非零退出，且 stdout 不得先报成功。"""
+    blocked = repaired.get("vector_blocked") or []
+    if not blocked:
+        return
+    print(
+        "❌ 维度迁移被拒绝（"
+        + ", ".join(blocked)
+        + "）：运行期维度未证实（探测失败/超时/畸形响应回落的配置值）。\n"
+        "   为避免按错误维度 TRUNCATE 清空已有数据，未执行 vector TRUNCATE/ALTER；"
+        "会话合并、事实去重、唯一索引与 HNSW 等修复步骤仍可能已执行。\n"
+        "   请先修复 embedding 服务端点，确认探测成功后再次运行 up/repair。",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
 
 
 def _create(name: str) -> None:

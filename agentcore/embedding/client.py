@@ -29,6 +29,81 @@ DEFAULT_EMBED_BATCH = 10  # 单次请求的文本条数上限：DashScope 等服
 DEFAULT_EMBED_TIMEOUT = 30.0  # 单次请求超时（秒）；本地 CPU 推理需要调大
 DEFAULT_EMBED_PROGRESS_EVERY = 200  # 每嵌入多少块打一条进度日志（0 = 关闭）
 
+# 维度来源（dim_source）：破坏性 schema 迁移（TRUNCATE + ALTER）只有在维度
+# **已证实**时才能执行——探测失败回落配置维度时，那只是"猜出来的维度"，
+# 拿它去改列类型会把 facts/kb_chunks 清空到错误维度（热更/重启即丢记忆）。
+DIM_SOURCE_UNVERIFIED = "unverified"  # 从未探测过
+DIM_SOURCE_PROBE = "probe"  # 远程探测成功，维度来自真实输出
+DIM_SOURCE_CONFIG = "config"  # 未配置远程：本地确定性 hash 维度 = 配置维度
+DIM_SOURCE_FALLBACK = "fallback"  # 探测失败/返回空：回落配置维度，未证实
+
+
+def dim_is_verified(source: str | None) -> bool:
+    """该维度来源是否可信到可以执行破坏性维度迁移。"""
+    return source in (DIM_SOURCE_PROBE, DIM_SOURCE_CONFIG)
+
+
+def _parse_embedding_response(data: object, expected_count: int) -> list[list[float]]:
+    """严格解析 OpenAI 兼容 embeddings 响应。
+
+    REVIEW-410762e..workdir H1：过去直接 ``list(item["embedding"])``，字符串会
+    变成字符列表、空列表会变成零维向量，均可能被 ``probe_dim`` 误标为已证实。
+    维度来源会决定是否允许 TRUNCATE+ALTER，所以响应契约必须在信任前验证。
+    """
+    if not isinstance(data, dict):
+        raise RuntimeError("embeddings API returned a non-object JSON response")
+    items = data.get("data")
+    if not isinstance(items, list) or len(items) != expected_count:
+        raise RuntimeError(
+            "embeddings API returned an invalid data list: "
+            f"expected {expected_count} item(s), got {type(items).__name__}"
+        )
+
+    indexed: list[tuple[int, list[float]]] = []
+    seen_indexes: set[int] = set()
+    real_dim: int | None = None
+    for position, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise RuntimeError("embeddings API returned a non-object data item")
+        index = item.get("index", position)
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise RuntimeError("embeddings API returned a non-integer item index")
+        if index in seen_indexes:
+            raise RuntimeError(
+                f"embeddings API returned a duplicate item index: {index}"
+            )
+        seen_indexes.add(index)
+
+        embedding = item.get("embedding")
+        if not isinstance(embedding, (list, tuple)) or not embedding:
+            raise RuntimeError(
+                f"embeddings API returned an invalid embedding for item {index}"
+            )
+        vector: list[float] = []
+        for value in embedding:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+            ):
+                raise RuntimeError(
+                    f"embeddings API returned a non-finite/non-numeric value "
+                    f"for item {index}"
+                )
+            vector.append(float(value))
+        if real_dim is None:
+            real_dim = len(vector)
+        elif len(vector) != real_dim:
+            raise RuntimeError(
+                "embeddings API returned vectors with inconsistent dimensions"
+            )
+        indexed.append((index, vector))
+
+    indexed.sort(key=lambda pair: pair[0])
+    if [index for index, _ in indexed] != list(range(expected_count)):
+        raise RuntimeError("embeddings API returned non-contiguous item indexes")
+    return [vector for _, vector in indexed]
+
 
 class EmbeddingDimensionError(RuntimeError):
     """远端向量维度与运行期/库 schema 不一致，必须停止写入而不是静默污染。"""
@@ -49,6 +124,9 @@ class EmbeddingClient:
         self.api_key = (api_key or "").strip()
         self.model = (model or "").strip() or "text-embedding-3-small"
         self.dim = int(dim or DEFAULT_DIM)
+        # 维度来源：只有 probe_dim() 真的拿到远程输出（或本地确定性模式）才算证实。
+        # 破坏性维度迁移（schema_repair）据此拒绝在"猜出来的维度"上 TRUNCATE。
+        self.dim_source = DIM_SOURCE_UNVERIFIED
         self.batch = max(1, int(batch)) if batch is not None else DEFAULT_EMBED_BATCH
         # 本地 CPU 推理（如 Ollama + bge-m3）单批可达数十秒：超时太紧会让大文件
         # 导入**每一批**都 ReadTimeout（且 httpx 的 str(exc) 为空串，日志里看不出
@@ -143,20 +221,35 @@ class EmbeddingClient:
         M2：探测**单次尝试**（``retry_count=0``）。旧实现走批量退避预算，
         embedding 不可达时 `on_startup` 里的这一次 await 会被挂 ~15 分钟
         （5×60s 退避 + 5×超时），与"不阻塞启动"的声称正好相反。
+
+        ``dim_source`` 记录这个维度是探测到的还是回落来的：调用方（启动路径 /
+        migrate CLI）必须用 ``dim_is_verified`` 判断能否据此做破坏性 schema 迁移。
         """
         if self._remote:
             try:
                 vecs = await self._remote_embed(["ping"], retry_count=0)
             except Exception as exc:
+                self.dim_source = DIM_SOURCE_FALLBACK
                 logger.warning(
                     "embedding probe 失败（%s），回退配置维度 dim=%s；"
-                    "运行期首次调用会再试远程",
+                    "运行期首次调用会再试远程（维度未证实，禁止破坏性维度迁移）",
                     type(exc).__name__,
                     self.dim,
                 )
                 return self.dim
             if vecs:
                 self.dim = len(vecs[0])
+                self.dim_source = DIM_SOURCE_PROBE
+            else:
+                # 远程返回空：没有任何真实输出可依据，同样按"未证实"处理
+                self.dim_source = DIM_SOURCE_FALLBACK
+                logger.warning(
+                    "embedding probe 返回空结果，回退配置维度 dim=%s（维度未证实，"
+                    "禁止破坏性维度迁移）",
+                    self.dim,
+                )
+            return self.dim
+        self.dim_source = DIM_SOURCE_CONFIG
         return self.dim
 
     async def embed_many(
@@ -449,11 +542,11 @@ class EmbeddingClient:
                 raise RuntimeError(
                     f"embeddings API returned invalid JSON: {log_text(resp.text, 300)}"
                 ) from exc
+            # 维度来源会决定是否允许破坏性 schema 迁移：先验证响应契约，再记账。
+            vectors = _parse_embedding_response(data, len(batch))
             # M7 成本预算：embedding 用量（total_tokens）按日累计
             record_embedding_usage(data.get("usage"), model=self.model)
-            items = data.get("data") or []
-            ordered = sorted(items, key=lambda it: it.get("index", 0))
-            return [list(it["embedding"]) for it in ordered]
+            return vectors
 
     # ---------- 本地降级：字符/双字符 bag hashing ----------
     # 说明：无 EMBEDDING_API_KEY 时的兜底方案，仅近似「词面重叠」，

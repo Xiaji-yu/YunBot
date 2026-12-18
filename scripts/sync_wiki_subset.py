@@ -290,7 +290,7 @@ async def main(*, site: str = "", dry_run: bool = False, prune: bool = False) ->
     with open(cfg_path, encoding="utf-8") as f:
         config = yaml.safe_load(f) or {}
 
-    from agentcore.embedding import load_embedding_client_from_env
+    from agentcore.embedding import dim_is_verified, load_embedding_client_from_env
     from agentcore.memory.store import InMemoryMemoryStore, PgMemoryStore
     from agentcore.skills.wiki_lookup import SITES, enabled_sites
 
@@ -307,10 +307,11 @@ async def main(*, site: str = "", dry_run: bool = False, prune: bool = False) ->
         dim = await embedding.probe_dim()
     except Exception:
         dim = getattr(embedding, "dim", 2048)
+    dim_verified = dim_is_verified(getattr(embedding, "dim_source", None))
 
     db_url = os.getenv("DATABASE_URL", "")
     if db_url:
-        memory = PgMemoryStore(db_url, dim=dim)
+        memory = PgMemoryStore(db_url, dim=dim, dim_verified=dim_verified)
         await memory.init()
     else:
         memory = InMemoryMemoryStore()

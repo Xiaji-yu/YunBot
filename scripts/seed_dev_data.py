@@ -255,10 +255,14 @@ def _dt(ts: float) -> datetime:
     return datetime.fromtimestamp(float(ts), tz=UTC)
 
 
-async def _seed(url: str, dim: int, data: dict, *, truncate: bool) -> None:
+async def _seed(
+    url: str, dim: int, data: dict, *, truncate: bool, dim_verified: bool = True
+) -> None:
     from agentcore.memory.store import PgMemoryStore
 
-    store = PgMemoryStore(url, dim=dim)
+    # 开发库 seed 的维度由 --dim / EMBEDDING_DIM 显式给定，调用方已通过库名闸门；
+    # 这里显式传递，避免 PgMemoryStore 默认 False 把开发seed也当成未证实。
+    store = PgMemoryStore(url, dim=dim, dim_verified=dim_verified)
     await store.init()
     try:
         async with store.pool.acquire() as conn:
@@ -427,7 +431,7 @@ def main(argv: list[str] | None = None) -> int:
         f"kb={len(data['kb_sources'])}/{len(data['kb_chunks'])}"
     )
     print(f"[tiers] {tier_counts(data['facts'], data['now'])}")
-    asyncio.run(_seed(url, dim, data, truncate=args.truncate))
+    asyncio.run(_seed(url, dim, data, truncate=args.truncate, dim_verified=True))
     print("[done] 合成数据已写入（事实 source=dev_seed，便于清理）")
     return 0
 

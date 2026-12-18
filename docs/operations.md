@@ -652,6 +652,14 @@ embedding client 并 `probe_dim()`（远程模型以真实输出为准，探测�
 `EMBEDDING_DIM`）。CLI 不再直接读 `EMBEDDING_DIM`——否则远程实际维度与配置不一致时，
 `--allow-destructive` 会把表 TRUNCATE 到错误维度。`status` 不联网，只用于展示/校验。
 
+**维度未证实 = 拒绝破坏性迁移（2026-12-17）**：`probe_dim()` 回落配置值（探测失败 / 超时 /
+返回空向量）时，修复步骤即使拿到 `--allow-destructive` + `AGENT_MIGRATE_VECTOR=1` 也
+**不执行** vector 维度的 TRUNCATE/ALTER，只打 ERROR 并在结果里给出 `vector_blocked`；
+会话合并、事实去重、唯一索引与 HNSW 等其他修复步骤仍可能已执行。CLI 在这种情况下
+以退出码 1 结束（stdout 不会先打印成功）并提示先让探测成功。判定依据是 `agentcore.embedding.dim_is_verified()`
+（只有远程探测成功 `probe` 与未配置远程的本地模式 `config` 算证实）。运行时启动路径
+（`plugins/qq_agent_adapter/__init__.py`）与 CLI 用同一判定，探测超时同样按未证实处理。
+
 Runner 的五条硬保证：
 
 | 保证 | 行为 |
@@ -664,8 +672,9 @@ Runner 的五条硬保证：
 
 **修复步骤与版本分离**：合并历史重复会话、补唯一索引、vector 维度迁移、HNSW 索引
 这些操作每次都幂等重试（`schema_repair.py`），不占版本号；其中会清空维度不匹配表的分支
-同样受 `allow_destructive` 门控。**TRUNCATE 与 ALTER 在同一事务内**（ALTER 失败时
-表不会被清空），DDL 均带 `lock_timeout=30s`，不会无限期排在别人的长事务后面。
+受 `allow_destructive` **与** `dim_verified` 双重门控（见上）。**TRUNCATE 与 ALTER 在同一
+事务内**（ALTER 失败时表不会被清空），DDL 均带 `lock_timeout=30s`，不会无限期排在别人的
+长事务后面。
 
 **和备份/恢复的关系**：
 

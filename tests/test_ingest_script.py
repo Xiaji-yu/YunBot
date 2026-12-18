@@ -29,6 +29,48 @@ def mod():
     return _load_script()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "verified"),
+    [("probe", True), ("fallback", False)],
+)
+async def test_pg_store_receives_probe_verification(
+    mod, monkeypatch, tmp_path, source, verified
+):
+    """REVIEW-410762e..workdir M6：探测结果必须传播到 PgMemoryStore。"""
+    import agentcore.embedding as embedding
+    import agentcore.memory.store as memory_store
+
+    captured = {}
+
+    class _Client:
+        dim = 8
+        dim_source = source
+
+        async def probe_dim(self):
+            return 8
+
+    class _Store:
+        def __init__(self, url, **kwargs):
+            captured["url"] = url
+            captured.update(kwargs)
+
+        async def init(self):
+            pass
+
+    monkeypatch.setattr(embedding, "load_embedding_client_from_env", lambda: _Client())
+    monkeypatch.setattr(memory_store, "PgMemoryStore", _Store)
+    monkeypatch.setattr(mod, "load_dotenv", lambda *args, **kwargs: None)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://unused/dev")
+    monkeypatch.setattr(mod, "SAMPLES_DIR", tmp_path)
+
+    with pytest.raises(SystemExit) as exc:
+        await mod.main()
+    assert exc.value.code == 0
+    assert captured["dim"] == 8
+    assert captured["dim_verified"] is verified
+
+
 class _FakeKB:
     """只记录调用顺序的假知识库。"""
 

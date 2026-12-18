@@ -360,12 +360,21 @@ class BaseMemoryStore(ABC):
 
     @abstractmethod
     async def list_facts_detailed(
-        self, user_id: str, limit: int = 100, session_id: str | None = None
+        self,
+        user_id: str,
+        limit: int = 100,
+        session_id: str | None = None,
+        *,
+        offset: int = 0,
+        before_id: int | None = None,
     ) -> list[dict]:
         """列出事实的完整信息（最新优先）。
 
         返回 ``[{"id", "content", "source", "created_at"}]``；id 用于删除，
         created_at 为 epoch 秒。``limit`` 非正 → 空列表（与 ``list_facts`` 同口径）。
+        ``offset`` 跳过最新优先序列的前 N 条（负值按 0 处理），用于兼容直接跳页；
+        作用域（user_id / session_id）不因 offset 改变。``before_id`` 给定时只返回
+        严格早于该 id 的事实，供并发写入/删除下做稳定游标翻页。
         """
         raise NotImplementedError
 
@@ -904,12 +913,22 @@ class InMemoryMemoryStore(BaseMemoryStore):
         return [f["content"] for f in reversed(items)][:limit]
 
     async def list_facts_detailed(
-        self, user_id: str, limit: int = 100, session_id: str | None = None
+        self,
+        user_id: str,
+        limit: int = 100,
+        session_id: str | None = None,
+        *,
+        offset: int = 0,
+        before_id: int | None = None,
     ) -> list[dict]:
         if limit <= 0:
             return []
         items = self._facts_in_scope(user_id, session_id)
+        if before_id is not None:
+            ceiling = int(before_id)
+            items = [fact for fact in items if int(fact["id"]) < ceiling]
         self._ensure_fact_meta(items)
+        start = max(0, int(offset or 0))
         return [
             {
                 "id": int(f["id"]),
@@ -918,7 +937,7 @@ class InMemoryMemoryStore(BaseMemoryStore):
                 "created_at": float(f.get("created_at") or 0.0),
             }
             for f in reversed(items)
-        ][:limit]
+        ][start : start + limit]
 
     async def delete_fact(
         self, user_id: str, fact_id: int, session_id: str | None = None
@@ -1469,10 +1488,13 @@ class InMemoryMemoryStore(BaseMemoryStore):
 class PgMemoryStore(BaseMemoryStore):
     """M1+：PostgreSQL + pgvector 持久化。"""
 
-    def __init__(self, db_url: str, dim: int = 2048):
+    def __init__(self, db_url: str, dim: int = 2048, *, dim_verified: bool = False):
         self.db_url = db_url
         self.pool = None
         self.dim = int(dim or 2048)
+        # 维度是否可信（探测成功 / 本地确定性来源）。默认 False：未证实的维度
+        # 不得用于 TRUNCATE+ALTER 式的破坏性维度迁移（见 schema_repair）。
+        self.dim_verified = bool(dim_verified)
 
     @property
     def _pool(self) -> asyncpg.Pool:
@@ -1501,7 +1523,18 @@ class PgMemoryStore(BaseMemoryStore):
         result = await migrate(self._pool, dim=self.dim)
         if result.applied:
             logger.info("schema migrations applied: %s", ", ".join(result.applied))
-        repaired = await repair_schema(self._pool, dim=self.dim)
+        repaired = await repair_schema(
+            self._pool, dim=self.dim, dim_verified=self.dim_verified
+        )
+        if repaired.get("vector_blocked"):
+            logger.error(
+                "schema repair: destructive vector TRUNCATE/ALTER refused for %s "
+                "(runtime dim %s is not verified); other repair steps "
+                "(session merge, fact dedupe, unique indexes, HNSW) may already "
+                "have run",
+                ", ".join(repaired["vector_blocked"]),
+                self.dim,
+            )
         if repaired.get("skipped"):
             logger.warning(
                 "schema repair skipped: another instance holds the migration lock"
@@ -1854,19 +1887,36 @@ class PgMemoryStore(BaseMemoryStore):
         return [r["content"] for r in rows]
 
     async def list_facts_detailed(
-        self, user_id: str, limit: int = 100, session_id: str | None = None
+        self,
+        user_id: str,
+        limit: int = 100,
+        session_id: str | None = None,
+        *,
+        offset: int = 0,
+        before_id: int | None = None,
     ) -> list[dict]:
         if limit <= 0:
             return []
-        scope_sql, params = _session_scope_sql(session_id, first_index=3)
+        scope_sql, params = _session_scope_sql(session_id, first_index=2)
+        where = ["user_id=$1"]
+        query_params: list[object] = [user_id]
+        scope_clause = scope_sql.strip().removeprefix("AND ")
+        if scope_clause:
+            where.append(scope_clause)
+            query_params.extend(params)
+        if before_id is not None:
+            where.append(f"id < ${len(query_params) + 1}")
+            query_params.append(int(before_id))
+        limit_index = len(query_params) + 1
+        offset_index = limit_index + 1
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 f"SELECT id, content, source, created_at FROM facts "
-                f"WHERE user_id=$1 {scope_sql}"
-                "ORDER BY id DESC LIMIT $2",
-                user_id,
+                f"WHERE {' AND '.join(where)} "
+                f"ORDER BY id DESC LIMIT ${limit_index} OFFSET ${offset_index}",
+                *query_params,
                 int(limit),
-                *params,
+                max(0, int(offset or 0)),
             )
         return [
             {

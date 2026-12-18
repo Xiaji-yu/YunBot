@@ -12,7 +12,7 @@
 | `EMBEDDING_BASE_URL` / `_API_KEY` / `_MODEL` / `_DIM` | 选配（留空降级本地 hash） | 空 / 空 / `text-embedding-3-small` / `2048` | 语义向量 |
 | `EMBEDDING_BATCH` / `_TIMEOUT` | 选配 | `10` / `30` | 批大小 / 单请求超时 |
 | `EMBEDDING_RETRY_COUNT` / `_BASE_DELAY` / `_INTERACTIVE_RETRY_COUNT` / `_INTERACTIVE_BUDGET` / `_PROBE_TIMEOUT` | 选配 | `5` / `60` / `1` / `30` / `10` | 远程 embedding 退避与探测 |
-| `AGENT_MIGRATE_VECTOR` | 选配 | `0` | 向量列维度迁移 |
+| `AGENT_MIGRATE_VECTOR` | 选配 | `0` | 向量列维度迁移（仅在维度已证实为模型真实输出时才会执行） |
 | `AGENT_KB_ENABLED` | 选配（默认开） | `1` | 知识库总开关 |
 | `AGENT_KB_MAX_CHUNKS_PER_SOURCE` | 选配 | `1000` | 单来源块数上限 |
 | `AGENT_KB_SAMPLES_CONFIRM_MB` / `_CHUNKS` | 选配 | `50` / `20000` | 批量导入二次确认门 |
@@ -41,6 +41,8 @@ EMBEDDING_TIMEOUT=30      # 单次请求超时（秒）；纯 CPU 推理必须�
 
 启动会探测模型真实维度并按此建表。**若库中已有 vector 列的维度与模型不一致**：默认只打告警、不改库（避免悄悄清空记忆）；确认可接受清空 `facts`/`kb_chunks` 后，设 `AGENT_MIGRATE_VECTOR=1` 才会执行 TRUNCATE + ALTER 迁移（有数据丢失风险）。
 
+**维度未证实时一律拒绝破坏性迁移（2026-12-17）**：只有探测**真的拿到远程模型输出**（或未配置远程、合法的本地 hash 模式）时维度才算证实；探测失败、超时、返回空向量而回落到 `EMBEDDING_DIM` 的情况下，即使设了 `AGENT_MIGRATE_VECTOR=1`，修复步骤也**只打 ERROR、不执行 vector 维度的 TRUNCATE/ALTER**，并在结果里报告 `vector_blocked`。注意：这不代表数据库完全未动——会话合并、事实去重、唯一索引和 HNSW 等修复步骤仍可能已执行。理由：回落到配置值意味着"我们并不知道模型真实维度"，此时清表改维度等于用猜测值毁掉已有记忆——热更/重启期间探测抖动（网络、限流、模型服务重启）就会触发这条路径。运维要先让探测成功（`python scripts/migrate.py status` 只读；`up` / `repair` 会重新探测），再显式执行破坏性迁移。
+
 **更换向量模型的弊端（重要）**：
 
 - 向量是「模型相关」的：库里旧事实的 embedding 由旧模型算出，换新模型后，新查询向量与旧向量**不在同一语义空间**，召回相似度会失真（不报错，但"召回不准"）
@@ -49,7 +51,7 @@ EMBEDDING_TIMEOUT=30      # 单次请求超时（秒）；纯 CPU 推理必须�
 - **维度一致** → 不需要迁移，两条路任选：
   1. **不管它（推荐）**：旧记忆随新事实逐步稀释，过渡期召回略差，无需任何操作
   2. **清空重积累**：`docker exec -it yunbot-db-1 psql -U qqagent -d qqagent -c "DELETE FROM facts;"`（丢掉已积累事实，重新告诉它）
-- **维度不一致** → 必须走上面的 `AGENT_MIGRATE_VECTOR=1` 迁移，且会**清空** facts/kb_chunks
+- **维度不一致** → 必须走上面的 `AGENT_MIGRATE_VECTOR=1` 迁移，且会**清空** facts/kb_chunks（前提是维度已证实；探测失败回落配置值时会被拒绝，见上）
 - embedding 远程故障的分诊（评审复盘 P1 落地）：
   - **429 限流 / 5xx / 超时 / 断连** → **退避重试**（默认重试 5 次、间隔按
     `60s×次数` 线性递增，可用 `EMBEDDING_RETRY_COUNT` / `EMBEDDING_RETRY_BASE_DELAY`
@@ -92,18 +94,42 @@ EMBEDDING_TIMEOUT=30      # 单次请求超时（秒）；纯 CPU 推理必须�
 **自助查看与删除（`/memory`）**：任何有 ACL 权限的用户都能管理**自己的**事实，没有
 管理员全局查看/删除入口：
 
-- `/memory`：列出**当前会话**（这个私聊 / 这个群）最近 20 条（`#id` + 保留档位
-  「热/温/冷」+ 来源 + 摘要，按最新优先）；群里的回显不会带出私聊或其他群的事实正文。
-  档位只是观测：冷档仍可查看、仍可删除，不等于「已遗忘」
+- `/memory` 或 `/memory <页码>`：列出**当前会话**（这个私聊 / 这个群）的事实，每页 20 条
+  （`#id` + 保留档位「热/温/冷」+ 来源 + 摘要，按最新优先）；群里的回显不会带出私聊或
+  其他群的事实正文。档位只是观测：冷档仍可查看、仍可删除，不等于「已遗忘」。
+  **第 21 条起用 `/memory 2`、`/memory 3`… 翻页**（别名同效：`/memory list 2`、`/memory ls 2`），
+  每页带「下一页 / 上一页」提示；页码必须是正整数、上限 1000 页，非法或越界只回提示、
+  不产生任何副作用。翻页同样限定在当前会话与本人范围内
 - `/memory forget <id>`：删除当前会话的一条（id 来自列表；只能删自己的，跨用户/跨会话均失败）
 - `/memory clear`：清空自己的**全部**事实（跨全部会话——这是本人行使「删除我的数据」的
   出口，不回显任何内容）。需两段确认：先发指令拿到
   6 位确认码，2 分钟内回 `/memory clear <码>` 才执行；确认码一次性、过期作废，
   存储失败时确认码保留到 TTL 结束（可重试）
 
-存储层对应 `list_facts_detailed` / `delete_fact` / `clear_facts`，双实现由
-`tests/test_store_contract.py` 锁定（`user_id` 是删除的硬约束）。运维侧仍可用
+**删除是硬删除，不可恢复**：`forget` / `clear` 直接 `DELETE` 掉 `facts` 行，没有回收站、
+没有软删标记。原因有两条：① `facts` 上有 `(user_id, COALESCE(session_id,0), content)` 唯一
+索引，软删行会让同一句事实再也存不进去；② 启动修复步骤 `_dedupe_facts` 会按
+「同用户 + 同会话 + 同内容」删掉较大 id 的行，软删行会与它互相打架。要找回只能靠备份
+（`scripts/backup_db.py`）。
+
+**`clear` 的边界（别把它当成"删除我的全部数据"）**：它只删 `facts` 表里本人的长期事实，
+**不删**对话消息（`messages`）、滚动摘要（`sessions.summary`）、群人格（`group_persona`）、
+知识库（`kb_*`）、归档与已有备份。回执会说明「清空的是执行那一刻之前的记忆；正在处理中的
+对话稍后可能写入新记忆」——抽取与清空并发时，晚于清空落库的事实不会被这次清空带走，
+需要的话再清一次。
+
+**审计**：`forget`（命中与未命中都记）与 `clear` 成功后写 `agentcore/diagnostics` 的
+`memory_forget` / `memory_clear` 事件，字段只有 `user_label`（`用户 #<24 位随机字母>`，
+同进程内对同一用户稳定、不能从 QQ 号离线枚举；重启后变化，不是持久匿名化保证）、
+`fact_id` / `removed`、`hit`、`scope`——**不记正文、不记 QQ 号、不记 session_id**。
+审计失败只打日志，不影响用户操作。diagnostics 只保留进程内最近 50 条事件，重启清零，
+超过 50 条会淘汰最早记录，不适合当作长期审计账本。
+
+存储层对应 `list_facts_detailed`（带 `offset` / `before_id`，双实现） / `delete_fact` / `clear_facts`，
+由 `tests/test_store_contract.py` 锁定（`user_id` 是删除的硬约束）。运维侧仍可用
 SQL 批量清理（见上），但单个用户自助操作优先用 `/memory`，避免误删他人数据。
+Web 面目前**没有**记忆删除入口（只有只读的星云视图），管理员全局删除同样不做——
+跨用户删除一旦上线就要配套收窄 Web 读面与权限评审，属于独立议题。
 
 **导出当前会话（`/export`）**：仅 superuser 可用（私聊或白名单群均可触发）。
 导出目标严格等于命令所在的当前会话，只包含该会话的 `user` / `assistant` 对话，
