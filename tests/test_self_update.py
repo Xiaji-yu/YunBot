@@ -6,9 +6,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
+import sys
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -482,6 +486,49 @@ class TestSchemaRollbackGuard:
         assert "迁移账本已变化" in state["reason"]
 
 
+class TestSchemaVersions:
+    def test_generated_code_executes_and_reads_versions(self, monkeypatch, tmp_path):
+        """真实执行生成的源码，避免分号拼接语法错误被 mock 掩盖。"""
+        (tmp_path / ".env").write_text("", encoding="utf-8")
+        py = tmp_path / ".venv" / "bin" / "python"
+        py.parent.mkdir(parents=True)
+        py.write_text("", encoding="utf-8")
+        monkeypatch.setattr(update, "ROOT", tmp_path)
+        monkeypatch.setenv("DATABASE_URL", "postgresql://test")
+
+        class FakeConnection:
+            async def fetch(self, query):
+                assert "schema_migrations" in query
+                return [{"version": "0001"}, {"version": "0002"}]
+
+            async def close(self):
+                return None
+
+        async def fake_connect(dsn):
+            assert dsn == "postgresql://test"
+            return FakeConnection()
+
+        dotenv = types.ModuleType("dotenv")
+        dotenv.load_dotenv = lambda _path: None
+        asyncpg = types.ModuleType("asyncpg")
+        asyncpg.connect = fake_connect
+        monkeypatch.setitem(sys.modules, "dotenv", dotenv)
+        monkeypatch.setitem(sys.modules, "asyncpg", asyncpg)
+
+        def fake_run(argv, **_kwargs):
+            assert argv[0] == str(py)
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                exec(
+                    compile(argv[2], "<schema-versions>", "exec"),
+                    {"__name__": "__main__"},
+                )
+            return _proc(stdout=stdout.getvalue())
+
+        monkeypatch.setattr(update, "_run", fake_run)
+        assert update._schema_versions() == ("0001", "0002")
+
+
 class TestHealthStable:
     @staticmethod
     def _clock():
@@ -514,6 +561,8 @@ class TestHealthStable:
         outcomes = [True, True, False, True, True]
 
         def probe(_sha, **_kw):
+            if not outcomes:
+                return False, "boom"
             return outcomes.pop(0), "boom" if not outcomes else ""
 
         ok, reason = update._wait_health_stable(
@@ -525,6 +574,50 @@ class TestHealthStable:
         )
         assert not ok
         assert "健康未连续稳定" in reason
+
+    def test_waits_for_first_healthy_sample_before_starting_window(self):
+        """启动延迟不应吃掉稳定窗：前几次探测失败后还要等满稳定期。"""
+        state, clock, tick = self._clock()
+        outcomes = [False] * 5 + [True] * 3
+
+        def probe(_sha, **_kw):
+            return outcomes.pop(0), "boom" if not outcomes else ""
+
+        ok, reason = update._wait_health_stable(
+            "abc123",
+            stable_sec=2,
+            clock=clock,
+            sleep=tick,
+            probe=probe,
+        )
+        assert ok, reason
+        assert state["now"] == 7.0
+
+    def test_slow_successful_probe_does_not_shorten_final_timeout(self):
+        """慢但成功的探测不能被剩余窗口压缩成 TimeoutExpired。"""
+        state = {"now": 0.0}
+
+        def clock():
+            return state["now"]
+
+        def sleep(_seconds):
+            state["now"] += 1.0
+
+        def probe(_sha, *, timeout):
+            if timeout + 1e-9 < 0.4:
+                state["now"] += timeout
+                return False, "TimeoutExpired"
+            state["now"] += 0.4
+            return True, ""
+
+        ok, reason = update._wait_health_stable(
+            "abc123",
+            stable_sec=30,
+            clock=clock,
+            sleep=sleep,
+            probe=probe,
+        )
+        assert ok, reason
 
     def test_zero_means_boot_marker_only(self):
         calls = []

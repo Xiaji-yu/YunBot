@@ -47,6 +47,10 @@ UNIT = "yunbot"
 UNIT_CANDIDATES = (UNIT, "agent-demo")
 BOOT_TIMEOUT = 90.0
 POLL_INTERVAL = 1.0
+# 健康心跳默认 5s 才采样一次，且 boot marker 早于 OneBot 连接；稳定窗开始前
+# 至少留一个启动宽限期。探测使用固定超时，避免末次探测被剩余窗口压到 0.1s。
+_HEALTH_STARTUP_GRACE_SEC = 30.0
+_HEALTH_PROBE_TIMEOUT = 10.0
 # GitHub check-runs 默认只回 30 条；不翻页会让「第 31 条起的失败」漏检。
 _CHECKS_PER_PAGE = 100
 _CHECKS_MAX_PAGES = 20
@@ -476,30 +480,35 @@ def _wait_health_stable(
     sleep=time.sleep,
     probe=_health_probe,
 ) -> tuple[bool, str]:
-    """新进程启动后，连续 ``stable_sec`` 秒每次探测都健康才放行。"""
+    """等待首次健康样本，再要求连续 ``stable_sec`` 秒每次探测都健康。
+
+    启动宽限期与稳定窗分开计时：boot marker 写入后 OneBot 可能尚未连接，
+    健康心跳也可能要等第一个采样周期。探测耗时用固定超时，不挤占稳定窗。
+    """
     wanted = _health_stable_sec() if stable_sec is None else max(0.0, stable_sec)
     if wanted <= 0:
         return True, ""
-    # 首次成功采样可能发生在窗口起点之后；多留一个 poll 周期做最终判定。
-    deadline = clock() + wanted + 1.0
+    startup_grace = max(_HEALTH_STARTUP_GRACE_SEC, wanted)
+    deadline = clock() + startup_grace + wanted
     stable_since: float | None = None
     last_reason = ""
     while True:
-        ok, reason = probe(target_sha, timeout=max(0.1, deadline - clock()))
+        ok, reason = probe(target_sha, timeout=_HEALTH_PROBE_TIMEOUT)
+        now = clock()
         if ok:
             if stable_since is None:
-                stable_since = clock()
-            elif clock() - stable_since >= wanted:
+                stable_since = now
+            elif now - stable_since >= wanted:
                 return True, ""
         else:
             stable_since = None
             last_reason = reason
-        if clock() >= deadline:
+        if now >= deadline:
             return (
                 False,
-                f"{wanted:g} 秒内健康未连续稳定：{last_reason or '探测未完成'}",
+                f"健康未连续稳定 {wanted:g} 秒：{last_reason or '探测未完成'}",
             )
-        sleep(min(1.0, max(0.0, deadline - clock())))
+        sleep(min(1.0, max(0.0, deadline - now)))
 
 
 def _restart_and_wait(target_sha: str) -> tuple[bool, str]:
@@ -619,19 +628,25 @@ def _schema_versions() -> tuple[str, ...] | None:
     if not py.is_file():
         return None
     dotenv_path = str(ROOT / ".env")
-    code = (
-        "import asyncio, json, os; "
-        "from dotenv import load_dotenv; "
-        f"load_dotenv({dotenv_path!r}); "
-        "async def main(): "
-        "import asyncpg; "
-        "conn = await asyncpg.connect(os.environ['DATABASE_URL']); "
-        "try: "
-        "rows = await conn.fetch('SELECT version FROM schema_migrations "
-        "ORDER BY version'); "
-        "print(json.dumps([r['version'] for r in rows])); "
-        "finally: await conn.close(); "
-        "asyncio.run(main())"
+    code = "\n".join(
+        [
+            "import asyncio, json, os",
+            "from dotenv import load_dotenv",
+            f"load_dotenv({dotenv_path!r})",
+            "",
+            "async def main():",
+            "    import asyncpg",
+            "    conn = await asyncpg.connect(os.environ['DATABASE_URL'])",
+            "    try:",
+            "        rows = await conn.fetch(",
+            "            'SELECT version FROM schema_migrations ORDER BY version'",
+            "        )",
+            "        print(json.dumps([row['version'] for row in rows]))",
+            "    finally:",
+            "        await conn.close()",
+            "",
+            "asyncio.run(main())",
+        ]
     )
     proc = _run([str(py), "-c", code], timeout=30)
     if proc.returncode != 0:

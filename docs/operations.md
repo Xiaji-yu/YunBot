@@ -297,7 +297,7 @@ docker compose -p yunbot-test up -d
 
 **命令面**（superuser 直执行，与 `/reboot` 同口径）：
 
-- `/update`：拉 `main` → CI/工作树/migration 门禁 → `uv sync --locked` → `import bot` 冒烟 → 重启 → 等新 boot marker → 连续健康稳定 30s
+- `/update`：拉 `main` → CI/工作树/migration 门禁 → `uv sync --locked` → `import bot` 冒烟 → 重启 → 等新 boot marker → 启动宽限期内等待首次健康样本 → 连续健康稳定 30s
 - `/update status`：当前提交/版本/启动时间 + 上次更新结果（只读）
 
 脚本 `scripts/self_update.py` 的前置检查全部 fail-closed：`AGENT_UPDATE_OK=1`
@@ -307,8 +307,10 @@ docker compose -p yunbot-test up -d
 与这些改动有没有交集，有交集才拒绝（否则 `merge --ff-only` 会覆盖运行态文件）。
 **自动回滚只回滚代码/依赖，不包含数据库迁移**。重启前脚本只读记录
 `schema_migrations` 的版本账本；只有「依赖同步或冒烟失败」、「重启后 90 秒内没等到新
-boot marker」或「新进程健康连续 30s 不达标」会尝试 `git reset --hard <更新前提交>` +
-重建依赖 + 再重启。启动失败时若迁移账本已前进，或无法连接数据库确认账本，则**禁止
+boot marker」、「启动宽限期（默认 30s，且不小于稳定窗）内没等到首次健康样本」或
+「新进程健康连续 30s 不达标」会尝试 `git reset --hard <更新前提交>` + 重建依赖 + 再重启。
+健康探测使用固定超时，探测耗时不会挤占连续稳定窗口；总等待上限为启动宽限期与稳定窗之和，
+末次探测最多再占用一个探测超时（默认 10s）。启动失败时若迁移账本已前进，或无法连接数据库确认账本，则**禁止
 自动回滚代码**（旧代码会因 schema 较新 fail-closed，假回滚只会扩大故障）；回滚也失败
 时状态记为 `unhealthy` 并给出人工恢复指引。结果写进 `data/state/update.json`（0600），
 由新进程在 `on_bot_connect` 时回执。成功回执为
