@@ -3,7 +3,8 @@
 为什么不做成迁移：
 - 合并历史重复 sessions 是数据修复，不是结构版本；上次失败后必须还能重试；
 - vector 维度来自运行期 embedding 探测，不是固定的 schema 版本，且 TRUNCATE+ALTER
-  会丢数据，必须由 ``AGENT_MIGRATE_VECTOR=1`` / CLI 显式放行；
+  会丢数据，必须由 ``AGENT_MIGRATE_VECTOR=1`` / CLI 显式放行，**并且**调用方
+  证明维度可信（``dim_verified=True``）——探测失败回落的配置值不得用于截断；
 - HNSW 索引依赖 pgvector 版本，建不出来只降级，不应阻塞 schema 基线。
 
 顺序不能变：先合并重复会话，再建唯一索引；否则老库的重复行会让启动失败。
@@ -72,9 +73,22 @@ def _vector_migration_enabled() -> bool:
 
 
 async def _ensure_vector_dim(
-    conn, table: str, dim: int, *, allow_destructive: bool | None = None
+    conn,
+    table: str,
+    dim: int,
+    *,
+    allow_destructive: bool | None = None,
+    dim_verified: bool = False,
+    blocked: list[str] | None = None,
 ) -> bool:
-    """维度不一致时按开关 TRUNCATE+ALTER；返回是否真的改过列类型。"""
+    """维度不一致时按开关 TRUNCATE+ALTER；返回是否真的改过列类型。
+
+    ``dim_verified`` 是数据安全闸门（默认 False = 未证实）：TRUNCATE 会清空
+    facts/kb_chunks，而维度可能只是探测失败后回落的配置值——按错误维度截断
+    不可逆且热更后无法回退。因此即使 ``allow_destructive`` 放行，只要维度
+    未证实就拒绝该表的 vector DDL（TRUNCATE/ALTER），并把表名记入
+    ``blocked`` 回报调用方；此前已执行的去重/唯一索引修复不受影响。
+    """
     if allow_destructive is None:
         allow_destructive = _vector_migration_enabled()
     row = await conn.fetchrow(
@@ -97,6 +111,20 @@ async def _ensure_vector_dim(
             cur,
             dim,
         )
+        return False
+    if not dim_verified:
+        logger.error(
+            "embedding dim mismatch: %s.embedding is vector(%s) but runtime wants vector(%s), "
+            "and the runtime dimension is NOT verified (embedding probe failed or was skipped, "
+            "so it is only the configured fallback). Refusing TRUNCATE + ALTER: truncating on an "
+            "unverified dimension would irreversibly wipe existing rows. Fix the embedding "
+            "endpoint first, then re-run repair with a verified dimension.",
+            table,
+            cur,
+            dim,
+        )
+        if blocked is not None:
+            blocked.append(table)
         return False
     logger.warning(
         "DESTRUCTIVE migration %s.embedding vector(%s)->vector(%s): TRUNCATE + ALTER (data loss). "
@@ -232,10 +260,17 @@ async def _ensure_facts_unique_index(conn) -> bool:
 
 
 async def repair_schema(
-    pool, *, dim: int, allow_destructive: bool | None = None
+    pool,
+    *,
+    dim: int,
+    allow_destructive: bool | None = None,
+    dim_verified: bool = False,
 ) -> dict:
     """跑全部修复步骤，返回摘要。dedupe/索引/HNSW 失败各有降级分支；vector 维度的
     SQL 报错说明 schema 不可用，统一抛 ``MigrationError`` 交给 init 的 fail-closed。
+
+    ``dim_verified`` 默认 False：未证实的维度只允许告警，不允许 TRUNCATE+ALTER
+    （见 ``_ensure_vector_dim``）。被拒绝的表在 ``vector_blocked`` 里回报。
 
     M4：整个修复序列持有与迁移器同一把 advisory lock——多实例同时启动时，
     并发的 dedupe/DDL 会互相踩（唯一索引建失败、重复合并交叉 UPDATE）。
@@ -256,6 +291,7 @@ async def repair_schema(
                     "unique_index_ok": False,
                     "facts_unique_index_ok": False,
                     "vector_migrated": [],
+                    "vector_blocked": [],
                     "hnsw_failed": 0,
                     "skipped": True,
                 }
@@ -276,10 +312,16 @@ async def repair_schema(
                     )
                 facts_unique_index_ok = await _ensure_facts_unique_index(conn)
 
-                vector_migrated = []
+                vector_migrated: list[str] = []
+                vector_blocked: list[str] = []
                 for table in ("facts", "kb_chunks"):
                     if await _ensure_vector_dim(
-                        conn, table, dim, allow_destructive=allow_destructive
+                        conn,
+                        table,
+                        dim,
+                        allow_destructive=allow_destructive,
+                        dim_verified=dim_verified,
+                        blocked=vector_blocked,
                     ):
                         vector_migrated.append(table)
 
@@ -307,6 +349,7 @@ async def repair_schema(
         "unique_index_ok": unique_index_ok,
         "facts_unique_index_ok": facts_unique_index_ok,
         "vector_migrated": vector_migrated,
+        "vector_blocked": vector_blocked,
         "hnsw_failed": hnsw_failed,
         "skipped": False,
     }

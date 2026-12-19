@@ -629,8 +629,11 @@ QQ 侧同名 `/reboot`（superuser 直接执行，无二次确认；web 重启�
 | 源 IP | 可选 `AGENT_WEB_ALLOW_CIDRS`（登录口同样受约束）；反代部署下应在反代层做限制 |
 | 取不到的数据 | 置 `null` 并在页面"取数失败的部分"里说明原因，**不猜不补零** |
 
-后续要加写入类功能（记忆删除等）时，必须同时补：审计
+Web 侧后续要加写入类功能（记忆删除等）时，必须同时补：审计
 （`agentcore/diagnostics.py`）+ 二次确认 + 改前备份原值。
+记忆删除目前只在 QQ 自助面（`/memory forget` / `/memory clear`，仅限本人、当前会话或本人全部
+事实，见 [features-memory-and-kb.md](features-memory-and-kb.md)），Web 面仍是只读星云视图，
+没有跨用户删除入口。
 
 ## 本机概览（戳一戳出图）
 

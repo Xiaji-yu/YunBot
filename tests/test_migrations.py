@@ -140,7 +140,7 @@ class _FakeTransaction:
 class _FakeConn:
     """最小 asyncpg 连接替身：只在 ``fail_on`` 命中的 SQL 上爆炸。"""
 
-    def __init__(self, *, fail_on: str):
+    def __init__(self, *, fail_on: str | None = None):
         self.fail_on = fail_on
         self.executed: list[str] = []
 
@@ -163,7 +163,7 @@ class _FakeConn:
 
     async def execute(self, sql, *args):
         self.executed.append(sql)
-        if self.fail_on in sql:
+        if self.fail_on and self.fail_on in sql:
             raise RuntimeError("DDL typo failed")
 
 
@@ -206,7 +206,7 @@ async def test_repair_vector_sql_error_is_wrapped_as_migration_error():
     """vector 维度的 TRUNCATE/ALTER 报错同样不能被当成"普通故障"降级内存。"""
     pool = _FakePool(_FakeConn(fail_on="TRUNCATE TABLE facts"))
     with pytest.raises(MigrationError, match="schema repair failed") as excinfo:
-        await repair_schema(pool, dim=8, allow_destructive=True)
+        await repair_schema(pool, dim=8, allow_destructive=True, dim_verified=True)
     assert isinstance(excinfo.value.__cause__, RuntimeError)
 
 
@@ -511,6 +511,100 @@ async def test_repair_facts_unique_index_dedupes_and_blocks_concurrent_inserts(
     assert sorted(results) == [False, True]
 
 
+@pytest.mark.asyncio
+@_PG_MARK
+async def test_unverified_dim_repair_preserves_existing_facts(schema_pool):
+    """热更硬门槛：维度未证实时，repair 不得清空/改写已有记忆。
+
+    复现路径：启动时 embedding 探测失败 → 回落到配置维度（与库中 vector 维度
+    不同）+ 运维历史遗留 ``AGENT_MIGRATE_VECTOR=1``。旧实现会 TRUNCATE facts
+    再 ALTER 到错误维度；修复后必须只回报 ``vector_blocked``，数据与列类型原样。
+    """
+    from agentcore.memory.store import PgMemoryStore
+
+    pool, _ = schema_pool
+    await migrate(pool, dim=8)
+    async with pool.acquire() as conn:
+        sid = await conn.fetchval(
+            "INSERT INTO sessions(user_id, group_id, scope) "
+            "VALUES('u-hot', NULL, 'private') RETURNING id"
+        )
+        for content in ("喜欢猫", "最近在学 Rust", "生日是 1 月 1 日"):
+            await conn.execute(
+                "INSERT INTO facts(user_id, session_id, content, embedding) "
+                "VALUES($1,$2,$3,'[0.1,0,0,0,0,0,0,0]'::vector)",
+                "u-hot",
+                sid,
+                content,
+            )
+
+    store = PgMemoryStore("unused", dim=8)
+    store.pool = pool
+    before = await store.list_facts_detailed("u-hot", session_id=str(sid))
+    assert [d["content"] for d in before] == [
+        "生日是 1 月 1 日",
+        "最近在学 Rust",
+        "喜欢猫",
+    ]
+
+    repaired = await repair_schema(pool, dim=16, allow_destructive=True)
+
+    assert repaired["vector_migrated"] == []
+    # facts 与 kb_chunks 同为 vector(8)，两者的破坏性迁移都必须被拒
+    assert repaired["vector_blocked"] == ["facts", "kb_chunks"]
+    async with pool.acquire() as conn:
+        assert (
+            await conn.fetchval(
+                "SELECT format_type(atttypid, atttypmod) FROM pg_attribute "
+                "WHERE attrelid='facts'::regclass AND attname='embedding'"
+            )
+            == "vector(8)"
+        ), "列类型不得被改写"
+        assert await conn.fetchval("SELECT count(*) FROM facts") == 3, "记忆不得被清空"
+
+    after = await store.list_facts_detailed("u-hot", session_id=str(sid))
+    assert [d["content"] for d in after] == [d["content"] for d in before]
+    assert [d["id"] for d in after] == [d["id"] for d in before]
+
+
+@pytest.mark.asyncio
+@_PG_MARK
+async def test_verified_dim_repair_still_migrates_when_authorized(schema_pool):
+    """授权路径不被收紧误伤：维度已证实 + 显式放行 → 仍执行 TRUNCATE+ALTER。
+
+    只在隔离 schema 内跑，deliberately 接受数据清空——这正是运维显式授权的语义。
+    """
+    pool, _ = schema_pool
+    await migrate(pool, dim=8)
+    async with pool.acquire() as conn:
+        sid = await conn.fetchval(
+            "INSERT INTO sessions(user_id, group_id, scope) "
+            "VALUES('u-mig', NULL, 'private') RETURNING id"
+        )
+        await conn.execute(
+            "INSERT INTO facts(user_id, session_id, content, embedding) "
+            "VALUES($1,$2,'会被清空的事实','[0.1,0,0,0,0,0,0,0]'::vector)",
+            "u-mig",
+            sid,
+        )
+
+    repaired = await repair_schema(
+        pool, dim=16, allow_destructive=True, dim_verified=True
+    )
+
+    assert repaired["vector_migrated"] == ["facts", "kb_chunks"]
+    assert repaired["vector_blocked"] == []
+    async with pool.acquire() as conn:
+        assert await conn.fetchval("SELECT count(*) FROM facts") == 0
+        assert (
+            await conn.fetchval(
+                "SELECT format_type(atttypid, atttypmod) FROM pg_attribute "
+                "WHERE attrelid='facts'::regclass AND attname='embedding'"
+            )
+            == "vector(16)"
+        )
+
+
 # ==========================================================================
 # REVIEW-ee39c8e..e55cab5 M4 / L2 / L3
 #
@@ -531,7 +625,11 @@ def _load_migrate_cli():
 
 
 def test_resolve_dim_matches_runtime_probe(monkeypatch):
-    """M4：CLI 维度必须来自 provider 探测（与运行时 probe_dim 同源）。"""
+    """M4：CLI 维度必须来自 provider 探测（与运行时 probe_dim 同源）。
+
+    记忆删除任务：返回值改为 ``(dim, verified)``——只有真实探测成功才允许
+    破坏性维度迁移（否则 TRUNCATE 会按猜出来的维度清空已有记忆）。
+    """
     import asyncio
 
     import agentcore.embedding as embedding
@@ -540,12 +638,13 @@ def test_resolve_dim_matches_runtime_probe(monkeypatch):
 
     class _Client:
         dim = 2048
+        dim_source = "probe"
 
         async def probe_dim(self):
             return 1024
 
     monkeypatch.setattr(embedding, "load_embedding_client_from_env", lambda: _Client())
-    assert asyncio.run(cli._resolve_dim()) == 1024
+    assert asyncio.run(cli._resolve_dim()) == (1024, True)
 
 
 def test_resolve_dim_falls_back_to_config_on_probe_error(monkeypatch):
@@ -557,13 +656,33 @@ def test_resolve_dim_falls_back_to_config_on_probe_error(monkeypatch):
 
     class _Client:
         dim = 2048
+        dim_source = "unverified"
 
         async def probe_dim(self):
             raise RuntimeError("unreachable")
 
     monkeypatch.setattr(embedding, "load_embedding_client_from_env", lambda: _Client())
     monkeypatch.setenv("EMBEDDING_DIM", "512")
-    assert asyncio.run(cli._resolve_dim()) == 512
+    assert asyncio.run(cli._resolve_dim()) == (512, False)
+
+
+def test_resolve_dim_reports_unverified_when_probe_fell_back(monkeypatch):
+    """probe_dim 内部回落配置维度（不抛异常）时，CLI 必须识别为"未证实"。"""
+    import asyncio
+
+    import agentcore.embedding as embedding
+
+    cli = _load_migrate_cli()
+
+    class _Client:
+        dim = 2048
+        dim_source = "fallback"
+
+        async def probe_dim(self):
+            return 2048
+
+    monkeypatch.setattr(embedding, "load_embedding_client_from_env", lambda: _Client())
+    assert asyncio.run(cli._resolve_dim()) == (2048, False)
 
 
 def test_status_exits_nonzero_on_unknown_ledger(monkeypatch):
@@ -691,11 +810,128 @@ async def test_vector_migration_truncate_and_alter_share_transaction():
 
     conn = _DimConn(fail_on="ALTER TABLE")
     with pytest.raises(RuntimeError, match="alter failed"):
-        await _ensure_vector_dim(conn, "facts", 8, allow_destructive=True)
+        await _ensure_vector_dim(
+            conn, "facts", 8, allow_destructive=True, dim_verified=True
+        )
 
     by_sql = {sql: in_tx for in_tx, sql in conn.executed}
     assert by_sql["TRUNCATE TABLE facts"] is True, "TRUNCATE 必须在事务内"
     assert any(sql.startswith("ALTER TABLE facts") for sql in by_sql)
+
+
+# ---------------------------------------------------------------------------
+# 记忆删除任务：维度未证实时禁止破坏性迁移（热更不得清空已有记忆）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_unverified_dim_refuses_destructive_vector_migration():
+    """维度未证实（探测失败回落配置值）时，即使显式放行也不得 TRUNCATE/ALTER。"""
+    from agentcore.memory.schema_repair import _ensure_vector_dim
+
+    conn = _DimConn()
+    blocked: list[str] = []
+    changed = await _ensure_vector_dim(
+        conn, "facts", 8, allow_destructive=True, blocked=blocked
+    )
+
+    assert changed is False
+    assert conn.executed == [], "未证实维度下不得执行任何 DDL"
+    assert blocked == ["facts"], "被拒绝的表必须回报给调用方"
+
+
+@pytest.mark.asyncio
+async def test_unverified_dim_refuses_even_with_env_flag(monkeypatch):
+    """AGENT_MIGRATE_VECTOR=1 只代表"允许破坏性操作"，不代表"维度可信"。"""
+    from agentcore.memory.schema_repair import _ensure_vector_dim
+
+    monkeypatch.setenv("AGENT_MIGRATE_VECTOR", "1")
+    conn = _DimConn()
+    blocked: list[str] = []
+    changed = await _ensure_vector_dim(conn, "facts", 8, blocked=blocked)
+
+    assert changed is False
+    assert conn.executed == []
+    assert blocked == ["facts"]
+
+
+@pytest.mark.asyncio
+async def test_repair_reports_blocked_vector_tables_without_vector_ddl():
+    """repair_schema 默认（未证实）不执行 vector TRUNCATE/ALTER。
+
+    注意：会话合并、事实去重、唯一索引和 HNSW 等其他修复步骤仍会执行；
+    本测试不再声称“库完全未动”。
+    """
+    conn = _FakeConn(fail_on="")
+    result = await repair_schema(
+        _FakePool(conn), dim=8, allow_destructive=True, dim_verified=False
+    )
+
+    assert result["vector_migrated"] == []
+    assert result["vector_blocked"] == ["facts"]
+    assert not any("TRUNCATE" in sql for sql in conn.executed)
+    assert not any("ALTER TABLE" in sql for sql in conn.executed)
+    assert any("DELETE FROM facts" in sql for sql in conn.executed), (
+        "事实去重仍会执行，文案不得声称库保持原样"
+    )
+    assert any("CREATE UNIQUE INDEX" in sql for sql in conn.executed), (
+        "唯一索引仍会执行"
+    )
+
+
+def test_report_blocked_exits_nonzero_without_stdout_success(capsys):
+    """REVIEW-410762e..workdir M2：被拒时 stdout 不得先出现成功字样。"""
+    cli = _load_migrate_cli()
+    with pytest.raises(SystemExit) as exc:
+        cli._report_blocked({"vector_blocked": ["facts"]})
+    captured = capsys.readouterr()
+    assert exc.value.code == 1
+    assert captured.out == ""
+    assert "维度迁移被拒绝" in captured.err
+    assert "未执行 vector TRUNCATE/ALTER" in captured.err
+
+
+@pytest.mark.asyncio
+async def test_repair_cli_blocked_exits_before_success_output(monkeypatch, capsys):
+    """REVIEW-410762e..workdir M2：_repair 被拒时先报错退出，不打印修复完成。"""
+    cli = _load_migrate_cli()
+
+    class _Pool:
+        async def close(self):
+            pass
+
+    async def fake_repair(*_args, **_kwargs):
+        return {"vector_blocked": ["facts"]}
+
+    async def fake_resolve_dim():
+        return 8, False
+
+    async def fake_pool(_url):
+        return _Pool()
+
+    monkeypatch.setattr(cli, "_resolve_dim", fake_resolve_dim)
+    monkeypatch.setattr(cli, "_pool", fake_pool)
+    monkeypatch.setattr(cli, "repair_schema", fake_repair)
+
+    with pytest.raises(SystemExit) as exc:
+        await cli._repair("postgresql://unused", allow_destructive=True)
+    captured = capsys.readouterr()
+    assert exc.value.code == 1
+    assert captured.out == ""
+    assert "维度迁移被拒绝" in captured.err
+
+
+@pytest.mark.asyncio
+async def test_repair_runs_destructive_migration_when_dim_verified():
+    """维度已证实时，显式放行仍然生效（授权路径不被本次收紧误伤）。"""
+    conn = _FakeConn(fail_on="")
+    result = await repair_schema(
+        _FakePool(conn), dim=8, allow_destructive=True, dim_verified=True
+    )
+
+    assert result["vector_migrated"] == ["facts"]
+    assert result["vector_blocked"] == []
+    assert any("TRUNCATE TABLE facts" in sql for sql in conn.executed)
 
 
 class _AsyncCM:
@@ -736,3 +972,4 @@ async def test_repair_skips_when_lock_held(monkeypatch):
     result = await repair_schema(_NoLockPool(_NoLockConn()), dim=8)
     assert result["skipped"] is True
     assert result["vector_migrated"] == []
+    assert result["vector_blocked"] == []

@@ -9,8 +9,8 @@
   **命令必须带 ``/`` 前缀**：NoneBot 的命令匹配是 ``command_start + 命令名``
   的前缀 Trie，默认 ``command_start={"/"}``——`/词云`、`/发言榜` 也不例外
   （曾挂过免前缀 on_message 入口，2026-10-26 按用户要求撤掉，命令面统一）
-- 窗口选择：默认**上一个完整周**（与产品截图 10/5~10/11 同口径），
-  「/发言榜 本周」出进行中的周
+- 窗口选择：发言榜默认**上一个完整周**（与产品截图 10/5~10/11 同口径），
+  「/发言榜 本周」出进行中的周；词云固定取**滚动 7 天**（今天及之前 6 天）
 - per-group 冷却（默认 30s）：命令零成本（不打 LLM、不花预算），但图片
   消息会占屏幕，防连刷
 - 图片经 ``base64://`` CQ:image 发送（与 /usage、/help 同款链路）
@@ -207,7 +207,9 @@ async def _respond(event: MessageEvent, matcher, kind: str) -> None:
         await matcher.finish(f"榜图每 {groupstats.cooldown()}s 最多刷新一次。")
         return
 
-    if _wants_current_week(event):
+    if kind == "cloud":
+        start, end = ranking.rolling_7d()
+    elif _wants_current_week(event):
         start, end = ranking.current_week()
     else:
         start, end = ranking.previous_week()
@@ -293,8 +295,11 @@ async def weekly_report() -> None:
             if rank_png is not None:
                 state = await sink.send_once(f"group:{gid}", _image_segment(rank_png))
                 logger.info("group stats weekly: rank → %s (%s)", gid, state)
-            cloud_title = f"群聊词云 | {ranking.fmt_range(start, end)}"
-            cloud_png, why = await _cloud_png(store, gid, start, end, cloud_title)
+            cloud_start, cloud_end = ranking.rolling_7d()
+            cloud_title = f"群聊词云 | {ranking.fmt_range(cloud_start, cloud_end)}"
+            cloud_png, why = await _cloud_png(
+                store, gid, cloud_start, cloud_end, cloud_title
+            )
             if cloud_png is not None:
                 state = await sink.send_once(f"group:{gid}", _image_segment(cloud_png))
                 logger.info("group stats weekly: cloud → %s (%s)", gid, state)

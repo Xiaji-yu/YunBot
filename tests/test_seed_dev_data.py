@@ -72,6 +72,57 @@ class TestGuard:
 
 
 class TestDimensionDefault:
+    def test_seed_passes_explicit_dim_verification(self, monkeypatch):
+        """REVIEW-410762e..workdir M6：开发 seed 显式维度不得被默认 False 拦截。"""
+        import asyncio
+
+        import agentcore.memory.store as memory_store
+
+        captured = {}
+
+        class _CM:
+            def __init__(self, value):
+                self.value = value
+
+            async def __aenter__(self):
+                return self.value
+
+            async def __aexit__(self, *_exc):
+                return False
+
+        class _Conn:
+            def transaction(self):
+                return _CM(self)
+
+        class _Pool:
+            def acquire(self):
+                return _CM(_Conn())
+
+        class _Store:
+            def __init__(self, url, **kwargs):
+                captured.update(kwargs)
+
+            async def init(self):
+                pass
+
+            @property
+            def pool(self):
+                return _Pool()
+
+            async def aclose(self):
+                pass
+
+        monkeypatch.setattr(memory_store, "PgMemoryStore", _Store)
+        data = {
+            "sessions": [],
+            "messages": [],
+            "facts": [],
+            "kb_sources": [],
+            "kb_chunks": [],
+        }
+        asyncio.run(seed._seed("postgresql://unused/dev", 8, data, truncate=False))
+        assert captured == {"dim": 8, "dim_verified": True}
+
     def test_default_dim_matches_embedding_client(self, monkeypatch):
         from agentcore.embedding.client import DEFAULT_DIM
 
