@@ -828,6 +828,20 @@ class TestRanking:
         start, end = ranking.current_week(now=dt.date(2025, 10, 8))
         assert (start, end) == (dt.date(2025, 10, 6), dt.date(2025, 10, 8))
 
+    def test_rolling_7d_includes_today_and_crosses_month(self):
+        start, end = ranking.rolling_7d(now=dt.date(2025, 10, 1))
+        assert (start, end) == (dt.date(2025, 9, 25), dt.date(2025, 10, 1))
+        assert (end - start).days == 6
+
+    def test_rolling_7d_crosses_year(self):
+        start, end = ranking.rolling_7d(now=dt.date(2026, 1, 1))
+        assert (start, end) == (dt.date(2025, 12, 26), dt.date(2026, 1, 1))
+        assert ranking.fmt_range(start, end) == "12/26 ~ 1/1"
+
+    def test_rolling_7d_defaults_to_configured_timezone(self, monkeypatch):
+        monkeypatch.setattr(ranking.tz, "today_date", lambda: dt.date(2026, 1, 1))
+        assert ranking.rolling_7d() == (dt.date(2025, 12, 26), dt.date(2026, 1, 1))
+
     def test_build_leaderboard_new_and_delta(self):
         current = [
             {"user_id": "u1", "msgs": 100, "chars": 500},
