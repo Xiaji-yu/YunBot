@@ -114,57 +114,90 @@ input,button{font:inherit;color:inherit}
 .lv--warn{color:#8a6d1a}
 
 /* 记忆星云 -------------------------------------------------------------- */
-.nebwrap{display:flex;flex-direction:column;gap:10px}
+.nebwrap{display:flex;flex-direction:column;gap:10px;width:min(96vw,1920px);
+  margin-left:50%;transform:translateX(-50%)}
 .nebhd{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .nebhd .mono{color:var(--muted)}
-.nebhd .btn{margin-left:auto}
-.nebbody{display:grid;grid-template-columns:minmax(0,1fr) 272px;gap:12px;align-items:start}
-.nebcanvas{position:relative;height:min(64vh,520px);min-height:320px;border:1px solid var(--line);
-  background:#0a0a0d;overflow:hidden;touch-action:none;cursor:grab}
+.nebhd .btn{margin-left:0}
+.nebhd .btn:first-of-type{margin-left:auto}
+.nebbody{display:block}
+.nebcanvas{position:relative;height:min(74vh,820px);min-height:420px;border:1px solid #1a2b3c;
+  background:#04060c;overflow:hidden;touch-action:none;cursor:grab;
+  box-shadow:inset 0 0 60px rgba(0,0,0,.65)}
 .nebcanvas:active{cursor:grabbing}
 .nebcanvas canvas{position:absolute;left:0;top:0;width:100%;height:100%;display:block}
 /* 覆盖层只用来画 hover 高亮：不设 pointer-events:none 它会吃掉所有
    pointerdown/pointermove，主画布上的拖动/滚轮/点击全部失效（实测踩过） */
 .nebcanvas canvas#nebCv2{pointer-events:none}
-.nebtip{position:absolute;left:10px;top:9px;color:#7d7a72;font-size:10px;letter-spacing:.12em;
-  line-height:1.7;pointer-events:none}
-.nebcard{position:absolute;right:10px;bottom:10px;border:1px solid #2b2b33;
-  background:rgba(12,12,16,.86);color:#cfccc2;padding:7px 10px;font-size:10px;line-height:1.7;
-  min-width:172px;min-height:18px;pointer-events:none}
-.nebcard b{color:#f0ece0}
-.nebcard i{color:#7d7a72;font-style:normal}
-.nebdetail{border:1px solid var(--line);background:var(--white);padding:11px 12px;
-  height:min(64vh,520px);min-height:320px;overflow:auto;font-size:12px;line-height:1.65}
-/* 详情区外壳：桌面只是 aside 的容器（折叠条隐藏）；窄屏变可折叠底部区（默认收起） */
-.nebsheet{display:flex;flex-direction:column;min-width:0}
+.nebhud{position:absolute;inset:0;pointer-events:none;z-index:1;font-family:var(--mono);
+  font-size:11px;letter-spacing:.14em;color:rgba(155,205,230,.62)}
+.nebcorner{position:absolute;width:18px;height:18px;border-color:rgba(111,184,216,.55);
+  border-style:solid;border-width:0}
+.nebcorner--tl{left:12px;top:12px;border-left-width:1px;border-top-width:1px}
+.nebcorner--tr{right:12px;top:12px;border-right-width:1px;border-top-width:1px}
+.nebcorner--bl{left:12px;bottom:12px;border-left-width:1px;border-bottom-width:1px}
+.nebcorner--br{right:12px;bottom:12px;border-right-width:1px;border-bottom-width:1px}
+.nebcrosshair{position:absolute;left:50%;top:50%;width:18px;height:18px;margin:-9px 0 0 -9px;opacity:.45}
+.nebcrosshair::before,.nebcrosshair::after{content:'';position:absolute;background:rgba(170,225,245,.85)}
+.nebcrosshair::before{left:8px;top:0;width:1px;height:18px}
+.nebcrosshair::after{left:0;top:8px;width:18px;height:1px}
+.nebhud__aim{position:absolute;left:38px;top:28px;color:rgba(170,225,245,.72)}
+.nebhud__zoom{position:absolute;right:38px;top:28px;color:rgba(255,211,132,.72)}
+.nebhud__pos{position:absolute;right:38px;bottom:28px;color:rgba(170,225,245,.62)}
+.nebtip{position:absolute;left:38px;bottom:28px;color:#9fc5d8;font-size:12px;letter-spacing:.1em;
+  line-height:1.75;pointer-events:none;text-shadow:0 0 10px rgba(0,0,0,.8)}
+.nebcard{position:absolute;left:10px;top:10px;z-index:2;border:1px solid #245069;
+  background:rgba(6,12,22,.9);color:#d5e8f2;padding:7px 10px;font-size:10px;line-height:1.7;
+  min-width:172px;pointer-events:none;box-shadow:0 0 18px rgba(30,100,140,.25)}
+.nebcard:empty{display:none}
+.nebcard b{color:#f4ecd6}
+.nebcard i{color:#80a8bd;font-style:normal}
+.nebhud__detail{position:absolute;left:16px;top:16px;z-index:3;display:none;
+  width:min(300px,calc(100% - 32px));max-height:calc(100% - 32px);overflow:auto;
+  border:1px solid rgba(92,176,212,.45);background:rgba(5,11,20,.94);
+  color:#d6e6f0;padding:11px 12px;font-size:12px;line-height:1.65;
+  box-shadow:0 0 28px rgba(20,80,120,.35);backdrop-filter:blur(4px)}
+.nebhud__detail--open{display:block}
+.nebhud__detail .nebdhd{border-bottom-color:#1a3548}
+.nebhud__detail .nebdhd b{color:#eef7fc}
+.nebhud__detail .nebdrow{border-bottom-color:rgba(92,176,212,.14)}
+.nebhud__detail .nebdrow u,.nebhud__detail .nebdmeta{color:#7fa7bd}
+.nebhud__detail .nebdtxt{color:#d6e6f0}
+.nebhud__detail .nebdph{color:#86a9bc}
+.nebhud__detail .btn{background:transparent;border-color:#2c5068;color:#cde4f0}
+.nebdetail{border:1px solid #1a3548;background:#07101c;color:#d6e6f0;padding:11px 12px;
+  height:min(74vh,820px);min-height:420px;overflow:auto;font-size:12px;line-height:1.65}
+/* 详情区外壳：桌面隐藏；窄屏变可折叠底部区（默认收起） */
+.nebsheet{display:none;flex-direction:column;min-width:0}
 .nebsheet__bar{display:none}
 .nebsheet__hint{font-style:normal;color:var(--muted)}
 .nebdhd{display:flex;align-items:center;gap:8px;margin:0 0 9px;padding-bottom:7px;
   border-bottom:1px solid var(--line-soft)}
 .nebdhd b{font-size:12px;font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis}
 .nebdhd .btn{margin-left:auto;padding:3px 8px;font-size:10px}
-.nebdrow{padding:7px 0;border-bottom:1px solid var(--paper-2)}
+.nebdrow{padding:7px 0;border-bottom:1px solid rgba(92,176,212,.14)}
 .nebdrow:last-child{border-bottom:0}
-.nebdrow u{display:block;text-decoration:none;color:var(--muted);font-size:10px;
+.nebdrow u{display:block;text-decoration:none;color:#7fa7bd;font-size:10px;
   font-family:var(--mono);letter-spacing:.08em;margin:0 0 3px}
-.nebdtxt{white-space:pre-wrap;word-break:break-word;color:var(--ink-soft)}
-.nebdmeta{color:var(--muted);font-size:10px;margin:9px 0 0;letter-spacing:.04em}
-.nebdph{color:var(--muted);font-size:11px}
+.nebdtxt{white-space:pre-wrap;word-break:break-word;color:#d6e6f0}
+.nebdmeta{color:#7fa7bd;font-size:10px;margin:9px 0 0;letter-spacing:.04em}
+.nebdph{color:#86a9bc;font-size:11px}
 .neblegend{display:flex;gap:16px;flex-wrap:wrap;color:var(--muted)}
 .neblegend span{display:flex;align-items:center;gap:6px}
 .nebdot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#8a8782}
-.nebdot--fact{background:#e9e5d8;box-shadow:0 0 6px #e9e5d8}
-.nebdot--kb{background:#575765}
-.nebdot--session{background:#8fb4d0;box-shadow:0 0 5px #8fb4d0}
-.nebdot--orbit{background:#4a5a6a}
+.nebdot--fact{background:#f4ecd6;box-shadow:0 0 6px #f4ecd6}
+.nebdot--session{background:#7dc4e8;box-shadow:0 0 5px #7dc4e8}
+.nebdot--user{background:#ffd384;box-shadow:0 0 7px #ffd384}
+.nebdot--orbit{background:#5e84a8}
 .nebgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));
   border-top:1px solid var(--line)}
 .nebcell{padding:9px 12px 9px 0;border-bottom:1px solid var(--line)}
 .nebcell b{display:block;font-family:var(--mono);font-size:15px}
 .nebcell i{display:block;font-style:normal;font-size:11px;color:var(--muted)}
 @media (max-width:900px){
-  .nebbody{grid-template-columns:1fr}
-  .nebdetail{height:auto;max-height:340px}
+  .nebsheet{display:flex}
+  .nebhud__detail{display:none!important}
+  .nebdetail{height:auto;max-height:340px;min-height:0}
 }
 
 /* 登录门：全屏点阵纸底 + 四角准星 + 侧刻度尺 + 卡片边框延伸线 ----------------
@@ -683,12 +716,21 @@ input,button{font:inherit;color:inherit}
     scroll-snap-type:x proximity}
   .cnav::-webkit-scrollbar{display:none}
   .cbtn{flex:0 0 auto;min-height:44px;scroll-snap-align:start}
-  .nebcanvas{height:min(56dvh,480px)}
+  .nebcanvas{height:min(64dvh,560px);min-height:360px}
+  .nebhud__aim{left:26px;top:20px;font-size:9px}
+  .nebhud__zoom{right:26px;top:20px;font-size:9px}
+  .nebhud__pos{right:26px;bottom:20px;font-size:9px}
+  .nebtip{left:26px;bottom:20px;font-size:9px}
+  .nebcorner--tl,.nebcorner--bl{left:8px}
+  .nebcorner--tr,.nebcorner--br{right:8px}
+  .nebcorner--tl,.nebcorner--tr{top:8px}
+  .nebcorner--bl,.nebcorner--br{bottom:8px}
   /* 星云详情改可折叠底部区：默认收起（只留 44px 折叠条），点一个点或点条展开 */
-  .nebsheet{position:sticky;bottom:0;z-index:5;background:var(--paper)}
+  .nebsheet{display:flex;position:sticky;bottom:0;z-index:5;background:#050a12}
   .nebsheet__bar{display:flex;align-items:center;justify-content:space-between;gap:10px;
-    width:100%;min-height:44px;padding:8px 12px;background:var(--paper-2);
-    border:1px solid var(--line);color:var(--ink);cursor:pointer;text-align:left}
+    width:100%;min-height:44px;padding:8px 12px;background:#0a1522;
+    border:1px solid #1c3750;color:#cfe2ef;cursor:pointer;text-align:left}
+  .nebsheet__hint{color:#7fa7bd}
   .nebsheet:not(.nebsheet--open) .nebdetail{display:none}
   .nebsheet--open .nebdetail{height:auto;max-height:46dvh;min-height:0;border-top:0}
 }

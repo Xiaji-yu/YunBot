@@ -45,6 +45,21 @@ def _nebula_inventory():
             "by_session": [{"id": "1", "messages": 6, "scope": "private"}],
         },
         "messages": {"total": 6},
+        "users": {
+            "total": 1,
+            "by_user": [
+                {
+                    "key": "u1",
+                    "token": "feedfacefeedface",
+                    "facts": 2,
+                    "sessions": 1,
+                    "messages": 6,
+                    "chat_count": 0,
+                    "has_persona": True,
+                    "has_growth": False,
+                }
+            ],
+        },
         "user_state": 1,
         "group_persona": 0,
         "dim": 1024,
@@ -74,13 +89,16 @@ class TestMemoryNebula:
         r = client.get(f"{web.PREFIX}/api/memory/nebula")
         assert r.status_code == 200
         d = r.json()
-        assert [t["key"] for t in d["tiers"]] == ["facts", "kb", "session"]
+        assert [t["key"] for t in d["tiers"]] == ["facts", "kb", "session", "user"]
         assert d["db"]["kb_chunks"] == 40
         assert d["db"]["dim"] == 1024
+        assert d["db"]["users"] == 1
         assert d["sampling"]["shown"] == 4
+        assert d["sampling"]["facts_shown"] == 2
         assert d["clusters"] and d["points"]
+        assert any(p[3] == 3 and p[5] for p in d["points"]), "用户记忆核心必须可点"
         # 每个簇至少一个点（预算不够时也不能整块消失）
-        seen = {p[4] for p in d["points"] if p[3] != 3}
+        seen = {p[4] for p in d["points"]}
         assert len(seen) == len(d["clusters"])
 
     def test_response_carries_no_memory_content_or_vectors(self, monkeypatch):
@@ -96,6 +114,8 @@ class TestMemoryNebula:
             sid = await store.resolve_session("u1", None)
             await store.append_message(sid, "user", "CANARY-消息正文", None, None)
             await store.save_fact("u1", "CANARY-长期事实", [0.5] * 1024, session_id=sid)
+            await store.set_user_persona("u1", "CANARY-人格正文")
+            await store.set_persona_growth("u1", "CANARY-关系成长")
             await store.kb_add_source("资料", "text")
             await store.kb_add_chunks("1", ["CANARY-知识块"], [[0.5] * 1024])
 
@@ -159,16 +179,26 @@ class TestMemoryNebula:
         assert "function nebDetail" in web._PAGE
         assert '"wheel"' in web._PAGE
         assert "api/memory/nebula/item" in web._PAGE
+        # 第一人称飞行 / HUD 接线
+        assert "function nebProject" in web._PAGE
+        assert "function nebKeyDown" in web._PAGE
+        assert 'window.addEventListener("keydown", nebKeyDown)' in web._PAGE
+        assert "function nebResetView" in web._PAGE
+        assert 'id="nebHudDetail"' in web._PAGE
+        assert 'id="nebHudPos"' in web._PAGE
+        assert "prefers-reduced-motion: reduce" in web._PAGE
+        # 记忆页不渲染知识库层：没有旧图例/统计/详情文案
+        assert "知识块" not in web._PAGE and "知识源" not in web._PAGE
+        assert "const NEB_TIER_KB = 1" in web._PAGE
+        assert "p[3] !== NEB_TIER_KB" in web._PAGE
+        assert "nebdot--user" in web._PAGE
 
-    def test_links_are_ownership_not_semantic(self):
-        """连线只能是「成员 → 簇核」的归属关系。
-
-        这不是风格偏好：这批数据没有 embedding 相似度可连，随机连点等于编造
-        结构。同时钉住「每簇最多 6 条」——全连会把上千个知识块糊成实心团。
-        """
-        assert "function nebLinks" in web._PAGE
+    def test_no_connection_lines_and_planetary_systems(self):
+        """星云不画成员连线：每个簇是行星系（中心恒星 + 轨道卫星）。"""
+        assert "function nebLinks" not in web._PAGE
+        assert "NEB_LINK" not in web._PAGE
+        assert "userStars" in web._PAGE
         assert "function nebW" in web._PAGE
-        assert "Math.ceil(arr.length / 6)" in web._PAGE
         assert "Math.log10(1 + Math.max(0, size))" in web._PAGE
 
     def test_cluster_core_scales_with_weight(self):
@@ -189,6 +219,9 @@ def _seed_memory_store():
         sid = await store.resolve_session("123456789", None)
         await store.append_message(sid, "user", "CANARY-消息正文", None, None)
         await store.save_fact("123456789", "CANARY-事实正文", [0.5] * 8, session_id=sid)
+        await store.set_user_persona("123456789", "CANARY-人格")
+        await store.set_persona_growth("123456789", "CANARY-成长")
+        await store.bump_chat_count("123456789")
         await store.kb_add_source("资料", "text")
         await store.kb_add_chunks("1", ["CANARY-知识块正文"], [[0.5] * 8])
 
@@ -236,6 +269,32 @@ class TestMemoryNebulaItem:
             f"{web.PREFIX}/api/memory/nebula/item?kind=session&id={sess_point[5]}"
         ).json()
         assert [m["text"] for m in sess["recent"]] == ["CANARY-消息正文"]
+
+    def test_user_detail_and_no_qq(self, monkeypatch):
+        from agentcore import diagnostics
+
+        client, _ = self._client(monkeypatch)
+        d = client.get(f"{web.PREFIX}/api/memory/nebula").json()
+        assert "123456789" not in json.dumps(d, ensure_ascii=False)
+        point = next(p for p in d["points"] if p[3] == 3)
+        assert point[5] and str(point[5]) != "123456789"
+        r = client.get(f"{web.PREFIX}/api/memory/nebula/item?kind=user&id={point[5]}")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["kind"] == "user"
+        assert body["persona"] == "CANARY-人格"
+        assert body["persona_growth"] == "CANARY-成长"
+        assert body["chat_count"] == 1
+        assert (body["facts"], body["sessions"], body["messages"]) == (1, 1, 1)
+        assert body["user_label"].startswith("用户 #")
+        assert "123456789" not in r.text, "QQ 号不得进响应体"
+        assert "user_id" not in body
+        events = [
+            e for e in diagnostics.recent(20) if e["kind"] == "nebula_item_viewed"
+        ]
+        assert events and events[0]["entry"] == "user"
+        assert events[0]["item_id"] == point[5]
+        assert "CANARY" not in json.dumps(events, ensure_ascii=False)
 
     def test_unknown_or_deleted_returns_404(self, monkeypatch):
         client, _ = self._client(monkeypatch)

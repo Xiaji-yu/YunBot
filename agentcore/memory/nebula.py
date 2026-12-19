@@ -4,14 +4,14 @@
 
 - **不用 embedding**：短期记忆没有向量列，且 1024 维投影只保留约 26% 的
   近邻结构（2026-11-02 对生产库实测），画出来会让"邻近"看起来比实际更确定。
-  这一版只按「类型 → 子簇」摆放：三层各有天区，簇中心按斐波那契球冠分布，
+  这一版只按「类型 → 子簇」摆放：各层各有天区，簇中心按斐波那契球冠分布，
   簇内点按哈希播种的高斯散布。语义投影留给 A 阶段做开关。
 - **确定性**：所有位置只由 (tier, 簇 key, 序号) 派生，不掺时间/随机源——
   刷新前后同一批数据长在同一处，否则用户会以为记忆在漂移。
 - **零正文**：本模块只接收计数与标识（``BaseMemoryStore.nebula_inventory``），
   不接触 content / embedding / group_id。
 
-坐标统一落在 [-1, 1]，前端只做等轴投影，不需要再算。
+坐标统一落在 [-1, 1]，前端第一人称相机再映射到世界坐标做透视与视差。
 """
 
 from __future__ import annotations
@@ -24,12 +24,18 @@ from typing import Any
 
 # tier, 中文名, 天区中心方向, 球冠张角, 半径
 _TIERS = (
-    ("facts", "长期事实", (0.10, 0.80, 0.28), 0.62, 0.58),
+    ("facts", "长期事实", (-0.20, 0.50, 0.30), 1.25, 0.76),
     ("kb", "知识库", (-0.55, -0.18, -0.46), 0.98, 0.86),
-    ("session", "会话", (0.60, -0.62, 0.24), 0.50, 0.56),
+    ("session", "会话", (0.35, -0.35, 0.30), 1.10, 0.74),
+    ("user", "用户记忆", (-0.05, 0.12, 0.72), 1.05, 0.70),
 )
-_ORBIT = 3  # points 里 tier=3 表示"会话时间轨道"上的点
+_TIER_KB = 1
+_TIER_SESSION = 2
+_TIER_USER = 3
+_ORBIT = 4  # points 里 tier=4 表示"会话时间轨道"上的点
 
+# 每颗恒星最多渲染 5 颗卫星：再多就把行星系糊成一团，细节不可辨。
+_MAX_SATELLITES = 5
 # 会话轨道上限：再多也只是把同一个会话糊成一团光斑
 _ORBIT_MAX = 18
 _GOLDEN = 2.399963229728653
@@ -146,6 +152,30 @@ def _session_clusters(inv: dict) -> list[dict]:
     ]
 
 
+def _user_clusters(inv: dict) -> list[dict]:
+    """每用户一颗「用户记忆核心」星体：复用 facts 簇的 key 作为锚点。"""
+    rows = inv.get("users", {}).get("by_user") or []
+    out = []
+    for r in rows:
+        core = max(
+            1,
+            int(r.get("facts") or 0)
+            + int(r.get("sessions") or 0)
+            + int(r.get("chat_count") or 0),
+        )
+        out.append(
+            {
+                "key": f"u:{r['key']}",
+                "label": "用户 #" + _short_hash(str(r["key"])),
+                "size": core,
+                "shown": 1,
+                "ids": [],
+                "id": str(r.get("token") or ""),
+            }
+        )
+    return out
+
+
 def build_payload(
     inventory: dict,
     *,
@@ -159,28 +189,67 @@ def build_payload(
         _facts_clusters(inventory),
         _kb_clusters(inventory),
         _session_clusters(inventory),
+        _user_clusters(inventory),
     ]
     centers = [_cluster_centers(len(c), i) for i, c in enumerate(tier_clusters)]
+    # 用户记忆核心锚定在该用户 facts 簇中心；没有事实簇的用户回退到用户天区。
+    fact_centers = {
+        row["key"]: centers[0][idx] for idx, row in enumerate(tier_clusters[0])
+    }
+    fallback_user_centers = centers[_TIER_USER]
+    centers[_TIER_USER] = [
+        fact_centers.get(row["key"], fallback_user_centers[idx])
+        for idx, row in enumerate(tier_clusters[_TIER_USER])
+    ]
+
+    def _orbit_points(
+        cx: float,
+        cy: float,
+        cz: float,
+        tier: int,
+        cid: int,
+        count: int,
+        ids: list[int],
+        rng: random.Random,
+        *,
+        per_ring: int,
+        base_rad: float,
+        ring_gap: float,
+        z_ratio: float,
+        item_id: int | None = None,
+    ) -> None:
+        """把成员放到绕簇核的同心椭圆轨道上（行星系的卫星环）。"""
+        phase = rng.random() * math.tau
+        tilt = (rng.random() - 0.5) * 0.7
+        ca, sa = math.cos(tilt), math.sin(tilt)
+        for i in range(count):
+            ring = i // per_ring
+            slot = i % per_ring
+            th = phase + slot * (math.tau / per_ring) + ring * 0.55
+            rad = base_rad + ring * ring_gap
+            px, py = math.cos(th) * rad, math.sin(th) * rad * 0.64
+            ox = px * ca - py * sa
+            oy = px * sa + py * ca
+            oz = math.sin(th * 1.7 + ring) * rad * z_ratio
+            pid = (
+                item_id if item_id is not None else (int(ids[i]) if i < len(ids) else 0)
+            )
+            points.append([cx + ox, cy + oy, cz + oz, tier, cid, pid])
 
     clusters: list[dict] = []
     points: list[list] = []
-    layer_points = [0, 0, 0]
+    layer_points = [0, 0, 0, 0]
     for tier, rows in enumerate(tier_clusters):
-        # 本层的簇间距估算：球冠张角 × 半径 / √簇数
-        spacing = (
-            _TIERS[tier][3] * _TIERS[tier][4] / math.sqrt(max(1, len(rows)))
-            if rows
-            else 0.0
-        )
         for idx, row in enumerate(rows):
             cx, cy, cz = centers[tier][idx]
             cid = len(clusters)
+            sat_count = min(int(row["shown"]), _MAX_SATELLITES)
             clusters.append(
                 {
                     "tier": tier,
                     "label": row["label"],
                     "size": row["size"],
-                    "shown": row["shown"],
+                    "shown": row["shown"] if tier == _TIER_USER else sat_count,
                     "x": round(cx, 4),
                     "y": round(cy, 4),
                     "z": round(cz, 4),
@@ -188,44 +257,51 @@ def build_payload(
                 }
             )
             rng = _rng(row["key"])
-            sigma = _spread_of(row["size"], spacing)
             ids = row.get("ids") or []
-            # 会话层：每个簇只有一颗星（会话节点），消息不单独落点——
-            # 它们由下面的时间轨道表达，否则 3 千条消息会把整个天区糊死。
-            for i in range(1 if tier == 2 else row["shown"]):
-                if tier == 2:
-                    item_id = int(row.get("id") or 0)
-                else:
-                    item_id = int(ids[i]) if i < len(ids) else 0
-                points.append(
-                    [
-                        cx + rng.gauss(0.0, sigma),
-                        cy + rng.gauss(0.0, sigma),
-                        cz + rng.gauss(0.0, sigma),
-                        tier,
-                        cid,
-                        item_id,
-                    ]
-                )
+            if tier == _TIER_USER:
+                # 用户记忆恒星：单颗星体，正好落在用户 facts 簇中心，不抖动。
+                points.append([cx, cy, cz, tier, cid, str(row.get("id") or "")])
                 layer_points[tier] += 1
-            if tier == 2 and row["shown"]:
-                # 时间轨道：内圈 = 最近，一圈一圈往外。角度用黄金角错开，
-                # 避免多个会话的轨道在视觉上对齐成假结构。
-                for k in range(row["shown"]):
-                    th = k * _GOLDEN
-                    rad = 0.030 + 0.009 * k
-                    points.append(
-                        [
-                            cx + math.cos(th) * rad,
-                            cy + math.sin(th) * rad * 0.72,
-                            cz + math.sin(th * 1.7) * 0.012,
-                            _ORBIT,
-                            cid,
-                            int(row.get("id") or 0),
-                        ]
-                    )
+                continue
+            if tier == _TIER_SESSION:
+                # 会话恒星放在星簇中心，卫星是绕它运行的时间轨道点（最多 5 颗）。
+                sid = int(row.get("id") or 0)
+                points.append([cx, cy, cz, tier, cid, sid])
+                layer_points[tier] += 1
+                _orbit_points(
+                    cx,
+                    cy,
+                    cz,
+                    _ORBIT,
+                    cid,
+                    sat_count,
+                    ids,
+                    rng,
+                    per_ring=_MAX_SATELLITES,
+                    base_rad=0.055,
+                    ring_gap=0.018,
+                    z_ratio=0.16,
+                    item_id=sid,
+                )
+                continue
+            # 长期事实/知识块：最多 5 颗卫星按同心轨道环绕簇核恒星。
+            _orbit_points(
+                cx,
+                cy,
+                cz,
+                tier,
+                cid,
+                sat_count,
+                ids,
+                rng,
+                per_ring=_MAX_SATELLITES,
+                base_rad=0.048,
+                ring_gap=0.015,
+                z_ratio=0.18,
+            )
+            layer_points[tier] += sat_count
 
-    # 统一缩放进 [-1, 1]：三层半径本来就按比例设好，这里只压掉高斯尾巴
+    # 统一缩放进 [-1, 1]：各层半径本来就按比例设好，这里只压掉高斯尾巴
     maxabs = max((abs(v) for p in points for v in p[:3]), default=0.0)
     if maxabs > 1.0:
         scale = 1.0 / maxabs
@@ -244,6 +320,9 @@ def build_payload(
             p[2] = round(p[2], 3)
 
     kb = inventory.get("kb", {})
+    facts_inv = inventory.get("facts", {})
+    users_inv = inventory.get("users", {})
+    fact_shown = sum(c["shown"] for c in clusters if c["tier"] == 0)
     return {
         "generated_at": float(
             generated_at if generated_at is not None else time.time()
@@ -253,7 +332,9 @@ def build_payload(
             {
                 "key": key,
                 "label": label,
-                "count": sum(row["size"] for row in rows),
+                "count": len(rows)
+                if key == "user"
+                else sum(row["size"] for row in rows),
                 "shown": layer_points[i],
                 "clusters": len(rows),
             }
@@ -267,13 +348,17 @@ def build_payload(
             "per_source_limit": int(per_source_limit),
             "max_chunks": int(max_chunks),
             "shown": int(kb.get("sampled") or 0),
+            "facts_per_user_limit": int(per_source_limit),
+            "facts_max": int(max_chunks),
+            "facts_shown": int(fact_shown or 0),
         },
         "db": {
-            "facts": int(inventory.get("facts", {}).get("total") or 0),
+            "facts": int(facts_inv.get("total") or 0),
             "kb_chunks": int(kb.get("total") or 0),
             "kb_sources": int(kb.get("sources") or 0),
             "messages": int(inventory.get("messages", {}).get("total") or 0),
             "sessions": int(inventory.get("sessions", {}).get("total") or 0),
+            "users": int(users_inv.get("total") or len(users_inv.get("by_user") or [])),
             "user_state": int(inventory.get("user_state") or 0),
             "group_persona": int(inventory.get("group_persona") or 0),
             "dim": int(inventory.get("dim") or 0),
