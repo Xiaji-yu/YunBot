@@ -908,6 +908,11 @@ async def test_nebula_inventory_contract(store):
     assert inv["messages"]["total"] == 1
     assert inv["sessions"]["total"] == 1
     assert inv["sessions"]["by_session"][0]["messages"] == 1
+    assert inv["users"]["total"] == 2
+    assert [r["key"] for r in inv["users"]["by_user"]] == ["u1", "u2"]
+    u1 = inv["users"]["by_user"][0]
+    assert (u1["facts"], u1["sessions"], u1["messages"]) == (2, 1, 1)
+    assert u1["token"] and len(u1["token"]) == 16 and u1["token"] != "u1"
 
     text = json.dumps(inv, ensure_ascii=False)
     assert "CANARY" not in text and "事实一" not in text and '"a"' not in text, (
@@ -918,6 +923,72 @@ async def test_nebula_inventory_contract(store):
     empty = await store.nebula_inventory(per_source_limit=0, max_chunks=0)
     assert empty["kb"]["sampled"] == 0
     assert empty["kb"]["by_source"] == []
+    assert empty["facts"]["sampled"] == 0
+    assert all(r["ids"] == [] for r in empty["facts"]["by_user"]), (
+        "非正预算下 facts 仍保留总数/簇，但不带任何点 id"
+    )
+
+
+@pytest.mark.asyncio
+async def test_nebula_fact_sampling_caps_per_user_and_global_contract(store):
+    """长期事实每用户 ≤ per_source_limit、全局 ≤ max_chunks，计数不丢。"""
+    for uid, n in (("u1", 5), ("u2", 4), ("u3", 3)):
+        for i in range(n):
+            await store.save_fact(uid, f"事实-{uid}-{i}", onehot(i % _DIM))
+    inv = await store.nebula_inventory(per_source_limit=2, max_chunks=5)
+    rows = inv["facts"]["by_user"]
+    assert [r["key"] for r in rows] == ["u1", "u2", "u3"]
+    assert [r["count"] for r in rows] == [5, 4, 3]
+    assert [len(r["ids"]) for r in rows] == [2, 2, 1]
+    assert inv["facts"]["total"] == 12
+    assert inv["facts"]["sampled"] == 5
+
+
+@pytest.mark.asyncio
+async def test_nebula_user_memory_contract(store):
+    """用户记忆聚合面只出标志/计数，详情按不透明 token 取人格与成长。"""
+    sid = await store.resolve_session("123456789", None)
+    await store.append_message(sid, "user", "CANARY-消息", None, None)
+    await store.save_fact("123456789", "CANARY-事实", onehot(0), session_id=sid)
+    await store.set_user_persona("123456789", "CANARY-人格")
+    await store.set_persona_growth("123456789", "CANARY-成长")
+    await store.bump_chat_count("123456789")
+
+    inv = await store.nebula_inventory(per_source_limit=5, max_chunks=10)
+    row = inv["users"]["by_user"][0]
+    assert row["key"] == "123456789"
+    assert row["token"] != "123456789" and len(row["token"]) == 16
+    assert row["has_persona"] is True and row["has_growth"] is True
+    assert (row["facts"], row["sessions"], row["messages"], row["chat_count"]) == (
+        1,
+        1,
+        1,
+        1,
+    )
+    inv_text = json.dumps(inv, ensure_ascii=False)
+    assert "CANARY" not in inv_text, "用户聚合面不得带出人格/成长/消息正文"
+
+    detail = await store.nebula_item("user", row["token"])
+    assert detail["kind"] == "user" and detail["id"] == row["token"]
+    assert detail["persona"] == "CANARY-人格"
+    assert detail["persona_growth"] == "CANARY-成长"
+    assert (
+        detail["facts"],
+        detail["sessions"],
+        detail["messages"],
+        detail["chat_count"],
+    ) == (
+        1,
+        1,
+        1,
+        1,
+    )
+    assert detail["user_id"] == "123456789"
+    short = await store.nebula_item("user", row["token"], text_limit=3)
+    assert short["persona"] == "CANARY-人格"[:3]
+    assert short["persona_growth"] == "CANARY-成长"[:3]
+    assert await store.nebula_item("user", "not-a-token") is None
+    assert await store.nebula_item("fact", "not-an-int") is None
 
 
 @pytest.mark.asyncio
@@ -950,8 +1021,14 @@ async def test_nebula_item_contract(store):
     assert sess["messages"] == 1
     assert [m["text"] for m in sess["recent"]] == ["CANARY-消息"]
 
+    user_token = inv["users"]["by_user"][0]["token"]
+    user = await store.nebula_item("user", user_token)
+    assert user["kind"] == "user" and user["id"] == user_token
+    assert user["facts"] == 1 and user["sessions"] == 1
+
     assert await store.nebula_item("fact", 999999) is None
     assert await store.nebula_item("bogus", 1) is None
+    assert await store.nebula_item("fact", "not-an-int") is None
 
     short = await store.nebula_item("kb", kid, text_limit=3)
     assert short["chunk"] == "CANARY-知识块"[:3]

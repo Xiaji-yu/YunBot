@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -174,6 +175,11 @@ def _validate_chunk_embeddings(
         raise ValueError(
             f"embedding count mismatch: {len(embeddings)} vectors for {len(chunks)} chunks"
         )
+
+
+def _nebula_user_token(uid: str) -> str:
+    """用户记忆详情的不透明标识（双实现一致；不上图原始 QQ 号）。"""
+    return hashlib.blake2b(str(uid).encode("utf-8"), digest_size=8).hexdigest()
 
 
 def _nebula_quotas(
@@ -638,7 +644,7 @@ class BaseMemoryStore(ABC):
 
     @abstractmethod
     async def nebula_item(
-        self, kind: str, item_id: int, *, text_limit: int = 2000
+        self, kind: str, item_id: int | str, *, text_limit: int = 2000
     ) -> dict | None:
         """按 id 取**单条**记忆正文（星云点选详情）。
 
@@ -647,7 +653,8 @@ class BaseMemoryStore(ABC):
         调用方（web）负责鉴权、审计与前端展示；``text_limit`` 防止一块
         超长知识块把响应体撑爆。
 
-        - ``kind`` 只认 ``fact`` / ``kb`` / ``session``，其余返回 None
+        - ``kind`` 只认 ``fact`` / ``kb`` / ``session`` / ``user``，其余返回 None
+        - ``user`` 的 item_id 是不透明 token（非 QQ 号），只回人格/成长与计数
         - 记录已删除（id 不存在）返回 None（调用方转 404）
         """
         raise NotImplementedError
@@ -1211,7 +1218,8 @@ class InMemoryMemoryStore(BaseMemoryStore):
     async def nebula_inventory(
         self, per_source_limit: int = 40, max_chunks: int = 3000
     ) -> dict:
-        # 内存侧的分层抽样与 PG 口径一致：**按 source_id 升序、每源取前 N 条**
+        # 内存侧的分层抽样与 PG 口径一致：**按列表顺序（事实按数量降序、
+        # 同数按 key 升序；知识块按 source_id 数值升序）取前 N 条**
         # （不是随机抽样）——图必须每次刷新稳定，随机会让簇变形。
         fact_rows = []
         for uid, items in self.facts.items():
@@ -1220,12 +1228,20 @@ class InMemoryMemoryStore(BaseMemoryStore):
             self._ensure_fact_meta(items)
             fact_rows.append(
                 {
-                    "key": uid,
+                    "key": str(uid),
                     "count": len(items),
-                    "ids": [int(f["id"]) for f in items],
+                    "ids": sorted(int(f["id"]) for f in items),
                 }
             )
         fact_rows.sort(key=lambda r: (-r["count"], r["key"]))
+        fact_quotas = _nebula_quotas(
+            [r["count"] for r in fact_rows], per_source_limit, max_chunks
+        )
+        for row, quota in zip(fact_rows, fact_quotas, strict=True):
+            # 超出每用户/全局预算的点不上屏，但 count 总量必须保留。
+            row["ids"] = row["ids"][:quota]
+            row["sampled"] = quota
+        facts_sampled = sum(fact_quotas)
 
         per_source_ids: dict[str, list[int]] = {}
         for c in self.kb_chunks:
@@ -1256,8 +1272,19 @@ class InMemoryMemoryStore(BaseMemoryStore):
         # 内存会话键带命名空间（p:<uid> / g:<gid>:<uid>），scope 由前缀还原；
         # 群号本身不外泄，只出 private/group 与内部 session id。
         sid_to_scope: dict[str, str] = {}
+        sid_to_uid: dict[str, str] = {}
         for key, sid in self.sessions.items():
-            sid_to_scope[str(sid)] = "group" if key.startswith("g:") else "private"
+            sid = str(sid)
+            sid_to_scope[sid] = "group" if key.startswith("g:") else "private"
+            if key.startswith("g:"):
+                parts = key.split(":", 2)
+                uid = parts[2] if len(parts) > 2 else ""
+            elif key.startswith("p:"):
+                uid = key[2:]
+            else:
+                uid = ""
+            if uid:
+                sid_to_uid[sid] = uid
         by_session = [
             {
                 "id": sid,
@@ -1268,9 +1295,56 @@ class InMemoryMemoryStore(BaseMemoryStore):
             if msgs
         ]
 
+        # 用户记忆核心：只出计数与标志（人格/成长正文不进聚合面）。
+        user_stats: dict[str, dict] = {}
+
+        def user_row(uid: str) -> dict:
+            row = user_stats.get(uid)
+            if row is None:
+                row = {
+                    "key": uid,
+                    "token": _nebula_user_token(uid),
+                    "facts": 0,
+                    "sessions": 0,
+                    "messages": 0,
+                    "chat_count": 0,
+                    "has_persona": False,
+                    "has_growth": False,
+                }
+                user_stats[uid] = row
+            return row
+
+        for r in fact_rows:
+            user_row(r["key"])["facts"] = int(r["count"])
+        for sid, msgs in self.messages.items():
+            if not msgs:
+                continue
+            uid = sid_to_uid.get(str(sid))
+            if not uid:
+                continue
+            row = user_row(uid)
+            row["sessions"] += 1
+            row["messages"] += len(msgs)
+        for uid in (
+            set(self.user_personas)
+            | set(self.user_chat_counts)
+            | set(self.user_growths)
+        ):
+            row = user_row(str(uid))
+            if self.user_personas.get(uid):
+                row["has_persona"] = True
+            if self.user_growths.get(uid):
+                row["has_growth"] = True
+            row["chat_count"] = int(self.user_chat_counts.get(uid, 0) or 0)
+        by_user = sorted(
+            user_stats.values(),
+            key=lambda r: (-(r["facts"] + r["sessions"] + r["chat_count"]), r["key"]),
+        )
+
         return {
             "facts": {
                 "total": sum(r["count"] for r in fact_rows),
+                "sampled": facts_sampled,
                 "by_user": fact_rows,
             },
             "kb": {
@@ -1281,23 +1355,28 @@ class InMemoryMemoryStore(BaseMemoryStore):
             },
             "sessions": {"total": len(by_session), "by_session": by_session},
             "messages": {"total": sum(len(m) for m in self.messages.values())},
+            "users": {"total": len(by_user), "by_user": by_user},
             "user_state": len(self.user_personas),
             "group_persona": len(self.group_personas),
             "dim": 0,
         }
 
     async def nebula_item(
-        self, kind: str, item_id: int, *, text_limit: int = 2000
+        self, kind: str, item_id: int | str, *, text_limit: int = 2000
     ) -> dict | None:
         """按 id 取**单条**记忆（星云点选详情）。unknown kind 一律 None。"""
         if kind == "fact":
+            try:
+                wanted = int(item_id)
+            except (TypeError, ValueError):
+                return None
             for uid, items in self.facts.items():
                 for f in items:
-                    if int(f.get("id") or 0) != int(item_id):
+                    if int(f.get("id") or 0) != wanted:
                         continue
                     return {
                         "kind": "fact",
-                        "id": int(item_id),
+                        "id": wanted,
                         "content": str(f.get("content") or "")[:text_limit],
                         "source": str(f.get("source") or ""),
                         "created_at": float(f.get("created_at") or 0.0),
@@ -1305,12 +1384,16 @@ class InMemoryMemoryStore(BaseMemoryStore):
                     }
             return None
         if kind == "kb":
+            try:
+                wanted = int(item_id)
+            except (TypeError, ValueError):
+                return None
             for c in self.kb_chunks:
-                if int(c.get("id") or 0) != int(item_id):
+                if int(c.get("id") or 0) != wanted:
                     continue
                 return {
                     "kind": "kb",
-                    "id": int(item_id),
+                    "id": wanted,
                     "chunk": str(c.get("chunk") or "")[:text_limit],
                     "source_id": str(c.get("source_id") or ""),
                     "created_at": 0.0,
@@ -1346,6 +1429,58 @@ class InMemoryMemoryStore(BaseMemoryStore):
                 "messages": len(self.messages.get(sid, [])),
                 "summary": summary[:text_limit],
                 "recent": recent,
+            }
+        if kind == "user":
+            token = str(item_id or "")
+            if not token:
+                return None
+            candidates = (
+                set(self.facts)
+                | set(self.user_personas)
+                | set(self.user_chat_counts)
+                | set(self.user_growths)
+            )
+            for key in self.sessions:
+                if key.startswith("g:"):
+                    parts = key.split(":", 2)
+                    if len(parts) > 2 and parts[2]:
+                        candidates.add(parts[2])
+                elif key.startswith("p:") and key[2:]:
+                    candidates.add(key[2:])
+            candidates = {str(u) for u in candidates}
+            uid = next(
+                (u for u in sorted(candidates) if _nebula_user_token(u) == token),
+                None,
+            )
+            if uid is None:
+                return None
+            sessions = 0
+            messages = 0
+            for key, sid in self.sessions.items():
+                if key.startswith("g:"):
+                    parts = key.split(":", 2)
+                    key_uid = parts[2] if len(parts) > 2 else ""
+                elif key.startswith("p:"):
+                    key_uid = key[2:]
+                else:
+                    key_uid = ""
+                if key_uid != uid:
+                    continue
+                msgs = self.messages.get(str(sid)) or []
+                if not msgs:
+                    continue
+                sessions += 1
+                messages += len(msgs)
+            return {
+                "kind": "user",
+                "id": token,
+                "facts": len(self.facts.get(uid) or []),
+                "sessions": sessions,
+                "messages": messages,
+                "chat_count": int(self.user_chat_counts.get(uid, 0) or 0),
+                "persona": str(self.user_personas.get(uid) or "")[:text_limit],
+                "persona_growth": str(self.user_growths.get(uid) or "")[:text_limit],
+                "user_id": uid,
             }
         return None
 
@@ -2220,7 +2355,7 @@ class PgMemoryStore(BaseMemoryStore):
     async def nebula_inventory(
         self, per_source_limit: int = 40, max_chunks: int = 3000
     ) -> dict:
-        # 只 SELECT 计数与标识：不读 content / embedding / group_id，
+        # 只 SELECT 计数与标识：不读 content / embedding / group_id / 人格正文，
         # 所以这个查询不可能把记忆正文带进 web 响应体。
         async with self._pool.acquire() as conn:
             fact_rows = await conn.fetch(
@@ -2231,9 +2366,15 @@ class PgMemoryStore(BaseMemoryStore):
                 "GROUP BY source_id ORDER BY source_id"
             )
             session_rows = await conn.fetch(
-                "SELECT s.id, s.scope, count(m.id) AS n FROM sessions s "
+                "SELECT s.id, s.scope, s.user_id, count(m.id) AS n FROM sessions s "
                 "JOIN messages m ON m.session_id = s.id "
-                "GROUP BY s.id, s.scope ORDER BY s.id"
+                "GROUP BY s.id, s.scope, s.user_id ORDER BY s.id"
+            )
+            user_meta_rows = await conn.fetch(
+                "SELECT user_id, COALESCE(chat_count, 0) AS chat_count, "
+                "(persona IS NOT NULL AND persona <> '') AS has_persona, "
+                "(persona_growth IS NOT NULL AND persona_growth <> '') AS has_growth "
+                "FROM user_state"
             )
             messages_total = int(await conn.fetchval("SELECT count(*) FROM messages"))
             user_state = int(await conn.fetchval("SELECT count(*) FROM user_state"))
@@ -2277,17 +2418,68 @@ class PgMemoryStore(BaseMemoryStore):
             if quota > 0
         ]
 
-        by_user: dict[str, dict] = {}
+        by_user_map: dict[str, dict] = {}
         for r in fact_rows:
             key = str(r["user_id"])
-            group = by_user.setdefault(key, {"key": key, "count": 0, "ids": []})
+            group = by_user_map.setdefault(key, {"key": key, "count": 0, "ids": []})
             group["count"] += 1
             group["ids"].append(int(r["id"]))
-        ordered_users = sorted(by_user.values(), key=lambda g: (-g["count"], g["key"]))
+        ordered_users = sorted(
+            by_user_map.values(), key=lambda g: (-g["count"], g["key"])
+        )
+        fact_quotas = _nebula_quotas(
+            [int(g["count"]) for g in ordered_users], per_source_limit, max_chunks
+        )
+        for group, quota in zip(ordered_users, fact_quotas, strict=True):
+            group["ids"] = group["ids"][:quota]
+            group["sampled"] = quota
+        facts_sampled = sum(fact_quotas)
+
+        # 用户记忆核心：只出计数与标志（人格/成长正文不进聚合面）。
+        user_stats: dict[str, dict] = {}
+
+        def user_row(uid: str) -> dict:
+            row = user_stats.get(uid)
+            if row is None:
+                row = {
+                    "key": uid,
+                    "token": _nebula_user_token(uid),
+                    "facts": 0,
+                    "sessions": 0,
+                    "messages": 0,
+                    "chat_count": 0,
+                    "has_persona": False,
+                    "has_growth": False,
+                }
+                user_stats[uid] = row
+            return row
+
+        for group in ordered_users:
+            user_row(group["key"])["facts"] = int(group["count"])
+        for r in session_rows:
+            uid = str(r["user_id"] or "")
+            if not uid:
+                continue
+            row = user_row(uid)
+            row["sessions"] += 1
+            row["messages"] += int(r["n"])
+        for r in user_meta_rows:
+            uid = str(r["user_id"] or "")
+            if not uid:
+                continue
+            row = user_row(uid)
+            row["chat_count"] = int(r["chat_count"] or 0)
+            row["has_persona"] = bool(r["has_persona"])
+            row["has_growth"] = bool(r["has_growth"])
+        users_by = sorted(
+            user_stats.values(),
+            key=lambda r: (-(r["facts"] + r["sessions"] + r["chat_count"]), r["key"]),
+        )
 
         return {
             "facts": {
                 "total": len(fact_rows),
+                "sampled": facts_sampled,
                 "by_user": ordered_users,
             },
             "kb": {
@@ -2308,22 +2500,29 @@ class PgMemoryStore(BaseMemoryStore):
                 ],
             },
             "messages": {"total": messages_total},
+            "users": {"total": len(users_by), "by_user": users_by},
             "user_state": user_state,
             "group_persona": group_persona,
             "dim": self.dim,
         }
 
     async def nebula_item(
-        self, kind: str, item_id: int, *, text_limit: int = 2000
+        self, kind: str, item_id: int | str, *, text_limit: int = 2000
     ) -> dict | None:
-        if kind not in ("fact", "kb", "session"):
+        if kind not in ("fact", "kb", "session", "user"):
             return None
+        numeric_id: int | None = None
+        if kind in ("fact", "kb", "session"):
+            try:
+                numeric_id = int(item_id)
+            except (TypeError, ValueError):
+                return None
         async with self._pool.acquire() as conn:
             if kind == "fact":
                 row = await conn.fetchrow(
                     "SELECT id, user_id, content, source, created_at "
                     "FROM facts WHERE id=$1",
-                    int(item_id),
+                    numeric_id,
                 )
                 if not row:
                     return None
@@ -2338,7 +2537,7 @@ class PgMemoryStore(BaseMemoryStore):
             if kind == "kb":
                 row = await conn.fetchrow(
                     "SELECT id, source_id, chunk, created_at FROM kb_chunks WHERE id=$1",
-                    int(item_id),
+                    numeric_id,
                 )
                 if not row:
                     return None
@@ -2349,8 +2548,60 @@ class PgMemoryStore(BaseMemoryStore):
                     "source_id": str(row["source_id"] or ""),
                     "created_at": _from_dt(row["created_at"]) or 0.0,
                 }
+            if kind == "user":
+                token = str(item_id or "")
+                if not token:
+                    return None
+                candidates = await conn.fetch(
+                    "SELECT user_id FROM user_state "
+                    "UNION SELECT DISTINCT user_id FROM facts "
+                    "UNION SELECT DISTINCT user_id FROM sessions "
+                    "ORDER BY user_id"
+                )
+                uid = next(
+                    (
+                        str(r["user_id"])
+                        for r in candidates
+                        if _nebula_user_token(str(r["user_id"])) == token
+                    ),
+                    None,
+                )
+                if uid is None:
+                    return None
+                meta = await conn.fetchrow(
+                    "SELECT persona, persona_growth, COALESCE(chat_count, 0) AS chat_count "
+                    "FROM user_state WHERE user_id=$1",
+                    uid,
+                )
+                facts_count = int(
+                    await conn.fetchval(
+                        "SELECT count(*) FROM facts WHERE user_id=$1", uid
+                    )
+                )
+                counts = await conn.fetchrow(
+                    "SELECT count(DISTINCT s.id) FILTER (WHERE m.id IS NOT NULL) AS sessions, "
+                    "count(m.id) AS messages "
+                    "FROM sessions s LEFT JOIN messages m ON m.session_id = s.id "
+                    "WHERE s.user_id=$1",
+                    uid,
+                )
+                return {
+                    "kind": "user",
+                    "id": token,
+                    "facts": facts_count,
+                    "sessions": int(counts["sessions"] or 0),
+                    "messages": int(counts["messages"] or 0),
+                    "chat_count": int(meta["chat_count"] or 0) if meta else 0,
+                    "persona": str((meta["persona"] if meta else "") or "")[
+                        :text_limit
+                    ],
+                    "persona_growth": str(
+                        (meta["persona_growth"] if meta else "") or ""
+                    )[:text_limit],
+                    "user_id": uid,
+                }
             row = await conn.fetchrow(
-                "SELECT id, scope, summary FROM sessions WHERE id=$1", int(item_id)
+                "SELECT id, scope, summary FROM sessions WHERE id=$1", numeric_id
             )
             if not row:
                 return None
@@ -2358,11 +2609,11 @@ class PgMemoryStore(BaseMemoryStore):
             msgs = await conn.fetch(
                 "SELECT role, content, created_at FROM messages "
                 "WHERE session_id=$1 AND role <> 'tool' ORDER BY id DESC LIMIT 8",
-                int(item_id),
+                numeric_id,
             )
             count = int(
                 await conn.fetchval(
-                    "SELECT count(*) FROM messages WHERE session_id=$1", int(item_id)
+                    "SELECT count(*) FROM messages WHERE session_id=$1", numeric_id
                 )
             )
             recent = [

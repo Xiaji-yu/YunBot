@@ -651,7 +651,7 @@ async def build_nebula(refresh: bool = False) -> dict:
     return await _build_nebula(_memory_store, refresh)
 
 
-async def build_nebula_item(kind: str, item_id: int) -> dict | None:
+async def build_nebula_item(kind: str, item_id: str | int) -> dict | None:
     return await _build_nebula_item(_memory_store, kind, item_id)
 
 

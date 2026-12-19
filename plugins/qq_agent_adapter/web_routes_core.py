@@ -143,7 +143,7 @@ def mount(app, _auth, ctx) -> None:
 
     # 记忆星云·单条详情：点开某个点时才走这里（聚合面不含正文）
     @app.get(f"{ctx.PREFIX}/api/memory/nebula/item", dependencies=[Depends(_auth)])
-    async def _nebula_item(kind: str = "", id: int = 0) -> JSONResponse:
+    async def _nebula_item(kind: str = "", id: str = "") -> JSONResponse:
         item = await ctx.build_nebula_item(kind, id)
         if item is None:
             raise HTTPException(status_code=404, detail="not_found")

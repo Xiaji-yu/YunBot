@@ -29,6 +29,9 @@ def _nebula_empty(reason: str) -> dict:
             "per_source_limit": _NEBULA_PER_SOURCE,
             "max_chunks": _NEBULA_MAX_CHUNKS,
             "shown": 0,
+            "facts_per_user_limit": _NEBULA_PER_SOURCE,
+            "facts_max": _NEBULA_MAX_CHUNKS,
+            "facts_shown": 0,
         },
         "db": dict.fromkeys(
             (
@@ -37,6 +40,7 @@ def _nebula_empty(reason: str) -> dict:
                 "kb_sources",
                 "messages",
                 "sessions",
+                "users",
                 "user_state",
                 "group_persona",
                 "dim",
@@ -95,32 +99,40 @@ def _nebula_user_label(uid: str) -> str:
 async def build_nebula_item(
     memory_store: Callable[[], Any],
     kind: str,
-    item_id: int,
+    item_id: str | int,
 ) -> dict | None:
     """星云点选详情：**这是 web 面唯一的记忆正文出口**。
 
     聚合面（``build_nebula``）不含正文，点开某个点时才会走到这里。因此这里
     必须自己承担三道责任：kind 白名单、QQ 号不进响应体、审计留痕（只记
     kind + id，不记内容——``diagnostics`` 的纪律就是不存正文）。
+    ``user`` 的 item_id 是不透明 token，不是 QQ 号。
     """
-    if kind not in ("fact", "kb", "session"):
+    if kind not in ("fact", "kb", "session", "user"):
         return None
     store = memory_store()
     if store is None:
         return None
     try:
-        item = await store.nebula_item(kind, int(item_id))
+        item = await store.nebula_item(kind, item_id)
     except Exception as exc:
         logger.warning("nebula item failed: %s", type(exc).__name__)
         return None
     if item is None:
         return None
+    # 审计只记 kind + 标识：user 用不透明 token，fact/kb/session 用数字 id。
+    audit_id = item.get("id", item_id)
+    if kind != "user":
+        try:
+            audit_id = int(audit_id)
+        except (TypeError, ValueError):
+            pass
     try:
         from agentcore import diagnostics
 
         # 字段不能叫 kind：record(kind, **fields) 的形参就是 kind，重名会
         # TypeError 并被下面的 except 吞掉（审计静默失效，用例已锁）
-        diagnostics.record("nebula_item_viewed", entry=kind, item_id=int(item_id))
+        diagnostics.record("nebula_item_viewed", entry=kind, item_id=audit_id)
     except Exception:
         pass  # 审计失败不得挡住用户看自己的记忆
     uid = item.pop("user_id", None)
