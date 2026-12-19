@@ -1,8 +1,9 @@
-"""榜单计算：周窗口径 + Top N / 新上榜 / 名次变化 / 最热时段。
+"""榜单计算：周窗/滚动窗口径 + Top N / 新上榜 / 名次变化 / 最热时段。
 
-周窗以**周一为一周起点**（与产品截图 10/5~10/11 的周一口径一致），全部按
-进程统一时区（agentcore.tz，AGENT_SCHEDULER_TZ 可覆盖）取日界——与预算日键、
-reminder cron 同源，杜绝 TZ=UTC 部署下"榜算上周、推送算上上周"。
+周窗以**周一为一周起点**（与产品截图 10/5~10/11 的周一口径一致），词云使用
+**今天及之前 6 天**的滚动 7 天窗口；全部按进程统一时区（agentcore.tz，
+AGENT_SCHEDULER_TZ 可覆盖）取日界——与预算日键、reminder cron 同源，杜绝
+TZ=UTC 部署下"榜算上周、推送算上上周"。
 
 本模块是纯函数（数据进、结构出），不碰存储与渲染。
 """
@@ -34,6 +35,12 @@ def current_week(now: dt.date | None = None) -> tuple[dt.date, dt.date]:
     today = now or tz.today_date()
     monday, _ = week_bounds(today)
     return monday, today
+
+
+def rolling_7d(now: dt.date | None = None) -> tuple[dt.date, dt.date]:
+    """今天及之前 6 天的滚动 7 天窗口，用于词云。"""
+    today = now or tz.today_date()
+    return today - dt.timedelta(days=6), today
 
 
 def fmt_range(start: dt.date, end: dt.date) -> str:

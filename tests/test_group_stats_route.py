@@ -279,11 +279,41 @@ class TestCommands:
         monkeypatch.setattr(stats_route, "_get_driver", lambda: _FakeDriver(store))
         monkeypatch.setattr(groupstats, "cooldown", lambda: 0)
         stats_route._cooldowns.clear()
-        await _seed_week(store, "456", users=4, msgs=30)
+        await _seed_week(store, "456", users=4, msgs=30, window="rolling")
         m = _FakeMatcher()
         with pytest.raises(FinishedException):
             await stats_route._respond(_group_event(), m, "cloud")
         assert m.finished.type == "image"
+
+    @pytest.mark.asyncio
+    async def test_cloud_always_uses_rolling_7d(self, monkeypatch, store):
+        """词云固定滚动 7 天；「本周」等周窗参数只影响发言榜。"""
+        from plugins.qq_agent_adapter import acl
+
+        monkeypatch.setattr(acl, "ALLOWED_GROUPS", {"456"})
+        monkeypatch.setenv("AGENT_GROUP_STATS", "1")
+        monkeypatch.setattr(stats_route, "_get_driver", lambda: _FakeDriver(store))
+        monkeypatch.setattr(groupstats, "cooldown", lambda: 0)
+        stats_route._cooldowns.clear()
+        await _seed_week(store, "456", users=4, msgs=30, window="rolling")
+        seen = []
+        orig = stats_route._cloud_png
+
+        async def spy(_store, _gid, start, end, title):
+            seen.append((start, end, title))
+            return await orig(_store, _gid, start, end, title)
+
+        monkeypatch.setattr(stats_route, "_cloud_png", spy)
+        m = _FakeMatcher()
+        with pytest.raises(FinishedException):
+            await stats_route._respond(_group_event("词云 本周"), m, "cloud")
+        assert m.finished.type == "image"
+        assert seen == [
+            (
+                *ranking.rolling_7d(),
+                f"群聊词云 | {ranking.fmt_range(*ranking.rolling_7d())}",
+            )
+        ]
 
     @pytest.mark.asyncio
     async def test_this_week_window(self, monkeypatch, store):
@@ -383,11 +413,39 @@ class TestWeeklyReport:
         monkeypatch.setattr(groupstats, "min_msgs", lambda: 20)
         monkeypatch.setattr(groupstats, "weekly_groups", lambda: frozenset({"456"}))
         await _seed_week(store, "456", users=4, msgs=30)
+        await _seed_week(store, "456", users=4, msgs=30, window="rolling")
+        seen_cloud = []
+        seen_rank = []
+        orig_cloud = stats_route._cloud_png
+        orig_rank = stats_route._rank_png
+
+        async def cloud_spy(_store, _gid, start, end, title):
+            seen_cloud.append((start, end, title))
+            return await orig_cloud(_store, _gid, start, end, title)
+
+        async def rank_spy(_store, _gid, start, end, title, **_kwargs):
+            seen_rank.append((start, end, title))
+            return await orig_rank(_store, _gid, start, end, title, **_kwargs)
+
+        monkeypatch.setattr(stats_route, "_cloud_png", cloud_spy)
+        monkeypatch.setattr(stats_route, "_rank_png", rank_spy)
         await stats_route.weekly_report()
-        # 榜图 + 词云两条，都发到 group:456
+        # 榜图（上周）+ 词云（滚动 7 天）两条，都发到 group:456
         assert len(sink.sent) == 2
         assert all(t == "group:456" for t, _ in sink.sent)
         assert all(m.type == "image" for _, m in sink.sent)
+        assert seen_rank == [
+            (
+                *ranking.previous_week(),
+                f"发言榜 | {ranking.fmt_range(*ranking.previous_week())}",
+            )
+        ]
+        assert seen_cloud == [
+            (
+                *ranking.rolling_7d(),
+                f"群聊词云 | {ranking.fmt_range(*ranking.rolling_7d())}",
+            )
+        ]
 
     @pytest.mark.asyncio
     async def test_skips_group_below_threshold(self, monkeypatch, store):
@@ -473,6 +531,8 @@ class TestWeeklyReport:
         )
         await _seed_week(store, "456", users=4, msgs=30)
         await _seed_week(store, "789", users=4, msgs=30)
+        await _seed_week(store, "456", users=4, msgs=30, window="rolling")
+        await _seed_week(store, "789", users=4, msgs=30, window="rolling")
         await stats_route.weekly_report()  # 不抛异常即通过
         assert calls["n"] >= 3  # 456 榜图失败后，其余仍继续尝试
 
@@ -506,9 +566,11 @@ def _private_event(user_id: int = 123):
 async def _seed_week(
     store, group_id: str, *, users: int, msgs: int, window: str = "prev"
 ):
-    """给一个群的某个周窗灌 users 个用户、总 msgs 条（含词频）。"""
+    """给一个群的某个窗口灌 users 个用户、总 msgs 条（含词频）。"""
     if window == "prev":
         start, end = ranking.previous_week()
+    elif window == "rolling":
+        start, end = ranking.rolling_7d()
     else:
         start, end = ranking.current_week()
     per = max(1, msgs // users)
