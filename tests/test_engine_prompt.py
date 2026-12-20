@@ -208,7 +208,7 @@ class TestModelQuestionWorkflow:
         prompt = AgentEngine._build_system_prompt(engine, {"user_id": "1"})
         nums = [int(n) for n in re.findall(r"^(\d)\. ", prompt, re.M)]
         assert nums == list(range(1, len(nums) + 1)), f"编号不连续：{nums}"
-        assert nums[-1] == 6, f"当前应有 6 条工作流：{nums}"
+        assert nums[-1] == 7, f"当前应有 7 条工作流：{nums}"
 
 
 # 来源: 2026-10-10 群 1051425116 身份混淆事故（提问者锚点 + 群聊能力边界）
