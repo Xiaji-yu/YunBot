@@ -3,10 +3,25 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
-## [未发布]
+## [2.0.0] - 2026-12-21
+
+### 新增
+
+- **NoneBot 消息管理**：新增自身消息撤回、当前白名单群普通成员消息撤回、群文件列举/获取/下载；撤回绑定当前 self_id、当前会话与当前群，跨群 file_id 硬拒绝，下载复用 SSRF/DNS pinning 与大小/超时限制。
+- **SnowLuma QQ 空间**：接入 `qq_zone_probe`、`qq_zone_list`、`qq_zone_send`、`qq_zone_delete`；发送仅支持纯文字，默认仅自己可见，写操作超时/断连不重试，未确认成功不得声称已发布。
+- **自身消息台账**：只记录成功投递且拿到数字 message_id 的文本/图片/转发/群文件/Sink，有界容量与 TTL，不记录正文；`file_id` 永不冒充 `message_id`。
+
+### 安全
+
+- **执行器权限重构**：agent 与 QQ 命令严格只面向 `SUPERUSERS`；`ALLOWED_GROUPS` 仅约束 superuser 群聊，不再是普通群成员的通行证。
+- **三级门禁恢复**：superuser 私聊按 `AGENT_PERMISSION_LEVEL`；群内 low 纯只读、medium 执行、high 只读且 high 专属写技能不开放；registry、handler 与入口 ACL 三层复核。
+- **授权不可穿透**：user/group grant 与 `AGENT_GROUP_EXTRA_SKILLS` 只能加开 public low/只读能力，不能获得 superuser 身份或绕过群白名单；`SUPERUSERS=*` 全链 fail-closed。
+- **可信定时任务加固**：trusted cron 每轮重验 owner 仍在超级管理员集合；私聊多目标不再把空群号误判为群聊；自然语言成长/删除确认入口复用统一动作门禁。
 
 ### 修复
 
+- **负数消息 ID**：QQ 合法的负数 `message_id` 不再被 `isdigit()` 误拒，自身撤回台账与群成员撤回均支持。
+- **SnowLuma 群文件兼容**：标准 `get_group_file_list` 返回 unknown action 时回退 `get_group_root_files`，并兼容 `file_name/file_size` 字段；网络不确定结果不自动重试。
 - **词云滚动 7 天窗口**：`/词云` 与每周自动周报中的词云改为统计今天及之前 6 天，不再固定在自然周；发言榜仍保持「上周 / 本周」口径，Web 群统计的上周 + 本周并排视图不变。
 - **在线更新健康门禁**：`/update` 不再从 boot marker 写入时刻直接计算连续健康稳定窗，而是先容忍启动阶段尚未产生健康样本（默认 30s 宽限期），再从首次成功探测开始计时；健康探测改用固定超时，慢探测不再被末段剩余时间压缩成 `TimeoutExpired`。
 - **迁移账本查询**：修复 `_schema_versions()` 生成源码分号后定义 `async def` 的语法错误，使其能真实读回 `schema_migrations` 版本；查询失败仍保持 fail-closed，避免健康更新被误判后无法安全自动回滚。

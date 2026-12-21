@@ -2985,7 +2985,7 @@ wheels = [
 
 [[package]]
 name = "yunbot"
-version = "1.9.7"
+version = "2.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "apscheduler" },
