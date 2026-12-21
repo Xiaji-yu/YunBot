@@ -133,7 +133,7 @@ def test_register_management_skills_exposes_only_safe_schema_fields():
         "qq_group_file_download": {"file_id"},
         "qq_zone_probe": set(),
         "qq_zone_list": {"pos", "num"},
-        "qq_zone_send": {"content", "ugc_right"},
+        "qq_zone_send": {"content", "ugc_right", "images"},
         "qq_zone_delete": {"tid"},
     }
     forbidden = {
@@ -143,7 +143,6 @@ def test_register_management_skills_exposes_only_safe_schema_fields():
         "group_id",
         "dest_dir",
         "include_url",
-        "images",
         "target_uins",
     }
     read_only_names = {
@@ -940,6 +939,108 @@ async def test_qzone_send_defaults_to_private_text_and_returns_ids():
         result = await am.send_qzone_message("纯文字内容")
     assert result == {"status": "ok", "tid": "t9", "time": 12345}
     assert bot.calls == [("send_qzone_msg", {"content": "纯文字内容", "ugc_right": 64})]
+
+
+@pytest.mark.asyncio
+async def test_qzone_send_uploads_controlled_workspace_images(tmp_path):
+
+    media = tmp_path / "workspace" / "media"
+    media.mkdir(parents=True)
+    png = b"\x89PNG\r\n\x1a\n" + b"image-bytes"
+    (media / "a.png").write_bytes(png)
+    (media / "b.png").write_bytes(png)
+    bot = FakeBot(zone_responses={"send_qzone_msg": {"tid": "t9", "time": 12345}})
+    with am.turn_context(_context(bot, user="900")):
+        result = await am.send_qzone_message(
+            "看图", images=["media/a.png", "media/b.png"]
+        )
+    assert result["status"] == "ok"
+    import base64
+
+    assert bot.calls == [
+        (
+            "send_qzone_msg",
+            {
+                "content": "看图",
+                "ugc_right": 64,
+                "images": [
+                    "base64://" + base64.b64encode(png).decode("ascii"),
+                    "base64://" + base64.b64encode(png).decode("ascii"),
+                ],
+            },
+        )
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "images",
+    [
+        "media/a.png",
+        [None],
+        ["/etc/passwd"],
+        ["file:///etc/passwd"],
+        ["https://example.com/a.png"],
+        ["../secret.png"],
+        ["media/../../secret.png"],
+        ["media/missing.png"],
+        ["media/nested/a.png"],
+        ["media/a.png", "media/a.png", "media/a.png", "media/a.png"],
+        ["media/link.png"],
+    ],
+)
+async def test_qzone_send_rejects_uncontrolled_images_without_api(tmp_path, images):
+    media = tmp_path / "workspace" / "media"
+    media.mkdir(parents=True)
+    (media / "a.png").write_bytes(b"\x89PNG\r\n\x1a\nimage")
+    (tmp_path / "secret.png").write_bytes(b"\x89PNG\r\n\x1a\nimage")
+    (media / "nested").mkdir()
+    (media / "nested" / "a.png").write_bytes(b"\x89PNG\r\n\x1a\nimage")
+    (media / "link.png").symlink_to(tmp_path / "secret.png")
+    bot = FakeBot()
+    with am.turn_context(_context(bot, user="900")):
+        result = await am.send_qzone_message("看图", images=images)
+    assert result["status"] == "denied"
+    assert bot.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "data"),
+    [
+        ("a.txt", b"\x89PNG\r\n\x1a\nimage"),
+        ("a.png", b"not an image"),
+        ("a.png", lambda size: b"x" * (size + 1)),
+    ],
+)
+async def test_qzone_send_rejects_bad_image_content_before_publish(
+    tmp_path, name, data
+):
+    from plugins.qq_agent_adapter.media import MAX_BYTES
+
+    media = tmp_path / "workspace" / "media"
+    media.mkdir(parents=True)
+    (media / name).write_bytes(data(MAX_BYTES) if callable(data) else data)
+    bot = FakeBot()
+    with am.turn_context(_context(bot, user="900")):
+        result = await am.send_qzone_message("看图", images=[f"media/{name}"])
+    assert result["status"] == "denied"
+    assert bot.calls == []
+
+
+@pytest.mark.asyncio
+async def test_qzone_send_image_error_does_not_retry_publish():
+    bot = FakeBot(zone_error=TimeoutError("response lost"))
+    from agentcore.workspace.utils import workspace_root
+
+    media = workspace_root() / "media"
+    media.mkdir(parents=True)
+    (media / "a.png").write_bytes(b"\x89PNG\r\n\x1a\nimage")
+    with am.turn_context(_context(bot, user="900")):
+        result = await am.send_qzone_message("看图", images=["media/a.png"])
+    assert result["status"] == "uncertain"
+    assert result["retryable"] is False
+    assert len(bot.calls) == 1
 
 
 @pytest.mark.asyncio

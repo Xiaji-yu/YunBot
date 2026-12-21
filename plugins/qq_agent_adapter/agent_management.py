@@ -10,7 +10,8 @@
 - 撤回、下载超时/断连返回 uncertain，绝不重试。
 - 群文件下载 URL 视为不可信，直接复用 ``agentcore.docs.fetch`` 的 SSRF、
   DNS pinning、大小与总时限防护；不在这里另写一套 HTTP 客户端。
-- QQ 空间通过当前 bot 的 OneBot 自定义 action 真实读写；本版仅支持纯文字，
+- QQ 空间通过当前 bot 的 OneBot 自定义 action 真实读写；图片只接受工作区
+  ``media/`` 下的受控本地文件（拒绝路径穿越、符号链接与非图片），
   写操作超时/断连返回 uncertain 且不重试，未知 action 返回 unsupported。
 """
 
@@ -20,6 +21,7 @@ import ipaddress
 import json
 import logging
 import re
+import stat as stat_module
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -548,8 +550,64 @@ async def list_qzone_messages(pos: int = 0, num: int = 20) -> dict:
     return result
 
 
-async def send_qzone_message(content: str, ugc_right: int = 64) -> dict:
-    """发布纯文字 QQ 空间消息；默认仅自己可见，失败不重试。"""
+def _qzone_image_payloads(images) -> list[str] | None:
+    """把工作区 media/ 相对路径读成 base64:// payload；任一非法则整体拒绝。
+
+    只开放 media/ 直属普通文件，拒绝绝对路径、URL、路径穿越、嵌套目录、
+    符号链接（含指向 media/ 内的链接）、非图片与超限文件。校验和读取在发布前
+    完成，避免部分图片已上传却因后续非法项而失败。YunBot 与 SnowLuma 是不同
+    容器，主机 file:// 路径对协议端不可见，因此传 base64:// 而非本地路径。
+    """
+    import base64
+    import os
+
+    from agentcore.workspace.utils import workspace_root
+
+    from .media import MAX_BYTES, sniff_image_type
+
+    if images is None:
+        return []
+    if not isinstance(images, list) or len(images) > 3:
+        return None
+    media_dir = workspace_root() / "media"
+    payloads: list[str] = []
+    for value in images:
+        if not isinstance(value, str) or not value or "\x00" in value:
+            return None
+        parts = value.split("/")
+        if len(parts) != 2 or parts[0] != "media" or parts[1] in {"", ".", ".."}:
+            return None
+        if (
+            "\\" in value
+            or Path(parts[1]).name != parts[1]
+            or Path(parts[1]).suffix.lower()
+            not in {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+        ):
+            return None
+        path = media_dir / parts[1]
+        try:
+            resolved = path.resolve()
+            if resolved.parent != media_dir.resolve():
+                return None
+            # O_NOFOLLOW 关闭“检查后、打开前”被替换成符号链接的窗口。
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as handle:
+                info = os.fstat(handle.fileno())
+                if not stat_module.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
+                    return None
+                data = handle.read(MAX_BYTES + 1)
+        except OSError:
+            return None
+        if len(data) > MAX_BYTES or not sniff_image_type(data[:12]):
+            return None
+        payloads.append("base64://" + base64.b64encode(data).decode("ascii"))
+    return payloads
+
+
+async def send_qzone_message(
+    content: str, ugc_right: int = 64, images: list[str] | None = None
+) -> dict:
+    """发布 QQ 空间消息（可选受控图片）；默认仅自己可见，失败不重试。"""
     context, error = _superuser_bot()
     if error is not None:
         return error
@@ -562,11 +620,13 @@ async def send_qzone_message(content: str, ugc_right: int = 64) -> dict:
         or ugc_right not in _QZONE_UGC_RIGHTS
     ):
         return _denied("invalid_ugc_right")
-    result = await _call_onebot(
-        context.bot,
-        "send_qzone_msg",
-        {"content": content, "ugc_right": int(ugc_right)},
-    )
+    image_payloads = _qzone_image_payloads(images)
+    if image_payloads is None:
+        return _denied("invalid_qzone_images")
+    params = {"content": content, "ugc_right": int(ugc_right)}
+    if image_payloads:
+        params["images"] = image_payloads
+    result = await _call_onebot(context.bot, "send_qzone_msg", params)
     if result.get("status") != "ok":
         return result
     data = result.get("data")
@@ -653,8 +713,10 @@ def register_management_skills(registry) -> list[str]:
     async def zone_list(pos: int = 0, num: int = 20) -> str:
         return _json_result(await list_qzone_messages(pos, num))
 
-    async def zone_send(content: str, ugc_right: int = 64) -> str:
-        return _json_result(await send_qzone_message(content, ugc_right))
+    async def zone_send(
+        content: str, ugc_right: int = 64, images: list[str] | None = None
+    ) -> str:
+        return _json_result(await send_qzone_message(content, ugc_right, images))
 
     async def zone_delete(tid: str) -> str:
         return _json_result(await delete_qzone_message(tid))
@@ -749,14 +811,21 @@ def register_management_skills(registry) -> list[str]:
         ),
         (
             "qq_zone_send",
-            "发布 QQ 空间纯文字消息；默认仅自己可见，失败不重试。",
+            "发布 QQ 空间消息（可选图片）；默认仅自己可见，失败不重试。",
             {
                 "type": "object",
                 "properties": {
                     "content": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "纯文字内容，不支持图片。",
+                        "description": "说说文字内容。",
+                    },
+                    "images": {
+                        "type": "array",
+                        "maxItems": 3,
+                        "items": {"type": "string", "minLength": 1},
+                        "description": "可选图片路径列表，必须是工作区 media/ 下的相对路径"
+                        "（如 media/abc123.jpg），不接受 URL、绝对路径或嵌套目录。",
                     },
                     "ugc_right": {
                         "type": "integer",
