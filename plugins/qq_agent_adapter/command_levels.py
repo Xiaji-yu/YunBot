@@ -1,9 +1,9 @@
 """QQ 命令的统一 low / medium / high 门禁与登记表。
 
 边界（用户最新确认）：
-- 命令白名单就是 ``SUPERUSERS``；普通群成员即使命中 ``ALLOWED_GROUPS``
-  也不能使用任何 QQ 命令（包括 low 只读命令）；
-- ``ALLOWED_GROUPS`` 只约束 superuser 可在哪些群使用命令，不是用户白名单；
+- 普通数字群成员在 ``ALLOWED_GROUPS`` 群内仅可用 min_level=low 且 read_only
+  的命令；私聊、非白名单群、medium/high 命令仍拒绝；
+- ``SUPERUSERS`` 保留私聊与群内三级命令能力；黑名单仍静默；
 - superuser 私聊按 ``AGENT_PERMISSION_LEVEL`` 的真实级别；
 - superuser 群内必须在 ``ALLOWED_GROUPS``，写/执行命令最多 medium，
   high 只读命令可用。
@@ -71,12 +71,19 @@ def action_allowed(event, min_level: str, read_only: bool) -> bool:
         return False
 
     uid = str(event.get_user_id())
-    if not is_superuser_id(uid):
-        # 命令白名单 = SUPERUSERS。普通用户即使在 ALLOWED_GROUPS 群里，
-        # 也不能使用 low 只读命令或得到任何命令能力探针。
-        return False
-
     group_id = getattr(event, "group_id", None)
+    if not is_superuser_id(uid):
+        # 普通成员只在白名单群获得 low 只读命令；非数字伪身份（cron:j1 等）
+        # 不得借该路径获得命令能力。
+        return (
+            group_id is not None
+            and uid.isascii()
+            and uid.isdigit()
+            and group_allowed(str(group_id))
+            and min_level == LOW
+            and read_only
+        )
+
     if group_id is not None and not group_allowed(str(group_id)):
         # superuser 不豁免群白名单。
         return False

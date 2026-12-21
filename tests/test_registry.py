@@ -461,7 +461,7 @@ class TestMinLevelGate:
         )
 
     @pytest.mark.asyncio
-    async def test_ordinary_group_member_gets_no_agent_skills(self, monkeypatch):
+    async def test_ordinary_group_member_only_gets_public_readonly(self, monkeypatch):
         monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
         reg = self._registry()
 
@@ -473,19 +473,22 @@ class TestMinLevelGate:
         async def read():
             return "read"
 
+        @reg.register("medium_read", "中档只读", {}, min_level="medium", read_only=True)
+        async def medium_read():
+            return "medium"
+
         names = [s["function"]["name"] for s in reg.get_schemas("222", "456")]
-        assert names == []
+        assert names == ["public_read"]
         assert await reg.execute("public_write", user_id="222", group_id="456") == (
             "Error: unknown skill public_write"
         )
-        assert await reg.execute("public_read", user_id="222", group_id="456") == (
-            "Error: unknown skill public_read"
+        assert await reg.execute("public_read", user_id="222", group_id="456") == "read"
+        assert await reg.execute("medium_read", user_id="222", group_id="456") == (
+            "Error: unknown skill medium_read"
         )
 
     @pytest.mark.asyncio
-    async def test_bare_registry_denies_ordinary_user_in_allowed_group(
-        self, monkeypatch
-    ):
+    async def test_bare_registry_allows_public_low_in_allowed_group(self, monkeypatch):
         monkeypatch.setenv("SUPERUSERS", "111")
         monkeypatch.setenv("ALLOWED_GROUPS", "456")
         reg = SkillRegistry()
@@ -494,10 +497,12 @@ class TestMinLevelGate:
         async def handler():
             return "ok"
 
-        assert reg.get_schemas("222", "456") == []
-        assert await reg.execute("public_low", user_id="222", group_id="456") == (
-            "Error: unknown skill public_low"
-        )
+        assert [s["function"]["name"] for s in reg.get_schemas("222", "456")] == [
+            "public_low"
+        ]
+        assert await reg.execute("public_low", user_id="222", group_id="456") == "ok"
+        assert reg.get_schemas("222", "999") == []
+        assert reg.get_schemas("222", None) == []
 
     @pytest.mark.asyncio
     async def test_low_readonly_passthrough_without_checker(self, monkeypatch):
@@ -526,7 +531,7 @@ class TestMinLevelGate:
                 await reg.execute("declared_subset", user_id="111", group_id=group_id)
                 == "ok"
             )
-        assert reg.get_schemas("222", "456") == []
+        assert [s["function"]["name"] for s in reg.get_schemas("222", "456")] == []
         assert reg.get_schemas("111", "999") == []
 
     @pytest.mark.asyncio
@@ -623,7 +628,7 @@ class TestHandlerLevelOverride:
         assert current_level() == "high"
 
     @pytest.mark.asyncio
-    async def test_ordinary_group_member_handler_is_never_called(self, monkeypatch):
+    async def test_ordinary_group_member_handler_runs_at_low(self, monkeypatch):
         from agentcore.skills.levels import current_level
 
         monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
@@ -635,10 +640,8 @@ class TestHandlerLevelOverride:
             called.append(True)
             return current_level()
 
-        assert await reg.execute("read_probe", user_id="222", group_id="456") == (
-            "Error: unknown skill read_probe"
-        )
-        assert called == []
+        assert await reg.execute("read_probe", user_id="222", group_id="456") == "low"
+        assert called == [True]
         assert current_level() == "high"
 
     @pytest.mark.asyncio

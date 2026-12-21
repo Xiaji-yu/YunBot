@@ -78,7 +78,7 @@ class TestSelfCapabilities:
         assert "self_environment" in out
         assert "repo_read" in out
         assert "agentcore" in out  # 脱敏结构，不含绝对路径
-        # 普通成员仍完全看不到技能面（包括 public 能力）。
+        # 普通成员私聊仍完全看不到技能面。
         out = await registry.execute("self_capabilities", user_id="20002")
         assert "unknown skill" in out
         assert "public_extra" not in out
@@ -87,19 +87,21 @@ class TestSelfCapabilities:
 
     @pytest.mark.asyncio
     async def test_group_visibility_is_respected(self, registry, monkeypatch):
-        # 普通成员即使在白名单群、命中旧 group grant，也不得进入 agent。
+        # 普通成员在白名单群只看到 public low 只读能力，管理员工具仍隐藏。
         out = await registry.execute(
             "self_capabilities", user_id="20002", group_id="999"
         )
-        assert "unknown skill" in out
+        assert "self_capabilities" in out
         assert "repo_read" not in out
+        assert "admin_extra" not in out
         # 合法 superuser 在白名单群可查询当前可见能力。
         out = await registry.execute(
             "self_capabilities", user_id="10000", group_id="999"
         )
         assert "repo_read" in out
+        # 非白名单群仍不得进入 agent。
         out = await registry.execute(
-            "self_capabilities", user_id="20002", group_id="888"
+            "self_capabilities", user_id="20002", group_id="777"
         )
         assert "unknown skill" in out
 

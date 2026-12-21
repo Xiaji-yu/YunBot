@@ -8,8 +8,8 @@
 
 | 配置项 | 标注 | 默认 | 说明 |
 |---|---|---|---|
-| `SUPERUSERS` | **必配**（agent） | 空 = 无管理员 | agent 唯一用户准入；私聊可用，群聊需另命中 `ALLOWED_GROUPS` |
-| `ALLOWED_GROUPS` | **必配**（superuser 群聊） | 空 = 所有群不响应 | 现有群白名单；不是用户白名单，普通群成员命中也不能进入 agent |
+| `SUPERUSERS` | **必配**（管理权限） | 空 = 无管理员 | 管理权限身份；私聊可用，群聊需另命中 `ALLOWED_GROUPS` |
+| `ALLOWED_GROUPS` | **必配**（群聊） | 空 = 所有群不响应 | 现有群白名单；普通数字群成员命中后仅获得 public low 只读 agent/命令能力，不是用户白名单 |
 | `AGENT_PERMISSION_LEVEL` | 选配 | `medium` | `low` / `medium` / `high` 能力上限；superuser 群内 low 只读、medium/high 保留 medium 命令能力，high 专属写技能不开放 |
 | `AGENT_GROUP_EXTRA_SKILLS` | 选配 | 空 | 只加开已注册的 **public 且 read_only** 技能；非只读或未知项忽略并告警 |
 | `WORKSPACE_DIR` | 选配 | `data/workspace` | `fs_*` / `run_command` 根目录 |
@@ -213,15 +213,20 @@ AGENT_HA_ENTITIES=light.living_room,switch.desk_plug,sensor.living_temp
 
 ## 入口、群白名单与三道门禁
 
-- **agent 只面向 `SUPERUSERS`**，不存在普通用户白名单。superuser 私聊可直接
+- **agent 管理权限面向 `SUPERUSERS`**，不存在普通用户白名单。superuser 私聊可直接
   使用 agent，不受 `ALLOWED_GROUPS` 限制；superuser 在群里也**只**在现有
   `ALLOWED_GROUPS` 白名单群内可用 agent。白名单为空时所有群（包括
   superuser 所在的群）都不响应。
-- 普通用户私聊不可用；普通群成员即使命中 `ALLOWED_GROUPS` 也不得进入 agent。
-  `ALLOWED_GROUPS` 只是群白名单，不是用户白名单，也不会给普通成员新增授权。
-- **QQ 命令白名单就是 `SUPERUSERS`**：包括 `/help`、`/status` 等 low 只读命令，
-  普通群成员一律拒绝（黑名单静默）。superuser 私聊按 `AGENT_PERMISSION_LEVEL`；
-  superuser 群内必须命中 `ALLOWED_GROUPS`，high 档只读、写/执行命令最多 medium。
+- **普通群成员在 `ALLOWED_GROUPS` 群内可进入 agent**，但仅获得 `permission=public`、
+  `read_only=true` 且 `min_level=low` 的技能（如网页搜索、基本信息查询）。写技能、
+  `run_shell`、`run_command`、管理技能及 medium/high 技能均不可见、不可执行；
+  handler 内的实际级别固定为 low，不读取全局 medium/high。普通用户私聊不可用，
+  非白名单群不可用；`ALLOWED_GROUPS` 是群白名单，不是用户白名单。
+- **QQ 命令管理权限面向 `SUPERUSERS`**：普通数字群成员在 `ALLOWED_GROUPS` 群内
+  仅可用 `min_level=low` 且 `read_only=true` 的命令（如 `/help`、`/status`）；
+  medium/high 命令、写命令与私聊命令一律拒绝（黑名单静默）。superuser 私聊按
+  `AGENT_PERMISSION_LEVEL`；superuser 群内必须命中 `ALLOWED_GROUPS`，high 档只读、
+  写/执行命令最多 medium。
 - 一次工具调用经过三道门禁：**入口 ACL**（谁能在哪个会话使用 agent）→
   **registry 可见性/执行检查**（where 轴与 permission）→ **handler 身份与能力
   复查**。模型给出的参数、自称的身份或提示词内容都不能改变授权。

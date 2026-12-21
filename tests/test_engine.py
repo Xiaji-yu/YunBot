@@ -1567,7 +1567,7 @@ class TestAbortHistory:
 
 
 class TestEngineSkillAccessDenied:
-    """普通用户、空身份与非白名单群必须既拿不到 schema，也调不动技能。"""
+    """普通用户私聊、空身份与非白名单群必须既拿不到 schema，也调不动技能。"""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1576,7 +1576,7 @@ class TestEngineSkillAccessDenied:
             ("222", None),
             ("", None),
             (None, None),
-            ("222", "123"),  # 命中 ALLOWED_GROUPS 也不是进入 agent 的通行证
+            ("cron:j1", "123"),  # 伪身份不能借白名单群获得技能
             ("111", "456"),  # superuser 在非白名单群同样拒绝
         ],
     )
@@ -1636,6 +1636,61 @@ class TestEngineSkillAccessDenied:
             "Error: unknown skill read_only",
             "Error: unknown skill write",
         ]
+
+    @pytest.mark.asyncio
+    async def test_allowed_group_member_only_discloses_and_executes_readonly(self):
+        calls: list[str] = []
+
+        async def read_only(**kwargs):
+            calls.append("read_only")
+            return "read-ok"
+
+        async def write(**kwargs):
+            calls.append("write")
+            return "write-ok"
+
+        llm = FakeLLM(
+            [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": f"c{i}",
+                                        "function": {"name": name, "arguments": "{}"},
+                                    }
+                                    for i, name in enumerate(("read_only", "write"), 1)
+                                ],
+                            }
+                        }
+                    ]
+                },
+                {"choices": [{"message": {"content": "完成了"}}]},
+            ]
+        )
+        skills = SkillRegistry(
+            permission_checker=PermissionChecker(
+                superusers={"111"}, allowed_groups={"123"}
+            )
+        )
+        skills.register("read_only", "只读", {"type": "object"}, read_only=True)(
+            read_only
+        )
+        skills.register("write", "写入", {"type": "object"})(write)
+        engine = AgentEngine(llm, skills, InMemoryMemoryStore())
+
+        assert (
+            await engine.run({"user_id": "222", "group_id": "123"}, "试一下")
+            == "完成了"
+        )
+        assert [s["function"]["name"] for s in llm.calls[0]["tools"]] == ["read_only"]
+        assert calls == ["read_only"]
+        results = [
+            m["content"] for m in llm.calls[1]["messages"] if m["role"] == "tool"
+        ]
+        assert results == ["read-ok", "Error: unknown skill write"]
 
 
 class TestSessionOverrideResolution:

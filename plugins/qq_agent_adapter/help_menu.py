@@ -17,12 +17,12 @@ from __future__ import annotations
 
 from .command_levels import command_allowed, registered_commands
 
-FOOTER = "所有 QQ 命令仅 SUPERUSERS 可用 · 图片渲染失败会自动退回文本帮助"
-CONTEXT_FOOTER = "QQ 命令仅 superuser 可用；不可用命令不展示详情"
+FOOTER = "QQ 命令管理权限仅 SUPERUSERS；白名单群普通成员仅可用 low 只读命令 · 图片渲染失败会自动退回文本帮助"
+CONTEXT_FOOTER = "白名单群普通成员仅可用 low 只读命令；不可用命令不展示详情"
 
-# 帮助按**命令性质**分区：管理/高风险命令集中在管理节。所有 QQ 命令现在都
-# 只面向 superuser；历史上有 /2fa、/cron、/openclaw 按「web 登录 / 定时」
-# 场景混在「常用」里，照着菜单打只会被拒，菜单等于误导。
+# 帮助按**命令性质**分区：管理/高风险命令集中在管理节。普通群成员在白名单
+# 群内仅能用 low 只读命令；历史上有 /2fa、/cron、/openclaw 按「web 登录 /
+# 定时」场景混在「常用」里，照着菜单打只会被拒，菜单等于误导。
 # tests/test_help_menu.py 锁死「管理节命令集合 == ADMIN_ONLY」且别处不得出现。
 ADMIN_SECTION = "管理（管理员）"
 ADMIN_ONLY = frozenset(

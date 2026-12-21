@@ -13,7 +13,7 @@
 
 ### 安全
 
-- **执行器权限重构**：agent 与 QQ 命令严格只面向 `SUPERUSERS`；`ALLOWED_GROUPS` 仅约束 superuser 群聊，不再是普通群成员的通行证。
+- **群聊低权限开放**：`SUPERUSERS` 保留完整管理权限；普通群成员在 `ALLOWED_GROUPS` 群内可进入 agent，仅获得 public low 只读技能与 low 只读 QQ 命令。普通用户私聊、非白名单群仍不可用，黑名单静默；非 trusted cron 伪身份不能借此获得任何技能。
 - **三级门禁恢复**：superuser 私聊按 `AGENT_PERMISSION_LEVEL`；群内 low 纯只读、medium 执行、high 只读且 high 专属写技能不开放；registry、handler 与入口 ACL 三层复核。
 - **授权不可穿透**：user/group grant 与 `AGENT_GROUP_EXTRA_SKILLS` 只能加开 public low/只读能力，不能获得 superuser 身份或绕过群白名单；`SUPERUSERS=*` 全链 fail-closed。
 - **可信定时任务加固**：trusted cron 每轮重验 owner 仍在超级管理员集合；私聊多目标不再把空群号误判为群聊；自然语言成长/删除确认入口复用统一动作门禁。

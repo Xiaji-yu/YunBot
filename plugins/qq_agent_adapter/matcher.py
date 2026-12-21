@@ -90,14 +90,18 @@ def _is_self_message(event: MessageEvent) -> bool:
 
 
 def is_allowed(event: MessageEvent) -> bool:
-    """agent 主聊天入口：只允许 superuser；群聊另需命中现有 ALLOWED_GROUPS。
+    """agent 主聊天入口：superuser 私聊，或普通成员在 ALLOWED_GROUPS 群内。
 
-    这不是用户白名单——普通用户私聊/群聊均不可用。保留 ``_base_is_allowed``
-    的黑名单与既有准入语义作为纵深，但绝不据此放行普通用户进入 agent。
+    普通群成员只获得 low 只读能力（由 registry/命令门禁收窄）；普通用户私聊、
+    非白名单群仍不可用。保留 ``_base_is_allowed`` 的黑名单静默语义。
     """
-    if not is_superuser_id(str(event.get_user_id())):
+    user_id = str(event.get_user_id())
+    group_id = getattr(event, "group_id", None)
+    if is_superuser_id(user_id):
+        return _base_is_allowed(event) and _superuser_group_allowed(event)
+    if group_id is None or not (user_id.isascii() and user_id.isdigit()):
         return False
-    return _base_is_allowed(event) and _superuser_group_allowed(event)
+    return _base_is_allowed(event) and group_allowed(str(group_id))
 
 
 def _superuser_group_allowed(event: MessageEvent) -> bool:

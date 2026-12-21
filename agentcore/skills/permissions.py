@@ -74,14 +74,15 @@ class PermissionChecker:
             default_permission=self.default_permission,
         ):
             return True
-        # group_skills / user_skills 通配或显式项只能授权 public 技能，
+        # group_skills / user_skills 通配或显式项只能授权 public low 只读技能，
         # 且不能突破身份/场景/群白名单/级别门禁。superuser 的能力只由 policy
-        # 决定，grant 不得把 low 档写技能或 high 写技能在群内放行。
+        # 决定；普通成员的新群准入也不能借 grant 获得写/执行能力。
         if (
             skill_permission != "public"
             or context.is_superuser
             or not context.identity_allowed
             or min_level != "low"
+            or not read_only
             or (sessions == "private" and not (group_extra and read_only))
         ):
             return False

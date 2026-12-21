@@ -4,10 +4,10 @@
 其他用户白名单或群白名单：
 
 - superuser 私聊不受群白名单限制；群内必须在白名单群。
-- agent 执行器与 QQ 命令都严格只面向 superuser；普通成员即使命中
-  ALLOWED_GROUPS，也不得进入 agent、获得任何 skill 或使用 QQ 命令。
+- 普通数字用户在 ALLOWED_GROUPS 群内可进入 agent，但仅获得 public、
+  read_only 且 required<=low 的技能；私聊仍仅 superuser。
 - 级别只调节 superuser 的能力上限：群内写/执行技能最多 medium，
-  只读技能可到 high；私聊按 ``AGENT_PERMISSION_LEVEL``。
+  只读技能可到 high；普通群成员始终按 low 只读面收窄。
 - 用户 2026-12-20 确认的群内特权范围：superuser + 白名单群 +
   ``permission=superuser`` 技能，只读且 ``min_level<=high`` 可按 high 放行，
   非只读仍最多 medium；非 superuser 永不得经 grant/extra 获得该技能。
@@ -107,13 +107,12 @@ class AccessContext:
                 return current >= required
             return current >= LEVELS["medium"] and current >= required
 
-        # 防御性 fail-closed：真实策略中普通成员已在 identity_allowed 处拒绝，
-        # 正常不会走到本分支；即使上下文被手工构造，也不得放行管理能力。
+        # 普通群成员只保留公开 low 只读面；即使上下文被手工构造，也不能
+        # 借 global level=medium/high 或 low_readonly 声明获得写/执行能力。
         if not self.is_superuser:
             if permission != "public":
                 # extra 只能加开 public 且只读的 private（sessions）技能。
                 return False
-            # 防御分支仅保留公开只读能力；public 写/执行技能仍不暴露。
             return (
                 read_only
                 and required == LEVELS["low"]
@@ -199,10 +198,21 @@ class AccessPolicy:
             group_allowed = is_superuser
         else:
             group_allowed = str(group_id) in self.allowed_groups
-        # agent 执行器严格只面向 superuser；ALLOWED_GROUPS 只是 superuser
-        # 的群准入，不是普通群成员进入 agent 的通行证。
-        identity_allowed = (
-            bool(identity) and is_superuser and (scene == "private" or group_allowed)
+        # superuser 私聊不受群白名单限制；普通数字用户只在 ALLOWED_GROUPS
+        # 群内获得 low 只读 agent 准入。非数字伪身份（cron:j1 等）不能借
+        # 普通群成员路径获得技能；trusted cron 仍由 permission_user_id 显式
+        # 继承 owner 的 superuser 身份。
+        ordinary_group_allowed = (
+            not is_superuser
+            and scene == "group"
+            and group_allowed
+            and group_id != CRON_MULTI_GROUP
+            and identity.isascii()
+            and identity.isdigit()
+        )
+        identity_allowed = bool(identity) and (
+            (is_superuser and (scene == "private" or group_allowed))
+            or ordinary_group_allowed
         )
         return AccessContext(
             user_id=str(user_id or ""),

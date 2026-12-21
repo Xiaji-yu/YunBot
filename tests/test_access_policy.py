@@ -1,7 +1,8 @@
 """身份 × 场景 × 级别的能力授权真值表。
 
 纯 Python policy：不依赖 NoneBot。群白名单就是 ALLOWED_GROUPS；superuser
-私聊不受群白名单限制，群内必须命中白名单。级别只调节 superuser 的能力上限。
+私聊不受群白名单限制，群内必须命中白名单。普通数字用户在白名单群内可进入
+agent，但仅获得 public low 只读技能；级别仍只调节 superuser 的能力上限。
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ class TestIdentitySceneTruthTable:
             ("111", None, True),  # superuser 私聊不受 ALLOWED_GROUPS 限制
             ("222", None, False),  # 普通用户私聊不开放执行器
             ("111", "123", True),  # superuser + 白名单群
-            ("222", "123", False),  # 普通用户即使命中群白名单也不进入 agent
+            ("222", "123", True),  # 普通数字用户在白名单群获得 low 只读准入
             ("111", "456", False),  # superuser 也不是非白名单群例外
             ("222", "456", False),
             ("", "123", False),
@@ -61,11 +62,46 @@ class TestIdentitySceneTruthTable:
         assert private.group_allowed is False
         assert private.identity_allowed is True
 
-    def test_ordinary_user_in_allowed_group_has_no_agent_identity(self):
+    def test_ordinary_user_in_allowed_group_has_readonly_identity(self):
         ctx = _policy("high").evaluate("222", "123")
         assert ctx.group_allowed is True
         assert ctx.is_superuser is False
+        assert ctx.identity_allowed is True
+
+    @pytest.mark.parametrize("user_id", ["", "cron:j1", "cron:j2", "１２３"])
+    def test_non_numeric_identity_cannot_use_ordinary_group_path(self, user_id):
+        ctx = _policy("high").evaluate(user_id, "123")
         assert ctx.identity_allowed is False
+        assert ctx.allows_skill(permission="public", read_only=True) is False
+
+    @pytest.mark.parametrize("level", ["low", "medium", "high"])
+    def test_ordinary_group_member_only_gets_public_low_readonly(self, level):
+        policy = _policy(level)
+        assert _allows(policy, "222", "123", read_only=True) is True
+        assert _allows(policy, "222", "456", read_only=True) is False
+        assert _allows(policy, "222", None, read_only=True) is False
+        for permission in ("superuser", "private", "restricted"):
+            assert (
+                _allows(
+                    policy,
+                    "222",
+                    "123",
+                    permission=permission,
+                    read_only=True,
+                    group_extra=True,
+                )
+                is False
+            )
+        assert (
+            _allows(policy, "222", "123", min_level="medium", read_only=True) is False
+        )
+        assert _allows(policy, "222", "123", min_level="high", read_only=True) is False
+        assert _allows(policy, "222", "123", min_level="low") is False
+        # low_readonly 是 superuser 的 handler 子集声明，不给普通成员放开写技能。
+        assert _allows(policy, "222", "123", low_readonly=True) is False
+        assert (
+            _allows(policy, "222", "123", read_only=True, sessions="private") is False
+        )
 
     def test_permission_identity_wins_but_data_identity_is_kept(self):
         policy = _policy("medium")
@@ -79,6 +115,7 @@ class TestIdentitySceneTruthTable:
         policy = AccessPolicy(superusers={"111"}, allowed_groups=set(), level="high")
         assert policy.evaluate("111", "123").identity_allowed is False
         assert policy.evaluate("222", "123").identity_allowed is False
+        assert policy.evaluate("222", "__cron_multi_group__").identity_allowed is False
 
     def test_wildcard_superuser_fails_closed(self, caplog):
         with caplog.at_level("WARNING"):
@@ -238,8 +275,8 @@ class TestLevelGate:
         assert _allows(policy, "222", "123", permission="superuser") is False
         assert _allows(policy, "222", "123", min_level="medium") is False
         assert _allows(policy, "222", "123", min_level="high") is False
-        # 普通群成员即使只读、命中白名单、level=high，也不获得任何 agent skill。
-        assert _allows(policy, "222", "123", min_level="low", read_only=True) is False
+        # 普通群成员即使 level=high，也只获得 public low 只读能力。
+        assert _allows(policy, "222", "123", min_level="low", read_only=True) is True
         assert _allows(policy, "222", "123", min_level="low") is False
 
     def test_high_read_only_private_is_explicit_group_exception(self):
@@ -294,7 +331,7 @@ class TestLevelGate:
                 sessions="private",
                 group_extra=True,
             )
-            is False
+            is True
         )
         assert (
             _allows(
