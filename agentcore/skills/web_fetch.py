@@ -5,13 +5,11 @@
 - 解析后的**所有** IP 都必须是公网地址：拒绝回环/私网/链路本地/保留段，
   否则 `http://192.168.1.1/`、`http://127.0.0.1:6086/`（内网 WebDAV）会被直接抓走
 - 不自动跟随重定向：逐跳重新校验（防止跳到内网）
+- 实际 TCP 连接钉住本轮校验过的 IP，保留 Host/SNI，禁止校验后再解析一次
 - 限超时、限响应体大小
 - 抓回的正文按「不可信数据」围栏后再交给模型（网页是典型注入载体）
 
-残留风险（如实披露）：IP 校验（url_rejection_reason）与实际连接（httpx）是
-两次独立的 DNS 解析，存在 TOCTOU 窗口——校验通过后、连接发起前 DNS 记录
-切换即可绕过校验打到内网（与 media.py 相同的残留）。彻底方案为钉住已校验
-IP（自定义 transport）后再连接，待后续处理。
+图片链路仍有独立的 DNS 校验/连接残余；本 skill 不复用该链路。
 """
 
 from __future__ import annotations
@@ -25,6 +23,7 @@ import urllib.parse as up
 
 import httpx
 
+from agentcore.docs.fetch import DocFetchError, _PinnedHTTPTransport
 from agentcore.logging_setup import log_text
 from agentcore.safety import fence_untrusted, ip_in_forbidden_range
 
@@ -86,14 +85,14 @@ def _ip_is_reachable(ip: str) -> bool:
     return not ip_in_forbidden_range(addr)
 
 
-async def url_rejection_reason(url: str) -> str | None:
-    """URL 不可抓取时返回原因；允许时返回 None。"""
+async def _reachable_ips(url: str) -> tuple[list[str], str | None]:
+    """校验 URL 并返回本轮可 pin 的全部公网地址。"""
     parsed = up.urlsplit(url or "")
     if parsed.scheme.lower() not in _ALLOWED_SCHEMES:
-        return f"仅支持 http/https 链接（收到 {parsed.scheme or '空 scheme'}）"
+        return [], f"仅支持 http/https 链接（收到 {parsed.scheme or '空 scheme'}）"
     host = parsed.hostname
     if not host:
-        return "链接缺少域名"
+        return [], "链接缺少域名"
     try:
         infos = await asyncio.to_thread(
             socket.getaddrinfo,
@@ -102,41 +101,53 @@ async def url_rejection_reason(url: str) -> str | None:
             proto=socket.IPPROTO_TCP,
         )
     except socket.gaierror as e:
-        return f"域名解析失败：{e}"
-    ips = {str(info[4][0]) for info in infos}
+        return [], f"域名解析失败：{e}"
+    ips = sorted({str(info[4][0]) for info in infos if info[4]})
     if not ips:
-        return "域名解析不到地址"
+        return [], "域名解析不到地址"
     bad = sorted(ip for ip in ips if not _ip_is_reachable(ip))
     if bad:
         # 内网/回环一律拒绝：这是 SSRF 的主要入口
-        return f"目标解析到内网/保留地址（{', '.join(bad)}），已拒绝抓取"
-    return None
+        return [], f"目标解析到内网/保留地址（{', '.join(bad)}），已拒绝抓取"
+    return ips, None
+
+
+async def url_rejection_reason(url: str) -> str | None:
+    """URL 不可抓取时返回原因；允许时返回 None。"""
+    _, reason = await _reachable_ips(url)
+    return reason
 
 
 async def fetch_page_raw(url: str) -> tuple[str | None, str]:
     """抓取并抽取正文，返回 (正文, 最终URL)；失败返回 (None, 原因说明)。"""
-    reason = await url_rejection_reason(url)
-    if reason:
-        logger.warning("fetch_url rejected: %s (%s)", log_text(url, 120), reason)
-        return None, f"拒绝抓取：{reason}"
-
     import trafilatura
 
     current = url
     try:
+        transport = _PinnedHTTPTransport()
         async with httpx.AsyncClient(
-            timeout=_TIMEOUT, follow_redirects=False
+            transport=transport,
+            timeout=_TIMEOUT,
+            follow_redirects=False,
+            # transport 已禁用环境代理；client 也必须禁用，否则 env proxy mount
+            # 会覆盖默认 transport，让连接绕开 pinning。
+            trust_env=False,
         ) as client:
             for _hop in range(_MAX_REDIRECTS + 1):
+                ips, reason = await _reachable_ips(current)
+                if reason:
+                    logger.warning(
+                        "fetch_url rejected: %s (%s)", log_text(current, 120), reason
+                    )
+                    return None, f"拒绝抓取：{reason}"
+                parsed = up.urlsplit(current)
+                transport.pin(parsed.hostname or "", ips[0])
                 async with client.stream(
                     "GET", current, headers={"User-Agent": "Mozilla/5.0 (yunbot)"}
                 ) as resp:
                     if resp.status_code in (301, 302, 303, 307, 308):
                         loc = resp.headers.get("location") or ""
                         current = str(httpx.URL(current).join(loc))
-                        hop_reason = await url_rejection_reason(current)
-                        if hop_reason:
-                            return None, f"拒绝抓取：跳转目标不安全（{hop_reason}）"
                         continue
                     if resp.status_code >= 400:
                         return None, f"抓取失败：HTTP {resp.status_code}"
@@ -152,7 +163,7 @@ async def fetch_page_raw(url: str) -> tuple[str | None, str]:
                     break
             else:
                 return None, "抓取失败：重定向次数过多"
-    except httpx.HTTPError as e:
+    except (httpx.HTTPError, DocFetchError) as e:
         logger.warning("fetch_url failed: %s", log_text(str(e), 300))
         return None, f"抓取失败：{type(e).__name__} {e}"
 
@@ -194,10 +205,5 @@ def register_web_fetch_skill(registry) -> None:
         permission="public",
     )
     async def fetch_url_skill(url: str) -> str:
-        """fetch_url 的实现入口。
-
-        残留风险（如实披露）：IP 校验与实际连接是两次独立 DNS 解析，存在
-        DNS rebinding 的 TOCTOU 窗口（与 media.py 相同的残留）；彻底方案
-        为钉住已校验 IP 后再连接。
-        """
+        """fetch_url 的实现入口：逐跳校验并 pin 已校验 IP。"""
         return await fetch_page_text(url)

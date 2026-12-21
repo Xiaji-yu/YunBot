@@ -24,8 +24,8 @@
 | `AGENT_HELP_IMAGE` | 选配 | `1` | `/help` 图片菜单（缺 Pillow/字体自动退回文本） |
 | `AGENT_SKILLS_DIR` | 选配 | `data/skills` | prompt 型（`*.yaml`）与自定义代码型（`*.py`）技能共用目录 |
 | `AGENT_PROJECT_DIR` | 选配 | 自动识别源码树 | `repo_tree` / `repo_read` 的项目根；识别不到时这两项不注册 |
-| `AGENT_REPO_READ_ALLOW` | 选配 | 空 | 显式放行的非秘密私有目录，相对项目根 |
-| `AGENT_REPO_READ_DENY` | 选配 | 空 | 额外拒绝的私有目录，相对项目根；优先于 allow，不能用来放行密钥 |
+| `AGENT_REPO_READ_ALLOW` | 选配 | 空 | 显式放行的非公开目录（只接受目录），相对项目根；不能覆盖秘密目录门禁 |
+| `AGENT_REPO_READ_DENY` | 选配 | 空 | 额外拒绝的目录，相对项目根；优先于 allow，不能用来放行密钥 |
 
 ## 工具集（skills）
 
@@ -35,13 +35,13 @@
 |---|---|---|---|
 | 信息 | `search_web` | public | 联网搜索（需 `SEARCH_API_KEY`；结果带发布日期，query 不写死历史年份） |
 | 信息 | `search_multi` | public | 多查询并行搜索、去重合并（一次问多个方面） |
-| 信息 | `fetch_url` | public | 抓网页正文，**含 SSRF 防护**，结果按不可信数据围栏 |
+| 信息 | `fetch_url` | public | 抓网页正文，**含逐跳 SSRF 校验与 DNS pinning**，结果按不可信数据围栏 |
 | 信息 | `xiaoheihe_post` | public | 抓小黑盒（xiaoheihe.cn）帖子：标题/作者/时间/正文/图片（分享链接 302 到 JS 空壳，`fetch_url` 抓不了，走官方匿名接口 + 本地 hkey 签名） |
 | 信息 | `summarize_url` | public | 抓取 + 中文摘要（先一句话概括，再列要点） |
 | 信息 | `current_model` | public | 回答"你当前用哪个模型"：生效型号 + 主/备线路（降级中会说明主模型当前不可用） |
 | 自我认知 | `self_capabilities` | public | 实时列出**当前轮实际可见**的 skill 与脱敏项目结构；不枚举隐藏的管理员技能 |
 | 运维 | `self_environment` | **superuser** | 运行环境（容器/宿主机）、项目根、工作区、技能/日志目录、systemd 服务与版本 |
-| 运维 | `repo_tree` / `repo_read` | **superuser** | 以项目根为起点的受限目录树 / 文本文件只读；秘密文件、git 元数据与运行数据目录默认拒绝 |
+| 运维 | `repo_tree` / `repo_read` | **superuser** | 以项目根为起点的受限目录树 / 文本文件只读；默认只公开代码/文档模块，秘密目录、git 元数据与运行数据默认拒绝 |
 | 信息 | `translator` / `summarizer` / `polisher` / `coder_reviewer`（prompt 技能，`data/skills/*.yaml`） | public | 互译 / 摘要 / 润色 / 代码评审 prompt 技能，即装即生效 |
 | 信息 | `wiki_prts` / `wiki_blhx` | public | MediaWiki 在线直查（`AGENT_WIKI_SITES` 选启用站点）。见 [features-memory-and-kb.md](features-memory-and-kb.md) |
 | 实用 | `now` / `date_calc` | public | 当前时间、星期几、日期加减、天数差 |
@@ -67,7 +67,7 @@
 | MCP | `mcp_<server>_<tool>` / `mcp_resources_*` / `mcp_prompts_*` / `mcp_complete` | **superuser** | 通用 MCP 客户端：动态工具 + 资源/提示/补全 + 订阅/采样/roots/elicitation；每次远端调用需同一 user+chat 自然语言确认（见 [features-mcp.md](features-mcp.md)） |
 | MCP 本地辅助 | `mcp_draft` / `mcp_status` | **superuser** | 长正文一次性草稿句柄 / 连接与能力状态；草稿正文不进历史与日志 |
 | MCP 配置 | `mcp_config_list` / `mcp_config_show` / `mcp_config_save` / `mcp_config_remove` / `mcp_config_enable` / `mcp_config_reload` | **superuser** | 超管私聊聊天内管理 MCP server；写操作二次确认，保存后热重载；仅 HTTP/SSE，stdio 仍走 SSH |
-| Skill 配置 | `skill_config_list` / `skill_config_get` / `skill_config_create` / `skill_config_update` / `skill_config_delete` | **superuser** | 超管私聊创建/修改/删除 **prompt 型** YAML 技能，写盘 0600 并热加载；tool 型代码技能仍走 SSH 审核 |
+| Skill 配置 | `skill_config_list` / `skill_config_get` / `skill_config_create` / `skill_config_update` / `skill_config_delete` | **superuser** | 超管私聊创建/修改/删除 **prompt 型** YAML 技能，写盘 0600 并热加载；`list/get` 返回的第三方 prompt 配置始终按不可信数据围栏（含 trusted 私聊），tool 型代码技能仍走 SSH 审核 |
 | Shell | `run_shell` | **superuser** | `bash -c` 任意命令，**high 级专属**（见「run_shell」一节） |
 
 **`fetch_url` 的安全边界**：只允许 http/https；解析后的所有 IP 必须是公网地址，
@@ -112,10 +112,10 @@
 > 起始时间」原子落盘到 `data/reboot-notice.json`，新进程由 bot 连接钩子一次性
 > 消费（web 重启没有会话上下文，不发回执）。文件位置可用 `AGENT_REBOOT_NOTICE_FILE` 覆盖。
 
-> **已知残留（如实披露）**：IP 校验与实际连接是两次独立的 DNS 解析，存在 DNS rebinding
-> 的 TOCTOU 窗口（短 TTL 域名在校验后切到内网地址可绕过）。彻底方案是把已校验的 IP
-> 钉进连接层，`media.py` 的图片抓取有同样的残留——当前均以「白名单 + 代理场景放行段
-> 可配置」缓解。
+> **`fetch_url` 的 SSRF 连接边界**：每一跳先校验域名解析出的全部地址，再把实际 TCP 连接
+> 钉到本轮校验过的 IP；Host 头与 TLS SNI 仍使用原域名，重定向逐跳重新校验与 pinning，
+> 并禁用环境代理，避免 DNS rebinding 或代理侧二次解析绕过。`media.py` 的图片抓取是独立
+> 链路，仍有各自的域名白名单与解析残余，不因 `fetch_url` 加固而改变。
 
 > 透明代理（Clash 等 fake-IP）会把外网域名解析到 `198.18.0.0/15`。默认严格模式拒绝该段；
 > 只有明确依赖代理且评估过内网转发风险时，才显式设置 `AGENT_FETCH_ALLOW_RANGES=198.18.0.0/15`。
@@ -152,7 +152,7 @@
 
 项目根默认从 `agentcore` 包位置推导，只有识别到 `agentcore/ + bot.py` 源码树才启用 `repo_*`，避免把 site-packages 当根；源码部署通常不用配置，异常布局用 `AGENT_PROJECT_DIR` 显式指定。
 
-默认拒绝 `.env*`、`config.yaml/yml`、私钥/证书、数据库、日志、`.git` 与 `data/` 运行数据子目录；拒绝绝对路径、`..` 越界和指向项目外的符号链接。`AGENT_REPO_READ_ALLOW` 可放行**非秘密**的私有目录，`AGENT_REPO_READ_DENY` 可额外声明私有拒绝目录（优先于 allow）；两者都不能覆盖秘密文件门禁。
+默认只公开 `agentcore/`、`plugins/`、`tests/`、`docs/`、`scripts/` 与顶层非秘密文本；其它顶层目录必须由 `AGENT_REPO_READ_ALLOW` 显式放行（只接受目录）。无条件拒绝 `.aws/`、`.config/`、`.ssh/`、`secrets/`、`private/`、`backups/` 等秘密目录，以及 `.env*`、`config.yaml/yml`、私钥/证书、数据库、日志、`.git` 与 `data/` 运行数据子目录；拒绝绝对路径、`..` 越界和指向项目外的符号链接。`AGENT_REPO_READ_DENY` 可额外声明拒绝目录（优先于 allow）；allow/deny 都不能覆盖秘密文件与秘密目录门禁。
 
 > `WORKSPACE_DIR` 不会被扩大成项目根：`fs_write` / `fs_delete` / `run_build_script` 仍只拥有原工作区。项目浏览是独立只读能力，不改变现有写入边界。
 

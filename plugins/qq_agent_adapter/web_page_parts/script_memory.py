@@ -12,6 +12,8 @@ let nebState = {
   keys: new Set(), reduced: false,
   drag: null, moved: 0, sel: null, detailOpen: false, hover: null,
   raf: 0, anim: 0, lastTs: 0, keysBound: false,
+  // L4：详情请求竞态。序号校验 + AbortController，旧响应/关闭后的响应不得写 DOM。
+  detailSeq: 0, detailController: null,
   // 多指状态：pointerId → {x,y}。单指转向、双指捏合缩放。
   pointers: new Map(), pinch: null
 };
@@ -277,17 +279,18 @@ function nebDraw() {
       q.x - d / 2, q.y - d / 2, d, d);
   }
 
-  const userStars = {};
+  // 按共位坐标而非标签配对：短哈希仍可能碰撞，标签相同不能吞掉别人的恒星。
+  const userStars = new Set();
   for (const ci of vis.clusters) {
     const c = clusters[ci];
-    if (c && c.tier === NEB_TIER_USER) userStars[c.label] = true;
+    if (c && c.tier === NEB_TIER_USER) userStars.add(c.x + "," + c.y + "," + c.z);
   }
   // 恒星放在最上层：权重越高，恒星越大越亮（"这个用户/这个会话的记忆有多少"）。
   // 长期事实簇与用户恒星共位时只画用户恒星，避免两个中心星体叠在一起。
   for (const ci of vis.clusters) {
     const c = clusters[ci];
     if (!c) continue;
-    if (c.tier === 0 && userStars[c.label]) continue;
+    if (c.tier === 0 && userStars.has(c.x + "," + c.y + "," + c.z)) continue;
     const q = nebProject([c.x, c.y, c.z], g.w, g.h);
     if (!q) continue;
     const wt = nebW(c.size);
@@ -639,6 +642,11 @@ function nebClick(e) {
 }
 
 function nebCloseDetail() {
+  nebState.detailSeq++;
+  if (nebState.detailController) {
+    nebState.detailController.abort();
+    nebState.detailController = null;
+  }
   nebState.sel = null;
   nebState.detailOpen = false;
   const hud = document.getElementById("nebHudDetail");
@@ -730,6 +738,11 @@ async function nebDetail(hit) {
   const cluster = hit.cluster || {};
   const kind = cluster.tier === 0 ? "fact" : cluster.tier === NEB_TIER_USER ? "user" : "session";
   const id = hit.p[5] || 0;
+  const seq = ++nebState.detailSeq;
+  const current = () => nebState.detailOpen && nebState.detailSeq === seq;
+  if (nebState.detailController) nebState.detailController.abort();
+  const controller = new AbortController();
+  nebState.detailController = controller;
   nebState.detailOpen = true;
   nebToggleDetail(true);
   const head = '<div class="nebdhd"><b>' + esc(cluster.label || "—") + "</b>" +
@@ -743,16 +756,23 @@ async function nebDetail(hit) {
   nebSetDetailHtml(head + '<div class="nebdph">读取中…</div>');
   try {
     const r = await fetch("api/memory/nebula/item?kind=" + kind + "&id=" + encodeURIComponent(id),
-      {headers: {"Authorization": "Bearer " + tok()}});
+      {headers: {"Authorization": "Bearer " + tok()}, signal: controller.signal});
+    if (!current()) return;
     if (r.status === 401 || r.status === 403) {
       nebSetDetailHtml(head + '<div class="nebdph">会话已过期，请重新登录。</div>');
       nebRepositionDetail();
       return;
     }
     if (!r.ok) throw new Error(r.status === 404 ? "该记录已不存在（可能刚被删除）" : "读取失败 " + r.status);
-    nebSetDetailHtml(head + nebDetailHtml(kind, await r.json()));
+    const data = await r.json();
+    if (!current()) return;
+    if (nebState.detailController === controller) nebState.detailController = null;
+    nebSetDetailHtml(head + nebDetailHtml(kind, data));
     nebRepositionDetail();
   } catch (err) {
+    if (err && err.name === "AbortError") return;
+    if (!current()) return;
+    if (nebState.detailController === controller) nebState.detailController = null;
     nebSetDetailHtml(head + '<div class="nebdph">' + esc(String(err.message || err)) + "</div>");
     nebRepositionDetail();
   }
@@ -771,8 +791,9 @@ function nebPanel(d) {
   if (!panel) return;
   const factsShown = sm.facts_shown != null ? num(sm.facts_shown) : "—";
   const users = db.users != null ? num(db.users) : "—";
+  const coreShown = sm.user_core_shown != null ? num(sm.user_core_shown) : "—";
   panel.innerHTML =
-    cell("用户记忆", users, "每用户一颗核心星") +
+    cell("用户记忆", users, "核心星上屏 " + coreShown) +
     cell("长期事实", num(db.facts), "上屏 " + factsShown) +
     cell("消息 / 会话", num(db.messages) + " / " + num(db.sessions), "时间轨道") +
     cell("用户状态", num(db.user_state), "群人格 " + num(db.group_persona));

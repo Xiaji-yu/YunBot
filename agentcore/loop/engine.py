@@ -167,6 +167,10 @@ _UNTRUSTED_TOOL_RESULTS = frozenset(
         "self_environment",
         "repo_tree",
         "repo_read",
+        "qq_zone_list",
+        # 安装型 prompt 配置由第三方部署者提供，不是本地可信直通工具。
+        "skill_config_list",
+        "skill_config_get",
     }
 )
 
@@ -245,6 +249,9 @@ _FENCE_SOURCE_DESC: dict[str, str] = {
     "self_environment": "本机部署元数据",
     "repo_tree": "项目目录列表",
     "repo_read": "项目文件内容",
+    "qq_zone_list": "QQ 空间消息",
+    "skill_config_list": "第三方 prompt 技能配置",
+    "skill_config_get": "第三方 prompt 技能配置",
 }
 
 

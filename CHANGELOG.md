@@ -3,6 +3,25 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
+## [2.0.1] - 2026-12-22
+
+### 安全
+
+- **项目浏览默认收紧**：`repo_tree` / `repo_read` 默认只公开代码与文档模块，其它顶层目录需 `AGENT_REPO_READ_ALLOW` 显式放行；`.aws/.config/secrets/private/backups` 等秘密目录与已知秘密文件无条件拒绝，allow 不可覆盖。
+- **网页抓取 DNS pinning**：`fetch_url` 每跳校验全部解析地址后把 TCP 连接钉到已校验 IP，保留 Host/SNI、禁用环境代理，重定向逐跳复查，消除校验后重新解析的 DNS rebinding 窗口。
+- **不可信内容围栏收口**：QQ 空间消息、`skill_config_list/get` 返回的第三方 prompt 配置均进入统一不可信围栏；`skill_config_*` 不加入 trusted 本地直通表。
+- **生产库绝对隔离**：`AGENTS.md` 明确禁止连接/访问/修改生产库，禁止对生产库执行 SQL、迁移、备份恢复或 `docker exec`，禁止经生产配置/`.env` 获取 DSN 后间接访问；测试只允许独立 scratch/test 数据库，自动发现容器逻辑不得选中生产容器。仅用户在当前会话明确要求获取数据时，可在限定范围、只读方式并再次确认后例外。
+
+### 修复
+
+- **停机与健康收口**：同进程双 shutdown hook 共享绝对预算与报告；非法报告路径不再阻断清理，unlimited 诊断不向 scheduler 传 `timeout=None`；心跳采样/DB 探测有界，PG 降级显式标记 `db_configured/db_mode`。
+- **在线更新可靠性**：`/update` 传播健康稳定窗口、动态等待新进程/回滚回执，watcher 继续等待 `rolling_back` 终态；无数据库部署可安全自动回滚；每日 runner 注入更新标记，不可比较 migration 不再伪装成待迁移，`skipped` 不再清空既有告警。
+- **引用与消息流水线**：嵌套引用保留纯媒体与内层合并转发，并增加单轮节点/耗时预算；群文件归属按 `(self_id, file_id)` 隔离，多 bot 相同 file_id 不再互相误判。
+- **公开只读契约**：`current_model`、`doc_list/doc_read` 与 guest prompt 显式声明只读，普通白名单群成员可见；prompt 技能 handler 正确等待协程。
+- **记忆星云**：用户标签增至 8 位并按共位坐标配对，标签碰撞不再吞星；用户核心确定性 Top 512 上屏并保留真实总数；详情请求增加序号与 AbortController 竞态保护。
+- **存储与迁移契约**：内存 `reset_chat_count` 与 PG 对齐，未知用户不再创建零值行；vector 维度未对齐但未授权破坏性迁移时单独回报 `vector_skipped` 并非零退出。
+- **测试隔离**：PG backup/restore 测试仅使用宿主机工具或显式 `YUNBOT_TEST_PG_CONTAINER` 指定的 scratch 容器，不再由通用候选列表自动选择已有容器。
+
 ## [2.0.0] - 2026-12-21
 
 ### 新增
@@ -20,6 +39,11 @@
 
 ### 修复
 
+- **项目浏览默认收紧**：`repo_tree` / `repo_read` 默认只公开代码与文档模块，其它顶层目录需 `AGENT_REPO_READ_ALLOW` 显式放行；`.aws/.config/secrets/private/backups` 等秘密目录与已知秘密文件无条件拒绝，allow 不可覆盖。
+- **网页抓取 DNS pinning**：`fetch_url` 每跳校验全部解析地址后把 TCP 连接钉到已校验 IP，保留 Host/SNI、禁用环境代理，重定向逐跳复查，消除校验后重新解析的 DNS rebinding 窗口。
+- **停机与健康收口**：同进程双 shutdown hook 共享绝对预算与报告；非法报告路径不再阻断清理，unlimited 诊断不向 scheduler 传 `timeout=None`；心跳采样/DB 探测有界，PG 降级显式标记 `db_configured/db_mode`。
+- **引用与更新可靠性**：嵌套引用保留纯媒体与内层合并转发，并增加全轮节点/耗时预算；更新回执动态等待、`rolling_back` 终态可回执、无数据库部署可安全回滚，runner 不再把不可比较 migration 伪装成待迁移。
+- **公开只读契约**：`current_model`、`doc_list/doc_read` 与 guest prompt 显式声明只读，普通白名单群成员可见；QQ 空间结果进入不可信围栏。
 - **负数消息 ID**：QQ 合法的负数 `message_id` 不再被 `isdigit()` 误拒，自身撤回台账与群成员撤回均支持。
 - **SnowLuma 群文件兼容**：标准 `get_group_file_list` 返回 unknown action 时回退 `get_group_root_files`，并兼容 `file_name/file_size` 字段；网络不确定结果不自动重试。
 - **词云滚动 7 天窗口**：`/词云` 与每周自动周报中的词云改为统计今天及之前 6 天，不再固定在自然周；发言榜仍保持「上周 / 本周」口径，Web 群统计的上周 + 本周并排视图不变。

@@ -21,6 +21,7 @@ import errno
 import fcntl
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -56,6 +57,31 @@ _RUNNING = {"restarting", "rolling_back"}
 # 早已静默退出，「更新前失败」的回执面整个丢失）。另留 120s 给子进程开销。
 _TERMINAL_WAIT = 1500.0
 _NOTIFY_POLL = 1.0
+# 新进程回执预算与脚本对齐（self_update）：boot 90s + 健康启动宽限/稳定窗 +
+# 末次探测 10s；失败回滚再叠一遍启动/健康预算与 uv sync 900s + 冒烟 180s。
+_BOOT_WAIT = 90.0
+_HEALTH_STARTUP_GRACE_SEC = 30.0
+_HEALTH_PROBE_TIMEOUT = 10.0
+_SYNC_WAIT = 1080.0
+
+
+def _health_stable_sec() -> float:
+    """与 self_update._health_stable_sec 同口径，用于回执预算与显式传播。"""
+    raw = (os.getenv("AGENT_UPDATE_HEALTH_STABLE_SEC") or "").strip()
+    try:
+        value = float(raw) if raw else 30.0
+    except ValueError:
+        return 30.0
+    return max(0.0, value) if math.isfinite(value) else 30.0
+
+
+def _post_boot_wait() -> float:
+    """覆盖成功校验及一次完整失败回滚，不再用固定 120s 静默放弃。"""
+    stable = _health_stable_sec()
+    health = max(_HEALTH_STARTUP_GRACE_SEC, stable) + stable + _HEALTH_PROBE_TIMEOUT
+    return _BOOT_WAIT + health + _BOOT_WAIT + health + _SYNC_WAIT
+
+
 # 超过这个窗口的旧结果不再重播：一次几小时前的失败不该在每次重启后又弹一遍
 _STALE_WINDOW = 600.0
 _WATCHER_TASKS: set[asyncio.Task] = set()
@@ -318,6 +344,7 @@ def _spawn_update(notify_to: str) -> tuple[bool, str]:
         # 实测踩中：脚本拒绝了这次调用）。这里传的是**已校验过**的值——handler
         # 先确认本进程有 AGENT_UPDATE_OK，才允许拉起。
         "--setenv=AGENT_UPDATE_OK=1",
+        f"--setenv=AGENT_UPDATE_HEALTH_STABLE_SEC={_health_stable_sec():g}",
         f"--working-directory={ROOT}",
         sys.executable,
         str(ROOT / "scripts" / "self_update.py"),
@@ -392,8 +419,10 @@ async def _watch_result(target: str) -> None:
         await asyncio.sleep(2.0)
         data = _read(UPDATE_STATE)
         status = str(data.get("status") or "")
-        if status in {"restarting", "rolling_back"}:
-            return  # 交给新进程的 on_bot_connect
+        if status == "restarting":
+            return  # 已进入不可逆重启，交给新进程的 on_bot_connect
+        # rolling_back 尚未重启：回滚可能因 schema/reset 失败在重启前终止，
+        # 新进程不会连接。旧进程继续等 failed/rolled_back 并补发回执。
         if status in _TERMINAL and not data.get("notified"):
             async with _notice_guard():
                 data = _read(UPDATE_STATE)
@@ -409,16 +438,16 @@ async def _watch_result(target: str) -> None:
 
 async def _notify_after_boot(bot) -> None:
     """新进程侧的回执：等脚本把 restarting 改成终态再发。"""
-    # boot marker 最坏 90s + 默认健康稳定窗 30s；旧 60s 会在健康失败回滚完成前
-    # 静默退出，导致 unhealthy 没有回执。
-    deadline = time.time() + 120.0
+    # 动态覆盖 boot + 健康稳定 + 一次完整失败回滚（含重建依赖与再启动）。
+    # 固定 120s 会在回滚完成前静默退出，且回滚后进程可能不再触发 on_bot_connect。
+    deadline = time.time() + _post_boot_wait()
     data = _read(UPDATE_STATE)
     while time.time() < deadline and str(data.get("status") or "") in _RUNNING:
         await asyncio.sleep(_NOTIFY_POLL)
         data = _read(UPDATE_STATE)
     if str(data.get("status") or "") in _RUNNING:
-        # 脚本还在等 boot marker（最坏 90s）。别把「restarting」当结果发出去；
-        # 下一次连接会再来看，回滚成功也还有一次连接。
+        # 运行态不是结果；脚本可能异常卡住，超预算后只留状态供 /update status 排查。
+        logger.warning("update notice abandoned: script still %s", data.get("status"))
         return
     async with _notice_guard():
         data = _read(UPDATE_STATE)

@@ -33,6 +33,8 @@ _TIER_KB = 1
 _TIER_SESSION = 2
 _TIER_USER = 3
 _ORBIT = 4  # points 里 tier=4 表示"会话时间轨道"上的点
+# 用户核心星渲染预算：只限制上屏星体，聚合总数与 token 详情不受影响。
+_USER_CORE_MAX = 512
 
 # 每颗恒星最多渲染 5 颗卫星：再多就把行星系糊成一团，细节不可辨。
 _MAX_SATELLITES = 5
@@ -70,7 +72,7 @@ def _rng(*parts: str) -> random.Random:
     return random.Random(int.from_bytes(h, "big"))
 
 
-def _short_hash(text: str, width: int = 4) -> str:
+def _short_hash(text: str, width: int = 8) -> str:
     """不可逆短标识：用户 QQ 号不能直接上图（web 面已经只出计数，别再放号）。"""
     h = hashlib.blake2b(text.encode("utf-8"), digest_size=8).hexdigest()
     return h[:width]
@@ -152,9 +154,21 @@ def _session_clusters(inv: dict) -> list[dict]:
     ]
 
 
-def _user_clusters(inv: dict) -> list[dict]:
-    """每用户一颗「用户记忆核心」星体：复用 facts 簇的 key 作为锚点。"""
+def _user_clusters(inv: dict, limit: int) -> list[dict]:
+    """确定性 Top N 用户核心：复用 facts 簇 key 锚定，不截断聚合总数。"""
     rows = inv.get("users", {}).get("by_user") or []
+    # 不依赖存储返回顺序：记忆量降序，同量按 key 升序。
+    rows = sorted(
+        rows,
+        key=lambda r: (
+            -(
+                int(r.get("facts") or 0)
+                + int(r.get("sessions") or 0)
+                + int(r.get("chat_count") or 0)
+            ),
+            str(r["key"]),
+        ),
+    )[: max(0, int(limit))]
     out = []
     for r in rows:
         core = max(
@@ -183,13 +197,14 @@ def build_payload(
     cache_ttl: float = 60.0,
     per_source_limit: int = 40,
     max_chunks: int = 3000,
+    user_core_limit: int = _USER_CORE_MAX,
 ) -> dict[str, Any]:
     """聚合结果 → 星云布局。纯函数（同输入必得同输出），无 IO。"""
     tier_clusters = [
         _facts_clusters(inventory),
         _kb_clusters(inventory),
         _session_clusters(inventory),
-        _user_clusters(inventory),
+        _user_clusters(inventory, user_core_limit),
     ]
     centers = [_cluster_centers(len(c), i) for i, c in enumerate(tier_clusters)]
     # 用户记忆核心锚定在该用户 facts 簇中心；没有事实簇的用户回退到用户天区。
@@ -332,9 +347,11 @@ def build_payload(
             {
                 "key": key,
                 "label": label,
-                "count": len(rows)
-                if key == "user"
-                else sum(row["size"] for row in rows),
+                "count": (
+                    int(users_inv.get("total") or len(users_inv.get("by_user") or []))
+                    if key == "user"
+                    else sum(row["size"] for row in rows)
+                ),
                 "shown": layer_points[i],
                 "clusters": len(rows),
             }
@@ -351,6 +368,11 @@ def build_payload(
             "facts_per_user_limit": int(per_source_limit),
             "facts_max": int(max_chunks),
             "facts_shown": int(fact_shown or 0),
+            "user_core_limit": max(0, int(user_core_limit)),
+            "user_core_total": int(
+                users_inv.get("total") or len(users_inv.get("by_user") or [])
+            ),
+            "user_core_shown": len(tier_clusters[_TIER_USER]),
         },
         "db": {
             "facts": int(facts_inv.get("total") or 0),

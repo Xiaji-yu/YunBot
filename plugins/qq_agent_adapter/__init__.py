@@ -420,7 +420,11 @@ async def _init_memory(db_url: str, dim: int, *, dim_verified: bool = False):
             await memory.aclose()
         except Exception:
             logger.warning("关闭初始化失败的 PG 存储时出错", exc_info=True)
-        return InMemoryMemoryStore()
+        fallback = InMemoryMemoryStore()
+        # M6：保留“曾配置 DB”的事实，健康心跳才能区分未配置与降级。
+        fallback.db_url = db_url
+        fallback.db_mode = "memory-fallback"
+        return fallback
     return memory
 
 

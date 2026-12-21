@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import fcntl
 import importlib
@@ -233,6 +234,65 @@ class TestNotice:
 
         assert sent, "fetch 挂满后的失败回执必须由旧进程 watcher 补发"
         assert "更新失败" in sent[0]
+
+    @pytest.mark.asyncio
+    async def test_watcher_waits_for_rollback_terminal(self, monkeypatch):
+        """M12：rolling_back 还没不可逆重启，旧进程必须等到 failed/rolled_back。"""
+        now = {"t": 1_000.0}
+        state = {"data": {"status": "rolling_back", "reason": "schema 失败"}}
+
+        async def fake_sleep(seconds):
+            now["t"] += float(seconds)
+            if now["t"] > 1_002.0:
+                state["data"] = {
+                    "status": "failed",
+                    "reason": "schema 失败；回滚未执行",
+                }
+
+        monkeypatch.setattr(
+            update_mod, "time", types.SimpleNamespace(time=lambda: now["t"])
+        )
+        monkeypatch.setattr(
+            update_mod, "asyncio", types.SimpleNamespace(sleep=fake_sleep)
+        )
+        monkeypatch.setattr(update_mod, "_read", lambda _path: state["data"])
+        sent = []
+
+        async def fake_send(_target, text):
+            sent.append(text)
+            return True
+
+        monkeypatch.setattr(update_mod, "_send", fake_send)
+        monkeypatch.setattr(update_mod, "_write", lambda _data: None)
+
+        @contextlib.asynccontextmanager
+        async def no_guard():
+            yield
+
+        monkeypatch.setattr(update_mod, "_notice_guard", no_guard)
+        await update_mod._watch_result("private:10000")
+        assert len(sent) == 1 and "更新失败" in sent[0]
+
+    @pytest.mark.asyncio
+    async def test_watcher_hands_restarting_to_new_process(self, monkeypatch):
+        now = {"t": 1_000.0}
+        monkeypatch.setattr(
+            update_mod, "time", types.SimpleNamespace(time=lambda: now["t"])
+        )
+
+        async def no_sleep(_seconds):
+            return None
+
+        monkeypatch.setattr(
+            update_mod, "asyncio", types.SimpleNamespace(sleep=no_sleep)
+        )
+        monkeypatch.setattr(update_mod, "_read", lambda _path: {"status": "restarting"})
+
+        async def forbidden(*_args):
+            raise AssertionError("restarting 已交接新进程，不应由 watcher 发送")
+
+        monkeypatch.setattr(update_mod, "_send", forbidden)
+        await update_mod._watch_result("private:10000")
 
     def test_status_text_reads_state(self, tmp_path, monkeypatch):
         boot = tmp_path / "boot.json"
@@ -559,6 +619,23 @@ class TestSpawner:
             "回执目标必须仍是末尾两个参数，不能被 flag 挤掉"
         )
 
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [("0", "0"), ("12.5", "12.5"), ("", "30"), ("bad", "30"), ("nan", "30")],
+    )
+    def test_health_stable_setting_is_propagated(self, monkeypatch, raw, expected):
+        """M8：用户管理器不继承 bot unit 环境，稳定窗必须显式传给脚本。"""
+        captured = self._capture_argv(monkeypatch)
+        if raw:
+            monkeypatch.setenv("AGENT_UPDATE_HEALTH_STABLE_SEC", raw)
+        else:
+            monkeypatch.delenv("AGENT_UPDATE_HEALTH_STABLE_SEC", raising=False)
+
+        ok, reason = update_mod._spawn_update("private:1")
+
+        assert ok, reason
+        assert f"--setenv=AGENT_UPDATE_HEALTH_STABLE_SEC={expected}" in captured["argv"]
+
     @pytest.mark.parametrize("raw", [None, "0", "false", "off"])
     def test_ci_gate_kept_unless_explicitly_enabled(self, monkeypatch, raw):
         captured = self._capture_argv(monkeypatch)
@@ -571,6 +648,87 @@ class TestSpawner:
 
         assert ok, reason
         assert "--skip-ci-check" not in captured["argv"]
+
+
+class TestPostBootNoticeBudget:
+    @pytest.mark.asyncio
+    async def test_slow_rollback_result_outlives_120_seconds(self, monkeypatch):
+        """M10：默认健康窗加回滚链远超 120s，必须动态算预算。"""
+        now = {"t": 1_000.0}
+        terminal_at = 1_700.0
+
+        async def fake_sleep(seconds):
+            now["t"] += float(seconds)
+
+        monkeypatch.setattr(
+            update_mod, "time", types.SimpleNamespace(time=lambda: now["t"])
+        )
+        monkeypatch.setattr(
+            update_mod, "asyncio", types.SimpleNamespace(sleep=fake_sleep)
+        )
+        monkeypatch.setattr(
+            update_mod,
+            "_read",
+            lambda _path: (
+                {"status": "rolling_back", "notify_to": "private:1"}
+                if now["t"] < terminal_at
+                else {
+                    "status": "rolled_back",
+                    "notify_to": "private:1",
+                    "finished_at": now["t"],
+                }
+            ),
+        )
+        monkeypatch.setattr(update_mod, "STATE_DIR", Path("/nonexistent"))
+        monkeypatch.setattr(update_mod, "BOOT_STATE", Path("/nonexistent/boot.json"))
+        monkeypatch.setattr(
+            update_mod, "UPDATE_STATE", Path("/nonexistent/update.json")
+        )
+
+        @contextlib.asynccontextmanager
+        async def no_guard():
+            yield
+
+        monkeypatch.setattr(update_mod, "_notice_guard", no_guard)
+        sent = []
+        monkeypatch.setattr(
+            update_mod,
+            "_write",
+            lambda _data: None,
+        )
+
+        class Bot:
+            async def call_api(self, method, **kwargs):
+                sent.append((method, kwargs["message"]))
+
+        await update_mod._notify_after_boot(Bot())
+        assert now["t"] >= terminal_at
+        assert len(sent) == 1 and "已自动回滚" in sent[0][1]
+
+    @pytest.mark.asyncio
+    async def test_exhausted_budget_does_not_send_running_status(self, monkeypatch):
+        now = {"t": 1_000.0}
+        monkeypatch.setattr(
+            update_mod, "time", types.SimpleNamespace(time=lambda: now["t"])
+        )
+
+        async def fake_sleep(seconds):
+            now["t"] += float(seconds)
+
+        monkeypatch.setattr(
+            update_mod, "asyncio", types.SimpleNamespace(sleep=fake_sleep)
+        )
+        monkeypatch.setattr(
+            update_mod,
+            "_read",
+            lambda _path: {"status": "restarting", "notify_to": "private:1"},
+        )
+
+        class Bot:
+            async def call_api(self, *_args, **_kwargs):
+                raise AssertionError("运行态不能当回执发送")
+
+        await update_mod._notify_after_boot(Bot())
 
 
 class TestWatcherLifetimeAndNoticeAtomicity:

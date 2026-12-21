@@ -1130,6 +1130,40 @@ class TestSelfMessageLedger:
         assert "41" not in caplog.text
 
     @pytest.mark.asyncio
+    async def test_fallback_reply_is_not_ledgered_and_tool_says_so(self, monkeypatch):
+        """L7：兜底直发不扩大台账语义，工具文案必须明确仅支持已登记消息。"""
+        import importlib
+
+        from agentcore.skills.registry import SkillRegistry
+        from plugins.qq_agent_adapter.agent_management import register_management_skills
+
+        matcher = importlib.import_module("plugins.qq_agent_adapter.matcher")
+        registry = SkillRegistry()
+        register_management_skills(registry)
+        description = registry.skills["qq_recall_own"].description
+        assert "未登记" in description
+        assert "台账" in description
+
+        class FallbackBot:
+            def __init__(self):
+                self.calls = []
+
+            async def send_group_msg(self, **kwargs):
+                self.calls.append(kwargs)
+                return {"status": "ok", "message_id": 999}
+
+        bot = FallbackBot()
+        monkeypatch.setattr(matcher, "get_bot", lambda self_id=None: bot)
+        monkeypatch.setattr(matcher, "default_throttle", no_wait_throttle)
+        await matcher._send_reply(
+            {"self_id": "10001", "group_id": "555", "user_id": "u1"}, "fallback"
+        )
+        assert bot.calls
+        assert (
+            outbound.self_message_ledger().lookup("10001", "group:555", "999") is None
+        )
+
+    @pytest.mark.asyncio
     async def test_forward_and_image_are_recorded(self, monkeypatch):
         monkeypatch.setenv("AGENT_REPLY_FORWARD_MAX", "5000")
 

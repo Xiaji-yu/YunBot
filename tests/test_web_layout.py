@@ -297,6 +297,71 @@ class TestNebulaJs:
     直接覆盖 drag、双指只会乱转。
     """
 
+    def test_nebula_colliding_labels_still_draw_all_centers(self, tmp_path):
+        """L1 DOM：事实/用户短标签碰撞时按共位坐标配对，不隐藏任何用户恒星。"""
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node 不可用：星云共位 DOM 检查跳过")
+        page = tmp_path / "page.js"
+        page.write_text(
+            re.findall(r"<script>(.*?)</script>", web._PAGE, re.DOTALL)[-1],
+            encoding="utf-8",
+        )
+        script = r"""
+const fs = require("fs");
+const page = fs.readFileSync(process.argv[1], "utf8");
+function fn(name) {
+  const i = page.indexOf("function " + name + "(");
+  const b = page.indexOf("{", i); let depth = 0;
+  for (let j = b; j < page.length; j++) {
+    const c = page[j]; if (c === "{") depth++; else if (c === "}" && --depth === 0) return page.slice(i, j + 1);
+  }
+  throw new Error("unbalanced " + name);
+}
+const drawn = [];
+const ctx = { drawImage: (img, ...a) => drawn.push({tier: img[0], x:a[0], y:a[1], w:a[2], h:a[3]}), arc() {}, beginPath() {},
+  moveTo() {}, lineTo() {}, stroke() {}, clearRect() {}, setTransform() {} };
+const cv = { width: 0, height: 0, getContext: () => ctx };
+const clusters = [
+  {tier: 0, label: "用户 #c7d5", size: 2, shown: 0, x: 0.1, y: 0.2, z: 0.3},
+  {tier: 0, label: "用户 #c7d5", size: 2, shown: 0, x: 0.4, y: 0.5, z: 0.6},
+  {tier: 0, label: "用户 #c7d5", size: 2, shown: 0, x: -0.7, y: -0.6, z: -0.5},
+  {tier: 3, label: "用户 #c7d5", size: 2, shown: 1, x: 0.1, y: 0.2, z: 0.3},
+  {tier: 3, label: "用户 #c7d5", size: 2, shown: 1, x: 0.4, y: 0.5, z: 0.6},
+];
+const points = clusters.filter(c => c.tier === 3).map((c, i) => [c.x, c.y, c.z, c.tier, i + 3, "token"]);
+const deps = {
+  NEB_KIND: [{r:1,a:1},{r:1,a:1},{r:1,a:1},{r:1,a:1},{r:1,a:1}],
+  NEB_WORLD: 26, NEB_TIER_USER: 3,
+  nebW: () => 0.5,
+  nebSprites: [["f"],["k"],["s"],["u"],["o"]], nebState: {reduced: false, data: {clusters, points}},
+  nebVisible: () => ({points, clusters: [0,1,2,3,4]}),
+  nebGeom: () => ({w: 600, h: 400}), nebProject: p => ({x:p[0], y:p[1], z:1, sc:1}),
+  nebBackdrop() {}, nebReduced: () => false, nebHud() {}, nebBind() {},
+  nebPositionDetail() {}, num: String,
+  document: {getElementById: id => id === "nebCv" ? cv : null},
+  window: {devicePixelRatio: 1},
+};
+const nebDraw = new Function("deps", "with (deps) { return (" + fn("nebDraw") + "); }")(deps);
+nebDraw();
+// 两个用户核心各画一颗；无核心的第三用户事实恒星不得被同名用户吞掉。
+for (const p of [[0.1,0.2,0.3],[0.4,0.5,0.6]]) {
+  if (!drawn.some(a => a.tier === "u" && Math.abs(a.x+a.w/2-p[0]) < 1e-9 && a.w > 0 &&
+      Math.abs(a.y+a.h/2-p[1]) < 1e-9)) throw new Error("missing user center " + JSON.stringify(p));
+}
+if (!drawn.some(a => a.tier === "f" && Math.abs(a.x+a.w/2+0.7) < 1e-9 &&
+    Math.abs(a.y+a.h/2+0.6) < 1e-9)) throw new Error("third user's fact star hidden: " + JSON.stringify(drawn));
+if (drawn.length !== 3) throw new Error("expected 3 centers, got " + drawn.length);
+console.log("collision centers drawn: " + drawn.length);
+"""
+        r = subprocess.run(
+            [node, "-e", script, str(page)], capture_output=True, text=True
+        )
+        assert r.returncode == 0, r.stdout + r.stderr
+
     def test_nebula_pointer_gestures(self, tmp_path):
         import shutil
         import subprocess
@@ -312,4 +377,22 @@ class TestNebulaJs:
             [node, str(script), str(page)], capture_output=True, text=True
         )
         assert r.returncode == 0, "星云手势断言失败：\n" + r.stdout + r.stderr
+        assert "0 failed" in r.stdout, r.stdout
+
+    def test_nebula_detail_click_and_close_race(self, tmp_path):
+        """L4：旧响应不得覆盖新选择，关闭后不得再写隐藏 DOM。"""
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node 不可用：星云详情竞态检查跳过")
+        js = re.findall(r"<script>(.*?)</script>", web._PAGE, re.DOTALL)[-1]
+        page = tmp_path / "page.js"
+        page.write_text(js, encoding="utf-8")
+        script = Path(__file__).parent / "nebula_detail_dom_test.js"
+        r = subprocess.run(
+            [node, str(script), str(page)], capture_output=True, text=True
+        )
+        assert r.returncode == 0, "星云详情竞态断言失败：\n" + r.stdout + r.stderr
         assert "0 failed" in r.stdout, r.stdout

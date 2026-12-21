@@ -879,6 +879,74 @@ async def test_repair_reports_blocked_vector_tables_without_vector_ddl():
     )
 
 
+@pytest.mark.asyncio
+async def test_disabled_destructive_repair_reports_dim_mismatch_as_skipped():
+    """L3：未开 destructive 的维度不匹配必须显式回报 skipped，而非静默成功。"""
+    from agentcore.memory.schema_repair import _ensure_vector_dim
+
+    conn = _DimConn()
+    skipped = []
+    changed = await _ensure_vector_dim(
+        conn, "facts", 8, allow_destructive=False, skipped=skipped
+    )
+    assert changed is False
+    assert conn.executed == []
+    assert skipped == [{"table": "facts", "current_dim": 1024, "expected_dim": 8}]
+
+
+@pytest.mark.asyncio
+async def test_repair_schema_returns_vector_skipped_without_destructive_flag():
+    conn = _FakeConn(fail_on="")
+    result = await repair_schema(_FakePool(conn), dim=8, allow_destructive=False)
+    assert result["vector_blocked"] == []
+    assert result["vector_skipped"] == [
+        {"table": "facts", "current_dim": 4, "expected_dim": 8}
+    ]
+
+
+def test_report_skipped_vector_exits_nonzero_without_success(capsys):
+    cli = _load_migrate_cli()
+    with pytest.raises(SystemExit) as exc:
+        cli._report_blocked(
+            {
+                "vector_skipped": [
+                    {"table": "facts", "current_dim": 1024, "expected_dim": 8}
+                ]
+            }
+        )
+    captured = capsys.readouterr()
+    assert exc.value.code == 1
+    assert captured.out == ""
+    assert "维度不匹配" in captured.err
+    assert "跳过" in captured.err
+    assert "修复完成" not in captured.err
+
+
+@pytest.mark.asyncio
+async def test_repair_cli_aligned_dims_still_succeeds(monkeypatch, capsys):
+    cli = _load_migrate_cli()
+
+    class _Pool:
+        async def close(self):
+            pass
+
+    async def fake_repair(*_a, **_k):
+        return {"vector_skipped": [], "vector_blocked": [], "skipped": False}
+
+    async def fake_resolve_dim():
+        return 8, True
+
+    async def fake_pool(_url):
+        return _Pool()
+
+    monkeypatch.setattr(cli, "_resolve_dim", fake_resolve_dim)
+    monkeypatch.setattr(cli, "_pool", fake_pool)
+    monkeypatch.setattr(cli, "repair_schema", fake_repair)
+    await cli._repair("postgresql://unused", allow_destructive=False)
+    out = capsys.readouterr().out
+    assert "修复完成" in out and "❌" not in out
+
+
 def test_report_blocked_exits_nonzero_without_stdout_success(capsys):
     """REVIEW-410762e..workdir M2：被拒时 stdout 不得先出现成功字样。"""
     cli = _load_migrate_cli()

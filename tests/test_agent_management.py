@@ -517,6 +517,35 @@ async def test_group_member_recall_delete_timeout_is_not_retried():
 
 
 @pytest.mark.asyncio
+async def test_same_group_file_id_on_second_bot_is_not_cross_group():
+    """L8：file_id 归属按 (self_id, file_id)，不得跨 bot 误判。"""
+    bot1 = FakeBot(
+        self_id="10001",
+        files={
+            "list": [{"file_id": "same", "name": "a.txt", "size": 3}],
+            "same": "https://files.example.invalid/1",
+        },
+    )
+    bot2 = FakeBot(
+        self_id="10002",
+        files={
+            "list": [{"file_id": "same", "name": "b.txt", "size": 4}],
+            "same": "https://files.example.invalid/2",
+        },
+    )
+    with am.turn_context(_context(bot1)):
+        assert (await am.list_group_files())["status"] == "ok"
+    with am.turn_context(_context(bot2, group="666")):
+        got = await am.get_group_file("same", include_url=True)
+    assert got["status"] == "ok", got
+    assert got["url"] == "https://files.example.invalid/2"
+    assert got["metadata"] and "b.txt" in got["metadata"]
+    # bot1 的跨群硬拒绝仍在。
+    with am.turn_context(_context(bot1, group="666")):
+        assert (await am.get_group_file("same"))["reason"] == "cross_group"
+
+
+@pytest.mark.asyncio
 async def test_group_file_cross_group_file_id_is_rejected_without_api():
     bot = FakeBot(files={"list": [{"file_id": "f1", "name": "a.txt", "size": 3}]})
     with am.turn_context(_context(bot)):

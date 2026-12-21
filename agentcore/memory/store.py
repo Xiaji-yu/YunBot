@@ -1039,7 +1039,9 @@ class InMemoryMemoryStore(BaseMemoryStore):
         return self.user_chat_counts[user_id]
 
     async def reset_chat_count(self, user_id: str) -> None:
-        self.user_chat_counts[user_id] = 0
+        # 与 PG 的 UPDATE 一致：未知用户是 no-op，已有行保留为零值。
+        if user_id in self.user_chat_counts:
+            self.user_chat_counts[user_id] = 0
 
     async def get_persona_growth(self, user_id: str) -> str | None:
         return self.user_growths.get(user_id)

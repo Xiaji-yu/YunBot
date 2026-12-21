@@ -128,6 +128,30 @@ def test_migration_change_requires_manual_review(state_paths, monkeypatch):
     assert payload["migration_changes"] == ["agentcore/memory/migrations/0002_add.sql"]
 
 
+def test_migration_diff_failure_is_failed_not_required(state_paths, monkeypatch):
+    """L9：无法比较不等于有 migration，不能误导运维去评估不存在的变更。"""
+    state, notice = state_paths
+    monkeypatch.setattr(runner.su, "acquire_lock", lambda: _Lock())
+    monkeypatch.setattr(runner.su, "git", _git())
+
+    def fake_git(*args):
+        if args[0] == "diff":
+            return SimpleNamespace(returncode=1, stdout="", stderr="bad object")
+        return _git()(*args)
+
+    monkeypatch.setattr(runner.su, "git", fake_git)
+    monkeypatch.setattr(runner.su, "preflight", lambda: (True, "ok"))
+    monkeypatch.setattr(runner.su, "ci_checks_passed", lambda sha: (True, "ok"))
+    monkeypatch.setattr(runner.su, "dirty_paths", lambda: [])
+
+    payload = runner.execute()
+
+    assert payload["status"] == "failed"
+    assert payload["migration_comparable"] is False
+    assert "无法比较" in payload["reason"]
+    assert json.loads(notice.read_text())["status"] == "failed"
+
+
 def test_dirty_preflight_is_classified(state_paths, monkeypatch):
     state, notice = state_paths
     monkeypatch.setattr(runner.su, "acquire_lock", lambda: _Lock())
@@ -152,6 +176,20 @@ def test_busy_update_lock_skips_without_notice(state_paths, monkeypatch):
     assert payload["status"] == "skipped"
     assert "锁" in payload["reason"]
     assert not notice.exists()
+
+
+def test_skipped_preserves_existing_notice(state_paths, monkeypatch):
+    """L10：锁占用是未检查，不是检查通过，不能清空上一轮告警。"""
+    state, notice = state_paths
+    old = {"status": "ci_failed", "reason": "旧失败", "checked_at": 1.0}
+    notice.write_text(json.dumps(old), encoding="utf-8")
+    monkeypatch.setattr(runner.su, "acquire_lock", lambda: None)
+
+    payload = runner.execute()
+
+    assert payload["status"] == "skipped"
+    assert json.loads(notice.read_text()) == old
+    assert json.loads(state.read_text())["status"] == "skipped"
 
 
 def test_fetch_failure_is_failed(state_paths, monkeypatch):
@@ -179,6 +217,9 @@ def test_systemd_units_are_check_only_and_off_peak():
     timer = (ROOT / "scripts" / "systemd" / "yunbot-update-runner.timer").read_text()
 
     assert "Type=oneshot" in service
+    assert "Environment=AGENT_UPDATE_OK=1" in service, (
+        "M1：runner 与 bot 不共享 unit Environment，不注入生产方式标记会永远 refused"
+    )
     assert "EnvironmentFile=" in service
     assert "WorkingDirectory=" in service
     assert "update_runner.py" in service

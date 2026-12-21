@@ -26,6 +26,7 @@ from self_update import ROOT, _pid_runs_this_checkout  # noqa: E402
 
 HEALTH_PATH = ROOT / "data/state/health.json"
 BOOT_PATH = ROOT / "data/state/boot.json"
+_DB_PROBE_TIMEOUT = 5.0
 
 
 def _read_json(path: Path) -> dict:
@@ -56,11 +57,13 @@ async def _db_ok() -> tuple[bool | None, str | None]:
     try:
         import asyncpg
 
-        conn = await asyncpg.connect(url, timeout=5)
-        try:
-            await conn.fetchval("SELECT 1")
-        finally:
-            await conn.close()
+        # connect 的 timeout 只约束建连；查询/close 可能同样卡死，需总超时。
+        async with asyncio.timeout(_DB_PROBE_TIMEOUT):
+            conn = await asyncpg.connect(url, timeout=5)
+            try:
+                await conn.fetchval("SELECT 1")
+            finally:
+                await conn.close()
         return True, None
     except Exception as exc:
         return False, f"db: {type(exc).__name__}"

@@ -10,6 +10,7 @@ User=xiaji
 Group=xiaji
 WorkingDirectory=/home/xiaji/apps/yunbot
 EnvironmentFile=/home/xiaji/apps/yunbot/.env
+Environment=AGENT_UPDATE_OK=1
 ExecStart=/home/xiaji/apps/yunbot/.venv/bin/python /home/xiaji/apps/yunbot/scripts/update_runner.py
 UMask=0077
 NoNewPrivileges=true

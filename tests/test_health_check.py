@@ -110,6 +110,32 @@ def test_max_age_env_rejects_invalid_values(monkeypatch):
     assert health_check._max_age() == 7.5
 
 
+@pytest.mark.asyncio
+async def test_independent_db_query_hang_has_total_timeout(monkeypatch):
+    """M7：独立探测的连接+查询必须有总超时，不能永久卡住健康检查。"""
+    import sys
+
+    class HangingConnection:
+        async def fetchval(self, _sql):
+            await asyncio.sleep(10)
+
+        async def close(self):
+            return None
+
+    class FakeAsyncpg:
+        @staticmethod
+        async def connect(url, timeout=None):
+            await asyncio.sleep(10)
+            return HangingConnection()
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://unused/db")
+    monkeypatch.setattr(health_check, "_DB_PROBE_TIMEOUT", 0.02, raising=False)
+    monkeypatch.setitem(sys.modules, "asyncpg", FakeAsyncpg)
+    ok, error = await asyncio.wait_for(health_check._db_ok(), timeout=0.5)
+    assert ok is False
+    assert error is not None and error.startswith("db:")
+
+
 def test_main_independent_db_failure_returns_nonzero(state_paths, monkeypatch, capsys):
     async def db_fail():
         return False, "db: refused"

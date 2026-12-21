@@ -428,6 +428,7 @@ class SkillRegistry:
                 p["name"] for p in (manifest.parameters or []) if p.get("required")
             ],
         }
+        is_prompt_skill = handler is None
         if handler is None:
             handler = _make_prompt_skill_handler(manifest)
         # manifest 的 guest 声明映射到 sessions 轴：guest=true = 显式在群聊
@@ -442,7 +443,14 @@ class SkillRegistry:
             handler=handler,
             permission=manifest.permission,
             manifest=manifest,
-            read_only=bool(getattr(manifest, "read_only", False)),
+            # prompt 型 handler 只调用 LLM、不接受工具，不产生写入副作用；
+            # 因此 public + guest 的 prompt 天然属于普通群 low 只读面。
+            # tool 型仍必须显式声明 read_only，默认 False（fail-closed）。
+            read_only=(
+                manifest.type == "prompt"
+                if is_prompt_skill
+                else bool(getattr(manifest, "read_only", False))
+            ),
             sessions="all" if guest_open else "private",
             min_level=getattr(manifest, "min_level", "low"),
         )
@@ -458,7 +466,7 @@ class SkillRegistry:
 
 def _make_prompt_skill_handler(manifest: Any):
     async def _handler(**kwargs):
-        return _run_prompt_skill(manifest, kwargs)
+        return await _run_prompt_skill(manifest, kwargs)
 
     _handler.__name__ = f"prompt_skill_{manifest.name}"
     return _handler

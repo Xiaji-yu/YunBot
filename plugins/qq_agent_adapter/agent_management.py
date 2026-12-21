@@ -210,9 +210,10 @@ async def recall_group_member_message(message_id: str) -> dict:
     return await _delete_one(context.bot, mid)
 
 
-# file_id -> {group_id, name, size}。仅用于「已在本群列举过」的文件做跨群硬拒绝
-# 与安全文件名；新进程没有本地记录时仍由当前群 get_group_file_url 限定作用域。
-_known_group_files: dict[str, dict] = {}
+# (self_id, file_id) -> {group_id, name, size}。仅用于「已在本群列举过」的文件做
+# 跨群硬拒绝与安全文件名；不同 bot 可能返回相同 file_id，归属不得跨实例串用。
+# 新进程没有本地记录时仍由当前群 get_group_file_url 限定作用域。
+_known_group_files: dict[tuple[str, str], dict] = {}
 
 
 def _safe_file_id(value) -> str:
@@ -236,8 +237,8 @@ def _safe_filename(name: str, file_id: str) -> str | None:
     return text[:160]
 
 
-def _remember_file(file_id: str, group_id: str, entry: dict) -> None:
-    _known_group_files[file_id] = {"group_id": group_id, **entry}
+def _remember_file(self_id: str, file_id: str, group_id: str, entry: dict) -> None:
+    _known_group_files[(str(self_id), file_id)] = {"group_id": group_id, **entry}
     while len(_known_group_files) > _MAX_KNOWN_GROUP_FILES:
         del _known_group_files[next(iter(_known_group_files))]
 
@@ -302,7 +303,7 @@ async def _fetch_group_file_entries(
             else raw.get("size"),
             "uploader": str(raw.get("uploader") or ""),
         }
-        _remember_file(file_id, str(context.group_id), entry)
+        _remember_file(context.self_id, file_id, str(context.group_id), entry)
         entries.append(entry)
     return entries, None
 
@@ -332,7 +333,7 @@ async def get_group_file(file_id: str, *, include_url: bool = False) -> dict:
     fid = _safe_file_id(file_id)
     if not fid:
         return _denied("invalid_file_id")
-    known = _known_group_files.get(fid)
+    known = _known_group_files.get((context.self_id, fid))
     if known is not None and known["group_id"] != str(context.group_id):
         return _denied("cross_group")
     if known is None:
@@ -358,7 +359,7 @@ async def get_group_file(file_id: str, *, include_url: bool = False) -> dict:
     entry = dict(known or {})
     entry.setdefault("file_id", fid)
     entry.setdefault("name", "")
-    _remember_file(fid, str(context.group_id), entry)
+    _remember_file(context.self_id, fid, str(context.group_id), entry)
     result = _ok(**_public_file(entry))
     if include_url:
         result["url"] = url
@@ -398,7 +399,7 @@ async def download_group_file(
     fid = _safe_file_id(file_id)
     if not fid:
         return _denied("invalid_file_id")
-    known = _known_group_files.get(fid)
+    known = _known_group_files.get((context.self_id, fid))
     if known is not None and known["group_id"] != str(context.group_id):
         return _denied("cross_group")
 
@@ -406,7 +407,7 @@ async def download_group_file(
     if info.get("status") != "ok":
         return info
     # 未知 file_id 时 get_group_file 会从当前群列表补齐本地元数据。
-    known = _known_group_files.get(fid) or known
+    known = _known_group_files.get((context.self_id, fid)) or known
     url = str(info.get("url") or "")
     if not _literal_url_is_safe(url):
         return _denied("unsafe_url")
@@ -661,7 +662,8 @@ def register_management_skills(registry) -> list[str]:
     specs = [
         (
             "qq_recall_own",
-            "撤回当前会话里 bot 自己刚发出的消息；只接受本轮回合台账内的 message_id。",
+            "撤回当前会话里 bot 自己刚发出的消息；只接受本轮回合台账内已登记的 "
+            "message_id。未登记的消息（含兜底/降级直发）不支持撤回。",
             _id_schema("要撤回的 bot 自身消息 ID。"),
             False,
             "medium",

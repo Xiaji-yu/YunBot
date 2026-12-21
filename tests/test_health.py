@@ -105,7 +105,51 @@ def test_configured_db_without_pool_is_unhealthy(tmp_path):
 def test_in_memory_without_db_is_allowed(tmp_path):
     payload, _ = _snapshot(tmp_path, memory=_Memory())
     assert payload["db"] is None
+    assert payload["db_configured"] is False
+    assert payload["db_mode"] == "memory"
     assert payload["healthy"] is True
+
+
+def test_pg_fallback_with_configured_db_is_unhealthy(tmp_path):
+    """M6：降级内存必须保留 db_configured，不能冒充未配置 DB。"""
+    memory = _Memory(db_url="postgresql://unused/db")
+    memory.db_mode = "memory-fallback"
+    payload, _ = _snapshot(tmp_path, memory=memory)
+    assert payload["db"] is False
+    assert payload["db_configured"] is True
+    assert payload["db_mode"] == "memory-fallback"
+    assert payload["healthy"] is False
+
+
+def test_db_probe_hang_is_bounded_and_continues(tmp_path, monkeypatch):
+    """M7：pool 查询卡死必须有总超时，并继续写不健康心跳。"""
+
+    class HangingPool:
+        async def fetchval(self, _sql):
+            await asyncio.sleep(10)
+
+    monkeypatch.setattr(health, "_DB_PROBE_TIMEOUT", 0.02, raising=False)
+    monitor = health.HealthMonitor(
+        driver=_Driver(),
+        memory=_Memory(pool=HangingPool()),
+        scheduler=_Scheduler(),
+        interval=1,
+        path=tmp_path / "health.json",
+    )
+    payload = asyncio.run(asyncio.wait_for(monitor._snapshot(), timeout=0.5))
+    assert payload["db"] is False
+    assert payload["healthy"] is False
+    assert any(e.startswith("db:") for e in payload["errors"])
+
+
+def test_health_interval_is_not_live(monkeypatch):
+    """L11：构造时固化间隔，Web live 修改不应声称即时生效。"""
+    from plugins.qq_agent_adapter import settings_spec
+
+    spec = next(
+        item for item in settings_spec.ENV_SPECS if item.key == "AGENT_HEALTH_INTERVAL"
+    )
+    assert spec.live is False
 
 
 def test_scheduler_draining_is_unhealthy(tmp_path):
@@ -134,6 +178,27 @@ def test_start_and_stop_writes_shutdown_marker(tmp_path):
     assert payload["shutting_down"] is True
     assert payload["healthy"] is False
     assert monitor._task is None
+
+
+def test_loop_and_stop_survive_snapshot_exception(tmp_path, monkeypatch):
+    """M4：心跳采样异常不能杀死周期任务，也不能在 stop 时重抛。"""
+    path = tmp_path / "health.json"
+
+    async def scenario():
+        monitor = health.HealthMonitor(
+            driver=_Driver(), memory=_Memory(), scheduler=_Scheduler(), path=path
+        )
+
+        async def boom():
+            raise RuntimeError("probe boom")
+
+        monkeypatch.setattr(monitor, "_snapshot", boom)
+        await monitor.start()
+        await asyncio.sleep(0.02)
+        await monitor.stop()  # 修复前会重抛 RuntimeError
+        assert monitor._task is None
+
+    asyncio.run(scenario())
 
 
 def test_invalid_interval_falls_back_to_five(monkeypatch):
