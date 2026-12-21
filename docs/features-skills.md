@@ -8,8 +8,10 @@
 
 | 配置项 | 标注 | 默认 | 说明 |
 |---|---|---|---|
-| `SUPERUSERS` | **必配**（管理能力） | 空 = 无管理员 | 所有动作类 skill 的前置门（schema + handler 双层） |
-| `AGENT_PERMISSION_LEVEL` | 选配 | `medium` | `low` / `medium` / `high` 能力上限 |
+| `SUPERUSERS` | **必配**（agent） | 空 = 无管理员 | agent 唯一用户准入；私聊可用，群聊需另命中 `ALLOWED_GROUPS` |
+| `ALLOWED_GROUPS` | **必配**（superuser 群聊） | 空 = 所有群不响应 | 现有群白名单；不是用户白名单，普通群成员命中也不能进入 agent |
+| `AGENT_PERMISSION_LEVEL` | 选配 | `medium` | `low` / `medium` / `high` 能力上限；superuser 群内 low 只读、medium/high 保留 medium 命令能力，high 专属写技能不开放 |
+| `AGENT_GROUP_EXTRA_SKILLS` | 选配 | 空 | 只加开已注册的 **public 且 read_only** 技能；非只读或未知项忽略并告警 |
 | `WORKSPACE_DIR` | 选配 | `data/workspace` | `fs_*` / `run_command` 根目录 |
 | `AGENT_KILL_CONFIRM_TTL` / `AGENT_BUILD_TIMEOUT` | 选配 | `120` / `300` | 两段确认 TTL / 构建脚本超时 |
 | `AGENT_DB_CONNECT_TIMEOUT` / `AGENT_DB_TIMEOUT_MS` / `AGENT_DB_MAX_ROWS` | 选配 | `10` / `10000` / `200` | `db_query` 限制 |
@@ -21,6 +23,9 @@
 | `AGENT_HA_BASE_URL` + `AGENT_HA_TOKEN` + `AGENT_HA_ENTITIES` | **必配**（启用 `ha_*`） | 空 = 整个功能关闭 | HA 地址 / 长期令牌 / 实体登记表；令牌不进 Web 写面 |
 | `AGENT_HELP_IMAGE` | 选配 | `1` | `/help` 图片菜单（缺 Pillow/字体自动退回文本） |
 | `AGENT_SKILLS_DIR` | 选配 | `data/skills` | prompt 型（`*.yaml`）与自定义代码型（`*.py`）技能共用目录 |
+| `AGENT_PROJECT_DIR` | 选配 | 自动识别源码树 | `repo_tree` / `repo_read` 的项目根；识别不到时这两项不注册 |
+| `AGENT_REPO_READ_ALLOW` | 选配 | 空 | 显式放行的非秘密私有目录，相对项目根 |
+| `AGENT_REPO_READ_DENY` | 选配 | 空 | 额外拒绝的私有目录，相对项目根；优先于 allow，不能用来放行密钥 |
 
 ## 工具集（skills）
 
@@ -34,6 +39,9 @@
 | 信息 | `xiaoheihe_post` | public | 抓小黑盒（xiaoheihe.cn）帖子：标题/作者/时间/正文/图片（分享链接 302 到 JS 空壳，`fetch_url` 抓不了，走官方匿名接口 + 本地 hkey 签名） |
 | 信息 | `summarize_url` | public | 抓取 + 中文摘要（先一句话概括，再列要点） |
 | 信息 | `current_model` | public | 回答"你当前用哪个模型"：生效型号 + 主/备线路（降级中会说明主模型当前不可用） |
+| 自我认知 | `self_capabilities` | public | 实时列出**当前轮实际可见**的 skill 与脱敏项目结构；不枚举隐藏的管理员技能 |
+| 运维 | `self_environment` | **superuser** | 运行环境（容器/宿主机）、项目根、工作区、技能/日志目录、systemd 服务与版本 |
+| 运维 | `repo_tree` / `repo_read` | **superuser** | 以项目根为起点的受限目录树 / 文本文件只读；秘密文件、git 元数据与运行数据目录默认拒绝 |
 | 信息 | `translator` / `summarizer` / `polisher` / `coder_reviewer`（prompt 技能，`data/skills/*.yaml`） | public | 互译 / 摘要 / 润色 / 代码评审 prompt 技能，即装即生效 |
 | 信息 | `wiki_prts` / `wiki_blhx` | public | MediaWiki 在线直查（`AGENT_WIKI_SITES` 选启用站点）。见 [features-memory-and-kb.md](features-memory-and-kb.md) |
 | 实用 | `now` / `date_calc` | public | 当前时间、星期几、日期加减、天数差 |
@@ -133,6 +141,21 @@
     (3) 若工作区仓库声明了**可执行外部命令的驱动**（`.gitattributes` 的 `filter=`、`filter.*.clean/smudge/process`、`diff.*.command/textconv`、`include.path`），直接拒绝在该仓库执行 `git` 并说明原因（fail-closed）
   - > 安全声明：以上是纵深防御而非硬隔离。git 的配置驱动执行面较宽，第 (3) 层是「拒绝已知形态」而非完备证明。**根治方案是容器/独立低权用户运行**，部署时建议配合 Docker 使用。
 
+## 自我认知与项目目录（self_capabilities / self_environment / repo_*）
+
+模型本来就能看到本轮工具 schema，但“看得见工具名”不等于“知道自己部署在哪、项目怎么组织”。这组 skill 把自我认知做成**按需查询的事实层**，system prompt 只加调用规则，不每轮注入整份项目介绍。
+
+- `self_capabilities`（public）：从注册表实时生成当前用户/群可见的技能清单，因此新增、卸载、改权限后不会残留过期说明；同时返回不含绝对路径的脱敏项目结构。
+- `self_environment`（superuser）：返回容器/宿主机、项目根、当前目录、工作区、技能/人格/任务/日志目录、systemd 服务或容器标识、应用版本。不返回 API key、数据库地址、主机 IP。
+- `repo_tree`（superuser）：`path` 为相对项目根路径（默认 `.`），`depth` 限 1~3，条目与字符都有上限；受限项连名字也不显示。
+- `repo_read`（superuser）：只读项目根内常见文本文件，限 256KB / 12000 字符；二进制拒绝，内容由引擎按不可信数据围栏。
+
+项目根默认从 `agentcore` 包位置推导，只有识别到 `agentcore/ + bot.py` 源码树才启用 `repo_*`，避免把 site-packages 当根；源码部署通常不用配置，异常布局用 `AGENT_PROJECT_DIR` 显式指定。
+
+默认拒绝 `.env*`、`config.yaml/yml`、私钥/证书、数据库、日志、`.git` 与 `data/` 运行数据子目录；拒绝绝对路径、`..` 越界和指向项目外的符号链接。`AGENT_REPO_READ_ALLOW` 可放行**非秘密**的私有目录，`AGENT_REPO_READ_DENY` 可额外声明私有拒绝目录（优先于 allow）；两者都不能覆盖秘密文件门禁。
+
+> `WORKSPACE_DIR` 不会被扩大成项目根：`fs_write` / `fs_delete` / `run_build_script` 仍只拥有原工作区。项目浏览是独立只读能力，不改变现有写入边界。
+
 ## 压缩与解压（extract / pack_zip，个人服务器）
 
 外部 `zip` / `unzip` / `tar` 已于 2026-10-18（REVIEW-6745556..d730827 H1，方案 B）整体退出
@@ -187,6 +210,30 @@ AGENT_HA_ENTITIES=light.living_room,switch.desk_plug,sensor.living_temp
 - **敏感域两段确认**：`lock` / `cover` / `alarm_control_panel` / `climate` 首次调用只返回确认码（120s 有效，与参数绑定），带同一确认码且参数完全一致地二次调用才执行；一次确认只消费一次
 - **结果过围栏**：设备上报的状态、friendly_name 与属性属于设备侧可控文本，技能内用 `safety.fence_untrusted` 包裹后再返回（写入历史的 tool 结果同样带围栏）
 - **权限**：`permission="superuser"`（schema 过滤）+ handler `is_superuser` 双层；`ha_control` 另需 `AGENT_PERMISSION_LEVEL` ≥ `medium`（`low` 档不注册，handler 内复查）
+
+## 入口、群白名单与三道门禁
+
+- **agent 只面向 `SUPERUSERS`**，不存在普通用户白名单。superuser 私聊可直接
+  使用 agent，不受 `ALLOWED_GROUPS` 限制；superuser 在群里也**只**在现有
+  `ALLOWED_GROUPS` 白名单群内可用 agent。白名单为空时所有群（包括
+  superuser 所在的群）都不响应。
+- 普通用户私聊不可用；普通群成员即使命中 `ALLOWED_GROUPS` 也不得进入 agent。
+  `ALLOWED_GROUPS` 只是群白名单，不是用户白名单，也不会给普通成员新增授权。
+- **QQ 命令白名单就是 `SUPERUSERS`**：包括 `/help`、`/status` 等 low 只读命令，
+  普通群成员一律拒绝（黑名单静默）。superuser 私聊按 `AGENT_PERMISSION_LEVEL`；
+  superuser 群内必须命中 `ALLOWED_GROUPS`，high 档只读、写/执行命令最多 medium。
+- 一次工具调用经过三道门禁：**入口 ACL**（谁能在哪个会话使用 agent）→
+  **registry 可见性/执行检查**（where 轴与 permission）→ **handler 身份与能力
+  复查**。模型给出的参数、自称的身份或提示词内容都不能改变授权。
+- superuser 群内按 `AGENT_PERMISSION_LEVEL` 收窄：**high 档只读上限（仍保留
+  medium 档命令能力），medium 档可执行命令，low 档只读**；`run_shell` 等
+  high 专属任意命令能力不因 high 档在群内开放。私聊才沿用下表完整级别能力。
+- `AGENT_GROUP_EXTRA_SKILLS` 只加开已注册的 **public 且 read_only** 技能；
+  非只读或未知技能忽略并告警。它不会绕过群白名单，也不是用户白名单。
+- **QQ 空间能力见 [features-messaging.md](features-messaging.md#nonebot-消息管理)**：
+   SnowLuma `1.14.15-node` 起支持 `get_qzone_msg_list` / `send_qzone_msg` /
+  `delete_qzone_msg`；本版仅暴露 superuser 的列举、纯文字发送与删除技能，
+  发送默认仅自己可见，写操作失败不重试。其他协议端未实测前不得声称可用。
 
 ## 权限级别与管理员动作类能力（service_ctrl / docker_* / proc_kill / run_build_script）
 

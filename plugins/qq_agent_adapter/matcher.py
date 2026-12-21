@@ -23,7 +23,8 @@ from agentcore.logging_setup import log_content_enabled, log_text
 from agentcore.tts.turn import begin_tts_turn, tts_turn_var
 from agentcore.tz import format_duration
 
-from .acl import deny, is_allowed, is_superuser_id
+from .acl import deny, group_allowed, is_superuser_id
+from .acl import is_allowed as _base_is_allowed
 from .debounce import trace as _turn_trace
 from .media import _seg_info, extract_forward_id
 from .outbound import default_throttle, deliver_reply
@@ -86,6 +87,23 @@ def _is_self_message(event: MessageEvent) -> bool:
     """
     self_id = str(getattr(event, "self_id", "") or "")
     return bool(self_id) and str(event.get_user_id()) == self_id
+
+
+def is_allowed(event: MessageEvent) -> bool:
+    """agent 主聊天入口：只允许 superuser；群聊另需命中现有 ALLOWED_GROUPS。
+
+    这不是用户白名单——普通用户私聊/群聊均不可用。保留 ``_base_is_allowed``
+    的黑名单与既有准入语义作为纵深，但绝不据此放行普通用户进入 agent。
+    """
+    if not is_superuser_id(str(event.get_user_id())):
+        return False
+    return _base_is_allowed(event) and _superuser_group_allowed(event)
+
+
+def _superuser_group_allowed(event: MessageEvent) -> bool:
+    """superuser 群入口受现有 ALLOWED_GROUPS 限制；私聊不受限制。"""
+    group_id = getattr(event, "group_id", None)
+    return group_id is None or group_allowed(str(group_id))
 
 
 def trigger_rule(event: MessageEvent):
@@ -672,6 +690,34 @@ def _turn_timeout_seconds() -> float:
     return value
 
 
+def _round_privilege(payload: dict) -> str:
+    """按访问 policy 计算本轮管理能力档位；模型参数不参与。
+
+    superuser 私聊保留完整管理能力；群内 medium/high 返回 medium（保留
+    medium 命令能力，但 high 专属写技能仍由 registry 拒绝），low/普通群成员
+    按只读收窄。具体工具仍由 registry 与 handler 再校验。
+    """
+    from agentcore.skills.access import AccessPolicy
+    from agentcore.skills.levels import LEVELS
+
+    from . import _superuser_ids
+    from .acl import ALLOWED_GROUPS
+
+    user_id = str(payload.get("user_id") or "")
+    group_id = payload.get("group_id")
+    context = AccessPolicy(
+        superusers=set(_superuser_ids()),
+        allowed_groups=set(ALLOWED_GROUPS),
+    ).evaluate(user_id, group_id)
+    if not context.identity_allowed:
+        return "high_readonly"
+    if context.scene == "private":
+        return "private" if context.is_superuser else "high_readonly"
+    if context.is_superuser and LEVELS[context.level] >= LEVELS["medium"]:
+        return "medium"
+    return "high_readonly"
+
+
 async def _run_and_format(
     payload, text: str, extra_images: list[str], extraction_text: str | None = None
 ) -> str:
@@ -695,19 +741,55 @@ async def _run_and_format(
         "self_id": str(payload.get("self_id") or ""),
     }
     try:
-        run = engine.run(
-            context,
-            text,
-            extra_images=extra_images or None,
-            extraction_text=extraction_text,
-        )
-        timeout = _turn_timeout_seconds()
-        if timeout > 0:
-            # 超时只取消这次引擎执行：出站投递在其后，不存在"取消后重发"的
-            # 双发风险（与 is_uncertain_send_error 防的不是一个方向）
-            reply = await asyncio.wait_for(run, timeout=timeout)
-        else:
-            reply = await run
+        # 轮次身份只在这里安装、在 finally 恢复：cron/转发/多目标不经过本
+        # 函数，自带上下文不会被覆盖；并发任务各自继承父任务快照。
+        from contextlib import nullcontext
+
+        from .agent_management import RoundContext, turn_context
+
+        try:
+            bot = get_bot(str(payload.get("self_id") or "") or None)
+        except Exception:
+            # 无 NoneBot driver（测试/脚本）时仍可跑引擎，只是没有平台上下文。
+            bot = None
+        round_scope = nullcontext()
+        bot_self_id = str(getattr(bot, "self_id", "") or "")
+        event_self_id = str(payload.get("self_id") or "")
+        if (
+            bot is not None
+            and bot_self_id.isascii()
+            and bot_self_id.isdigit()
+            and (not event_self_id or event_self_id == bot_self_id)
+            and user_id.isascii()
+            and user_id.isdigit()
+            and (
+                group_id is None
+                or (str(group_id).isascii() and str(group_id).isdigit())
+            )
+        ):
+            round_scope = turn_context(
+                RoundContext(
+                    self_id=bot_self_id,
+                    user_id=user_id,
+                    group_id=group_id,
+                    bot=bot,
+                    privilege=_round_privilege(payload),
+                )
+            )
+        with round_scope:
+            run = engine.run(
+                context,
+                text,
+                extra_images=extra_images or None,
+                extraction_text=extraction_text,
+            )
+            timeout = _turn_timeout_seconds()
+            if timeout > 0:
+                # 超时只取消这次引擎执行：出站投递在其后，不存在"取消后重发"的
+                # 双发风险（与 is_uncertain_send_error 防的不是一个方向）
+                reply = await asyncio.wait_for(run, timeout=timeout)
+            else:
+                reply = await run
     except TimeoutError:
         logger.error(
             "turn timeout after %ss (chat=%s)",

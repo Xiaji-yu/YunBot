@@ -26,6 +26,8 @@ class SkillManifest:
     # 访客面（群内非 superuser 可见/可调）。默认 False = fail-closed；
     # 安装型技能由部署者显式在 YAML 里写 ``guest: true`` 才给群友。
     guest: bool = False
+    # 最低权限级别（仅调节 superuser 的能力上限）；缺省 low 兼容旧 YAML。
+    min_level: str = "low"
 
     def __post_init__(self):
         self.validate()
@@ -39,6 +41,8 @@ class SkillManifest:
             raise ValueError("Prompt skills require a non-empty prompt")
         if self.permission not in {"public", "superuser", "private"}:
             raise ValueError(f"Invalid permission: {self.permission}")
+        if self.min_level not in {"low", "medium", "high"}:
+            raise ValueError(f"Invalid min_level: {self.min_level}")
         if not isinstance(self.guest, bool):
             raise ValueError("Skill guest must be boolean")
         if not isinstance(self.parameters, list):
@@ -82,6 +86,7 @@ class SkillManifest:
             parameters=parameters,
             permission=str(data.get("permission", "public")).strip(),
             guest=guest,
+            min_level=str(data.get("min_level", "low")).strip().lower(),
         )
         manifest.validate()
         return manifest
@@ -96,6 +101,7 @@ class SkillManifest:
                 "parameters": self.parameters,
                 "permission": self.permission,
                 "guest": self.guest,
+                "min_level": self.min_level,
             },
             allow_unicode=True,
             sort_keys=False,

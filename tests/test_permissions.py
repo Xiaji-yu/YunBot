@@ -1,6 +1,7 @@
 import pytest
 
 from agentcore.skills.permissions import PermissionChecker
+from agentcore.skills.registry import SkillRegistry
 
 
 def test_config_yaml_has_no_permissions_section():
@@ -65,6 +66,41 @@ class TestPermissionChecker:
             reg.execute("probe_super", user_id="cron:j1")
         )
 
+    @pytest.mark.asyncio
+    async def test_cron_group_permission_identity_still_separate(self, monkeypatch):
+        import json
+
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        reg = SkillRegistry(
+            permission_checker=PermissionChecker(
+                superusers={"111"}, allowed_groups={"123"}
+            )
+        )
+
+        @reg.register(
+            "probe_group",
+            "群探针",
+            {"type": "object"},
+            permission="private",
+            min_level="high",
+            read_only=True,
+        )
+        async def _probe(user_id: str = "") -> str:
+            return json.dumps({"seen_user_id": user_id})
+
+        names = [
+            s["function"]["name"]
+            for s in reg.get_schemas("cron:j2", "123", perm_user_id="111")
+        ]
+        assert "probe_group" in names
+        out = await reg.execute(
+            "probe_group", user_id="cron:j2", group_id="123", perm_user_id="111"
+        )
+        assert json.loads(out)["seen_user_id"] == "cron:j2"
+        assert "unknown skill" in await reg.execute(
+            "probe_group", user_id="cron:j2", group_id="123"
+        )
+
     def test_perm_user_id_reaches_handler_is_superuser(self, monkeypatch):
         """AC-cron-trusted 补齐：handler 内 ``is_superuser()`` 也要认可权限身份。
 
@@ -101,10 +137,10 @@ class TestPermissionChecker:
             reg.execute("probe_super_seen", user_id="cron:j1")
         )
 
-    def test_non_superuser_allowed_for_public(self):
+    def test_non_superuser_private_execution_is_closed(self):
         checker = PermissionChecker(superusers={"111"})
-        # public skill 对非 superuser 默认允许
-        assert checker.is_allowed("search_web", "222", None) is True
+        # 执行器严格面向 superuser：public 也不对普通用户私聊开放
+        assert checker.is_allowed("search_web", "222", None) is False
 
     def test_non_superuser_denied_for_private(self):
         checker = PermissionChecker(superusers={"111"}, default_permission="private")
@@ -120,13 +156,22 @@ class TestPermissionChecker:
         import logging
 
         with caplog.at_level(logging.WARNING, logger="agentcore.skills.permissions"):
-            checker = PermissionChecker(superusers={"*"})
+            checker = PermissionChecker(superusers={"*"}, allowed_groups={"123"})
         assert checker.superusers == set(), '"*" 必须被剔除'
         # superuser 级技能不得因 '*' 对任意人放行（旧语义这里返回 True）
         assert checker.is_allowed("log_tail", "anyone", None, "superuser") is False
         assert checker.is_allowed("secret_skill", "222", None, "superuser") is False
-        # public 技能的默认放行不受影响（那是另一维度）
-        assert checker.is_allowed("calc", "222", None, "public") is True
+        assert (
+            checker.is_allowed(
+                "run_command", "anyone", None, "superuser", low_readonly=True
+            )
+            is False
+        )
+        # 普通用户即使命中群白名单，也不进入 agent 执行器。
+        assert (
+            checker.is_allowed("calc", "222", "123", "public", read_only=True) is False
+        )
+        assert checker.is_allowed("calc", "222", None, "public") is False
         assert caplog.records, "剔除通配必须告警，让错误配置及时暴露"
 
     def test_real_superuser_still_allowed_alongside_wildcard(self):
@@ -136,13 +181,14 @@ class TestPermissionChecker:
         assert checker.is_allowed("log_tail", "111", None, "superuser") is True
         assert checker.is_allowed("log_tail", "222", None, "superuser") is False
 
-    def test_group_skill_allowed(self):
+    def test_group_grant_cannot_admit_ordinary_user(self):
         checker = PermissionChecker(
             superusers=set(),
             group_skills={"123": {"search_web", "calc"}},
             default_permission="public",
+            allowed_groups={"123"},
         )
-        assert checker.is_allowed("search_web", "222", "123") is True
+        assert checker.is_allowed("search_web", "222", "123", read_only=True) is False
 
     def test_group_skill_denied_for_private(self):
         checker = PermissionChecker(
@@ -152,13 +198,16 @@ class TestPermissionChecker:
         )
         assert checker.is_allowed("calc", "222", "123") is False
 
-    def test_user_skill_allowed(self):
+    def test_user_grant_cannot_admit_ordinary_user(self):
         checker = PermissionChecker(
             superusers=set(),
             user_skills={"222": {"calc"}},
-            default_permission="public",
+            default_permission="private",
+            allowed_groups={"123"},
         )
-        assert checker.is_allowed("calc", "222", None) is True
+        assert checker.is_allowed("calc", "222", "123", read_only=True) is False
+        assert checker.is_allowed("calc", "222", None) is False
+        assert checker.is_allowed("calc", "222", "456") is False
 
     def test_user_skill_denied_for_private(self):
         checker = PermissionChecker(
@@ -169,26 +218,131 @@ class TestPermissionChecker:
         assert checker.is_allowed("search_web", "333", None) is False
 
     def test_default_permission_public(self):
-        checker = PermissionChecker(superusers=set(), default_permission="public")
-        assert checker.is_allowed("search_web", "222", None) is True
+        checker = PermissionChecker(
+            superusers=set(), default_permission="public", allowed_groups={"123"}
+        )
+        assert checker.is_allowed("search_web", "222", "123", read_only=True) is False
+        assert checker.is_allowed("search_web", "222", None) is False
 
     def test_default_permission_private(self):
-        checker = PermissionChecker(superusers=set(), default_permission="private")
-        assert checker.is_allowed("search_web", "222", None) is False
+        checker = PermissionChecker(
+            superusers=set(), default_permission="private", allowed_groups={"123"}
+        )
+        assert checker.is_allowed("search_web", "222", "123") is False
 
     def test_namespace_wildcard(self):
         checker = PermissionChecker(
             superusers=set(),
             user_skills={"222": {"web.*"}},
             default_permission="private",
+            allowed_groups={"123"},
         )
-        assert checker.is_allowed("web.search_web", "222", None) is True
-        assert checker.is_allowed("web.fetch_url", "222", None) is True
-        assert checker.is_allowed("calc", "222", None) is False
+        assert (
+            checker.is_allowed("web.search_web", "222", "123", read_only=True) is False
+        )
+        assert (
+            checker.is_allowed("web.fetch_url", "222", "123", read_only=True) is False
+        )
+        assert checker.is_allowed("calc", "222", "123") is False
 
     def test_empty_superusers_denies_private(self):
         checker = PermissionChecker(superusers=set(), default_permission="private")
         assert checker.is_allowed("secret_skill", "222", None) is False
+
+    @pytest.mark.parametrize("pattern", ["*", "secret_skill", "ns.*"])
+    @pytest.mark.parametrize("permission", ["private", "superuser"])
+    def test_grants_cannot_open_non_public_skills(self, pattern, permission):
+        checker = PermissionChecker(
+            superusers={"111"},
+            group_skills={"123": {pattern}},
+            user_skills={"222": {pattern}},
+            allowed_groups={"123"},
+        )
+        assert (
+            checker.is_allowed(
+                "secret_skill", "222", "123", skill_permission=permission
+            )
+            is False
+        )
+        assert (
+            checker.is_allowed(
+                "ns.secret_skill", "222", "123", skill_permission=permission
+            )
+            is False
+        )
+        assert checker.is_allowed("public_skill", "222", "123", read_only=True) is False
+
+    def test_grants_cannot_bypass_level_or_sessions(self, monkeypatch):
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "low")
+        checker = PermissionChecker(
+            superusers={"111"},
+            group_skills={"123": {"*"}},
+            user_skills={"222": {"*"}},
+            allowed_groups={"123"},
+        )
+        # superuser low 档群内写技能：grant 不能绕过至少 medium 的要求。
+        assert checker.is_allowed("write", "111", "123") is False
+        # 普通用户不能因 public grant 获得级别/私聊 sessions 能力。
+        assert (
+            checker.is_allowed("medium_public", "222", "123", min_level="medium")
+            is False
+        )
+        assert (
+            checker.is_allowed("private_public", "222", "123", sessions="private")
+            is False
+        )
+        assert (
+            checker.is_allowed(
+                "private_public", "222", "123", sessions="private", read_only=True
+            )
+            is False
+        )
+
+    def test_grants_cannot_bypass_group_whitelist(self):
+        checker = PermissionChecker(
+            superusers=set(),
+            group_skills={"456": {"*"}},
+            user_skills={"222": {"*"}},
+            allowed_groups={"123"},
+        )
+        assert checker.is_allowed("calc", "222", "456") is False
+
+    def test_superuser_group_requires_whitelist(self):
+        checker = PermissionChecker(superusers={"111"}, allowed_groups={"123"})
+        assert checker.is_allowed("calc", "111", "123") is True
+        assert checker.is_allowed("calc", "111", "123", read_only=True) is True
+        assert checker.is_allowed("calc", "111", "456") is False
+        assert checker.is_allowed("log_tail", "111", None, "superuser") is True
+
+    def test_low_readonly_metadata_reaches_policy(self, monkeypatch):
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "low")
+        checker = PermissionChecker(superusers={"111"}, allowed_groups={"123"})
+        assert (
+            checker.is_allowed(
+                "run_command", "111", None, "superuser", low_readonly=True
+            )
+            is True
+        )
+        assert (
+            checker.is_allowed(
+                "run_command", "111", "123", "superuser", low_readonly=True
+            )
+            is True
+        )
+        assert (
+            checker.is_allowed(
+                "run_command", "111", "456", "superuser", low_readonly=True
+            )
+            is False
+        )
+        assert (
+            checker.is_allowed(
+                "run_command", "222", "123", "superuser", low_readonly=True
+            )
+            is False
+        )
+        # 默认 fail-closed：没有显式声明时仍要求 medium。
+        assert checker.is_allowed("run_command", "111", None, "superuser") is False
 
 
 class TestSuperuserEnvLayer:

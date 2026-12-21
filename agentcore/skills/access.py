@@ -1,0 +1,216 @@
+"""纯 Python 的 Agent 访问策略：身份、场景、级别与能力授权。
+
+身份白名单只有 ``SUPERUSERS``，群白名单只有现有 ``ALLOWED_GROUPS``，不引入
+其他用户白名单或群白名单：
+
+- superuser 私聊不受群白名单限制；群内必须在白名单群。
+- agent 执行器与 QQ 命令都严格只面向 superuser；普通成员即使命中
+  ALLOWED_GROUPS，也不得进入 agent、获得任何 skill 或使用 QQ 命令。
+- 级别只调节 superuser 的能力上限：群内写/执行技能最多 medium，
+  只读技能可到 high；私聊按 ``AGENT_PERMISSION_LEVEL``。
+- 用户 2026-12-20 确认的群内特权范围：superuser + 白名单群 +
+  ``permission=superuser`` 技能，只读且 ``min_level<=high`` 可按 high 放行，
+  非只读仍最多 medium；非 superuser 永不得经 grant/extra 获得该技能。
+
+本模块不导入 NoneBot；调用方可用显式 ``allowed_groups`` 注入配置。
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from dataclasses import dataclass
+
+from agentcore.skills.levels import (
+    DEFAULT_LEVEL,
+    LEVELS,
+    current_level,
+    normalize_level,
+)
+from agentcore.workspace.utils import load_superusers
+
+logger = logging.getLogger(__name__)
+
+SCENES = {"private", "group"}
+# restricted 是既有适配层技能（TTS/点歌）使用的权限串：superuser 可按级别
+# 使用，普通用户不可见；group/user grant 即使存在也只能授权 public，且不能
+# 越过 superuser 身份门。
+PERMISSIONS = {"public", "private", "superuser", "restricted"}
+CRON_MULTI_GROUP = "__cron_multi_group__"
+
+
+def env_allowed_groups() -> set[str]:
+    """读取既有 ALLOWED_GROUPS（空集 = 没有任何群允许）。"""
+    return {
+        item.strip()
+        for item in (os.getenv("ALLOWED_GROUPS") or "").split(",")
+        if item.strip()
+    }
+
+
+def _clean_superusers(values: set[str] | None) -> set[str]:
+    users = {str(value) for value in (values or set())}
+    if "*" in users:
+        logger.warning(
+            "[access] superusers 含 '*' 通配：已剔除并按空集处理（fail-closed）"
+        )
+        users.discard("*")
+    return users
+
+
+@dataclass(frozen=True)
+class AccessContext:
+    """一次身份/场景解析的结果；不含具体技能授权。"""
+
+    user_id: str
+    group_id: str | None
+    scene: str
+    is_superuser: bool
+    level: str
+    group_allowed: bool
+    identity_allowed: bool
+    identity_user_id: str
+
+    def allows_skill(
+        self,
+        *,
+        permission: str = "public",
+        min_level: str = "low",
+        read_only: bool = False,
+        low_readonly: bool = False,
+        sessions: str = "all",
+        group_extra: bool = False,
+        default_permission: str = "public",
+    ) -> bool:
+        """该上下文能否获得此技能；schema 与 execute 必须用同一判据。"""
+        if permission not in PERMISSIONS or sessions not in {"all", "private"}:
+            return False
+        if min_level not in LEVELS:
+            raise ValueError(f"未知级别：{min_level!r}（合法：{sorted(LEVELS)})")
+        if not self.identity_allowed:
+            return False
+
+        required = LEVELS[min_level]
+        current = LEVELS[self.level]
+
+        if permission == "superuser" and not self.is_superuser:
+            # 非 superuser 永不因 group/user grant 或 extra 获得超管技能。
+            return False
+
+        if self.scene == "private":
+            # 私聊 superuser 按真实 level；low=纯只读，普通写/执行技能要求
+            # current >= max(medium, required)。显式 low_readonly 表示该技能在
+            # low 档由 handler 强制只读子集；medium/high 仍按真实 level 放行。
+            if current == LEVELS["low"]:
+                return (read_only or low_readonly) and current >= required
+            if read_only or low_readonly:
+                return current >= required
+            return current >= LEVELS["medium"] and current >= required
+
+        # 防御性 fail-closed：真实策略中普通成员已在 identity_allowed 处拒绝，
+        # 正常不会走到本分支；即使上下文被手工构造，也不得放行管理能力。
+        if not self.is_superuser:
+            if permission != "public":
+                # extra 只能加开 public 且只读的 private（sessions）技能。
+                return False
+            # 防御分支仅保留公开只读能力；public 写/执行技能仍不暴露。
+            return (
+                read_only
+                and required == LEVELS["low"]
+                and (sessions != "private" or group_extra)
+                and default_permission == "public"
+            )
+
+        if sessions == "private" and permission not in {"superuser", "restricted"}:
+            # public/private 的 sessions=private 仍受 where 轴约束；只有
+            # permission=superuser 的群内特权（2026-12-20）与 extra 的
+            # public 只读 private 加开可以穿透。
+            if permission == "private":
+                return read_only and min_level == "high" and current >= required
+            return group_extra and read_only and required == LEVELS["low"]
+
+        if permission == "private":
+            # 显式策略例外：high 只读 private 技能可在白名单群披露/执行。
+            return read_only and min_level == "high" and current >= required
+        # 群内普通写/执行技能要求至少 medium 档，且 min_level 不能超过 medium；
+        # low 档纯只读，连 min_level=low 的写技能也不开放。显式 low_readonly
+        # 只在 low 档按只读子集放行，medium/high 仍按真实 level；普通只读
+        # 技能可到 high。handler 的级别封顶与命令白名单是独立纵深。
+        if current == LEVELS["low"]:
+            return (read_only or low_readonly) and current >= required
+        if read_only or low_readonly:
+            return current >= required
+        return current >= LEVELS["medium"] and required <= LEVELS["medium"]
+
+
+class AccessPolicy:
+    """可注入的访问策略；级别缺省每次读 env（与现有 levels 契约一致）。"""
+
+    def __init__(
+        self,
+        *,
+        superusers: set[str] | None = None,
+        allowed_groups: set[str] | None = None,
+        level: str | None = None,
+    ):
+        # 身份白名单默认沿用 env SUPERUSERS；显式注入用于适配层与测试隔离。
+        self.superusers = _clean_superusers(
+            load_superusers() if superusers is None else superusers
+        )
+        self.allowed_groups = {
+            str(group)
+            for group in (
+                env_allowed_groups() if allowed_groups is None else allowed_groups
+            )
+        }
+        self._level: str | None = None
+        if level is not None:
+            normalized = normalize_level(level)
+            if normalized is None:
+                logger.warning(
+                    "%s=%r 不是 low/medium/high，回退 %s",
+                    "permission level",
+                    level,
+                    DEFAULT_LEVEL,
+                )
+                normalized = DEFAULT_LEVEL
+            self._level = normalized
+
+    @property
+    def level(self) -> str:
+        """显式级别固定；缺省每次读 env（与 levels.current_level 契约一致）。"""
+        return self._level if self._level is not None else current_level()
+
+    def evaluate(
+        self,
+        user_id: str | None,
+        group_id: str | None = None,
+        *,
+        permission_user_id: str | None = None,
+    ) -> AccessContext:
+        identity = str(permission_user_id or user_id or "")
+        is_superuser = bool(identity) and identity in self.superusers
+        scene = "group" if group_id is not None else "private"
+        if scene == "private":
+            group_allowed = False
+        elif group_id == CRON_MULTI_GROUP:
+            # 多目标 cron 哨兵不是真实群号；目标群已在 runner 处逐个校验。
+            # 只有可信权限身份可把它当作群上下文，避免伪用户绕过准入。
+            group_allowed = is_superuser
+        else:
+            group_allowed = str(group_id) in self.allowed_groups
+        # agent 执行器严格只面向 superuser；ALLOWED_GROUPS 只是 superuser
+        # 的群准入，不是普通群成员进入 agent 的通行证。
+        identity_allowed = (
+            bool(identity) and is_superuser and (scene == "private" or group_allowed)
+        )
+        return AccessContext(
+            user_id=str(user_id or ""),
+            identity_user_id=identity,
+            group_id=None if group_id is None else str(group_id),
+            scene=scene,
+            is_superuser=is_superuser,
+            level=self.level,
+            group_allowed=group_allowed,
+            identity_allowed=identity_allowed,
+        )

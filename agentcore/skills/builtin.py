@@ -16,6 +16,7 @@ from agentcore.skills.levels import at_least, current_level
 from agentcore.skills.ops_skills import register_ops_skills
 from agentcore.skills.registry import SkillRegistry
 from agentcore.skills.search import create_search_skill
+from agentcore.skills.self_awareness import register_self_skills
 from agentcore.skills.shell_skill import register_shell_skill
 from agentcore.skills.ssh_skill import register_ssh_skills
 from agentcore.skills.system_status import register_system_skills
@@ -126,6 +127,9 @@ def register_builtin_skills(registry: SkillRegistry) -> None:
     register_system_skills(registry)
     logger.info("System skill registered: system_status")
 
+    # 自我认知：公开能力清单 + 管理员运行环境/受限项目目录。
+    register_self_skills(registry)
+
     # 运维类（仅管理员，low+ 只读）：进程 / 磁盘 / 端口 / 服务 / 日志
     register_ops_skills(registry)
     logger.info(
@@ -217,6 +221,10 @@ def register_builtin_skills(registry: SkillRegistry) -> None:
         # 硬编码两站名在扩表后会让新站掉出只读名单、降级串行
         *wiki_skill_names,
         "system_status",
+        "self_capabilities",
+        "self_environment",
+        "repo_tree",
+        "repo_read",
         "reminder_list",
         "cron_job_list",
         "fs_list",

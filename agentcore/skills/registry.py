@@ -8,6 +8,8 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from agentcore.llm.client import LLMClient
+from agentcore.skills.access import AccessPolicy
+from agentcore.skills.levels import LEVELS, permission_level_override
 from agentcore.skills.permissions import PermissionChecker
 from agentcore.workspace.utils import permission_identity
 
@@ -43,7 +45,11 @@ class Skill:
         manifest: Any = None,
         read_only: bool = False,
         sessions: str = "all",
+        min_level: str = "low",
+        low_readonly: bool = False,
     ):
+        if min_level not in LEVELS:
+            raise ValueError(f"未知级别：{min_level!r}（合法：{sorted(LEVELS)})")
         self.name = name
         self.description = description
         self.params_schema = params_schema
@@ -59,6 +65,11 @@ class Skill:
         # 只读声明：引擎据此判断一步内的多个工具调用可否并行执行。
         # 默认 False——副作用类工具（发文件/写工作区/提醒增删）绝不能并行。
         self.read_only = read_only
+        # low 档只读子集声明：仅当 handler 在 low 档强制只读时才可 opt-in。
+        # 不改变 read_only，因此 medium/high 仍按普通写技能执行且不可并行。
+        self.low_readonly = low_readonly
+        # 最低权限级别：schema 披露与 execute 使用同一门禁。
+        self.min_level = min_level
 
     def to_openai_schema(self) -> dict:
         return {
@@ -77,6 +88,7 @@ class SkillRegistry:
     def __init__(self, permission_checker: PermissionChecker | None = None):
         self.skills: dict[str, Skill] = {}
         self.permission_checker = permission_checker
+        self._warned_extra: set[str] = set()
 
     def register(
         self,
@@ -87,7 +99,12 @@ class SkillRegistry:
         manifest: Any = None,
         read_only: bool = False,
         sessions: str | None = None,
+        min_level: str = "low",
+        low_readonly: bool = False,
     ):
+        if min_level not in LEVELS:
+            raise ValueError(f"未知级别：{min_level!r}（合法：{sorted(LEVELS)})")
+
         def decorator(handler: Handler):
             # sessions 缺省按权限自动推导：superuser-only → private（群聊
             # 不可见），其余 → all。显式传值可覆盖（只读运维类在白名单
@@ -106,6 +123,8 @@ class SkillRegistry:
                 manifest,
                 read_only,
                 effective_sessions,
+                min_level,
+                low_readonly=low_readonly,
             )
             return handler
 
@@ -159,11 +178,34 @@ class SkillRegistry:
         ``perm_user_id``：权限身份（AC-cron-trusted，cron trusted 轮次传
         owner）——只影响谁看得到/调得动；数据身份仍用 user_id。
         """
+        self._warn_unknown_extras()
         return [
             s.to_openai_schema()
             for s in self.skills.values()
             if self._is_allowed(s, perm_user_id or user_id, group_id)
         ]
+
+    def _handler_level_override(
+        self,
+        user_id: str | None,
+        group_id: str | None,
+        perm_user_id: str | None = None,
+    ) -> str | None:
+        """群聊按身份封顶 handler 可见级别，私聊不覆盖。
+
+        这是纵深防线：run_command 等 handler 内置 ``at_least`` 直接读全局
+        级别，仅有 registry 门禁会在 high 群聊里放行任意命令子集。
+        """
+        if group_id is None:
+            return None
+        policy = getattr(self.permission_checker, "policy", None) or AccessPolicy()
+        context = policy.evaluate(user_id, group_id, permission_user_id=perm_user_id)
+        if not context.is_superuser:
+            return "low"
+        # 群聊只做封顶，不抬级：low 保持 low，medium/high 封顶 medium。
+        if LEVELS[context.level] <= LEVELS["medium"]:
+            return context.level
+        return "medium"
 
     async def execute(
         self,
@@ -178,6 +220,7 @@ class SkillRegistry:
         perm_user_id: str | None = None,
         **kwargs,
     ) -> str:
+        self._warn_unknown_extras()
         skill = self.skills.get(name)
         if not skill:
             return f"Error: unknown skill {name}"
@@ -246,7 +289,12 @@ class SkillRegistry:
                 pass
             # trusted cron 的权限身份只在 handler 调用期间生效；数据身份
             # （user_id / 会话键 / 预算 / growth）仍按伪用户走。
-            with permission_identity(perm_user_id):
+            with (
+                permission_identity(perm_user_id),
+                permission_level_override(
+                    self._handler_level_override(user_id, group_id, perm_user_id)
+                ),
+            ):
                 return await skill.handler(**params)
         except Exception:
             logger.exception("skill execution failed: %s", name)
@@ -263,33 +311,47 @@ class SkillRegistry:
             return False
         return self._is_allowed(skill, user_id, group_id)
 
+    def _warn_unknown_extras(self) -> None:
+        for name in _group_extra_skills() - set(self.skills):
+            if name not in self._warned_extra:
+                self._warned_extra.add(name)
+                logger.warning("AGENT_GROUP_EXTRA_SKILLS 忽略 %s：未注册技能", name)
+
+    def _is_group_extra(self, skill: Skill) -> bool:
+        """AGENT_GROUP_EXTRA_SKILLS 只能加开 public 且只读的 private 技能。
+
+        非只读、permission 非 public、未知名字一律忽略并告警；superuser 技能
+        绝不因此对群聊开放。
+        """
+        if skill.name not in _group_extra_skills():
+            return False
+        if skill.permission != "public" or not skill.read_only:
+            if skill.name not in self._warned_extra:
+                self._warned_extra.add(skill.name)
+                logger.warning(
+                    "AGENT_GROUP_EXTRA_SKILLS 忽略 %s：只允许 public 且 read_only "
+                    "的 private 技能",
+                    skill.name,
+                )
+            return False
+        return True
+
     def _sessions_allowed(
         self,
         skill: Skill,
         group_id: str | None,
     ) -> bool:
-        """where 轴：private 技能在群聊不可见；显式白名单可加开（只读类）。
+        """where 轴：private 技能在群聊不可见；extra 只加开只读 public。
 
         判据用调用参数 group_id（engine 在群聊/私聊分别传真实群号/None）；
         cron 的 agent_turn 同样带目标群 → 无人值守任务天然看不到运维技能
         （纵深：即使 cron 配置被改坏，它能调用的工具面也收窄）。
         """
-        if group_id == "__cron_multi_group__":
-            # M1：多目标群/群私混合上下文的 where 轴哨兵，绝不是私聊放行。
-            # 公开技能仍可见（资讯 cron 必须能 search/render）；只有 private
-            # 技能继续走显式白名单，避免把整轮工具面清空。
-            if skill.sessions != "private":
-                return True
-            from agentcore.skills.registry import _group_extra_skills
-
-            return skill.name in _group_extra_skills()
-        if not group_id:
+        if group_id is None:
             return True
         if skill.sessions != "private":
             return True
-        from agentcore.skills.registry import _group_extra_skills
-
-        return skill.name in _group_extra_skills()
+        return self._is_group_extra(skill)
 
     def _is_allowed(
         self,
@@ -297,13 +359,35 @@ class SkillRegistry:
         user_id: str | None,
         group_id: str | None,
     ) -> bool:
-        if not self._sessions_allowed(skill, group_id):
-            return False
+        group_extra = self._is_group_extra(skill)
         if self.permission_checker:
+            # 完整 policy 负责 sessions：superuser 的 high 只读 private 是
+            # 显式群内例外，不能提前被 where 轴拦掉。
             return self.permission_checker.is_allowed(
-                skill.name, user_id, group_id, skill_permission=skill.permission
+                skill.name,
+                user_id,
+                group_id,
+                skill_permission=skill.permission,
+                min_level=skill.min_level,
+                read_only=skill.read_only,
+                low_readonly=skill.low_readonly,
+                sessions=skill.sessions,
+                group_extra=group_extra,
             )
-        return skill.permission == "public"
+        # 未注入 checker 的底层注册表也必须 fail-closed：与生产入口使用同一
+        # AccessPolicy，普通成员/非白名单群一律拒绝，不能因 public+low 放行。
+        policy = AccessPolicy()
+        context = policy.evaluate(user_id, group_id)
+        if not context.identity_allowed:
+            return False
+        return context.allows_skill(
+            permission=skill.permission,
+            min_level=skill.min_level,
+            read_only=skill.read_only,
+            low_readonly=skill.low_readonly,
+            sessions=skill.sessions,
+            group_extra=group_extra,
+        )
 
     def install(self, manifest: Any, handler: Handler | None = None) -> None:
         """动态安装 skill：若未提供 handler，则安装为 prompt skill。
@@ -358,7 +442,9 @@ class SkillRegistry:
             handler=handler,
             permission=manifest.permission,
             manifest=manifest,
+            read_only=bool(getattr(manifest, "read_only", False)),
             sessions="all" if guest_open else "private",
+            min_level=getattr(manifest, "min_level", "low"),
         )
         logger.info("Installed skill: %s", manifest.name)
 

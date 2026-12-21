@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-from nonebot import on_command
 from nonebot.adapters.onebot.v11 import MessageEvent
 
 from agentcore.scheduler.cron_admin import (
@@ -23,8 +22,18 @@ from agentcore.scheduler.cron_admin import (
 )
 
 from .acl import deny, is_superuser_id
+from .admin_common import _not_self_message
+from .command_levels import HIGH, on_command
 
-cron_cmd = on_command("cron", aliases={"定时任务"}, priority=5, block=True)
+cron_cmd = on_command(
+    "cron",
+    aliases={"定时任务"},
+    priority=5,
+    block=True,
+    rule=_not_self_message,
+    min_level=HIGH,
+    read_only=False,
+)
 
 
 @cron_cmd.handle()
@@ -37,7 +46,14 @@ async def _cron_handle(event: MessageEvent):
     await cron_cmd.finish(run_cron_action(action, rest, owner=uid))
 
 
-openclaw_cmd = on_command("openclaw", priority=5, block=True)
+openclaw_cmd = on_command(
+    "openclaw",
+    priority=5,
+    block=True,
+    rule=_not_self_message,
+    min_level=HIGH,
+    read_only=False,
+)
 
 
 @openclaw_cmd.handle()

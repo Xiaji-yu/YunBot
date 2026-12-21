@@ -8,8 +8,18 @@ import pytest
 
 from agentcore.loop.engine import AgentEngine
 from agentcore.memory.store import InMemoryMemoryStore
+from agentcore.skills.permissions import PermissionChecker
 from agentcore.skills.registry import SkillRegistry
 from tests.engine_support import FakeLLM as FakeLLM
+
+
+@pytest.fixture(autouse=True)
+def _permission_level(monkeypatch):
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
+
+
+def _superuser_registry(*user_ids: str):
+    return SkillRegistry(permission_checker=PermissionChecker(superusers=set(user_ids)))
 
 
 class TestReadOnlyToolParallel:
@@ -23,9 +33,7 @@ class TestReadOnlyToolParallel:
     def _make_registry(recorder):
         import asyncio
 
-        from agentcore.skills.registry import SkillRegistry
-
-        reg = SkillRegistry()
+        reg = _superuser_registry("u1")
 
         def add(name, read_only):
             async def handler():
@@ -222,7 +230,7 @@ class TestMalformedToolCallSurvives:
                 {"choices": [{"message": {"content": "算完了"}}]},
             ]
         )
-        skills = SkillRegistry()
+        skills = _superuser_registry("u1")
 
         async def calc(expr=""):
             return "2"
@@ -251,7 +259,9 @@ class TestTimingLogs:
 
     @pytest.fixture
     def engine(self):
-        return AgentEngine(FakeLLM([]), SkillRegistry(), InMemoryMemoryStore())
+        return AgentEngine(
+            FakeLLM([]), _superuser_registry("111"), InMemoryMemoryStore()
+        )
 
     @staticmethod
     def _tool_step(name: str, args: str = "{}") -> dict:
@@ -492,7 +502,7 @@ class TestSameCallFuse:
     async def test_missing_params_aborts_at_second_failure(self):
         """复现线上场景：缺必填参数的同类调用，第 2 次就停（不是第 8 次）。"""
         llm = FakeLLM([self._call("send_markdown_file") for _ in range(8)])
-        engine = AgentEngine(llm, SkillRegistry(), InMemoryMemoryStore())
+        engine = AgentEngine(llm, _superuser_registry("1"), InMemoryMemoryStore())
 
         @engine.skills.register(
             "send_markdown_file",
@@ -518,7 +528,7 @@ class TestSameCallFuse:
             [self._call("no_such_a"), self._call("no_such_b"), self._call("no_such_c")]
             + [{"choices": [{"message": {"content": "好了"}}]}]
         )
-        engine = AgentEngine(llm, SkillRegistry(), InMemoryMemoryStore())
+        engine = AgentEngine(llm, _superuser_registry("1"), InMemoryMemoryStore())
         reply = await engine.run({"user_id": "1"}, "试试")
         # 三个都是 unknown（各自 1 次，未达 _MAX_UNKNOWN_CALLS=3 的 > 阈值）
         assert reply == "好了"
@@ -550,7 +560,7 @@ class TestSameCallFuse:
                 for i in range(8)
             ]
         )
-        engine = AgentEngine(llm, SkillRegistry(), InMemoryMemoryStore())
+        engine = AgentEngine(llm, _superuser_registry("1"), InMemoryMemoryStore())
 
         @engine.skills.register(
             "slow_tool", "t", {"type": "object", "properties": {}}, permission="public"
@@ -583,7 +593,7 @@ class TestSameCallFuse:
                 {"choices": [{"message": {"content": "撑过去了"}}]},
             ]
         )
-        engine = AgentEngine(llm, SkillRegistry(), InMemoryMemoryStore())
+        engine = AgentEngine(llm, _superuser_registry("1"), InMemoryMemoryStore())
         assert await engine.run({"user_id": "1"}, "x") == "撑过去了"
 
 
@@ -639,7 +649,7 @@ class TestToolCallAppendFailure:
             ]
         )
         store = _FailingAppendStore()
-        engine = AgentEngine(llm, SkillRegistry(), store)
+        engine = AgentEngine(llm, _superuser_registry("1"), store)
 
         @engine.skills.register(
             "probe_tool", "t", {"type": "object", "properties": {}}, permission="public"
@@ -681,7 +691,7 @@ class TestToolCallAppendFailure:
             ]
         )
         store = _FailingAppendStore()
-        engine = AgentEngine(llm, SkillRegistry(), store)
+        engine = AgentEngine(llm, _superuser_registry("1"), store)
 
         @engine.skills.register(
             "probe_tool", "t", {"type": "object", "properties": {}}, permission="public"

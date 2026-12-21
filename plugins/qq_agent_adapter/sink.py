@@ -81,9 +81,17 @@ class Sink:
         for bot in bots:
             try:
                 if kind == "group":
-                    await bot.send_group_msg(group_id=ident, message=message)
+                    response = await bot.send_group_msg(group_id=ident, message=message)
                 else:
-                    await bot.send_private_msg(user_id=ident, message=message)
+                    response = await bot.send_private_msg(
+                        user_id=ident, message=message
+                    )
+                from .outbound import note_sent_message
+
+                message_kind = getattr(message, "type", "") or "text"
+                if message_kind not in {"text", "image", "forward", "file"}:
+                    message_kind = "text"
+                note_sent_message(bot, kind, ident, message_kind, response)
                 logger.info("sink: delivered to %s (%d chars)", target, len(message))
                 outbox.record(target, outbox.OUTCOME_SENT, ref=ref)
                 return "sent"

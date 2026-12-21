@@ -514,6 +514,8 @@ def _build_skill_registry(CONFIG: dict):
     from agentcore.skills.permissions import PermissionChecker
     from agentcore.skills.registry import SkillRegistry
 
+    from .acl import ALLOWED_GROUPS
+
     skills_cfg = CONFIG.get("skills", {}) or {}
     skill_default = skills_cfg.get("default_permission", "public")
     nb_superusers = set(_driver.config.superusers or [])
@@ -527,9 +529,18 @@ def _build_skill_registry(CONFIG: dict):
         group_skills=_merge_music_group_grants({}),
         user_skills={},
         default_permission=skill_default,
+        # 与入口 ACL 共用现有 ALLOWED_GROUPS；不新增用户白名单。
+        allowed_groups=set(ALLOWED_GROUPS),
     )
 
     skill_registry = SkillRegistry(permission_checker=checker)
+    try:
+        from .agent_management import register_management_skills
+
+        register_management_skills(skill_registry)
+    except ImportError:
+        # 管理能力模块尚未装配时不影响聊天；缺失必须显式留痕。
+        logger.warning("管理技能注册函数不可用，管理能力降级", exc_info=True)
     register_builtin_skills(skill_registry)
 
     # 文字卡片图片：渲染在 agentcore（纯绘制），发送需要平台能力，故在适配层注册

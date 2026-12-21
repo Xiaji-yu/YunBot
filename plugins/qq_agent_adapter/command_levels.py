@@ -1,0 +1,147 @@
+"""QQ 命令的统一 low / medium / high 门禁与登记表。
+
+边界（用户最新确认）：
+- 命令白名单就是 ``SUPERUSERS``；普通群成员即使命中 ``ALLOWED_GROUPS``
+  也不能使用任何 QQ 命令（包括 low 只读命令）；
+- ``ALLOWED_GROUPS`` 只约束 superuser 可在哪些群使用命令，不是用户白名单；
+- superuser 私聊按 ``AGENT_PERMISSION_LEVEL`` 的真实级别；
+- superuser 群内必须在 ``ALLOWED_GROUPS``，写/执行命令最多 medium，
+  high 只读命令可用。
+
+每个 ``on_command`` 必须声明 ``min_level`` 与 ``read_only``。工厂在 matcher
+分发前包裹 handler，权限判断先于任何副作用；直接调用原始 handler 的既有
+单元测试不受影响。拒绝文案统一且不透露命令能力，黑名单仍静默拒绝。
+
+trusted cron 的身份由本层按事件判定；任务数据身份仍由 cron handler 显式
+传入 ``owner=uid``，两层不互相替代。
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from functools import wraps
+from typing import Any
+
+from nonebot import on_command as _nonebot_on_command
+
+from agentcore.skills.levels import current_level
+
+from .acl import deny, group_allowed, is_blocked, is_superuser_id
+
+logger = logging.getLogger(__name__)
+
+LOW = "low"
+MEDIUM = "medium"
+HIGH = "high"
+_LEVEL_RANK = {LOW: 0, MEDIUM: 1, HIGH: 2}
+
+DENY_MESSAGE = "无权限使用这个命令。"
+
+
+@dataclass(frozen=True)
+class CommandSpec:
+    """一条 QQ 命令的权限声明。"""
+
+    command: str
+    min_level: str
+    read_only: bool
+    matcher: Any = field(default=None, repr=False, compare=False)
+
+
+REGISTRY: dict[str, CommandSpec] = {}
+
+
+def effective_level(event) -> str | None:
+    """事件身份对应的级别：仅 superuser 有级别，普通用户为 None。"""
+    if is_superuser_id(str(event.get_user_id())):
+        return current_level()
+    return None
+
+
+def action_allowed(event, min_level: str, read_only: bool) -> bool:
+    """动作纯判定：场景准入 + 身份级别 + 只读限制，不发送任何回复。
+
+    ``on_command`` 与自然语言写确认共用此判据，避免确认入口退回旧的
+    ``acl.is_allowed`` 而漏掉群白名单与级别门禁。
+    """
+    if min_level not in _LEVEL_RANK:
+        return False
+    if is_blocked(event):
+        return False
+
+    uid = str(event.get_user_id())
+    if not is_superuser_id(uid):
+        # 命令白名单 = SUPERUSERS。普通用户即使在 ALLOWED_GROUPS 群里，
+        # 也不能使用 low 只读命令或得到任何命令能力探针。
+        return False
+
+    group_id = getattr(event, "group_id", None)
+    if group_id is not None and not group_allowed(str(group_id)):
+        # superuser 不豁免群白名单。
+        return False
+
+    level = effective_level(event)
+    if level is None or _LEVEL_RANK[level] < _LEVEL_RANK[min_level]:
+        return False
+    if not read_only and level == LOW:
+        return False
+    if group_id is not None and not read_only:
+        # 群聊是共享场景：即使配置为 high，写/执行命令也最多到 medium；
+        # high 只读命令仍按真实级别放行。
+        if min_level == HIGH:
+            return False
+    return True
+
+
+def command_allowed(event, spec: CommandSpec) -> bool:
+    """命令准入委托共享动作判据。"""
+    return action_allowed(event, spec.min_level, spec.read_only)
+
+
+def on_command(command: str, *, min_level: str, read_only: bool, **kwargs):
+    """``nonebot.on_command`` 的权限登记包装器。
+
+    ``min_level`` / ``read_only`` 是必填声明，漏写会在 import 期直接失败，
+    避免新命令悄悄绕过门禁。原有 rule（含 self 过滤）保持不变。
+    """
+    if min_level not in _LEVEL_RANK:
+        raise ValueError(f"unknown command level: {min_level!r}")
+    if command in REGISTRY:
+        raise ValueError(f"command already registered: {command!r}")
+
+    matcher = _nonebot_on_command(command, **kwargs)
+    spec = CommandSpec(command, min_level, read_only, matcher)
+    REGISTRY[command] = spec
+    matcher.command_spec = spec
+    original_handle = matcher.handle
+
+    def handle(*args, **kwargs):
+        # NoneBot 2.x 的 Matcher.handle() 是同步 decorator factory：先拿原
+        # decorator，再返回我们的 decorator，避免把 decorator 本身当 handler。
+        decorator = original_handle(*args, **kwargs)
+
+        def wrap(callback):
+            @wraps(callback)
+            async def guarded(event, *handler_args, **handler_kwargs):
+                if not command_allowed(event, spec):
+                    # deny 对黑名单静默，对其余身份使用统一文案；finish 抛
+                    # FinishedException，保证副作用 handler 不会继续执行。
+                    await deny(matcher, event, DENY_MESSAGE)
+                    return
+                return await callback(event, *handler_args, **handler_kwargs)
+
+            # 分发走 guarded；模块级名字保留原始 handler，既有直接调用
+            # 单测仍验证各自业务逻辑，不会把权限文案断言一并改掉。
+            decorator(guarded)
+            return callback
+
+        return wrap
+
+    matcher.handle = handle
+    return matcher
+
+
+def registered_commands() -> dict[str, CommandSpec]:
+    """只读快照，供帮助菜单等展示面使用。"""
+    return dict(REGISTRY)

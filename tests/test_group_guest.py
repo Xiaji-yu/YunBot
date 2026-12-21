@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import logging
 import re
 from pathlib import Path
@@ -30,14 +31,26 @@ async def _handler(**kw):
 class _AllowAllChecker:
     """放行一切（隔离 where 轴本身的判定，避免被权限级别干扰）。"""
 
-    def is_allowed(self, name, user_id, group_id, skill_permission="public"):
-        return True
+    def is_allowed(
+        self,
+        name,
+        user_id,
+        group_id,
+        skill_permission="public",
+        **kwargs,
+    ):
+        # 只隔离 where 轴；身份/场景/级别由 AccessPolicy 的独立用例覆盖。
+        if group_id is None:
+            return True
+        return kwargs.get("sessions", "all") != "private" or kwargs.get(
+            "group_extra", False
+        )
 
 
 @pytest.fixture()
 def registry():
     r = SkillRegistry(_AllowAllChecker())
-    r.register("public_tool", "公开技能", {})(_handler)
+    r.register("public_tool", "公开只读技能", {}, read_only=True)(_handler)
     r.register("ops_tool", "运维技能", {}, permission="superuser")(_handler)
     return r
 
@@ -56,6 +69,16 @@ class TestWhereAxis:
         assert denied == "Error: unknown skill ops_tool"
         assert unknown == "Error: unknown skill no_such_tool"
 
+    def test_ordinary_group_member_is_not_admitted_by_where_axis(self):
+        from agentcore.skills.permissions import PermissionChecker
+
+        r = SkillRegistry(PermissionChecker(superusers={"111"}, allowed_groups={"999"}))
+        r.register("public_read", "公开只读", {}, read_only=True)(_handler)
+        assert r.get_schemas("guest", "999") == []
+        assert "unknown skill" in asyncio.run(
+            r.execute("public_read", user_id="guest", group_id="999")
+        )
+
     def test_a2_group_guest_public_skill_still_works(self, registry):
         names = [s["function"]["name"] for s in registry.get_schemas("guest", "999")]
         assert "public_tool" in names
@@ -68,12 +91,32 @@ class TestWhereAxis:
         r = await registry.execute("ops_tool", user_id="1", group_id=None)
         assert r == "ok"
 
-    def test_a4_extra_skills_env_opens_group(self, registry, monkeypatch):
+    def test_a4_extra_never_opens_superuser_skill(self, registry, monkeypatch, caplog):
         monkeypatch.setenv("AGENT_GROUP_EXTRA_SKILLS", "ops_tool")
-        names = [s["function"]["name"] for s in registry.get_schemas("1", "999")]
-        assert "ops_tool" in names
-        # 白名单只加开 private——不会改变 public 技能的判定
+        with caplog.at_level(logging.WARNING):
+            names = [s["function"]["name"] for s in registry.get_schemas("1", "999")]
+        assert "ops_tool" not in names
         assert "public_tool" in names
+        assert "AGENT_GROUP_EXTRA_SKILLS 忽略 ops_tool" in caplog.text
+
+    def test_extra_opens_only_public_read_only_private(
+        self, registry, monkeypatch, caplog
+    ):
+        registry.register(
+            "guest_read", "访客只读", {}, sessions="private", read_only=True
+        )(_handler)
+        registry.register(
+            "guest_write", "访客写", {}, sessions="private", read_only=False
+        )(_handler)
+        monkeypatch.setenv("AGENT_GROUP_EXTRA_SKILLS", "guest_read,guest_write,ghost")
+        with caplog.at_level(logging.WARNING):
+            names = [
+                s["function"]["name"] for s in registry.get_schemas("guest", "999")
+            ]
+        assert "guest_read" in names
+        assert "guest_write" not in names
+        assert "ghost" not in names
+        assert "guest_write" in caplog.text and "ghost" in caplog.text
 
     @pytest.mark.asyncio
     async def test_a5_deny_logs_warning_with_session_key(self, registry, caplog):
@@ -204,7 +247,8 @@ class TestGuestSkillDrift:
         parsed = set()
         for line in mentioned:
             body = line.split("=", 1)[-1].split("#", 1)[0]
-            parsed.update(x.strip() for x in body.split(",") if x.strip())
+            # 注释示例可能带中文说明；只取合法技能名 token。
+            parsed.update(re.findall(r"[a-z][a-z0-9_]*", body))
         assert parsed, "示例行应按 csv 列出技能名"
         src_text = "\n".join(
             p.read_text(encoding="utf-8") for p in (ROOT / "agentcore").rglob("*.py")
@@ -240,6 +284,7 @@ class TestSearchGuestAxis:
         manifest, handler = search_mod.create_search_skill()
         r = SkillRegistry(_AllowAllChecker())
         r.install(manifest, handler=handler)
+        r.mark_read_only("search_web")
         names = [s["function"]["name"] for s in r.get_schemas("guest", "999")]
         assert "search_web" in names
         assert r.skills["search_web"].sessions == "all"

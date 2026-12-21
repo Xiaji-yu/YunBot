@@ -27,10 +27,14 @@ def high_env(monkeypatch, tmp_path):
     monkeypatch.setenv("WORKSPACE_DIR", str(tmp_path / "ws"))
 
 
-def _reg(monkeypatch, superusers="10001", level="high"):
+def _reg(monkeypatch, superusers="10001", level="high", allowed_groups=None):
     monkeypatch.setenv("SUPERUSERS", superusers)
     monkeypatch.setenv("AGENT_PERMISSION_LEVEL", level)
-    reg = SkillRegistry(permission_checker=PermissionChecker(superusers={superusers}))
+    reg = SkillRegistry(
+        permission_checker=PermissionChecker(
+            superusers={superusers}, allowed_groups=set(allowed_groups or set())
+        )
+    )
     register_shell_skill(reg)
     return reg
 
@@ -48,6 +52,12 @@ class TestRegisterLevelGate:
         reg = SkillRegistry(permission_checker=PermissionChecker(superusers={"10001"}))
         register_shell_skill(reg)
         assert "run_shell" not in reg.skills
+
+    def test_high_private_visible_but_group_hidden(self, monkeypatch):
+        reg = _reg(monkeypatch, level="high", allowed_groups={"999"})
+        assert "run_shell" in [s["function"]["name"] for s in reg.get_schemas("10001")]
+        assert reg.get_schemas("10001", "999") == []
+        assert reg.skills["run_shell"].min_level == "high"
 
     def test_default_medium_schema_not_registered(self, monkeypatch):
         """缺省级别是 medium：不显式设 high 就不该注册（收紧而非依赖调用方）。"""

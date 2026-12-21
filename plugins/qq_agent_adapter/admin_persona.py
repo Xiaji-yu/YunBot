@@ -8,7 +8,7 @@ import secrets
 import time
 from pathlib import Path
 
-from nonebot import on_command, on_message
+from nonebot import on_message
 from nonebot.adapters.onebot.v11 import MessageEvent
 from nonebot.exception import FinishedException
 
@@ -22,6 +22,7 @@ from agentcore.workspace.utils import is_superuser
 from . import _get_driver
 from .acl import deny, is_allowed
 from .admin_common import _not_self_message, logger
+from .command_levels import DENY_MESSAGE, MEDIUM, action_allowed, on_command
 from .persona_utils import parse_persona_cmd
 
 # ============================================================
@@ -36,6 +37,8 @@ persona_cmd = on_command(
     priority=5,
     block=True,
     rule=_not_self_message,
+    min_level=MEDIUM,
+    read_only=False,
 )
 
 
@@ -257,8 +260,9 @@ def _confirm_delete_rule(event: MessageEvent) -> bool:
     # 找不到待确认项，但明确过滤比依赖下游键控更稳（纵深防御）
     if not _not_self_message(event):
         return False
-    # 只对有权限的用户生效：未授权聊天不响应也不拦截（原实现会回「无权限」并吞消息）
-    if not is_allowed(event):
+    # 与 /persona 写命令同为 medium 写动作：显式 superuser 语义、群白名单、
+    # 真实级别与 low 禁写均由共享判据收口，不再只依赖旧 is_allowed。
+    if not action_allowed(event, MEDIUM, read_only=False):
         return False
     return bool(_CONFIRM_PATTERN.match(str(event.get_message()).strip()))
 
@@ -268,8 +272,9 @@ _confirm_matcher = on_message(rule=_confirm_delete_rule, priority=8, block=True)
 
 @_confirm_matcher.handle()
 async def handle_confirm_delete(event: MessageEvent):
-    if not is_allowed(event):
-        await deny(_confirm_matcher, event, "无权限")
+    # 与 rule 同一门禁：未授权/非白名单群/low 不得触达确认码消费与删除。
+    if not action_allowed(event, MEDIUM, read_only=False):
+        await deny(_confirm_matcher, event, DENY_MESSAGE)
     from agentcore.workspace.confirm import get_gate
     from agentcore.workspace.fs import WorkspaceFS
 

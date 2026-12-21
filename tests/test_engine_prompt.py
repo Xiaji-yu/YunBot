@@ -7,9 +7,19 @@ import pytest
 
 from agentcore.loop.engine import AgentEngine
 from agentcore.memory.store import InMemoryMemoryStore
+from agentcore.skills.permissions import PermissionChecker
 from agentcore.skills.registry import SkillRegistry
 from tests.engine_support import FakeEmbedding as FakeEmbedding
 from tests.engine_support import FakeLLM as FakeLLM
+
+
+@pytest.fixture(autouse=True)
+def _permission_level(monkeypatch):
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
+
+
+def _superuser_registry(*user_ids: str):
+    return SkillRegistry(permission_checker=PermissionChecker(superusers=set(user_ids)))
 
 
 class TestPromptCacheablePrefix:
@@ -118,7 +128,7 @@ class TestMessageSequence:
                 return self.responses.pop(0)
 
         memory = InMemoryMemoryStore()
-        engine = AgentEngine(_SnapshotLLM([]), SkillRegistry(), memory)
+        engine = AgentEngine(_SnapshotLLM([]), _superuser_registry("111"), memory)
         engine.llm.responses.extend(
             [
                 {
@@ -208,7 +218,7 @@ class TestModelQuestionWorkflow:
         prompt = AgentEngine._build_system_prompt(engine, {"user_id": "1"})
         nums = [int(n) for n in re.findall(r"^(\d)\. ", prompt, re.M)]
         assert nums == list(range(1, len(nums) + 1)), f"编号不连续：{nums}"
-        assert nums[-1] == 6, f"当前应有 6 条工作流：{nums}"
+        assert nums[-1] == 7, f"当前应有 7 条工作流：{nums}"
 
 
 # 来源: 2026-10-10 群 1051425116 身份混淆事故（提问者锚点 + 群聊能力边界）
@@ -479,7 +489,7 @@ class TestAbortWording:
     @staticmethod
     def _engine_with_probe(llm):
         memory = InMemoryMemoryStore()
-        engine = AgentEngine(llm, SkillRegistry(), memory)
+        engine = AgentEngine(llm, _superuser_registry("1"), memory)
 
         @engine.skills.register(
             "probe",
@@ -606,7 +616,7 @@ class TestAbortWording:
             [call(f"https://x{i}.example", f"c{i}") for i in range(4)]
             + [{"choices": [{"message": {"content": "基于已有搜索结果回答"}}]}]
         )
-        engine = AgentEngine(llm, SkillRegistry(), InMemoryMemoryStore())
+        engine = AgentEngine(llm, _superuser_registry("1"), InMemoryMemoryStore())
         handled: list[str] = []
 
         @engine.skills.register(

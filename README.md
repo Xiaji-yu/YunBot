@@ -1,7 +1,7 @@
 # YunBot
 
 ![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue)
-![Version](https://img.shields.io/badge/version-1.9.7-blue)
+![Version](https://img.shields.io/badge/version-2.0.0-blue)
 ![Status](https://img.shields.io/badge/status-stable-green)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -232,7 +232,7 @@ B 步的 `os.execve` 只带启动时抓的出生环境快照，不会重读文�
 |---|---|
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | 对话与判定的模型端点（OpenAI 兼容，不绑死供应商）；多 provider 配置（`data/llm-providers.json`，OpenAI / Anthropic 双协议，web 可配 key 但只写不回显）+ `/model` 运行期切主。**这三键只在首次启动当种子**：`data/llm-providers.json` 生成后以它为准，改 `.env` 不再生效（启动会告警；换模型走 web「模型」标签或 `/model`，要用 `.env` 覆盖则备份并删掉那个文件后重启） |
 | `DATABASE_URL` | PostgreSQL + pgvector；留空 = 内存模式（重启清零，仅适合试跑） |
-| `SUPERUSERS` / `ALLOWED_GROUPS` | 管理员与允许响应的群；**留空 = 无**（fail-closed：管理面/群聊不可用） |
+| `SUPERUSERS` / `ALLOWED_GROUPS` | agent 只面向 `SUPERUSERS`，不存在普通用户白名单；`ALLOWED_GROUPS` 是现有群白名单。**留空 = 无**（fail-closed：管理面/群聊不可用）。superuser 私聊可用且不受群白名单限制，群内仍只允许白名单群；普通用户私聊/群聊均不可进入 agent，详见[工具与权限](docs/features-skills.md) |
 | `ONEBOT_ONEV11_ACCESS_TOKEN` | 协议端启用鉴权时必填 |
 
 ### 选配

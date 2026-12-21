@@ -15,10 +15,70 @@ def _registry(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "agentcore.skills.admin_skills.is_superuser", lambda uid: uid == "u1"
     )
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
     registry = SkillRegistry(PermissionChecker(superusers={"u1"}))
     installer = SkillInstaller(skills_dir=tmp_path / "skills")
     register_skill_admin_skills(registry, installer)
     return registry, installer
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["skill_config_create", "skill_config_update", "skill_config_delete"],
+)
+def test_skill_config_mutations_declare_high_min_level(tmp_path, monkeypatch, name):
+    registry, _installer = _registry(tmp_path, monkeypatch)
+    assert registry.skills[name].min_level == "high"
+
+
+def test_skill_config_reads_stay_low_min_level(tmp_path, monkeypatch):
+    registry, _installer = _registry(tmp_path, monkeypatch)
+    assert registry.skills["skill_config_list"].min_level == "low"
+    assert registry.skills["skill_config_get"].min_level == "low"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level", ["low", "medium"])
+async def test_skill_config_mutations_hidden_below_high(tmp_path, monkeypatch, level):
+    registry, _installer = _registry(tmp_path, monkeypatch)
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", level)
+    names = {s["function"]["name"] for s in registry.get_schemas("u1")}
+    assert "skill_config_list" in names and "skill_config_get" in names
+    assert "skill_config_create" not in names
+    assert "skill_config_update" not in names
+    assert "skill_config_delete" not in names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level", ["low", "medium"])
+async def test_skill_config_handlers_recheck_high_when_registry_bypassed(
+    tmp_path, monkeypatch, level
+):
+    registry, installer = _registry(tmp_path, monkeypatch)
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", level)
+
+    class _AllowAll:
+        def is_allowed(self, *a, **k):
+            return True
+
+    registry.permission_checker = _AllowAll()
+    cases = [
+        (
+            "skill_config_create",
+            {
+                "name": "denied_skill",
+                "description": "x",
+                "prompt": "y",
+            },
+        ),
+        ("skill_config_update", {"name": "denied_skill", "prompt": "y"}),
+        ("skill_config_delete", {"name": "denied_skill"}),
+    ]
+    for skill, kwargs in cases:
+        out = await registry.execute(skill, user_id="u1", **kwargs)
+        assert "无权限" in out and "high" in out, (skill, out)
+    assert installer.get("denied_skill") is None
+    assert "denied_skill" not in registry.skills
 
 
 @pytest.mark.asyncio

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 
-from nonebot import on_command
 from nonebot.adapters.onebot.v11 import MessageEvent
 from nonebot.rule import Rule
 
@@ -12,6 +11,7 @@ from agentcore.workspace.utils import is_superuser
 
 from .acl import deny, is_allowed
 from .admin_common import _not_self_message, logger
+from .command_levels import MEDIUM, on_command
 
 # ============================================================
 #  模型切换：/model [reset] [条目] —— 运行期切主模型（探测 + 落盘 + 热生效）
@@ -27,7 +27,9 @@ _MODEL_CMD_PATTERN = re.compile(r"^/?(?:model)(?:\s+(reset))?(?:\s+(\S{1,200}))?
 
 def _model_cmd_rule(event: MessageEvent) -> bool:
     # self 过滤由共享的 _not_self_message 显式挂在 rule 上（仓库守卫测试
-    # test_all_on_commands_have_self_filter 按 checker 名字识别，漏挂会红）
+    # test_all_on_commands_have_self_filter 按 checker 名字识别，漏挂会红）。
+    # 身份粗筛保留既有 rule 语义；真实级别与群写上限由 command_levels 的
+    # handler wrapper 统一收口。
     if not is_allowed(event):
         return False
     if not is_superuser(str(event.get_user_id())):
@@ -40,6 +42,8 @@ model_cmd = on_command(
     priority=5,
     block=True,
     rule=Rule(_not_self_message) & _model_cmd_rule,
+    min_level=MEDIUM,
+    read_only=False,
 )
 
 

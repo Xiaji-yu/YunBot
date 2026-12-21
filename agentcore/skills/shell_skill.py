@@ -128,6 +128,7 @@ def register_shell_skill(registry: SkillRegistry) -> None:
             "required": ["command"],
         },
         permission="superuser",
+        min_level="high",
     )
     async def run_shell_skill(command: str, user_id: str = "") -> str:
         if not is_superuser(user_id):

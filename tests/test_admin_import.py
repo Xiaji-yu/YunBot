@@ -6,6 +6,8 @@
 配置解析（L11）与变更类命令权限（L25）。
 """
 
+import logging
+
 import pytest
 from nonebot.exception import FinishedException
 
@@ -76,6 +78,9 @@ class TestPluginImport:
 class TestConfirmDeleteRule:
     def _event(self, text, user_id="10000"):
         class _Ev:
+            self_id = 1
+            group_id = "456"
+
             def get_message(self):
                 return text
 
@@ -84,12 +89,23 @@ class TestConfirmDeleteRule:
 
         return _Ev()
 
+    def _allow_superuser(self, monkeypatch):
+        from plugins.qq_agent_adapter import acl
+
+        monkeypatch.setattr(acl, "ALLOWED_GROUPS", {"456"})
+        monkeypatch.setattr(acl, "BLOCKED_USERS", set())
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        monkeypatch.setattr(
+            "plugins.qq_agent_adapter.command_levels.is_superuser_id",
+            lambda uid: uid == "10000",
+        )
+
     def test_matches_when_allowed(self, monkeypatch):
         import importlib as _il
 
         admin = _il.import_module("plugins.qq_agent_adapter.admin")
+        self._allow_superuser(monkeypatch)
 
-        monkeypatch.setattr(_admin_domain("persona"), "is_allowed", lambda ev: True)
         assert admin._confirm_delete_rule(self._event("确认删除 ABC123"))
         assert not admin._confirm_delete_rule(self._event("确认删除短"))
         assert not admin._confirm_delete_rule(self._event("hello"))
@@ -99,9 +115,281 @@ class TestConfirmDeleteRule:
         import importlib as _il
 
         admin = _il.import_module("plugins.qq_agent_adapter.admin")
+        self._allow_superuser(monkeypatch)
 
-        monkeypatch.setattr(_admin_domain("persona"), "is_allowed", lambda ev: False)
-        assert not admin._confirm_delete_rule(self._event("确认删除 ABC123"))
+        assert not admin._confirm_delete_rule(
+            self._event("确认删除 ABC123", user_id="20002")
+        )
+
+
+@pytest.mark.usefixtures("nb_driver")
+class TestNaturalLanguageConfirmGates:
+    """自然语言写确认与 on_command 共用 medium 写门禁。
+
+    验证 rule 粗筛和 handler 纵深防御；拒绝时 growth.confirm / delete_abs
+    均不得被触达。
+    """
+
+    @staticmethod
+    def _event(text, user_id="10000", group_id=None):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            self_id=1,
+            group_id=group_id,
+            get_user_id=lambda: user_id,
+            get_message=lambda: text,
+            get_session_id=lambda: (
+                f"group_{group_id}" if group_id else f"private_{user_id}"
+            ),
+        )
+
+    @pytest.fixture
+    def domains(self, monkeypatch):
+        from plugins.qq_agent_adapter import acl
+
+        monkeypatch.setattr(acl, "ALLOWED_GROUPS", {"456"})
+        monkeypatch.setattr(acl, "BLOCKED_USERS", set())
+        monkeypatch.delenv("BLOCKED_USERS", raising=False)
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        # 测试事件用 10000，与 nb_driver 的显式 superusers 一致；旧 is_superuser
+        # 从 workspace env 解析，故显式隔离该遗留判据。
+        monkeypatch.setattr(
+            "plugins.qq_agent_adapter.command_levels.is_superuser_id",
+            lambda uid: uid == "10000",
+        )
+        for domain in ("growth", "persona"):
+            monkeypatch.setattr(
+                _admin_domain(domain), "is_superuser", lambda uid: uid == "10000"
+            )
+        return _admin_domain("growth"), _admin_domain("persona")
+
+    @staticmethod
+    def _stub_finish(monkeypatch, matcher, sent):
+        async def fake_finish(message=None, **kwargs):
+            sent.append(message)
+            raise FinishedException(message)
+
+        monkeypatch.setattr(matcher, "finish", fake_finish)
+
+    @pytest.mark.parametrize(
+        ("level", "group_id", "expected"),
+        [
+            ("medium", None, True),
+            ("high", None, True),
+            ("medium", "456", True),
+            ("high", "456", True),
+            ("low", None, False),
+            ("low", "456", False),
+            ("high", "999", False),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_growth_confirm_matrix(
+        self, domains, monkeypatch, level, group_id, expected
+    ):
+        growth, _ = domains
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", level)
+        calls = []
+        sent = []
+
+        class FakeGrowth:
+            async def confirm(self, code, user_id):
+                calls.append((code, user_id))
+                return "已记录"
+
+        monkeypatch.setattr(growth, "growth", FakeGrowth())
+        self._stub_finish(monkeypatch, growth._growth_confirm_matcher, sent)
+        event = self._event("确认成长 DEADBEEF", group_id=group_id)
+        # 先直接调 handler：即使 rule 被绕过/漏装，副作用仍必须被挡住。
+        if expected:
+            with pytest.raises(FinishedException):
+                await growth.handle_growth_confirm(event)
+            assert calls == [("DEADBEEF", "10000")]
+        else:
+            with pytest.raises(FinishedException):
+                await growth.handle_growth_confirm(event)
+            assert calls == []
+            assert sent == ["无权限使用这个命令。"]
+        assert growth._growth_confirm_rule(event) is expected
+
+    @pytest.mark.parametrize(
+        ("level", "group_id", "expected"),
+        [
+            ("medium", None, True),
+            ("high", None, True),
+            ("high", "456", True),
+            ("low", None, False),
+            ("high", "999", False),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_delete_confirm_matrix(
+        self, domains, monkeypatch, tmp_path, level, group_id, expected
+    ):
+        from agentcore.workspace import confirm as confirm_mod
+        from agentcore.workspace import fs as fs_mod
+
+        _, persona = domains
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", level)
+        monkeypatch.setattr(
+            "agentcore.workspace.utils.workspace_root", lambda: tmp_path / "ws"
+        )
+        confirmed = []
+        deleted = []
+        sent = []
+
+        class FakeGate:
+            async def confirm(self, user_id, code):
+                confirmed.append((user_id, code))
+                return str(tmp_path / "ws" / "victim.txt")
+
+        class FakeFS:
+            def __init__(self, root):
+                pass
+
+            async def delete_abs(self, path):
+                deleted.append(path)
+                return "已删除"
+
+        monkeypatch.setattr(confirm_mod, "get_gate", lambda: FakeGate())
+        monkeypatch.setattr(fs_mod, "WorkspaceFS", FakeFS)
+        self._stub_finish(monkeypatch, persona._confirm_matcher, sent)
+        event = self._event("确认删除 ABC123", group_id=group_id)
+        # 先直接调 handler，验证 rule 之外的纵深防御同样拦住副作用。
+        if expected:
+            with pytest.raises(FinishedException):
+                await persona.handle_confirm_delete(event)
+            assert confirmed == [("10000", "ABC123")]
+            assert len(deleted) == 1
+        else:
+            with pytest.raises(FinishedException):
+                await persona.handle_confirm_delete(event)
+            assert confirmed == []
+            assert deleted == []
+            assert sent == ["无权限使用这个命令。"]
+        assert persona._confirm_delete_rule(event) is expected
+
+    @pytest.mark.asyncio
+    async def test_non_superuser_in_allowed_group_is_rejected(
+        self, domains, monkeypatch, tmp_path
+    ):
+        from agentcore.workspace import confirm as confirm_mod
+        from agentcore.workspace import fs as fs_mod
+
+        growth, persona = domains
+        reached = []
+        sent = []
+        monkeypatch.setattr(
+            growth,
+            "growth",
+            type(
+                "Growth",
+                (),
+                {"confirm": lambda self, code, uid: reached.append((code, uid))},
+            )(),
+        )
+        monkeypatch.setattr(
+            "agentcore.workspace.utils.workspace_root", lambda: tmp_path / "ws"
+        )
+
+        class FakeGate:
+            async def confirm(self, user_id, code):
+                return str(tmp_path / "victim.txt")
+
+        class FakeFS:
+            def __init__(self, root):
+                pass
+
+            async def delete_abs(self, path):
+                reached.append(path)
+                return "已删除"
+
+        monkeypatch.setattr(confirm_mod, "get_gate", lambda: FakeGate())
+        monkeypatch.setattr(fs_mod, "WorkspaceFS", FakeFS)
+        self._stub_finish(monkeypatch, growth._growth_confirm_matcher, sent)
+        self._stub_finish(monkeypatch, persona._confirm_matcher, sent)
+        event = self._event("确认成长 DEADBEEF", user_id="20002", group_id="456")
+        assert growth._growth_confirm_rule(event) is False
+        with pytest.raises(FinishedException):
+            await growth.handle_growth_confirm(event)
+        event = self._event("确认删除 ABC123", user_id="20002", group_id="456")
+        assert persona._confirm_delete_rule(event) is False
+        with pytest.raises(FinishedException):
+            await persona.handle_confirm_delete(event)
+        assert reached == []
+
+    @pytest.mark.parametrize("domain", ["growth", "persona"])
+    @pytest.mark.asyncio
+    async def test_blocked_user_is_silent_in_rule_and_handler(
+        self, domains, monkeypatch, domain
+    ):
+        from plugins.qq_agent_adapter import acl
+
+        growth, persona = domains
+        monkeypatch.setattr(acl, "BLOCKED_USERS", {"20002"})
+        sent = []
+        if domain == "growth":
+            self._stub_finish(monkeypatch, growth._growth_confirm_matcher, sent)
+            rule = growth._growth_confirm_rule
+            handler = growth.handle_growth_confirm
+        else:
+            self._stub_finish(monkeypatch, persona._confirm_matcher, sent)
+            rule = persona._confirm_delete_rule
+            handler = persona.handle_confirm_delete
+        text = "确认成长 DEADBEEF" if domain == "growth" else "确认删除 ABC123"
+        event = self._event(text, user_id="20002")
+        assert rule(event) is False
+        with pytest.raises(FinishedException):
+            await handler(event)
+        assert sent == [None], "黑名单必须静默，不透露拒绝原因"
+
+    @pytest.mark.parametrize("domain", ["growth", "persona"])
+    @pytest.mark.asyncio
+    async def test_invalid_code_has_no_side_effect(
+        self, domains, monkeypatch, tmp_path, domain
+    ):
+        from agentcore.workspace import confirm as confirm_mod
+        from agentcore.workspace import fs as fs_mod
+
+        growth, persona = domains
+        reached = []
+        sent = []
+        if domain == "growth":
+
+            class FakeGrowth:
+                async def confirm(self, code, user_id):
+                    if code == "VALID":  # 无效码不产生成长写入
+                        reached.append((code, user_id))
+                        return "已记录"
+                    return None
+
+            monkeypatch.setattr(growth, "growth", FakeGrowth())
+            self._stub_finish(monkeypatch, growth._growth_confirm_matcher, sent)
+            handler = growth.handle_growth_confirm
+            text = "确认成长 DEADBEEF"
+        else:
+
+            class FakeGate:
+                async def confirm(self, user_id, code):
+                    return None
+
+            monkeypatch.setattr(confirm_mod, "get_gate", lambda: FakeGate())
+
+            def boom(*args, **kwargs):
+                raise AssertionError("无效确认码不得触达删除")
+
+            monkeypatch.setattr(fs_mod, "WorkspaceFS", boom)
+            monkeypatch.setattr(
+                "agentcore.workspace.utils.workspace_root", lambda: tmp_path / "ws"
+            )
+            self._stub_finish(monkeypatch, persona._confirm_matcher, sent)
+            handler = persona.handle_confirm_delete
+            text = "确认删除 ABC123"
+        with pytest.raises(FinishedException):
+            await handler(self._event(text))
+        assert reached == []
+        assert sent and "无效" in sent[0]
 
 
 @pytest.mark.usefixtures("nb_driver")
@@ -851,11 +1139,14 @@ class TestGrowthConfirmRequiresSuperuser:
         import importlib
 
         admin = importlib.import_module("plugins.qq_agent_adapter.admin")
+        from plugins.qq_agent_adapter import acl
+
+        monkeypatch.setattr(acl, "ALLOWED_GROUPS", {"456"})
+        monkeypatch.setattr(acl, "BLOCKED_USERS", set())
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
         monkeypatch.setattr(
-            _admin_domain("growth"), "is_allowed", lambda ev: True
-        )  # ACL 放过群成员
-        monkeypatch.setattr(
-            _admin_domain("growth"), "is_superuser", lambda uid: uid == "9001"
+            "plugins.qq_agent_adapter.command_levels.is_superuser_id",
+            lambda uid: uid == "9001",
         )
         assert admin._growth_confirm_rule(self._event(12345)) is False
 
@@ -863,9 +1154,14 @@ class TestGrowthConfirmRequiresSuperuser:
         import importlib
 
         admin = importlib.import_module("plugins.qq_agent_adapter.admin")
-        monkeypatch.setattr(_admin_domain("growth"), "is_allowed", lambda ev: True)
+        from plugins.qq_agent_adapter import acl
+
+        monkeypatch.setattr(acl, "ALLOWED_GROUPS", {"456"})
+        monkeypatch.setattr(acl, "BLOCKED_USERS", set())
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
         monkeypatch.setattr(
-            _admin_domain("growth"), "is_superuser", lambda uid: uid == "9001"
+            "plugins.qq_agent_adapter.command_levels.is_superuser_id",
+            lambda uid: uid == "9001",
         )
         assert admin._growth_confirm_rule(self._event(9001)) is True
 
@@ -873,8 +1169,14 @@ class TestGrowthConfirmRequiresSuperuser:
         import importlib
 
         admin = importlib.import_module("plugins.qq_agent_adapter.admin")
-        monkeypatch.setattr(_admin_domain("growth"), "is_allowed", lambda ev: True)
-        monkeypatch.setattr(_admin_domain("growth"), "is_superuser", lambda uid: True)
+        from plugins.qq_agent_adapter import acl
+
+        monkeypatch.setattr(acl, "ALLOWED_GROUPS", {"456"})
+        monkeypatch.setattr(acl, "BLOCKED_USERS", set())
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        monkeypatch.setattr(
+            "plugins.qq_agent_adapter.command_levels.is_superuser_id", lambda uid: True
+        )
         assert admin._growth_confirm_rule(self._event(1)) is False  # self_id == 1
 
 
@@ -1093,6 +1395,10 @@ class TestGrowthCmdRule:
             "is_superuser",
             lambda uid: uid == str(self.SUPERUSER),
         )
+        monkeypatch.setattr(
+            "plugins.qq_agent_adapter.command_levels.is_superuser_id",
+            lambda uid: uid == str(self.SUPERUSER),
+        )
         return admin._growth_cmd_rule
 
     @pytest.mark.parametrize(
@@ -1302,6 +1608,10 @@ class TestModelCmdRule:
         monkeypatch.setattr(
             _admin_domain("model"),
             "is_superuser",
+            lambda uid: uid == str(self.SUPERUSER),
+        )
+        monkeypatch.setattr(
+            "plugins.qq_agent_adapter.command_levels.is_superuser_id",
             lambda uid: uid == str(self.SUPERUSER),
         )
         return admin._model_cmd_rule
@@ -1877,17 +2187,7 @@ class TestTwoFaCommandPrivacy:
 
 
 class TestGroupExtraSkills:
-    """D1：AGENT_GROUP_EXTRA_SKILLS 只放宽群内 superuser 的只读面，且 fail-closed。
-
-    实现落在 agentcore/skills/registry.py 的 ``_group_extra_skills`` 与
-    ``_sessions_allowed``（上游 where 轴），不在 plugins 适配层——适配层只做
-    平台接线，技能可见性判定必须留在 agentcore。
-
-    上游语义：白名单只对 ``sessions="private"``（缺省按 permission 推导：
-    superuser-only 自动 private）的技能生效，「只读」收窄靠注册期
-    ``mark_read_only`` + 把技能标 private，不是白名单自己过滤——所以写面
-    技能只要注册成 private 就不会进群，与白名单写不写它无关。
-    """
+    """D1：AGENT_GROUP_EXTRA_SKILLS 只加开 public 且只读的 private 技能。"""
 
     def test_parse_separators(self, monkeypatch):
         from agentcore.skills.registry import _group_extra_skills
@@ -1902,11 +2202,22 @@ class TestGroupExtraSkills:
         monkeypatch.delenv("AGENT_GROUP_EXTRA_SKILLS", raising=False)
         assert _group_extra_skills() == set()
 
-    def test_extra_opens_private_skill_in_group(self, monkeypatch):
+    def test_extra_never_opens_superuser_skill(self, monkeypatch, caplog):
         reg = self._registry()
         monkeypatch.setenv("AGENT_GROUP_EXTRA_SKILLS", "system_status")
-        names = [s["function"]["name"] for s in reg.get_schemas("111", "123")]
-        assert "system_status" in names
+        with caplog.at_level(logging.WARNING):
+            names = [s["function"]["name"] for s in reg.get_schemas("111", "123")]
+        assert "system_status" not in names
+        assert "忽略 system_status" in caplog.text
+
+    def test_extra_opens_public_read_only_private_only(self, monkeypatch, caplog):
+        reg = self._registry()
+        monkeypatch.setenv("AGENT_GROUP_EXTRA_SKILLS", "guest_read,guest_write,ghost")
+        with caplog.at_level(logging.WARNING):
+            names = [s["function"]["name"] for s in reg.get_schemas("111", "123")]
+        assert "guest_read" in names
+        assert "guest_write" not in names and "ghost" not in names
+        assert "guest_write" in caplog.text and "ghost" in caplog.text
 
     def test_unlisted_private_skill_stays_hidden(self, monkeypatch):
         reg = self._registry()
@@ -1926,15 +2237,32 @@ class TestGroupExtraSkills:
         reg = self._registry()
         monkeypatch.delenv("AGENT_GROUP_EXTRA_SKILLS", raising=False)
         names = [s["function"]["name"] for s in reg.get_schemas("111", None)]
-        assert set(names) == {"fs_write", "system_status", "calc"}
+        assert set(names) == {
+            "fs_write",
+            "system_status",
+            "guest_read",
+            "guest_write",
+            "calc",
+        }
 
     @staticmethod
     def _registry():
         from agentcore.skills.registry import SkillRegistry
 
         class _AllowAll:
-            def is_allowed(self, name, user_id, group_id, skill_permission="public"):
-                return True
+            def is_allowed(
+                self,
+                name,
+                user_id,
+                group_id,
+                skill_permission="public",
+                **kwargs,
+            ):
+                if group_id is None:
+                    return True
+                return kwargs.get("sessions", "all") != "private" or kwargs.get(
+                    "group_extra", False
+                )
 
         reg = SkillRegistry(_AllowAll())
         reg.register("fs_write", "写", {"type": "object"}, permission="superuser")(
@@ -1947,5 +2275,13 @@ class TestGroupExtraSkills:
             permission="superuser",
             read_only=True,
         )(lambda: "s")
-        reg.register("calc", "算", {"type": "object"}, permission="public")(lambda: "1")
+        reg.register("guest_read", "访客只读", {}, sessions="private", read_only=True)(
+            lambda: "r"
+        )
+        reg.register("guest_write", "访客写", {}, sessions="private", read_only=False)(
+            lambda: "w"
+        )
+        reg.register(
+            "calc", "算", {"type": "object"}, permission="public", read_only=True
+        )(lambda: "1")
         return reg

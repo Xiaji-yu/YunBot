@@ -21,6 +21,9 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +35,29 @@ LEVEL_ENV = "AGENT_PERMISSION_LEVEL"
 # 已告警过的脏值：同一值只 WARNING 一次（级别在每次工具调用都会读）
 _warned_bad_values: set[str] = set()
 
+# 单次 handler 调用的级别覆盖（registry 按身份/场景封顶）。ContextVar 保证
+# 并发任务隔离，异常退出时恢复全局 AGENT_PERMISSION_LEVEL。
+_level_override: ContextVar[str | None] = ContextVar(
+    "agent_level_override", default=None
+)
+
+
+@contextmanager
+def permission_level_override(level: str | None) -> Iterator[None]:
+    """在当前上下文临时覆盖级别；None 表示不覆盖。"""
+    if level is None:
+        # 不覆盖：继承当前上下文（可能是上层群聊封顶），避免嵌套 execute
+        # 通过私聊参数把群聊级别上限解除。
+        yield
+        return
+    if level not in LEVELS:
+        raise ValueError(f"未知级别：{level!r}（合法：{sorted(LEVELS)}）")
+    token = _level_override.set(level)
+    try:
+        yield
+    finally:
+        _level_override.reset(token)
+
 
 def normalize_level(raw: str | None) -> str | None:
     """归一化级别字符串；非法返回 None（不做回退决策，交给调用方）。"""
@@ -40,7 +66,10 @@ def normalize_level(raw: str | None) -> str | None:
 
 
 def current_level() -> str:
-    """当前生效级别：env 缺省/脏值回退 DEFAULT_LEVEL（脏值告警一次）。"""
+    """当前生效级别：单次覆盖优先，其次 env；脏值回退 DEFAULT_LEVEL。"""
+    override = _level_override.get()
+    if override is not None:
+        return override
     raw = os.getenv(LEVEL_ENV) or ""
     level = normalize_level(raw)
     if level:
@@ -58,8 +87,15 @@ def current_level() -> str:
     return DEFAULT_LEVEL
 
 
-def at_least(level: str) -> bool:
-    """当前级别是否达到指定档位（low ≤ medium ≤ high）。"""
+def at_level(level: str, required: str) -> bool:
+    """给定级别是否达到要求（纯函数，供 access policy / registry 复用）。"""
     if level not in LEVELS:
         raise ValueError(f"未知级别：{level!r}（合法：{sorted(LEVELS)}）")
-    return LEVELS[current_level()] >= LEVELS[level]
+    if required not in LEVELS:
+        raise ValueError(f"未知级别：{required!r}（合法：{sorted(LEVELS)}）")
+    return LEVELS[level] >= LEVELS[required]
+
+
+def at_least(level: str) -> bool:
+    """当前级别是否达到指定档位（low ≤ medium ≤ high）。"""
+    return at_level(current_level(), level)

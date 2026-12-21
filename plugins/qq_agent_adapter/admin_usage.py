@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 import base64
 
-from nonebot import on_command
 from nonebot.adapters.onebot.v11 import MessageEvent
 
 from agentcore.workspace.utils import is_superuser
 
 from .acl import deny, is_allowed
 from .admin_common import _not_self_message, logger
+from .command_levels import LOW, on_command
 
 # ============================================================
 #  用量统计：/usage → MD 表格 → PNG 图片
@@ -19,7 +19,13 @@ from .admin_common import _not_self_message, logger
 # L2（REVIEW-6ec3f7c..a36ea1d）：本命令原先漏了 rule=_not_self_message，
 # 是 1632b72 新增时对 5be6ec5 的 L-2 纵深防御的回退（其余 10 个 on_command 都有）。
 usage_cmd = on_command(
-    "usage", aliases={"用量"}, priority=5, block=True, rule=_not_self_message
+    "usage",
+    aliases={"用量"},
+    priority=5,
+    block=True,
+    rule=_not_self_message,
+    min_level=LOW,
+    read_only=True,
 )
 
 

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import logging
 
-from nonebot import on_command
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, MessageEvent
 from nonebot.exception import FinishedException
 
@@ -22,6 +21,7 @@ from agentcore.skills.file_sender import (
 
 from . import _get_driver
 from .acl import deny, is_allowed, is_superuser_id
+from .command_levels import HIGH, on_command
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +35,13 @@ def _not_self_message(event: MessageEvent) -> bool:
 
 
 export_cmd = on_command(
-    "export", aliases={"导出"}, priority=5, block=True, rule=_not_self_message
+    "export",
+    aliases={"导出"},
+    priority=5,
+    block=True,
+    rule=_not_self_message,
+    min_level=HIGH,
+    read_only=False,
 )
 
 

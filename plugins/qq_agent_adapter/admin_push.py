@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 
-from nonebot import on_command
 from nonebot.adapters.onebot.v11 import MessageEvent
 from nonebot.exception import FinishedException
 
@@ -14,6 +13,7 @@ from agentcore.workspace.utils import is_superuser
 from . import _get_driver
 from .acl import deny, is_allowed
 from .admin_common import _not_self_message, logger
+from .command_levels import MEDIUM, on_command
 
 # ============================================================
 #  定时内容推送（M7）：/push list|off|run
@@ -23,7 +23,13 @@ from .admin_common import _not_self_message, logger
 # 入口单独一个命令，且只给管理员——它能向群里主动发言。
 # ============================================================
 push_cmd = on_command(
-    "push", aliases={"定时推送"}, priority=5, block=True, rule=_not_self_message
+    "push",
+    aliases={"定时推送"},
+    priority=5,
+    block=True,
+    rule=_not_self_message,
+    min_level=MEDIUM,
+    read_only=False,
 )
 
 _PUSH_USAGE = (

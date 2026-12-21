@@ -468,6 +468,59 @@ class TestSettingsWrite:
         for spec in WRITABLE.values():
             assert spec.kind in {"bool", "int", "float", "csv", "str"}
 
+    def test_self_message_ledger_schema_matches_runtime_and_validates(
+        self, monkeypatch, tmp_path
+    ):
+        """自身消息台账：schema 类型/默认值与读取端一致，写入走正整数/秒数校验。"""
+        from plugins.qq_agent_adapter import outbound
+        from plugins.qq_agent_adapter.settings_spec import ENV_SPECS
+
+        specs = {s.key: s for s in ENV_SPECS}
+        capacity = specs["AGENT_SELF_MESSAGE_CAPACITY"]
+        ttl = specs["AGENT_SELF_MESSAGE_TTL"]
+        assert capacity.kind == "int"
+        assert capacity.default == str(outbound.DEFAULT_SELF_MESSAGE_CAPACITY)
+        assert capacity.min_value == 1
+        assert ttl.kind == "float"
+        assert float(ttl.default) == outbound.DEFAULT_SELF_MESSAGE_TTL
+        assert ttl.min_value == 0.0
+        assert capacity.live is True and ttl.live is True
+        assert capacity.description and ttl.description
+
+        monkeypatch.delenv("AGENT_SELF_MESSAGE_CAPACITY", raising=False)
+        monkeypatch.delenv("AGENT_SELF_MESSAGE_TTL", raising=False)
+        assert (
+            outbound._self_message_capacity() == outbound.DEFAULT_SELF_MESSAGE_CAPACITY
+        )
+        assert outbound._self_message_ttl() == outbound.DEFAULT_SELF_MESSAGE_TTL
+        monkeypatch.setenv("AGENT_SELF_MESSAGE_CAPACITY", "0")
+        monkeypatch.setenv("AGENT_SELF_MESSAGE_TTL", "nan")
+        assert (
+            outbound._self_message_capacity() == outbound.DEFAULT_SELF_MESSAGE_CAPACITY
+        )
+        assert outbound._self_message_ttl() == outbound.DEFAULT_SELF_MESSAGE_TTL
+
+        c, envf = self._mount_write(monkeypatch, tmp_path)
+        before = envf.read_text(encoding="utf-8")
+        for key, value, detail in (
+            ("AGENT_SELF_MESSAGE_CAPACITY", "0", "int_below_min"),
+            ("AGENT_SELF_MESSAGE_CAPACITY", "-1", "int_below_min"),
+            ("AGENT_SELF_MESSAGE_CAPACITY", "1.5", "int_expect_integer"),
+            ("AGENT_SELF_MESSAGE_TTL", "-1", "float_below_min"),
+        ):
+            r = self._post(c, {"key": key, "value": value})
+            assert r.status_code == 422, (key, value, r.text)
+            assert r.json()["detail"] == detail
+            assert envf.read_text(encoding="utf-8") == before
+
+        for key, value in (
+            ("AGENT_SELF_MESSAGE_CAPACITY", "1"),
+            ("AGENT_SELF_MESSAGE_TTL", "0.5"),
+        ):
+            r = self._post(c, {"key": key, "value": value})
+            assert r.status_code == 200 and r.json()["need_confirm"] is True, r.text
+            assert r.json()["effective"] == "live"
+
     def test_write_panel_is_schema_driven(self):
         """页面不再手抄白名单：列表由 /api/settings 的 schema 渲染。"""
         assert "indexSettings" in web._PAGE

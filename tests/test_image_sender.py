@@ -15,6 +15,7 @@ import time
 import pytest
 
 from agentcore.render.text_card import TextCardResult
+from agentcore.skills.permissions import PermissionChecker
 from agentcore.skills.registry import SkillRegistry
 from plugins.qq_agent_adapter import text_image as ti
 from plugins.qq_agent_adapter.outbound import OutboundThrottle
@@ -146,7 +147,9 @@ async def test_no_bot_falls_back_to_text(monkeypatch):
 
 
 def test_skill_registered_as_public():
-    registry = SkillRegistry()
+    registry = SkillRegistry(
+        PermissionChecker(superusers={"123", "cron:j1"}, allowed_groups={"456"})
+    )
     ti.register_text_image_skill(registry)
     skill = registry.skills["render_text_image"]
     assert skill.permission == "public"
@@ -163,7 +166,9 @@ async def test_registry_execute_injects_user_id(monkeypatch):
     monkeypatch.setattr(ti, "_first_bot", lambda: bot)
     monkeypatch.setattr(outbound, "default_throttle", _throttle)
 
-    registry = SkillRegistry()
+    registry = SkillRegistry(
+        PermissionChecker(superusers={"123", "cron:j1"}, allowed_groups={"456"})
+    )
     ti.register_text_image_skill(registry)
     result = await registry.execute(
         "render_text_image", user_id="123", content="端到端正文"
@@ -185,7 +190,9 @@ async def test_registry_execute_injects_delivery_target(monkeypatch):
     monkeypatch.setattr(ti, "_first_bot", lambda: bot)
     monkeypatch.setattr(outbound, "default_throttle", _throttle)
 
-    registry = SkillRegistry()
+    registry = SkillRegistry(
+        PermissionChecker(superusers={"123", "cron:j1"}, allowed_groups={"456"})
+    )
     ti.register_text_image_skill(registry)
 
     result = await registry.execute(
@@ -288,7 +295,9 @@ async def test_multi_target_renders_once_and_sends_to_each(monkeypatch):
     monkeypatch.setattr(ti, "render_text_card_png", fake_render)
     monkeypatch.setattr(ti, "_first_bot", lambda: bot)
     monkeypatch.setattr(outbound, "default_throttle", _throttle)
-    registry = SkillRegistry()
+    registry = SkillRegistry(
+        PermissionChecker(superusers={"123", "cron:j1"}, allowed_groups={"456"})
+    )
     ti.register_text_image_skill(registry)
     result = await registry.execute(
         "render_text_image",
@@ -319,7 +328,9 @@ async def test_multi_target_partial_does_not_retry_success(monkeypatch):
     )
     monkeypatch.setattr(ti, "_first_bot", lambda: bot)
     monkeypatch.setattr(outbound, "default_throttle", _throttle)
-    registry = SkillRegistry()
+    registry = SkillRegistry(
+        PermissionChecker(superusers={"123", "cron:j1"}, allowed_groups={"456"})
+    )
     ti.register_text_image_skill(registry)
     result = await registry.execute(
         "render_text_image",
@@ -351,7 +362,9 @@ async def test_multi_target_uncertain_never_retries(monkeypatch):
     )
     monkeypatch.setattr(ti, "_first_bot", lambda: bot)
     monkeypatch.setattr(outbound, "default_throttle", _throttle)
-    registry = SkillRegistry()
+    registry = SkillRegistry(
+        PermissionChecker(superusers={"123", "cron:j1"}, allowed_groups={"456"})
+    )
     ti.register_text_image_skill(registry)
     result = await registry.execute(
         "render_text_image",

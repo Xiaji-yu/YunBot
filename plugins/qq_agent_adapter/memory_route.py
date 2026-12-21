@@ -33,7 +33,6 @@ import secrets
 import string
 import time
 
-from nonebot import on_command
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, MessageEvent
 from nonebot.exception import FinishedException
 
@@ -42,6 +41,7 @@ from agentcore.memory.decay import tier as _retention_tier
 
 from . import _get_driver
 from .acl import deny, is_allowed
+from .command_levels import MEDIUM, on_command
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +81,13 @@ def _not_self_message(event: MessageEvent) -> bool:
 
 
 memory_cmd = on_command(
-    "memory", aliases={"记忆"}, priority=5, block=True, rule=_not_self_message
+    "memory",
+    aliases={"记忆"},
+    priority=5,
+    block=True,
+    rule=_not_self_message,
+    min_level=MEDIUM,
+    read_only=False,
 )
 
 

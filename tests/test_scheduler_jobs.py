@@ -440,6 +440,10 @@ class TestAgentTurn:
         （其本人私聊即召回）。收窄后权限轴按非超管收口，unattended 供 engine
         跳过 growth；目标身份只用于投递（Sink 正文 + 技能级 delivery_*，
         见 test_delivery_target_in_context_for_delivery_skills）。
+
+        已知产品口径（本轮不改行为）：非 trusted cron 仍进入完整 engine.run
+        LLM 循环；伪用户能否调用具体 skill 由 AccessPolicy 单独收窄。这里只锁
+        「执行入口不短路」，不表示非 trusted 轮次拥有任何技能权限。
         """
         p = self._write_job(tmp_path)
         engine = _FakeEngine()
@@ -469,7 +473,7 @@ class TestAgentTurn:
         await runner2.run_job(jobs2[0])
         ctx2 = engine2.contexts[0]
         assert ctx2["user_id"] == "cron:j2", "私聊目标不得以真实 QQ 作轮次身份"
-        assert ctx2["group_id"] == "" and ctx2["unattended"] is True
+        assert ctx2["group_id"] is None and ctx2["unattended"] is True
 
     @pytest.mark.asyncio
     async def test_delivery_target_in_context_for_delivery_skills(self, tmp_path):
@@ -510,11 +514,16 @@ class TestAgentTurn:
         assert ctx2["delivery_group_id"] == ""
 
     @pytest.mark.asyncio
-    async def test_trusted_job_carries_perm_user_id_fail_closed(self, tmp_path):
+    async def test_trusted_job_carries_perm_user_id_fail_closed(
+        self, tmp_path, monkeypatch
+    ):
         """AC-cron-trusted：trusted+owner → context 带 perm_user_id=owner
         （权限身份，仅影响技能可见性/放行）；trusted 与 owner 任一缺失 →
         不带（fail-closed，按伪用户收窄）。trusted 轮次记审计。"""
         from agentcore.diagnostics import recent
+
+        monkeypatch.setenv("SUPERUSERS", "2224513919")
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
 
         def trusted_events() -> list[dict]:
             return [e for e in recent() if e.get("kind") == "cron_trusted_run"]
@@ -569,6 +578,192 @@ class TestAgentTurn:
         await runner4.run_job(jobs4[0])
         assert "perm_user_id" not in engine4.contexts[0]
         assert len(trusted_events()) == baseline + 1
+
+    @pytest.mark.asyncio
+    async def test_trusted_private_cron_uses_private_axis_and_owner_skills(
+        self, tmp_path, monkeypatch
+    ):
+        """私聊 trusted cron 必须用 None 表示私聊，不能写成空串群号。
+
+        空串会被 AccessPolicy 当群聊，导致 owner 的 superuser 技能全部不可见。
+        """
+        from agentcore.skills.permissions import PermissionChecker
+        from agentcore.skills.registry import SkillRegistry
+
+        owner = "2224513919"
+        monkeypatch.setenv("SUPERUSERS", owner)
+        monkeypatch.setenv("ALLOWED_GROUPS", "")
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        p = self._write_job(
+            tmp_path,
+            id="trusted-private",
+            trusted=True,
+            owner=owner,
+            payload={
+                "kind": "agent_turn",
+                "message": "私聊报告",
+                "channel": "onebot",
+                "to": f"private:{owner}",
+            },
+        )
+        engine = _FakeEngine()
+        runner = AgentTurnRunner(engine, _FakeSink(), jobs_path=p)
+        jobs, _ = jobs_mod.load(p)
+        assert await runner.run_job(jobs[0]) == "ok"
+
+        ctx = engine.contexts[0]
+        assert ctx["group_id"] is None
+        assert ctx["perm_user_id"] == owner
+        assert ctx["trusted_channel"] is True
+
+        registry = SkillRegistry(PermissionChecker(superusers={owner}))
+
+        @registry.register(
+            "owner_probe",
+            "所有者技能探针",
+            {"type": "object"},
+            permission="superuser",
+            read_only=True,
+            min_level="high",
+        )
+        async def owner_probe():
+            return "ok"
+
+        names = {
+            s["function"]["name"]
+            for s in registry.get_schemas(
+                ctx["user_id"], group_id=ctx["group_id"], perm_user_id=owner
+            )
+        }
+        assert "owner_probe" in names
+        assert (
+            await registry.execute(
+                "owner_probe",
+                user_id=ctx["user_id"],
+                group_id=ctx["group_id"],
+                perm_user_id=owner,
+            )
+            == "ok"
+        )
+
+    @pytest.mark.asyncio
+    async def test_trusted_owner_removed_from_superusers_fails_closed(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """owner 被移出 SUPERUSERS 后，旧 trusted job 不得继续带权限身份。"""
+        from agentcore.diagnostics import recent
+        from agentcore.skills.permissions import PermissionChecker
+        from agentcore.skills.registry import SkillRegistry
+
+        owner = "2224513919"
+        monkeypatch.setenv("SUPERUSERS", "999999")
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        p = self._write_job(
+            tmp_path,
+            id="removed-owner",
+            trusted=True,
+            owner=owner,
+            payload={
+                "kind": "agent_turn",
+                "message": "私聊报告",
+                "channel": "onebot",
+                "to": f"private:{owner}",
+            },
+        )
+        engine = _FakeEngine()
+        runner = AgentTurnRunner(engine, _FakeSink(), jobs_path=p)
+        jobs, _ = jobs_mod.load(p)
+        with caplog.at_level("WARNING"):
+            assert await runner.run_job(jobs[0]) == "ok"
+
+        ctx = engine.contexts[0]
+        assert "perm_user_id" not in ctx
+        assert "trusted_channel" not in ctx
+        assert any("removed-owner" in r.getMessage() for r in caplog.records)
+        events = [e for e in recent() if e.get("kind") == "cron_trusted_denied"]
+        assert events and events[0]["job_id"] == "removed-owner"
+        assert events[0]["owner"] == owner
+
+        registry = SkillRegistry(PermissionChecker(superusers={"999999"}))
+
+        @registry.register(
+            "owner_probe",
+            "所有者技能探针",
+            {"type": "object"},
+            permission="superuser",
+            read_only=True,
+            min_level="high",
+        )
+        async def owner_probe():
+            return "leaked"
+
+        assert registry.get_schemas(ctx["user_id"], group_id=None) == []
+        assert "unknown skill" in await registry.execute(
+            "owner_probe", user_id=ctx["user_id"], group_id=None
+        )
+
+    @pytest.mark.asyncio
+    async def test_trusted_wildcard_superusers_fails_closed(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """SUPERUSERS=* 必须整体 fail-closed，trusted owner='*' 也不得放权。"""
+        from agentcore.diagnostics import recent
+
+        monkeypatch.setenv("SUPERUSERS", "*")
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        p = self._write_job(
+            tmp_path,
+            id="wildcard-owner",
+            trusted=True,
+            owner="2224513919",
+            payload={
+                "kind": "agent_turn",
+                "message": "通配符 owner 测试",
+                "channel": "onebot",
+                "to": "private:10000",
+            },
+        )
+        engine = _FakeEngine()
+        runner = AgentTurnRunner(engine, _FakeSink(), jobs_path=p)
+        jobs, _ = jobs_mod.load(p)
+        # 文件解析层会拒绝非数字 owner；这里直接覆盖内存快照，锁住 runner
+        # 对 future/legacy 调用方仍必须 fail-closed。
+        jobs[0].owner = "*"
+        with caplog.at_level("WARNING"):
+            assert await runner.run_job(jobs[0]) == "ok"
+
+        ctx = engine.contexts[0]
+        assert "perm_user_id" not in ctx
+        assert "trusted_channel" not in ctx
+        events = [
+            e
+            for e in recent()
+            if e.get("kind") == "cron_trusted_denied"
+            and e.get("job_id") == "wildcard-owner"
+        ]
+        assert events and events[0]["owner"] == "*"
+        assert events[0]["reason"] == "owner_not_superuser"
+
+        # 同一 runner 路径下，合法 owner 仍按 trusted 执行。
+        monkeypatch.setenv("SUPERUSERS", "2224513919")
+        p2 = self._write_job(
+            tmp_path,
+            id="legal-owner",
+            trusted=True,
+            owner="2224513919",
+            payload={
+                "kind": "agent_turn",
+                "message": "合法 owner 测试",
+                "channel": "onebot",
+                "to": "private:10000",
+            },
+        )
+        engine2 = _FakeEngine()
+        runner2 = AgentTurnRunner(engine2, _FakeSink(), jobs_path=p2)
+        jobs2, _ = jobs_mod.load(p2)
+        assert await runner2.run_job(jobs2[0]) == "ok"
+        assert engine2.contexts[0]["perm_user_id"] == "2224513919"
+        assert engine2.contexts[0]["trusted_channel"] is True
 
     @pytest.mark.asyncio
     async def test_m9_concurrent_run_jobs_are_serialized(self, tmp_path):
@@ -1072,6 +1267,7 @@ class TestWriteLock:
 
         p = tmp_path / "jobs.json"
         monkeypatch.setenv("SUPERUSERS", "1")
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
         jobs_mod.save([], p)
         # 审计环是进程级共享的：本用例会写 cron_updated 事件，进出都清，
         # 否则后面按 recent()[-1] 断言的用例会读到我们的事件
@@ -1372,6 +1568,17 @@ class TestMultiTarget:
         assert loaded[0].last_run["targets"] == last_run["targets"]
 
     @pytest.mark.asyncio
+    async def test_all_private_multi_target_uses_private_axis(self, tmp_path):
+        targets = ["private:10000", "private:20000"]
+        p = self._write(tmp_path, targets)
+        engine = _FakeEngine()
+        runner = AgentTurnRunner(engine, _OutcomeSink(["sent", "sent"]), jobs_path=p)
+        jobs, _ = jobs_mod.load(p)
+        assert await runner.run_job(jobs[0]) == "ok"
+        assert engine.contexts[0]["group_id"] is None
+        assert engine.contexts[0]["delivery_targets"] == targets
+
+    @pytest.mark.asyncio
     async def test_mixed_targets_run_engine_once_and_share_body(self, tmp_path):
         targets = ["group:123456789", "private:2224513919"]
         p = self._write(tmp_path, targets)
@@ -1427,14 +1634,22 @@ class TestMultiTarget:
     async def test_media_partial_receipts_settle_states_and_budget(
         self, tmp_path, monkeypatch
     ):
-        """H8：媒体内部 PARTIAL/UNCERTAIN 必须进 lastRun 并按真实结果结算预算。"""
+        """trusted 路径：媒体 PARTIAL/UNCERTAIN 必须进 lastRun 并按真实结果结算预算。"""
         from agentcore.scheduler.notify_budget import NotifyBudget
         from agentcore.skills import file_sender
+        from agentcore.skills.permissions import PermissionChecker
         from agentcore.skills.registry import SkillRegistry
 
+        owner = "10000"
         targets = ["private:10000", "private:20000"]
-        p = self._write(tmp_path, targets, deleteAfterRun=True)
-        registry = SkillRegistry()
+        p = self._write(
+            tmp_path, targets, deleteAfterRun=True, trusted=True, owner=owner
+        )
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        monkeypatch.setattr(
+            "agentcore.scheduler.agent_turn.load_superusers", lambda: {owner}
+        )
+        registry = SkillRegistry(PermissionChecker(superusers={owner}))
         file_sender.register_file_skills(registry)
         calls = []
 
@@ -1454,6 +1669,7 @@ class TestMultiTarget:
                     "send_markdown_file",
                     user_id=context["user_id"],
                     delivery_targets=context["delivery_targets"],
+                    perm_user_id=context.get("perm_user_id"),
                     content="报告",
                 )
 
@@ -1535,14 +1751,20 @@ class TestMultiTarget:
 
     @pytest.mark.asyncio
     async def test_media_revoked_target_is_not_sent(self, tmp_path, monkeypatch):
-        """M2：媒体发送前撤目标，技能内部也必须零投递并记 blocked。"""
+        """trusted 路径：媒体发送前撤目标，技能内部也必须零投递并记 blocked。"""
         from agentcore.scheduler.cron_service import apply_update
         from agentcore.skills import file_sender
+        from agentcore.skills.permissions import PermissionChecker
         from agentcore.skills.registry import SkillRegistry
 
+        owner = "10000"
         targets = ["private:10000", "private:20000"]
-        p = self._write(tmp_path, targets)
-        registry = SkillRegistry()
+        p = self._write(tmp_path, targets, trusted=True, owner=owner)
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        monkeypatch.setattr(
+            "agentcore.scheduler.agent_turn.load_superusers", lambda: {owner}
+        )
+        registry = SkillRegistry(PermissionChecker(superusers={owner}))
         file_sender.register_file_skills(registry)
         calls = []
         started = asyncio.Event()
@@ -1565,6 +1787,7 @@ class TestMultiTarget:
                     "send_markdown_file",
                     user_id=context["user_id"],
                     delivery_targets=context["delivery_targets"],
+                    perm_user_id=context.get("perm_user_id"),
                     content="报告",
                 )
 
@@ -1641,15 +1864,23 @@ class TestMultiTarget:
     async def test_empty_body_preserves_media_receipts(
         self, tmp_path, monkeypatch, second_outcome
     ):
-        """H8：空正文不能把媒体 uncertain/blocked 改成 failed 而触发整轮重跑。"""
+        """trusted 路径：空正文不能把媒体 uncertain/blocked 改成 failed 而整轮重跑。"""
         from agentcore.scheduler.cron_service import apply_update
         from agentcore.scheduler.notify_budget import NotifyBudget
         from agentcore.skills import file_sender
+        from agentcore.skills.permissions import PermissionChecker
         from agentcore.skills.registry import SkillRegistry
 
+        owner = "10000"
         targets = ["private:10000", "private:20000", "private:30000"]
-        p = self._write(tmp_path, targets, deleteAfterRun=True)
-        registry = SkillRegistry()
+        p = self._write(
+            tmp_path, targets, deleteAfterRun=True, trusted=True, owner=owner
+        )
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        monkeypatch.setattr(
+            "agentcore.scheduler.agent_turn.load_superusers", lambda: {owner}
+        )
+        registry = SkillRegistry(PermissionChecker(superusers={owner}))
         file_sender.register_file_skills(registry)
 
         async def fake_send(
@@ -1673,6 +1904,7 @@ class TestMultiTarget:
                     "send_markdown_file",
                     user_id=context["user_id"],
                     delivery_targets=context["delivery_targets"],
+                    perm_user_id=context.get("perm_user_id"),
                     content="报告",
                 )
                 return ""
@@ -1710,15 +1942,21 @@ class TestMultiTarget:
     async def test_sent_receipt_survives_revocation_before_text_phase(
         self, tmp_path, monkeypatch
     ):
-        """H8：媒体已 sent 后目标被撤，不得被当前性复核改成 blocked/rollback。"""
+        """trusted 路径：媒体已 sent 后目标被撤，不得被改成 blocked/rollback。"""
         from agentcore.scheduler.cron_service import apply_update
         from agentcore.scheduler.notify_budget import NotifyBudget
         from agentcore.skills import file_sender
+        from agentcore.skills.permissions import PermissionChecker
         from agentcore.skills.registry import SkillRegistry
 
+        owner = "10000"
         targets = ["private:10000", "private:20000"]
-        p = self._write(tmp_path, targets)
-        registry = SkillRegistry()
+        p = self._write(tmp_path, targets, trusted=True, owner=owner)
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        monkeypatch.setattr(
+            "agentcore.scheduler.agent_turn.load_superusers", lambda: {owner}
+        )
+        registry = SkillRegistry(PermissionChecker(superusers={owner}))
         file_sender.register_file_skills(registry)
 
         async def fake_send(
@@ -1736,6 +1974,7 @@ class TestMultiTarget:
                     "send_markdown_file",
                     user_id=context["user_id"],
                     delivery_targets=context["delivery_targets"],
+                    perm_user_id=context.get("perm_user_id"),
                     content="报告",
                 )
                 return "非空正文"
@@ -1756,12 +1995,20 @@ class TestMultiTarget:
         assert budget.by_kind("private:20000") == {"agent_turn": 1}
 
     @pytest.mark.asyncio
-    async def test_mixed_target_where_axis_hides_private_skill(self, tmp_path):
+    async def test_mixed_target_where_axis_hides_private_skill(
+        self, tmp_path, monkeypatch
+    ):
         """M1：群私混合多目标不得落入私聊 where 轴，trusted 也不得例外。"""
+        from agentcore.skills.permissions import PermissionChecker
         from agentcore.skills.registry import SkillRegistry
 
+        owner = "10000"
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        monkeypatch.setattr(
+            "agentcore.scheduler.agent_turn.load_superusers", lambda: {owner}
+        )
         targets = ["group:123456789", "private:10000"]
-        p = self._write(tmp_path, targets, trusted=True, owner="10000")
+        p = self._write(tmp_path, targets, trusted=True, owner=owner)
         engine = _FakeEngine()
         runner = AgentTurnRunner(
             engine, _FakeSink(), group_allowed=lambda g: True, jobs_path=p
@@ -1769,7 +2016,8 @@ class TestMultiTarget:
         jobs, _ = jobs_mod.load(p)
         assert await runner.run_job(jobs[0]) == "ok"
         assert engine.contexts[0]["group_id"] == "__cron_multi_group__"
-        reg = SkillRegistry()
+        assert engine.contexts[0]["perm_user_id"] == owner
+        reg = SkillRegistry(PermissionChecker(superusers={owner}))
 
         @reg.register(
             "private_only", "私聊技能", {"type": "object"}, sessions="private"
@@ -1789,7 +2037,8 @@ class TestMultiTarget:
 
     @pytest.mark.asyncio
     async def test_mixed_target_where_axis_keeps_public_skills(self, tmp_path):
-        """多目标群私混合只收窄 private 技能，不能把 search/render 一起清空。"""
+        """新口径：非 trusted 伪用户在 mixed sentinel 下没有任何技能权限。"""
+        from agentcore.skills.permissions import PermissionChecker
         from agentcore.skills.registry import SkillRegistry
 
         targets = ["group:123456789", "private:10000"]
@@ -1802,7 +2051,54 @@ class TestMultiTarget:
         assert await runner.run_job(jobs[0]) == "ok"
         sentinel = engine.contexts[0]["group_id"]
         assert sentinel == "__cron_multi_group__"
-        reg = SkillRegistry()
+        reg = SkillRegistry(PermissionChecker(superusers=set()))
+
+        for name in ("search_web", "search_multi", "render_text_image"):
+
+            @reg.register(name, "公开技能", {"type": "object"})
+            async def public_skill():
+                return "ok"
+
+        @reg.register(
+            "private_only", "私聊技能", {"type": "object"}, sessions="private"
+        )
+        async def private_only():
+            return "leaked"
+
+        assert reg.get_schemas(user_id="cron:j1", group_id=sentinel) == []
+        assert "unknown skill" in await reg.execute(
+            "search_web", user_id="cron:j1", group_id=sentinel
+        )
+        assert "unknown skill" in await reg.execute(
+            "private_only", user_id="cron:j1", group_id=sentinel
+        )
+
+    @pytest.mark.asyncio
+    async def test_mixed_target_trusted_owner_keeps_public_hides_private(
+        self, tmp_path, monkeypatch
+    ):
+        """trusted owner 在 mixed sentinel 下可执行 public，但 private 仍不可见。"""
+        from agentcore.skills.permissions import PermissionChecker
+        from agentcore.skills.registry import SkillRegistry
+
+        owner = "10000"
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        monkeypatch.setattr(
+            "agentcore.scheduler.agent_turn.load_superusers", lambda: {owner}
+        )
+        targets = ["group:123456789", "private:10000"]
+        p = self._write(tmp_path, targets, trusted=True, owner=owner)
+        engine = _FakeEngine()
+        runner = AgentTurnRunner(
+            engine, _FakeSink(), group_allowed=lambda g: True, jobs_path=p
+        )
+        jobs, _ = jobs_mod.load(p)
+        assert await runner.run_job(jobs[0]) == "ok"
+        ctx = engine.contexts[0]
+        assert ctx["group_id"] == "__cron_multi_group__"
+        assert ctx["perm_user_id"] == owner
+
+        reg = SkillRegistry(PermissionChecker(superusers={owner}))
 
         for name in ("search_web", "search_multi", "render_text_image"):
 
@@ -1818,15 +2114,23 @@ class TestMultiTarget:
 
         names = {
             schema["function"]["name"]
-            for schema in reg.get_schemas(user_id="cron:j1", group_id=sentinel)
+            for schema in reg.get_schemas(
+                ctx["user_id"], group_id=ctx["group_id"], perm_user_id=owner
+            )
         }
         assert {"search_web", "search_multi", "render_text_image"} <= names
         assert "private_only" not in names
         assert "ok" == await reg.execute(
-            "search_web", user_id="cron:j1", group_id=sentinel
+            "search_web",
+            user_id=ctx["user_id"],
+            group_id=ctx["group_id"],
+            perm_user_id=owner,
         )
         assert "unknown skill" in await reg.execute(
-            "private_only", user_id="cron:j1", group_id=sentinel
+            "private_only",
+            user_id=ctx["user_id"],
+            group_id=ctx["group_id"],
+            perm_user_id=owner,
         )
 
     @pytest.mark.asyncio

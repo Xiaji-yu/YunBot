@@ -1,0 +1,356 @@
+"""QQ 命令 low / medium / high 统一门禁。
+
+AC：
+- 全部 27 个 on_command 都登记 min_level 与 read_only；
+- 身份 × 场景 × 级别矩阵符合用户确认的边界；
+- 低级别请求在副作用 handler 前被拒绝；
+- superuser 在非白名单群被拒绝；
+- 帮助的可用标记与执行判据一致，且不可用命令不展示详情。
+"""
+
+from __future__ import annotations
+
+import importlib
+from types import SimpleNamespace
+
+import pytest
+
+pytest.importorskip("nonebot")
+
+from nonebot.exception import FinishedException
+
+from plugins.qq_agent_adapter import command_levels
+
+EXPECTED_COMMANDS = {
+    "help",
+    "status",
+    "usage",
+    "skills",
+    "skill",
+    "skillcatalog",
+    "skillinstall",
+    "skilluninstall",
+    "skillinfo",
+    "skilllist",
+    "kb",
+    "persona",
+    "memory",
+    "export",
+    "2fa",
+    "cron",
+    "openclaw",
+    "push",
+    "nudge",
+    "growth",
+    "model",
+    "tts",
+    "reboot",
+    "reset",
+    "update",
+    "发言榜",
+    "词云",
+}
+
+HIGH_COMMANDS = {
+    "2fa",
+    "export",
+    "skill",
+    "skillinstall",
+    "skilluninstall",
+    "cron",
+    "openclaw",
+}
+LOW_READ_ONLY = {
+    "help",
+    "status",
+    "usage",
+    "skills",
+    "skillcatalog",
+    "发言榜",
+    "词云",
+}
+
+
+@pytest.fixture(scope="module")
+def nb_driver():
+    import nonebot
+
+    nonebot.init(_env_file=None, superusers={"10000"})
+    return nonebot.get_driver()
+
+
+@pytest.fixture
+def registered(nb_driver, monkeypatch):
+    for name in (
+        "admin_general",
+        "admin_usage",
+        "admin_model",
+        "admin_growth",
+        "admin_skills",
+        "admin_kb",
+        "admin_persona",
+        "admin_push",
+        "admin_nudge",
+        "stats_route",
+        "memory_route",
+        "export_route",
+        "cron_cmd",
+        "tts_cmd",
+        "reboot",
+        "update_cmd",
+    ):
+        importlib.import_module(f"plugins.qq_agent_adapter.{name}")
+    monkeypatch.setattr("plugins.qq_agent_adapter.acl.ALLOWED_GROUPS", {"456"})
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+    return dict(command_levels.REGISTRY)
+
+
+def _event(user_id="20002", group_id=None):
+    return SimpleNamespace(
+        get_user_id=lambda: user_id,
+        group_id=group_id,
+        get_session_id=lambda: (
+            f"group_{group_id}" if group_id else f"private_{user_id}"
+        ),
+        get_message=lambda: "/ guarded",
+    )
+
+
+def test_all_commands_registered_with_levels(registered):
+    assert set(registered) == EXPECTED_COMMANDS
+    for name, spec in registered.items():
+        assert spec.min_level in {"low", "medium", "high"}, name
+        assert isinstance(spec.read_only, bool), name
+        assert spec.matcher is not None, name
+
+
+def test_sensitive_and_read_only_classification(registered):
+    for name in HIGH_COMMANDS:
+        assert registered[name].min_level == "high", name
+    for name in LOW_READ_ONLY:
+        assert registered[name].min_level == "low", name
+        assert registered[name].read_only is True, name
+    for name in ("reboot", "update", "reset", "tts", "model", "config"):
+        if name in registered:
+            assert registered[name].min_level == "medium", name
+            assert registered[name].read_only is False, name
+
+
+@pytest.mark.parametrize(
+    ("user_id", "group_id", "name", "expected"),
+    [
+        ("20002", "456", "help", False),
+        ("20002", "456", "status", False),
+        ("20002", "456", "usage", False),
+        ("20002", "456", "skills", False),
+        ("20002", "456", "词云", False),
+        ("20002", "456", "memory", False),
+        ("20002", "456", "reboot", False),
+        ("20002", "456", "2fa", False),
+        ("20002", "456", "export", False),
+        ("20002", "999", "help", False),
+        ("20002", None, "help", False),
+        ("10000", None, "help", True),
+        ("10000", None, "reboot", True),
+        ("10000", None, "2fa", True),
+        ("10000", None, "export", True),
+        ("10000", "456", "help", True),
+        ("10000", "456", "reboot", True),
+        ("10000", "456", "2fa", False),
+        ("10000", "999", "help", False),
+        ("10000", "999", "reboot", False),
+        ("10000", "999", "2fa", False),
+    ],
+)
+def test_identity_scene_level_matrix(registered, user_id, group_id, name, expected):
+    assert (
+        command_levels.command_allowed(_event(user_id, group_id), registered[name])
+        is expected
+    )
+
+
+@pytest.mark.parametrize("name", sorted(LOW_READ_ONLY))
+def test_ordinary_user_in_allowed_group_cannot_use_low_read_only(registered, name):
+    assert not command_levels.command_allowed(_event("20002", "456"), registered[name])
+
+
+def test_superuser_level_comes_from_env(registered, monkeypatch):
+    event = _event("10000", None)
+    for level in ("low", "medium", "high"):
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", level)
+        assert command_levels.effective_level(event) == level
+    assert command_levels.effective_level(_event("20002", "456")) is None
+
+
+@pytest.mark.parametrize(
+    ("level", "name"),
+    [("low", "reboot"), ("low", "2fa"), ("medium", "2fa")],
+)
+def test_superuser_below_required_level_is_rejected(
+    registered, monkeypatch, level, name
+):
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", level)
+    assert not command_levels.command_allowed(_event("10000", None), registered[name])
+
+
+def test_group_high_write_is_rejected_even_at_high(registered, monkeypatch):
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+    assert not command_levels.command_allowed(
+        _event("10000", "456"), registered["export"]
+    )
+    assert not command_levels.command_allowed(_event("10000", "456"), registered["2fa"])
+    assert command_levels.command_allowed(_event("10000", "456"), registered["reboot"])
+
+
+def test_group_high_read_only_is_allowed(registered, monkeypatch):
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+    spec = command_levels.CommandSpec("high-readonly", "high", True)
+    assert command_levels.command_allowed(_event("10000", "456"), spec)
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
+    assert not command_levels.command_allowed(_event("10000", "456"), spec)
+
+
+@pytest.mark.asyncio
+async def test_superuser_low_never_reaches_medium_handler(registered, monkeypatch):
+    from plugins.qq_agent_adapter import reboot
+
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "low")
+    scheduled = []
+    monkeypatch.setattr(reboot, "schedule_reboot", lambda *a, **k: scheduled.append(a))
+
+    async def finish(message=None):
+        raise FinishedException(message)
+
+    monkeypatch.setattr(reboot.reboot_cmd, "finish", finish)
+    guarded = reboot.reboot_cmd.handlers[-1].call
+    with pytest.raises(FinishedException):
+        await guarded(_event("10000", None))
+    assert not scheduled
+
+
+@pytest.mark.asyncio
+async def test_low_level_never_reaches_side_effect_handler(monkeypatch):
+    class FakeMatcher:
+        def __init__(self):
+            self.type = "message"
+            self.registered = []
+
+        def handle(self, callback=None):
+            if callback is None:
+                return lambda fn: self.handle(fn)
+            self.registered.append(callback)
+            return callback
+
+        async def finish(self, message=None):
+            raise FinishedException(message)
+
+    fake = FakeMatcher()
+    monkeypatch.setattr(command_levels, "_nonebot_on_command", lambda *a, **k: fake)
+    monkeypatch.setattr(command_levels, "REGISTRY", {})
+    matcher = command_levels.on_command(
+        "guardtest", min_level="medium", read_only=False, priority=5, block=True
+    )
+    reached = []
+
+    @matcher.handle()
+    async def handler(event):
+        reached.append(event)
+
+    assert handler.__name__ == "handler"  # 模块级名字仍是原始 handler
+    with pytest.raises(FinishedException):
+        await fake.registered[0](_event("20002", "456"))
+    assert not reached
+
+
+def test_non_whitelisted_group_superuser_is_rejected(registered):
+    assert not command_levels.command_allowed(
+        _event("10000", "999"), registered["reboot"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("user_id", "group_id", "level", "read_only", "expected"),
+    [
+        ("10000", None, "medium", False, True),
+        ("10000", None, "high", False, True),
+        ("10000", "456", "medium", False, True),
+        ("10000", "456", "high", False, True),
+        ("10000", "999", "medium", False, False),
+        ("10000", None, "low", False, False),
+        ("10000", "456", "low", False, False),
+        ("20002", "456", "high", False, False),
+        ("20002", None, "high", False, False),
+        ("10000", "456", "high", True, True),
+    ],
+)
+def test_action_allowed_shared_write_policy(
+    registered, monkeypatch, user_id, group_id, level, read_only, expected
+):
+    """自然语言写确认与 min_level=medium 的 on_command 使用同一判据。"""
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", level)
+    assert (
+        command_levels.action_allowed(_event(user_id, group_id), "medium", read_only)
+        is expected
+    )
+
+
+def test_action_allowed_rejects_high_write_in_group(registered, monkeypatch):
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+    assert not command_levels.action_allowed(_event("10000", "456"), "high", False)
+    assert command_levels.action_allowed(_event("10000", None), "high", False)
+
+
+def test_action_allowed_rejects_unknown_level(registered):
+    assert not command_levels.action_allowed(_event("10000", None), "root", False)
+
+
+def test_help_availability_matches_execution(registered):
+    from plugins.qq_agent_adapter import help_menu
+
+    ordinary = help_menu.render_text(_event("20002", "456"))
+    assert "[不可用] /help" in ordinary
+    assert "[不可用] /status" in ordinary
+    assert "[不可用] /reboot" in ordinary
+    assert "本菜单" not in ordinary
+    assert "重启 bot" not in ordinary
+    assert "web 登录验证码" not in ordinary
+    assert "导出当前会话" not in ordinary
+
+    admin = help_menu.render_text(_event("10000", None))
+    assert "[可用] /reboot" in admin
+    assert "[可用] /2fa" in admin
+    assert "web 登录验证码" in admin
+
+    group_admin = help_menu.render_text(_event("10000", "456"))
+    assert "[可用] /help" in group_admin
+    assert "[可用] /reboot" in group_admin
+    assert "[不可用] /2fa" in group_admin
+    assert "web 登录验证码" not in group_admin
+
+    outsider = help_menu.render_text(_event("10000", "999"))
+    assert "[不可用] /help" in outsider
+    assert "[不可用] /reboot" in outsider
+    assert "重启 bot" not in outsider
+
+
+@pytest.mark.asyncio
+async def test_trusted_cron_keeps_identity_and_data_separate(registered, monkeypatch):
+    """门禁只按事件身份判定；cron 数据身份仍由 owner=uid 单独传入。"""
+    from plugins.qq_agent_adapter import cron_cmd
+
+    seen = {}
+
+    def run_action(action, rest, *, owner):
+        seen["owner"] = owner
+        return "ok"
+
+    monkeypatch.setattr(cron_cmd, "run_cron_action", run_action)
+
+    async def finish(message=None):
+        raise FinishedException(message)
+
+    monkeypatch.setattr(cron_cmd.cron_cmd, "finish", finish)
+    guarded = cron_cmd.cron_cmd.handlers[-1].call
+    with pytest.raises(FinishedException):
+        await guarded(_event("10000", None))
+    assert seen["owner"] == "10000"
