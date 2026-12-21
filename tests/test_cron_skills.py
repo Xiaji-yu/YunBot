@@ -19,6 +19,8 @@ _SU = "2224513919"
 def _superuser_env(monkeypatch):
     monkeypatch.setenv("SUPERUSERS", _SU)
     monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+    # CI 不带本地 .env；显式固定群白名单，避免测试依赖开发机配置。
+    monkeypatch.setenv("ALLOWED_GROUPS", "1108838060")
 
 
 def _make_reg(jobs_path: Path, superusers=None):
