@@ -133,10 +133,14 @@ superuser 私聊可用；群内还要求当前群命中
     `get_qzone_profile`**，本版不调用它，避免把旧版的固定 `unsupported` 当成现状。
   - **`qq_zone_list`（列举，只读/low）**：`get_qzone_msg_list`，`pos` 为 `>=0` 整数
     （默认 0），`num` 为 1–100 整数（默认 20）。空间消息与访客内容属于外部不可信文本，返回前统一进入不可信围栏，即使 trusted 直通通道也不绕过。
-  - **`qq_zone_send`（发纯文字，写/medium）**：`send_qzone_msg`，仅接受非空字符串
-    `content`；**本版仅支持纯文字，不接受 `images` / `target_uins`**，不引入任意 URL、
-    文件路径或权限名单。`ugc_right` 枚举 `1/4/16/64/128`，默认 **64 = 仅自己可见**
-    （安全默认）；成功返回协议端的 `tid` / `time`。
+  - **`qq_zone_send`（发文字/图片，写/medium）**：`send_qzone_msg`，仅接受非空字符串
+    `content` 与可选 `images`（最多 3 张）。图片只接受工作区 `media/` 直属普通文件的
+    相对路径（如 `media/abc123.jpg`），拒绝绝对路径、URL、路径穿越、嵌套目录、符号链接、
+    非图片扩展名/魔数及超过 20 MiB 的文件；任一非法则整体拒绝，不发起发布。
+    图片读为 `base64://` payload 交给协议端自动上传（YunBot 与 SnowLuma 不同容器，
+    主机 `file://` 路径对协议端不可见），不另开上传客户端、不新增卷挂载。
+    不暴露 `target_uins` 或任意文件路径。`ugc_right` 枚举 `1/4/16/64/128`，默认
+    **64 = 仅自己可见**（安全默认）；成功返回协议端的 `tid` / `time`。
   - **`qq_zone_delete`（删除，写/medium）**：`delete_qzone_msg`，接受非空字符串 `tid`，
     用于测试清理/管理。
   - 全部技能 `permission=superuser`、schema `additionalProperties=false`，bot 只从

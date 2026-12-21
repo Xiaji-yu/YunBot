@@ -237,7 +237,7 @@ AGENT_HA_ENTITIES=light.living_room,switch.desk_plug,sensor.living_temp
   非只读或未知技能忽略并告警。它不会绕过群白名单，也不是用户白名单。
 - **QQ 空间能力见 [features-messaging.md](features-messaging.md#nonebot-消息管理)**：
    SnowLuma `1.14.15-node` 起支持 `get_qzone_msg_list` / `send_qzone_msg` /
-  `delete_qzone_msg`；本版仅暴露 superuser 的列举、纯文字发送与删除技能，
+  `delete_qzone_msg`；本版仅暴露 superuser 的列举、文字/图片发送与删除技能，
   发送默认仅自己可见，写操作失败不重试。其他协议端未实测前不得声称可用。
 
 ## 权限级别与管理员动作类能力（service_ctrl / docker_* / proc_kill / run_build_script）
