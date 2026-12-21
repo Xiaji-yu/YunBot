@@ -29,7 +29,6 @@ import logging
 import time
 from datetime import timedelta
 
-from nonebot import on_command
 from nonebot.adapters.onebot.v11 import MessageEvent, MessageSegment
 
 from agentcore import groupstats
@@ -43,6 +42,7 @@ from agentcore.render.review import render_review_png
 
 from . import _get_driver
 from .acl import ALLOWED_GROUPS, deny, is_allowed
+from .command_levels import LOW, on_command
 
 logger = logging.getLogger(__name__)
 
@@ -66,8 +66,22 @@ def _not_self_message(event: MessageEvent) -> bool:
     return not (self_id and str(event.get_user_id()) == self_id)
 
 
-rank_cmd = on_command("发言榜", priority=5, block=True, rule=_not_self_message)
-cloud_cmd = on_command("词云", priority=5, block=True, rule=_not_self_message)
+rank_cmd = on_command(
+    "发言榜",
+    priority=5,
+    block=True,
+    rule=_not_self_message,
+    min_level=LOW,
+    read_only=True,
+)
+cloud_cmd = on_command(
+    "词云",
+    priority=5,
+    block=True,
+    rule=_not_self_message,
+    min_level=LOW,
+    read_only=True,
+)
 
 
 def _plain_text(event: MessageEvent) -> str:

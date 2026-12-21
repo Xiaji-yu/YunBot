@@ -21,6 +21,7 @@ from agentcore.scheduler.jobs import (
     write_lock,
 )
 from agentcore.scheduler.reminder import parse_when
+from agentcore.skills.levels import at_least
 from agentcore.workspace.utils import is_superuser
 
 logger = logging.getLogger(__name__)
@@ -124,6 +125,7 @@ def register_cron_skills(
         },
         permission="superuser",
         sessions="all",
+        min_level="high",
     )
     async def cron_job_add_skill(
         when: str,
@@ -139,6 +141,8 @@ def register_cron_skills(
             return "错误：缺失当前提问者身份，无法验证权限"
         if not is_superuser(user_id):
             return "无权限：仅管理员可创建定时任务。"
+        if not at_least("high"):
+            return "无权限：当前权限级别不足，cron 管理需要 high 级别。"
         trusted = env_flag("cron.trusted", trusted, False)
 
         task = (task or "").strip()
@@ -257,6 +261,8 @@ def register_cron_skills(
         {"type": "object", "properties": {}},
         permission="superuser",
         sessions="all",
+        read_only=True,
+        min_level="low",
     )
     async def cron_job_list_skill(user_id: str = "") -> str:
         if not user_id:
@@ -331,6 +337,7 @@ def register_cron_skills(
         },
         permission="superuser",
         sessions="all",
+        min_level="high",
     )
     async def cron_job_update_skill(
         job_id: str,
@@ -347,6 +354,8 @@ def register_cron_skills(
             return "错误：缺失当前会话身份"
         if not is_superuser(user_id):
             return "无权限：仅管理员可修改定时任务。"
+        if not at_least("high"):
+            return "无权限：当前权限级别不足，cron 管理需要 high 级别。"
 
         jid = (job_id or "").strip()
         if not jid:
@@ -413,12 +422,15 @@ def register_cron_skills(
         },
         permission="superuser",
         sessions="all",
+        min_level="high",
     )
     async def cron_job_cancel_skill(job_id: str, user_id: str = "") -> str:
         if not user_id:
             return "错误：缺失当前会话身份"
         if not is_superuser(user_id):
             return "无权限：仅管理员可删除定时任务。"
+        if not at_least("high"):
+            return "无权限：当前权限级别不足，cron 管理需要 high 级别。"
 
         jid = (job_id or "").strip()
         if not jid:

@@ -42,10 +42,11 @@ class TestSchemaVisibility:
             & {"fs_list", "fs_read", "fs_write", "fs_mkdir", "fs_delete", "run_command"}
         )
 
-    def test_explicit_grant_makes_visible(self, registry):
-        registry.permission_checker.user_skills["20003"] = {"fs_list"}
+    def test_explicit_grant_cannot_open_private_skill(self, registry):
+        """user grant 只能授权 public；fs_list 是 superuser 私聊技能。"""
+        registry.permission_checker.user_skills["20003"] = {"*"}
         names = {s["function"]["name"] for s in registry.get_schemas("20003", None)}
-        assert "fs_list" in names
+        assert "fs_list" not in names
         assert "run_command" not in names
 
 
@@ -280,6 +281,10 @@ class TestLevelGating:
             args=["https://example.com"],
         )
         assert "拒绝执行" in out and "low" in out
+        names = {s["function"]["name"] for s in reg.get_schemas("10000", None)}
+        assert "run_command" in names
+        assert reg.skills["run_command"].read_only is False
+        assert reg.skills["run_command"].low_readonly is True
 
     @pytest.mark.asyncio
     async def test_low_run_command_allows_readonly(self, monkeypatch, tmp_path):
@@ -294,6 +299,122 @@ class TestLevelGating:
             "run_command", user_id="10000", executable="cat", args=["a.txt"]
         )
         assert "hi" in out
+        names = {s["function"]["name"] for s in reg.get_schemas("10000", None)}
+        assert "run_command" in names
+
+    @pytest.mark.asyncio
+    async def test_low_allowed_group_run_command_is_readonly_subset(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("SUPERUSERS", '["10000"]')
+        monkeypatch.setenv("ALLOWED_GROUPS", "888")
+        monkeypatch.setenv("WORKSPACE_DIR", str(tmp_path / "ws"))
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "low")
+        (tmp_path / "ws").mkdir()
+        (tmp_path / "ws" / "a.txt").write_text("hi\n", encoding="utf-8")
+        reg = SkillRegistry(
+            permission_checker=PermissionChecker(
+                superusers={"10000"}, allowed_groups={"888"}
+            )
+        )
+        register_workspace_skills(reg)
+
+        names = {s["function"]["name"] for s in reg.get_schemas("10000", "888")}
+        assert "run_command" in names
+        out = await reg.execute(
+            "run_command",
+            user_id="10000",
+            group_id="888",
+            executable="cat",
+            args=["a.txt"],
+        )
+        assert "hi" in out
+        out = await reg.execute(
+            "run_command",
+            user_id="10000",
+            group_id="888",
+            executable="curl",
+            args=["https://example.com"],
+        )
+        assert "拒绝执行" in out and "low" in out
+
+    @pytest.mark.asyncio
+    async def test_low_run_command_hidden_from_ordinary_and_unlisted_group(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("SUPERUSERS", '["10000"]')
+        monkeypatch.setenv("ALLOWED_GROUPS", "888")
+        monkeypatch.setenv("WORKSPACE_DIR", str(tmp_path / "ws"))
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "low")
+        reg = SkillRegistry(
+            permission_checker=PermissionChecker(
+                superusers={"10000"}, allowed_groups={"888"}
+            )
+        )
+        register_workspace_skills(reg)
+
+        for user_id, group_id in (("20002", None), ("20002", "888"), ("10000", "999")):
+            names = {s["function"]["name"] for s in reg.get_schemas(user_id, group_id)}
+            assert "run_command" not in names
+            out = await reg.execute(
+                "run_command", user_id=user_id, group_id=group_id, executable="cat"
+            )
+            assert out == "Error: unknown skill run_command"
+
+    @pytest.mark.asyncio
+    async def test_low_wildcard_superuser_remains_fail_closed(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("SUPERUSERS", "*")
+        monkeypatch.setenv("WORKSPACE_DIR", str(tmp_path / "ws"))
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "low")
+        reg = SkillRegistry(permission_checker=PermissionChecker(superusers={"*"}))
+        register_workspace_skills(reg)
+
+        names = {s["function"]["name"] for s in reg.get_schemas("anyone", None)}
+        assert "run_command" not in names
+        out = await reg.execute(
+            "run_command", user_id="anyone", executable="cat", args=["a.txt"]
+        )
+        assert out == "Error: unknown skill run_command"
+
+    @pytest.mark.parametrize("level", ["medium", "high"])
+    @pytest.mark.parametrize("group_id", [None, "888"])
+    @pytest.mark.asyncio
+    async def test_medium_high_run_command_keeps_non_readonly_execution(
+        self, monkeypatch, tmp_path, level, group_id
+    ):
+        monkeypatch.setenv("SUPERUSERS", '["10000"]')
+        monkeypatch.setenv("ALLOWED_GROUPS", "888")
+        monkeypatch.setenv("WORKSPACE_DIR", str(tmp_path / "ws"))
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", level)
+        reg = SkillRegistry(
+            permission_checker=PermissionChecker(
+                superusers={"10000"}, allowed_groups={"888"}
+            )
+        )
+        register_workspace_skills(reg)
+        seen = []
+
+        class _Runner:
+            def __init__(self, root):
+                pass
+
+            async def run(self, executable, args, *, uid, readonly_only):
+                seen.append((executable, readonly_only))
+                return "ran"
+
+        monkeypatch.setattr(ws_skills, "CommandRunner", _Runner)
+        assert reg.skills["run_command"].read_only is False
+        out = await reg.execute(
+            "run_command",
+            user_id="10000",
+            group_id=group_id,
+            executable="curl",
+            args=["https://example.com"],
+        )
+        assert out == "ran"
+        assert seen == [("curl", False)]
 
     def test_low_does_not_register_write_trio(self, monkeypatch, tmp_path):
         monkeypatch.setenv("SUPERUSERS", '["10000"]')
@@ -367,13 +488,15 @@ class TestSendWorkspaceFile:
         assert len(sent["content"]) > 6000
 
     @pytest.mark.asyncio
-    async def test_group_id_forwarded(self, reg, ws, monkeypatch):
-        """群聊调用时 group_id 正确转发（走群文件上传，不能私发）。
-
-        2026-11-01 where 轴（AC-group-guest-mode D1）：send_workspace_file 是
-        superuser 技能，群聊默认不可见——本用例验证的是**白名单加开后的**
-        内部转发行为（原用例在收窄前直接可达）。"""
-        monkeypatch.setenv("AGENT_GROUP_EXTRA_SKILLS", "send_workspace_file")
+    async def test_group_id_forwarded(self, ws, monkeypatch):
+        """白名单群内的 superuser 可直接使用该技能；group_id 走群文件上传。"""
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
+        registry = SkillRegistry(
+            permission_checker=PermissionChecker(
+                superusers={"10000"}, allowed_groups={"888"}
+            )
+        )
+        register_workspace_skills(registry)
         seen = {}
 
         async def fake_send(user_id, content, filename, *, group_id=None, bot=None):
@@ -383,7 +506,7 @@ class TestSendWorkspaceFile:
         import agentcore.skills.file_sender as fs_sender
 
         monkeypatch.setattr(fs_sender, "send_markdown_file", fake_send)
-        await self._send(reg, "small.md", group_id="888")
+        await self._send(registry, "small.md", group_id="888")
         assert seen["group_id"] == "888", "群聊要走群文件上传，不能私发"
 
     @pytest.mark.asyncio

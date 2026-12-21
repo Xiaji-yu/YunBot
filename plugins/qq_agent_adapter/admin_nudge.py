@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import re
 
-from nonebot import on_command
 from nonebot.adapters.onebot.v11 import MessageEvent
 from nonebot.exception import FinishedException
 
@@ -15,6 +14,7 @@ from agentcore.workspace.utils import is_superuser
 from . import _get_driver
 from .acl import deny, is_allowed
 from .admin_common import _not_self_message, logger
+from .command_levels import MEDIUM, on_command
 
 # ============================================================
 #  主动联系（nudge）：/nudge status|run|off|on|why|pause
@@ -25,7 +25,13 @@ from .admin_common import _not_self_message, logger
 #  常见得多（见 agentcore/scheduler/nudge.py）。
 # ============================================================
 nudge_cmd = on_command(
-    "nudge", aliases={"主动联系"}, priority=5, block=True, rule=_not_self_message
+    "nudge",
+    aliases={"主动联系"},
+    priority=5,
+    block=True,
+    rule=_not_self_message,
+    min_level=MEDIUM,
+    read_only=False,
 )
 
 _NUDGE_USAGE = (

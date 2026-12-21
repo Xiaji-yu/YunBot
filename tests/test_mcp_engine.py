@@ -13,6 +13,7 @@ from agentcore.loop.engine import (
     _tool_args_for_log,
 )
 from agentcore.memory.store import InMemoryMemoryStore
+from agentcore.skills.permissions import PermissionChecker
 from agentcore.skills.registry import SkillRegistry
 
 
@@ -267,9 +268,14 @@ async def test_tool_loop_redacts_draft_before_memory_and_llm(caplog):
 
 @pytest.mark.asyncio
 async def test_unattended_hides_mcp_schemas():
-    registry = SkillRegistry()
+    registry = SkillRegistry(PermissionChecker(superusers={"cron:job"}))
 
-    @registry.register("mcp_status", "status", {"type": "object", "properties": {}})
+    @registry.register(
+        "mcp_status",
+        "status",
+        {"type": "object", "properties": {}},
+        permission="restricted",
+    )
     async def status() -> str:
         return "ok"
 
@@ -287,7 +293,7 @@ async def test_unattended_hides_mcp_schemas():
 
 @pytest.mark.asyncio
 async def test_uncertain_tts_is_never_reexecuted_in_later_steps(caplog):
-    registry = SkillRegistry()
+    registry = SkillRegistry(PermissionChecker(superusers={"u1"}))
     calls = 0
 
     @registry.register(
@@ -326,7 +332,7 @@ async def test_uncertain_tts_is_never_reexecuted_in_later_steps(caplog):
 
 @pytest.mark.asyncio
 async def test_uncertain_tts_blocks_second_call_in_same_step():
-    registry = SkillRegistry()
+    registry = SkillRegistry(PermissionChecker(superusers={"u1"}))
     calls = 0
 
     @registry.register(

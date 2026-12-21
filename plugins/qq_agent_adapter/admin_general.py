@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import os
 
-from nonebot import on_command
 from nonebot.adapters.onebot.v11 import MessageEvent
 
 from agentcore import totp
@@ -14,9 +13,16 @@ from agentcore.workspace.utils import is_superuser
 from . import _get_driver, help_menu
 from .acl import deny, is_allowed
 from .admin_common import _not_self_message, logger
+from .command_levels import HIGH, LOW, MEDIUM, on_command
 
 reset = on_command(
-    "reset", aliases={"重置"}, priority=5, block=True, rule=_not_self_message
+    "reset",
+    aliases={"重置"},
+    priority=5,
+    block=True,
+    rule=_not_self_message,
+    min_level=MEDIUM,
+    read_only=False,
 )
 
 
@@ -53,6 +59,8 @@ twofa_cmd = on_command(
     priority=5,
     block=True,
     rule=_not_self_message,
+    min_level=HIGH,
+    read_only=False,
 )
 
 
@@ -82,6 +90,8 @@ help_cmd = on_command(
     priority=5,
     block=True,
     rule=_not_self_message,
+    min_level=LOW,
+    read_only=True,
 )
 
 
@@ -95,6 +105,10 @@ async def handle_help(event: MessageEvent):
     # 描述了全部管理指令面。与其他 11 个 on_command 对齐。
     if not is_allowed(event):
         await deny(help_cmd, event, "无权限")
+    # 图片与文本都按当前身份生成：不可用命令只显示名称与统一文案，不展示
+    # 参数、风险或其它受限能力详情。
+    sections = help_menu.sections_for(event)
+    text = help_menu.render_text(event)
     # 图片菜单：Pillow 渲染失败 / 未开启时自动退回文本。
     # M3（REVIEW-6ec3f7c..a36ea1d）：这是"同步 Pillow 留在 async handler 里"的
     # 第三处（另两处是 outbound 表格与 /usage）。固定尺寸卡片实测 85–107ms，
@@ -102,7 +116,9 @@ async def handle_help(event: MessageEvent):
     try:
         from .help_render import render_help_image
 
-        png = await asyncio.to_thread(render_help_image)
+        png = await asyncio.to_thread(
+            render_help_image, sections, help_menu.CONTEXT_FOOTER
+        )
     except Exception:
         logger.exception("help menu render failed")
         png = None
@@ -110,11 +126,17 @@ async def handle_help(event: MessageEvent):
         from nonebot.adapters.onebot.v11 import MessageSegment
 
         await help_cmd.finish(MessageSegment.image(png))
-    await help_cmd.finish(_HELP_TEXT)
+    await help_cmd.finish(text)
 
 
 status = on_command(
-    "status", aliases={"状态"}, priority=5, block=True, rule=_not_self_message
+    "status",
+    aliases={"状态"},
+    priority=5,
+    block=True,
+    rule=_not_self_message,
+    min_level=LOW,
+    read_only=True,
 )
 
 

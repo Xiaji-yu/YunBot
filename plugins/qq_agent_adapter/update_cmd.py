@@ -29,7 +29,7 @@ from asyncio import to_thread as _to_thread
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from nonebot import get_bot, get_driver, on_command
+from nonebot import get_bot, get_driver
 from nonebot.adapters.onebot.v11 import MessageEvent
 
 from agentcore import tz
@@ -39,6 +39,7 @@ from agentcore.workspace.utils import is_superuser
 
 from .acl import deny, is_allowed
 from .admin import _not_self_message
+from .command_levels import MEDIUM, on_command
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +60,14 @@ _NOTIFY_POLL = 1.0
 _STALE_WINDOW = 600.0
 _WATCHER_TASKS: set[asyncio.Task] = set()
 
-update_cmd = on_command("update", priority=5, block=True, rule=_not_self_message)
+update_cmd = on_command(
+    "update",
+    priority=5,
+    block=True,
+    rule=_not_self_message,
+    min_level=MEDIUM,
+    read_only=False,
+)
 
 
 # ---------------------------------------------------------------- 纯函数

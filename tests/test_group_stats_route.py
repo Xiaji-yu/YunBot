@@ -709,13 +709,20 @@ class _FakeLLM:
 
 class TestReviewSkill:
     @pytest.fixture
-    def registry(self):
+    def registry(self, monkeypatch):
         from agentcore.skills.permissions import PermissionChecker
         from agentcore.skills.registry import SkillRegistry
 
+        # 本组测的是周报业务逻辑，不测普通群成员的权限边界。my_group_review
+        # 会生成/发送卡片，是写技能；生产对普通群成员 fail-closed 是正确的。
+        # 显式把测试身份 u1 设为 superuser、456 设为白名单群，并固定 medium
+        # 档，使写技能在群内可达，同时不依赖开发者机器/env 的全局配置。
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
         return SkillRegistry(
             permission_checker=PermissionChecker(
-                superusers={"10000"}, default_permission="public"
+                superusers={"u1"},
+                allowed_groups={"456"},
+                default_permission="public",
             )
         )
 

@@ -29,8 +29,11 @@ class FakeClient:
 
 def _manager(tmp_path, monkeypatch, *, tools=None):
     monkeypatch.delenv("AGENT_MCP_READ_ONLY_TOOLS", raising=False)
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
     monkeypatch.setattr("agentcore.mcp.skills.is_superuser", lambda uid: uid == "u1")
-    registry = SkillRegistry(PermissionChecker(superusers={"u1"}))
+    registry = SkillRegistry(
+        PermissionChecker(superusers={"u1"}, allowed_groups={"g1"})
+    )
     gate = ConfirmationGate(ttl=10)
     drafts = DraftStore(tmp_path / "drafts")
     manager = MCPManager([], registry, gate, drafts, output_root=tmp_path / "workspace")

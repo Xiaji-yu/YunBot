@@ -661,6 +661,7 @@ class TestGroupFile:
         按签名注入 send_markdown_file_skill——这是群文件路径生效的关键链路。"""
 
         import agentcore.skills.file_sender as fs
+        from agentcore.skills.permissions import PermissionChecker
         from agentcore.skills.registry import SkillRegistry
 
         captured = {}
@@ -670,7 +671,9 @@ class TestGroupFile:
             return fs.FILE_SEND_OK_PREFIX + " ok"
 
         monkeypatch.setattr(fs, "send_markdown_file", fake_send)
-        reg = SkillRegistry()
+        reg = SkillRegistry(
+            PermissionChecker(superusers={"123"}, allowed_groups={"456"})
+        )
         fs.register_file_skills(reg)
 
         await reg.execute(
@@ -699,6 +702,7 @@ class TestGroupFile:
         handler 行为与旧版完全一致（见上一条用例）。"""
 
         import agentcore.skills.file_sender as fs
+        from agentcore.skills.permissions import PermissionChecker
         from agentcore.skills.registry import SkillRegistry
 
         captured = {}
@@ -709,7 +713,9 @@ class TestGroupFile:
             return fs.FILE_SEND_OK_PREFIX + " ok"
 
         monkeypatch.setattr(fs, "send_markdown_file", fake_send)
-        reg = SkillRegistry()
+        reg = SkillRegistry(
+            PermissionChecker(superusers={"123", "cron:j1"}, allowed_groups={"456"})
+        )
         fs.register_file_skills(reg)
 
         # 私聊目标：伪 user_id 被投递目标覆盖
@@ -905,6 +911,20 @@ class TestSendMarkdownFilePathBranch:
             return "文件已发送"
 
         monkeypatch.setattr(fs, "send_markdown_file", fake_send)
+        # registry 先按 superuser-only 策略拒绝，不泄漏技能存在性。
+        out = await reg.execute(
+            "send_markdown_file", user_id="999", path="nudge-mvp.md"
+        )
+        assert "unknown skill" in out
+        assert called == [], "非超管不得读取并发送工作区文件"
+
+        # 临时移除上层 registry 门禁，单独验证 handler 的 path 二次鉴权：
+        # 即便调用链上层放行，普通成员也不能靠投递目标读到服务器工作区文件。
+        class _AllowAll:
+            def is_allowed(self, *a, **k):
+                return True
+
+        reg.permission_checker = _AllowAll()
         out = await reg.execute(
             "send_markdown_file", user_id="999", path="nudge-mvp.md"
         )
@@ -999,6 +1019,13 @@ class TestSendMarkdownFilePathBranch:
             return f"{fs.FILE_SEND_OK_PREFIX} ok"
 
         monkeypatch.setattr(fs, "send_markdown_file", fake_send)
+
+        # 无权限身份连 registry 层也进不去；绕过上层门禁后仍须被 handler 拒绝。
+        class _AllowAll:
+            def is_allowed(self, *a, **k):
+                return True
+
+        reg.permission_checker = _AllowAll()
         out = await reg.execute(
             "send_markdown_file",
             user_id="cron:j1",

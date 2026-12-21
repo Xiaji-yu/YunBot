@@ -82,6 +82,11 @@ class TestHelpMenuSingleSource:
             assert cmd in text, f"{cmd} 没进帮助菜单"
         assert "点评我一下" in text
 
+    def test_footer_states_commands_are_superuser_only(self):
+        from plugins.qq_agent_adapter import help_menu
+
+        assert "所有 QQ 命令仅 SUPERUSERS 可用" in help_menu.FOOTER
+
     def test_help_states_prefix_requirement(self):
         """NoneBot 命令必须带 / 前缀（前缀 Trie），帮助不能宣称"带不带都行"。"""
         from plugins.qq_agent_adapter import help_menu

@@ -7,6 +7,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from agentcore.diagnostics import record
+from agentcore.skills.levels import at_least
 from agentcore.skills.manifest import SkillManifest
 from agentcore.workspace.utils import is_superuser
 
@@ -26,6 +27,15 @@ def _denied(user_id: str) -> str | None:
         return "Skill 配置技能在无人值守轮次中不可用。"
     if not is_superuser(user_id):
         return "无权限：仅超级管理员可管理 Skill。"
+    return None
+
+
+def _mutation_denied(user_id: str) -> str | None:
+    denied = _denied(user_id)
+    if denied:
+        return denied
+    if not at_least("high"):
+        return "无权限：当前权限级别不足，Skill 管理需要 high 级别。"
     return None
 
 
@@ -106,7 +116,7 @@ def register_skill_admin_skills(
         group_id: str | None = None,
         **kwargs: Any,
     ) -> str:
-        denied = _denied(user_id)
+        denied = _mutation_denied(user_id)
         if denied:
             return denied
         name = (name or "").strip()
@@ -148,7 +158,7 @@ def register_skill_admin_skills(
         group_id: str | None = None,
         **kwargs: Any,
     ) -> str:
-        denied = _denied(user_id)
+        denied = _mutation_denied(user_id)
         if denied:
             return denied
         name = (name or "").strip()
@@ -185,7 +195,7 @@ def register_skill_admin_skills(
     async def delete_skill(
         name: str = "", user_id: str = "", group_id: str | None = None
     ) -> str:
-        denied = _denied(user_id)
+        denied = _mutation_denied(user_id)
         if denied:
             return denied
         name = (name or "").strip()
@@ -245,6 +255,7 @@ def register_skill_admin_skills(
         },
         permission="superuser",
         read_only=False,
+        min_level="high",
     )(create_skill)
     registry.register(
         "skill_config_update",
@@ -269,6 +280,7 @@ def register_skill_admin_skills(
         },
         permission="superuser",
         read_only=False,
+        min_level="high",
     )(update_skill)
     registry.register(
         "skill_config_delete",
@@ -280,4 +292,5 @@ def register_skill_admin_skills(
         },
         permission="superuser",
         read_only=False,
+        min_level="high",
     )(delete_skill)

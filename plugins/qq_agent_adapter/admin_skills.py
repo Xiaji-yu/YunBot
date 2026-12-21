@@ -6,7 +6,6 @@ import os
 from dataclasses import replace
 from pathlib import Path
 
-from nonebot import on_command
 from nonebot.adapters.onebot.v11 import MessageEvent
 
 from agentcore.skills.catalog import CATALOG
@@ -16,6 +15,7 @@ from agentcore.workspace.utils import is_superuser
 
 from .acl import deny, is_allowed
 from .admin_common import _live_registry, _not_self_message, _skill_arg, logger
+from .command_levels import HIGH, LOW, MEDIUM, on_command
 
 DEFAULT_SKILLS_DIR = Path("data/skills")
 
@@ -25,6 +25,8 @@ skills_cmd = on_command(
     priority=5,
     block=True,
     rule=_not_self_message,
+    min_level=LOW,
+    read_only=True,
 )
 
 
@@ -62,6 +64,8 @@ market_cmd = on_command(
     priority=5,
     block=True,
     rule=_not_self_message,
+    min_level=HIGH,
+    read_only=False,
 )
 
 
@@ -165,6 +169,8 @@ catalog_cmd = on_command(
     priority=6,
     block=True,
     rule=_not_self_message,
+    min_level=LOW,
+    read_only=True,
 )
 
 
@@ -186,6 +192,8 @@ install_cmd = on_command(
     priority=6,
     block=True,
     rule=_not_self_message,
+    min_level=HIGH,
+    read_only=False,
 )
 
 
@@ -232,6 +240,8 @@ uninstall_cmd = on_command(
     priority=6,
     block=True,
     rule=_not_self_message,
+    min_level=HIGH,
+    read_only=False,
 )
 
 
@@ -262,6 +272,8 @@ info_cmd = on_command(
     priority=6,
     block=True,
     rule=_not_self_message,
+    min_level=MEDIUM,
+    read_only=True,
 )
 
 
@@ -309,6 +321,8 @@ list_cmd = on_command(
     priority=6,
     block=True,
     rule=_not_self_message,
+    min_level=MEDIUM,
+    read_only=True,
 )
 
 

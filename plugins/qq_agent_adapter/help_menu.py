@@ -15,11 +15,14 @@ on_message 入口（群里直接打「词云」），2026-10-26 按用户要求�
 
 from __future__ import annotations
 
-FOOTER = "「管理员」命令需 SUPERUSERS · 图片渲染失败会自动退回文本帮助"
+from .command_levels import command_allowed, registered_commands
 
-# 帮助按**权限**分区：仅 superuser 可用的命令只能出现在这一节。历史上有
-# /2fa、/cron、/openclaw 按「web 登录 / 定时」场景混在「常用」里，普通用户
-# 照着菜单打只会被拒（handler 内 is_superuser），菜单等于误导。
+FOOTER = "所有 QQ 命令仅 SUPERUSERS 可用 · 图片渲染失败会自动退回文本帮助"
+CONTEXT_FOOTER = "QQ 命令仅 superuser 可用；不可用命令不展示详情"
+
+# 帮助按**命令性质**分区：管理/高风险命令集中在管理节。所有 QQ 命令现在都
+# 只面向 superuser；历史上有 /2fa、/cron、/openclaw 按「web 登录 / 定时」
+# 场景混在「常用」里，照着菜单打只会被拒，菜单等于误导。
 # tests/test_help_menu.py 锁死「管理节命令集合 == ADMIN_ONLY」且别处不得出现。
 ADMIN_SECTION = "管理（管理员）"
 ADMIN_ONLY = frozenset(
@@ -80,6 +83,7 @@ SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         "技能与知识库",
         (
             ("/skills", "查看可用技能"),
+            ("/skill catalog", "可安装技能目录"),
             ("/kb", "search 语义检索（/kb help 看全部子命令）"),
         ),
     ),
@@ -105,18 +109,70 @@ SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             (
                 "/skill",
                 "管理员私聊：<URL> 安装 SKILL.md / <名称> 改范围 / rm 卸载；"
-                "skill catalog / info / install / list / uninstall",
+                "skill info / install / list / uninstall",
             ),
         ),
     ),
 )
 
 
-def render_text() -> str:
+_COMMAND_KEYS = {
+    "/词云": "词云",
+    "/发言榜": "发言榜",
+    "/help": "help",
+    "/status": "status",
+    "/usage": "usage",
+    "/memory": "memory",
+    "/persona": "persona",
+    "/skills": "skills",
+    "/skill catalog": "skillcatalog",
+    "/kb": "kb",
+    "/2fa": "2fa",
+    "/cron": "cron",
+    "/openclaw": "openclaw",
+    "/push": "push",
+    "/nudge": "nudge",
+    "/growth": "growth",
+    "/model": "model",
+    "/tts": "tts",
+    "/reboot": "reboot",
+    "/reset": "reset",
+    "/export": "export",
+    "/update": "update",
+    "/skill": "skill",
+}
+
+
+def sections_for(event=None):
+    """按当前身份过滤菜单；无 event 时保留完整内部事实源。"""
+    if event is None:
+        return SECTIONS
+    registry = registered_commands()
+    sections = []
+    for head, rows in SECTIONS:
+        rendered = []
+        for cmd, desc in rows:
+            key = _COMMAND_KEYS.get(cmd)
+            if key is None:
+                rendered.append((cmd, desc))
+                continue
+            spec = registry.get(key)
+            available = spec is not None and command_allowed(event, spec)
+            rendered.append(
+                (
+                    f"[{'可用' if available else '不可用'}] {cmd}",
+                    desc if available else "当前身份不可用",
+                )
+            )
+        sections.append(("管理" if head == ADMIN_SECTION else head, tuple(rendered)))
+    return tuple(sections)
+
+
+def render_text(event=None) -> str:
     """纯文本菜单：图片关闭/渲染失败时的回落，也是测试锚点。"""
     lines: list[str] = ["指令菜单（所有命令都带 / 前缀）："]
-    for head, rows in SECTIONS:
+    for head, rows in sections_for(event):
         lines.append(f"【{head}】")
         lines.extend(f"{cmd}  {desc}" for cmd, desc in rows)
-    lines.append(FOOTER)
+    lines.append(FOOTER if event is None else CONTEXT_FOOTER)
     return "\n".join(lines)

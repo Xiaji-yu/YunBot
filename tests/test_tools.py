@@ -901,13 +901,17 @@ class TestReminderSkills:
     # PermissionChecker 的 registry（无 checker 时非 public 一律拒，L235）。
     _SU = "2224513919"
 
-    def _make_registry(self, store, superusers=None):
+    def _make_registry(self, store, superusers=None, allowed_groups=None):
         from agentcore.skills.permissions import PermissionChecker
         from agentcore.skills.registry import SkillRegistry
         from agentcore.skills.reminder_skills import register_reminder_skills
 
         su = set(superusers) if superusers is not None else {self._SU}
-        reg = SkillRegistry(permission_checker=PermissionChecker(superusers=su))
+        reg = SkillRegistry(
+            permission_checker=PermissionChecker(
+                superusers=su, allowed_groups=set(allowed_groups or set())
+            )
+        )
         register_reminder_skills(reg, store, _FakeSink(), superusers=su)
         return reg
 
@@ -939,7 +943,7 @@ class TestReminderSkills:
         from agentcore.memory.store import InMemoryMemoryStore
 
         store = InMemoryMemoryStore()
-        reg = self._make_registry(store)
+        reg = self._make_registry(store, allowed_groups={"888"})
         await reg.execute(
             "reminder_add",
             user_id=self._SU,
@@ -984,7 +988,7 @@ class TestReminderSkills:
         from agentcore.memory.store import InMemoryMemoryStore
 
         store = InMemoryMemoryStore()
-        reg = self._make_registry(store)
+        reg = self._make_registry(store, allowed_groups={"1108838060"})
         # 他人的提醒：非超管建不了，走 trusted 轮次形态（超管权限 + 他人数据身份）准备
         await reg.execute(
             "reminder_add",
@@ -1019,7 +1023,7 @@ class TestReminderSkills:
         from agentcore.memory.store import InMemoryMemoryStore
 
         store = InMemoryMemoryStore()
-        reg = self._make_registry(store)
+        reg = self._make_registry(store, allowed_groups={"1108838060"})
         group = "1108838060"
 
         names = [
@@ -1844,11 +1848,14 @@ class TestXiaoheiheRegistration:
 
     @pytest.mark.asyncio
     async def test_execute_via_registry(self):
+        from agentcore.skills.permissions import PermissionChecker
         from agentcore.skills.registry import SkillRegistry
         from agentcore.skills.xiaoheihe import register_xiaoheihe_skill
 
-        reg = SkillRegistry()
+        reg = SkillRegistry(PermissionChecker(superusers={"u1"}))
         register_xiaoheihe_skill(reg)
         # 非法链接在解析期就返回，不触网
-        out = await reg.execute("xiaoheihe_post", url="https://example.com/nope")
+        out = await reg.execute(
+            "xiaoheihe_post", user_id="u1", url="https://example.com/nope"
+        )
         assert "没找到小黑盒帖子 ID" in out

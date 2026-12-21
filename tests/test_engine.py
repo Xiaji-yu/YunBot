@@ -13,16 +13,29 @@ import pytest
 from agentcore.loop.engine import AgentEngine, _search_result_ok
 from agentcore.memory.store import InMemoryMemoryStore
 from agentcore.skills.manifest import SkillManifest
+from agentcore.skills.permissions import PermissionChecker
 from agentcore.skills.registry import SkillRegistry
 from tests.engine_support import FakeEmbedding as FakeEmbedding
 from tests.engine_support import FakeLLM as FakeLLM
+
+
+@pytest.fixture(autouse=True)
+def _permission_level(monkeypatch):
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
+
+
+def _superuser_registry(*user_ids: str):
+    """引擎测试显式隔离身份白名单，不依赖运行机器的 SUPERUSERS。"""
+    return SkillRegistry(permission_checker=PermissionChecker(superusers=set(user_ids)))
 
 
 class TestAgentEngine:
     @pytest.fixture
     def engine(self):
         llm = FakeLLM([])
-        skills = SkillRegistry()
+        # cron:j1 是本文件的合成超管身份，用于验证联网策略；真实 cron 的
+        # 非超管轮次不能获得技能，由 TestEngineSkillAccessDenied 锁定。
+        skills = _superuser_registry("1", "111", "cron:j1")
         memory = InMemoryMemoryStore()
         return AgentEngine(llm, skills, memory)
 
@@ -142,7 +155,7 @@ class TestAgentEngine:
                 {"choices": [{"message": {"content": "收尾答案"}}]},
             ]
         )
-        skills = SkillRegistry()
+        skills = _superuser_registry("cron:j1")
         skills.register("calc", "计算", {"type": "object"}, permission="public")(calc)
         engine = AgentEngine(llm, skills, InMemoryMemoryStore(), {"max_iterations": 1})
         engine.growth = _Growth()
@@ -893,7 +906,7 @@ class TestAgentEngine:
                 return self.responses.pop(0)
 
         llm = SnapshotLLM([])
-        skills = SkillRegistry()
+        skills = _superuser_registry("1")
         memory = InMemoryMemoryStore()
         engine = AgentEngine(llm, skills, memory)
 
@@ -955,7 +968,7 @@ class TestAgentEngine:
                 return self.responses.pop(0)
 
         llm = SnapshotLLM([])
-        skills = SkillRegistry()
+        skills = _superuser_registry("1")
         memory = InMemoryMemoryStore()
         engine = AgentEngine(llm, skills, memory)
 
@@ -1493,7 +1506,7 @@ class TestAbortHistory:
             ]
         )
         memory = InMemoryMemoryStore()
-        engine = AgentEngine(llm, SkillRegistry(), memory)
+        engine = AgentEngine(llm, _superuser_registry("1"), memory)
 
         @engine.skills.register(
             "slow_tool", "t", {"type": "object", "properties": {}}, permission="public"
@@ -1551,6 +1564,78 @@ class TestAbortHistory:
             "content"
         ]
         assert "上一轮" not in user_msg
+
+
+class TestEngineSkillAccessDenied:
+    """普通用户、空身份与非白名单群必须既拿不到 schema，也调不动技能。"""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("user_id", "group_id"),
+        [
+            ("222", None),
+            ("", None),
+            (None, None),
+            ("222", "123"),  # 命中 ALLOWED_GROUPS 也不是进入 agent 的通行证
+            ("111", "456"),  # superuser 在非白名单群同样拒绝
+        ],
+    )
+    async def test_denied_identity_cannot_disclose_or_execute_public_skills(
+        self, user_id, group_id
+    ):
+        calls: list[str] = []
+
+        def make_handler(name: str):
+            async def handler(**kwargs):
+                calls.append(name)
+                return "不应执行"
+
+            return handler
+
+        llm = FakeLLM(
+            [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": f"c{i}",
+                                        "function": {"name": name, "arguments": "{}"},
+                                    }
+                                    for i, name in enumerate(("read_only", "write"), 1)
+                                ],
+                            }
+                        }
+                    ]
+                },
+                {"choices": [{"message": {"content": "拒绝了"}}]},
+            ]
+        )
+        skills = SkillRegistry(
+            permission_checker=PermissionChecker(
+                superusers={"111"}, allowed_groups={"123"}
+            )
+        )
+        skills.register("read_only", "只读", {"type": "object"}, read_only=True)(
+            make_handler("read_only")
+        )
+        skills.register("write", "写入", {"type": "object"})(make_handler("write"))
+        engine = AgentEngine(llm, skills, InMemoryMemoryStore())
+
+        assert await engine.run(
+            {"user_id": user_id, "group_id": group_id}, "试一下"
+        ) == ("拒绝了")
+        assert llm.calls[0]["tools"] == [], "无权限身份不得看到任何 public schema"
+        assert calls == [], "public/只读标记不能绕过身份门"
+        results = [
+            m["content"] for m in llm.calls[1]["messages"] if m["role"] == "tool"
+        ]
+        assert results == [
+            "Error: unknown skill read_only",
+            "Error: unknown skill write",
+        ]
 
 
 class TestSessionOverrideResolution:

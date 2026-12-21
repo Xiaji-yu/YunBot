@@ -39,6 +39,7 @@ from agentcore import tz
 from agentcore.scheduler.jobs import CronJob, parse_target, update_state
 from agentcore.scheduler.notify_budget import get_notify_budget
 from agentcore.skills.delivery_receipts import DeliverySession
+from agentcore.workspace.utils import load_superusers
 
 logger = logging.getLogger(__name__)
 
@@ -472,7 +473,9 @@ class AgentTurnRunner:
         )
         context = {
             "user_id": f"cron:{job.id}",
-            "group_id": "",
+            # None 才是私聊轴；空串会被 AccessPolicy 当作群聊，导致 trusted
+            # 私聊 cron 连 owner 的 superuser 技能都看不到。
+            "group_id": None,
             "session_override": f"cron:{job.id}",
             "route_override": f"cron:{job.id}",
             "unattended": True,
@@ -498,31 +501,52 @@ class AgentTurnRunner:
                 if len(group_ids) == 1 and not has_private
                 else "__cron_multi_group__"
                 if group_ids
-                else ""
+                else None
             )
         else:
             parsed = parse_target(runnable[0])
             assert parsed is not None  # 预检已校验；这里仅收窄类型
             kind, ident = parsed
-            context["group_id"] = str(ident) if kind == "group" else ""
+            context["group_id"] = str(ident) if kind == "group" else None
             context["delivery_user_id"] = str(ident) if kind == "private" else ""
             context["delivery_group_id"] = str(ident) if kind == "group" else ""
 
         # AC-cron-trusted：显式信任的 job 以 owner 的权限身份执行（技能可见性
         # 与放行用 perm_user_id；会话键/预算/growth 隔离不变）。fail-closed：
-        # trusted 与 owner 任一缺失 → 不带 perm_user_id，按伪用户收窄。
+        # trusted 与 owner 任一缺失，或 owner 未通过清洗后的 SUPERUSERS 校验
+        # （含剔除 "*" 通配）→ 不带 perm_user_id/trusted_channel，按伪用户收窄，
+        # 并留 warning/诊断。清洗口径必须与 AccessPolicy/acl 完全一致。
         if job.trusted and job.owner:
-            context["perm_user_id"] = job.owner
-            context["trusted_channel"] = True
-            from agentcore.diagnostics import record
+            from agentcore.skills.access import AccessPolicy
 
-            record(
-                "cron_trusted_run",
-                job_id=job.id,
-                owner=job.owner,
-                to=job.to,
-                targets=targets,
-            )
+            if job.owner in AccessPolicy(superusers=load_superusers()).superusers:
+                context["perm_user_id"] = job.owner
+                context["trusted_channel"] = True
+                from agentcore.diagnostics import record
+
+                record(
+                    "cron_trusted_run",
+                    job_id=job.id,
+                    owner=job.owner,
+                    to=job.to,
+                    targets=targets,
+                )
+            else:
+                logger.warning(
+                    "cron job %s (%s) 的 trusted owner %r 未通过清洗后的 "
+                    "SUPERUSERS 校验，按非 trusted 伪用户执行",
+                    job.id,
+                    job.name,
+                    job.owner,
+                )
+                from agentcore.diagnostics import record
+
+                record(
+                    "cron_trusted_denied",
+                    job_id=job.id,
+                    owner=job.owner,
+                    reason="owner_not_superuser",
+                )
 
         # L3：先把 next_run 推进到下个周期，并把所有目标写为 pending，再跑
         # 引擎。write-ahead 失败时绝不执行，也不能把 enabled 留在“会立即重跑”

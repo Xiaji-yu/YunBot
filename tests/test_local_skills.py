@@ -56,7 +56,9 @@ def _skill_source(name: str, description: str) -> str:
 
 @pytest.fixture
 def registry():
-    return SkillRegistry()
+    from agentcore.skills.permissions import PermissionChecker
+
+    return SkillRegistry(permission_checker=PermissionChecker(superusers={"10001"}))
 
 
 @pytest.fixture(autouse=True)
@@ -81,7 +83,7 @@ class TestFlatLoading:
         assert loaded == ["10_alpha.py", "20_beta.py"]  # 字典序
         assert skipped == []
         assert set(registry.skills) == {"alpha", "beta"}
-        names = [s["function"]["name"] for s in registry.get_schemas()]
+        names = [s["function"]["name"] for s in registry.get_schemas("10001")]
         assert names == ["alpha", "beta"]
 
     @pytest.mark.asyncio
@@ -92,7 +94,57 @@ class TestFlatLoading:
 
         load_local_skills(skills, registry)
 
-        assert await registry.execute("alpha", args={"x": 1}) == "ran:alpha"
+        assert (
+            await registry.execute("alpha", user_id="10001", args={"x": 1})
+            == "ran:alpha"
+        )
+
+    @pytest.mark.asyncio
+    async def test_custom_min_level_is_propagated(
+        self, tmp_path, registry, monkeypatch
+    ):
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
+        skills = tmp_path / "skills"
+        skills.mkdir()
+        source = _skill_source("high_tool", "高档工具").replace(
+            'permission="public",', 'permission="public", min_level="high",'
+        )
+        _write_module(skills, "high_tool.py", source)
+
+        loaded, skipped = load_local_skills(skills, registry)
+
+        assert loaded == ["high_tool.py"] and skipped == []
+        assert registry.skills["high_tool"].min_level == "high"
+        assert registry.get_schemas("10001") == []
+        assert await registry.execute("high_tool", user_id="10001") == (
+            "Error: unknown skill high_tool"
+        )
+
+    @pytest.mark.asyncio
+    async def test_custom_low_readonly_is_propagated(
+        self, tmp_path, registry, monkeypatch
+    ):
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "low")
+        skills = tmp_path / "skills"
+        skills.mkdir()
+        source = _skill_source("subset_tool", "只读子集工具").replace(
+            'permission="public",',
+            'permission="public", read_only=False, low_readonly=True,',
+        )
+        _write_module(skills, "subset_tool.py", source)
+
+        loaded, skipped = load_local_skills(skills, registry)
+
+        assert loaded == ["subset_tool.py"] and skipped == []
+        skill = registry.skills["subset_tool"]
+        assert skill.read_only is False
+        assert skill.low_readonly is True
+        assert "subset_tool" in {
+            s["function"]["name"] for s in registry.get_schemas("10001")
+        }
+        assert await registry.execute(
+            "subset_tool", user_id="10001", args={"x": 1}
+        ) == ("ran:subset_tool")
 
     def test_no_recursion(self, tmp_path, registry):
         skills = tmp_path / "skills"
