@@ -30,6 +30,7 @@ def project(tmp_path, monkeypatch):
     (root / "config.yaml").write_text("secret: must-not-leak", encoding="utf-8")
     monkeypatch.setenv("AGENT_PROJECT_DIR", str(root))
     monkeypatch.setenv("SUPERUSERS", "10000")
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
     monkeypatch.setenv("WORKSPACE_DIR", str(root / "data" / "workspace"))
     monkeypatch.setenv("AGENT_SKILLS_DIR", str(root / "data" / "skills"))
     monkeypatch.delenv("AGENT_REPO_READ_ALLOW", raising=False)
@@ -38,18 +39,26 @@ def project(tmp_path, monkeypatch):
 
 @pytest.fixture
 def registry(project):
-    reg = SkillRegistry(permission_checker=PermissionChecker(superusers={"10000"}))
+    reg = SkillRegistry(
+        permission_checker=PermissionChecker(
+            superusers={"10000"}, allowed_groups={"888", "999"}
+        )
+    )
     register_self_skills(reg)
     return reg
 
 
 class TestSelfCapabilities:
     def test_public_schema_and_hidden_admin_tools(self, registry):
-        public = {s["function"]["name"] for s in registry.get_schemas("20002", None)}
         admin = {s["function"]["name"] for s in registry.get_schemas("10000", None)}
-        assert "self_capabilities" in public
-        assert not (public & {"self_environment", "repo_tree", "repo_read"})
         assert {"self_environment", "repo_tree", "repo_read"} <= admin
+        # strict superuser-only：未授权成员连 public 能力也看不到（fail-closed）。
+        assert registry.get_schemas("20002", None) == []
+        # 合法 superuser 看到公共面，但仍看不到管理员工具。
+        public = {s["function"]["name"] for s in registry.get_schemas("10000", None)}
+        assert "self_capabilities" in public
+        # superuser 的 schema 同时包含管理员工具；隐藏边界由上面的成员负向断言保证。
+        assert {"self_environment", "repo_tree", "repo_read"} <= public
 
     @pytest.mark.asyncio
     async def test_lists_only_currently_visible_skills(self, registry):
@@ -63,25 +72,36 @@ class TestSelfCapabilities:
         async def extra_admin():
             return "ok"
 
-        out = await registry.execute("self_capabilities", user_id="20002")
+        out = await registry.execute("self_capabilities", user_id="10000")
         assert "public_extra" in out
-        assert "admin_extra" not in out
-        assert "self_environment" not in out
-        assert "repo_read" not in out
+        assert "admin_extra" in out
+        assert "self_environment" in out
+        assert "repo_read" in out
         assert "agentcore" in out  # 脱敏结构，不含绝对路径
+        # 普通成员仍完全看不到技能面（包括 public 能力）。
+        out = await registry.execute("self_capabilities", user_id="20002")
+        assert "unknown skill" in out
+        assert "public_extra" not in out
+        assert "admin_extra" not in out
+        assert "agentcore" not in out
 
     @pytest.mark.asyncio
     async def test_group_visibility_is_respected(self, registry, monkeypatch):
-        registry.permission_checker.group_skills = {"999": {"repo_read"}}
-        monkeypatch.setenv("AGENT_GROUP_EXTRA_SKILLS", "repo_read")
+        # 普通成员即使在白名单群、命中旧 group grant，也不得进入 agent。
         out = await registry.execute(
             "self_capabilities", user_id="20002", group_id="999"
+        )
+        assert "unknown skill" in out
+        assert "repo_read" not in out
+        # 合法 superuser 在白名单群可查询当前可见能力。
+        out = await registry.execute(
+            "self_capabilities", user_id="10000", group_id="999"
         )
         assert "repo_read" in out
         out = await registry.execute(
             "self_capabilities", user_id="20002", group_id="888"
         )
-        assert "repo_read" not in out
+        assert "unknown skill" in out
 
 
 class TestSelfEnvironment:

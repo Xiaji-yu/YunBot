@@ -7,7 +7,6 @@ import difflib
 import re
 from pathlib import Path
 
-from nonebot import on_command
 from nonebot.adapters.onebot.v11 import MessageEvent
 from nonebot.exception import FinishedException
 
@@ -17,12 +16,19 @@ from agentcore.workspace.utils import is_superuser
 from . import _get_driver
 from .acl import deny, is_allowed
 from .admin_common import _not_self_message, logger
+from .command_levels import MEDIUM, on_command
 
 # ============================================================
 #  公共知识库（M5）：/kb list|stats|search|add|file|forget|digest|samples
 # ============================================================
 kb_cmd = on_command(
-    "kb", aliases={"知识库"}, priority=5, block=True, rule=_not_self_message
+    "kb",
+    aliases={"知识库"},
+    priority=5,
+    block=True,
+    rule=_not_self_message,
+    min_level=MEDIUM,
+    read_only=False,
 )
 
 _KB_USAGE = (

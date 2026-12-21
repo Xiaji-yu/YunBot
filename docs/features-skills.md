@@ -8,8 +8,10 @@
 
 | 配置项 | 标注 | 默认 | 说明 |
 |---|---|---|---|
-| `SUPERUSERS` | **必配**（管理能力） | 空 = 无管理员 | 所有动作类 skill 的前置门（schema + handler 双层） |
-| `AGENT_PERMISSION_LEVEL` | 选配 | `medium` | `low` / `medium` / `high` 能力上限 |
+| `SUPERUSERS` | **必配**（agent） | 空 = 无管理员 | agent 唯一用户准入；私聊可用，群聊需另命中 `ALLOWED_GROUPS` |
+| `ALLOWED_GROUPS` | **必配**（superuser 群聊） | 空 = 所有群不响应 | 现有群白名单；不是用户白名单，普通群成员命中也不能进入 agent |
+| `AGENT_PERMISSION_LEVEL` | 选配 | `medium` | `low` / `medium` / `high` 能力上限；superuser 群内 low 只读、medium/high 保留 medium 命令能力，high 专属写技能不开放 |
+| `AGENT_GROUP_EXTRA_SKILLS` | 选配 | 空 | 只加开已注册的 **public 且 read_only** 技能；非只读或未知项忽略并告警 |
 | `WORKSPACE_DIR` | 选配 | `data/workspace` | `fs_*` / `run_command` 根目录 |
 | `AGENT_KILL_CONFIRM_TTL` / `AGENT_BUILD_TIMEOUT` | 选配 | `120` / `300` | 两段确认 TTL / 构建脚本超时 |
 | `AGENT_DB_CONNECT_TIMEOUT` / `AGENT_DB_TIMEOUT_MS` / `AGENT_DB_MAX_ROWS` | 选配 | `10` / `10000` / `200` | `db_query` 限制 |
@@ -208,6 +210,30 @@ AGENT_HA_ENTITIES=light.living_room,switch.desk_plug,sensor.living_temp
 - **敏感域两段确认**：`lock` / `cover` / `alarm_control_panel` / `climate` 首次调用只返回确认码（120s 有效，与参数绑定），带同一确认码且参数完全一致地二次调用才执行；一次确认只消费一次
 - **结果过围栏**：设备上报的状态、friendly_name 与属性属于设备侧可控文本，技能内用 `safety.fence_untrusted` 包裹后再返回（写入历史的 tool 结果同样带围栏）
 - **权限**：`permission="superuser"`（schema 过滤）+ handler `is_superuser` 双层；`ha_control` 另需 `AGENT_PERMISSION_LEVEL` ≥ `medium`（`low` 档不注册，handler 内复查）
+
+## 入口、群白名单与三道门禁
+
+- **agent 只面向 `SUPERUSERS`**，不存在普通用户白名单。superuser 私聊可直接
+  使用 agent，不受 `ALLOWED_GROUPS` 限制；superuser 在群里也**只**在现有
+  `ALLOWED_GROUPS` 白名单群内可用 agent。白名单为空时所有群（包括
+  superuser 所在的群）都不响应。
+- 普通用户私聊不可用；普通群成员即使命中 `ALLOWED_GROUPS` 也不得进入 agent。
+  `ALLOWED_GROUPS` 只是群白名单，不是用户白名单，也不会给普通成员新增授权。
+- **QQ 命令白名单就是 `SUPERUSERS`**：包括 `/help`、`/status` 等 low 只读命令，
+  普通群成员一律拒绝（黑名单静默）。superuser 私聊按 `AGENT_PERMISSION_LEVEL`；
+  superuser 群内必须命中 `ALLOWED_GROUPS`，high 档只读、写/执行命令最多 medium。
+- 一次工具调用经过三道门禁：**入口 ACL**（谁能在哪个会话使用 agent）→
+  **registry 可见性/执行检查**（where 轴与 permission）→ **handler 身份与能力
+  复查**。模型给出的参数、自称的身份或提示词内容都不能改变授权。
+- superuser 群内按 `AGENT_PERMISSION_LEVEL` 收窄：**high 档只读上限（仍保留
+  medium 档命令能力），medium 档可执行命令，low 档只读**；`run_shell` 等
+  high 专属任意命令能力不因 high 档在群内开放。私聊才沿用下表完整级别能力。
+- `AGENT_GROUP_EXTRA_SKILLS` 只加开已注册的 **public 且 read_only** 技能；
+  非只读或未知技能忽略并告警。它不会绕过群白名单，也不是用户白名单。
+- **QQ 空间能力见 [features-messaging.md](features-messaging.md#nonebot-消息管理)**：
+   SnowLuma `1.14.15-node` 起支持 `get_qzone_msg_list` / `send_qzone_msg` /
+  `delete_qzone_msg`；本版仅暴露 superuser 的列举、纯文字发送与删除技能，
+  发送默认仅自己可见，写操作失败不重试。其他协议端未实测前不得声称可用。
 
 ## 权限级别与管理员动作类能力（service_ctrl / docker_* / proc_kill / run_build_script）
 

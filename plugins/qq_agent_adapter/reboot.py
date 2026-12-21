@@ -506,7 +506,7 @@ def schedule_reboot(target: str | None = None) -> None:
 # ---------- /reboot 命令 ----------
 # 模块级注册（与 admin.py 同构）：superuser 直执行，无二次确认（用户 2026-09-29
 # 定稿）。重启前先回复，停机序列挂后台任务——handler 返回不阻塞。
-from nonebot import get_driver, on_command  # noqa: E402
+from nonebot import get_driver  # noqa: E402
 from nonebot.adapters.onebot.v11 import MessageEvent  # noqa: E402
 
 from agentcore.diagnostics import record as _diag_record  # noqa: E402
@@ -514,9 +514,16 @@ from agentcore.workspace.utils import is_superuser  # noqa: E402
 
 from .acl import deny, is_allowed  # noqa: E402
 from .admin import _not_self_message  # noqa: E402
+from .command_levels import MEDIUM, on_command  # noqa: E402
 
 reboot_cmd = on_command(
-    "reboot", aliases={"重启"}, priority=5, block=True, rule=_not_self_message
+    "reboot",
+    aliases={"重启"},
+    priority=5,
+    block=True,
+    rule=_not_self_message,
+    min_level=MEDIUM,
+    read_only=False,
 )
 
 # 重启完毕回执：新进程启动、bot 连上协议端后一次性发送（登记见 write_reboot_notice）。

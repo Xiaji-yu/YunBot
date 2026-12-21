@@ -1094,6 +1094,167 @@ async def _never_advancing_sleep(seconds: float) -> None:
 # ---------------------------------------------------------------------------
 # Sink 共用节流
 # ---------------------------------------------------------------------------
+class TestSelfMessageLedger:
+    """成功投递才登记；台账按 self_id + 会话归属，容量有界。"""
+
+    @pytest.fixture(autouse=True)
+    def _fresh_ledger(self, monkeypatch):
+        monkeypatch.setattr(
+            outbound,
+            "_self_message_ledger",
+            outbound.SelfMessageLedger(clock=lambda: 100.0),
+        )
+
+    @pytest.mark.asyncio
+    async def test_successful_text_is_recorded_without_logging_id(self, caplog):
+        class IdBot(FakeBot):
+            async def send_group_msg(self, **kwargs):
+                self.calls.append(("send_group_msg", kwargs))
+                return {"status": "ok", "message_id": 41}
+
+        bot = IdBot()
+        with caplog.at_level(logging.DEBUG, logger=outbound.__name__):
+            mode = await deliver_reply(
+                bot,
+                kind="group",
+                ident=555,
+                text="hello",
+                self_id="10001",
+                throttle=no_wait_throttle(),
+            )
+        assert mode == MODE_SINGLE
+        entry = outbound.self_message_ledger().lookup("10001", "group:555", "41")
+        assert entry is not None
+        assert entry["kind"] == "text"
+        assert entry["ttl"] > 0
+        assert "41" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_forward_and_image_are_recorded(self, monkeypatch):
+        monkeypatch.setenv("AGENT_REPLY_FORWARD_MAX", "5000")
+
+        class IdBot(FakeBot):
+            async def call_api(self, api, **kwargs):
+                self.calls.append((api, kwargs))
+                return {"message_id": 42}
+
+            async def send_group_msg(self, **kwargs):
+                self.calls.append(("send_group_msg", kwargs))
+                return {"message_id": 43}
+
+        bot = IdBot()
+        await deliver_reply(
+            bot,
+            kind="group",
+            ident=555,
+            text=long_text(400),
+            self_id="10001",
+            throttle=no_wait_throttle(),
+        )
+        assert outbound.self_message_ledger().lookup("10001", "group:555", "42")
+        png = b"not-a-real-png"
+        await outbound._send_image(bot, "group", 555, png, no_wait_throttle())
+        assert outbound.self_message_ledger().lookup("10001", "group:555", "43")
+
+    @pytest.mark.asyncio
+    async def test_group_file_with_message_id_is_recorded(self, monkeypatch):
+        monkeypatch.setenv("AGENT_REPLY_FORWARD_MAX", "200")
+
+        class IdBot(FakeBot):
+            async def upload_group_file(self, **kwargs):
+                self.calls.append(("upload_group_file", kwargs))
+                return {"status": "ok", "message_id": 44}
+
+        bot = IdBot()
+        mode = await deliver_reply(
+            bot,
+            kind="group",
+            ident=555,
+            text=long_text(500),
+            self_id="10001",
+            throttle=no_wait_throttle(),
+        )
+        assert mode == MODE_FILE
+        assert outbound.self_message_ledger().lookup("10001", "group:555", "44")
+
+    @pytest.mark.asyncio
+    async def test_uncertain_or_failed_send_is_not_recorded(self, monkeypatch):
+        monkeypatch.setenv("AGENT_REPLY_FORWARD_MAX", "200")
+
+        class LostBot(FakeBot):
+            async def send_private_msg(self, **kwargs):
+                raise TimeoutError("lost")
+
+        await deliver_reply(
+            LostBot(),
+            kind="private",
+            ident=9,
+            text="hello",
+            throttle=no_wait_throttle(),
+        )
+        assert outbound.self_message_ledger().snapshot("10001") == []
+
+    @pytest.mark.asyncio
+    async def test_sink_success_is_recorded_for_triggering_bot(self, monkeypatch):
+        from plugins.qq_agent_adapter.sink import Sink
+
+        class IdBot(FakeBot):
+            async def send_group_msg(self, **kwargs):
+                self.calls.append(("send_group_msg", kwargs))
+                return {"message_id": 45}
+
+        bot = IdBot()
+        sink = Sink(throttle=no_wait_throttle())
+        monkeypatch.setattr(sink, "_bots", lambda: [bot])
+        assert await sink.send("group:555", "notice") is True
+        assert outbound.self_message_ledger().lookup("10001", "group:555", "45")
+
+    @pytest.mark.asyncio
+    async def test_negative_message_id_response_is_recorded(self):
+        class IdBot(FakeBot):
+            async def send_group_msg(self, **kwargs):
+                return {"status": "ok", "data": {"message_id": -1356802178}}
+
+        bot = IdBot()
+        mode = await deliver_reply(
+            bot,
+            kind="group",
+            ident=555,
+            text="hello",
+            self_id="10001",
+            throttle=no_wait_throttle(),
+        )
+        assert mode == MODE_SINGLE
+        entry = outbound.self_message_ledger().lookup(
+            "10001", "group:555", "-1356802178"
+        )
+        assert entry is not None
+        assert entry["message_id"] == "-1356802178"
+
+    def test_response_message_id_rejects_invalid_and_file_ids(self):
+        for value in ("--1", "+-1", "１２３", "", " ", "1.0", True, "file_abc"):
+            assert outbound._response_message_id({"message_id": value}) == ""
+        assert outbound._response_message_id({"file_id": "123"}) == ""
+        assert outbound._response_message_id({"message_id": "-1"}) == "-1"
+
+    def test_ledger_expiry_capacity_and_ownership(self, monkeypatch):
+        now = [0.0]
+        ledger = outbound.SelfMessageLedger(
+            clock=lambda: now[0], ttl=10.0, max_entries=2
+        )
+        ledger.record("10001", "text", "group:1", "a")
+        ledger.record("10002", "text", "group:1", "b")
+        assert ledger.lookup("10001", "group:1", "b") is None
+        now[0] += 11
+        assert ledger.lookup("10001", "group:1", "a") is None
+        ledger.record("10001", "text", "group:1", "c")
+        ledger.record("10001", "text", "group:1", "d")
+        ledger.record("10001", "text", "group:1", "e")
+        assert len(ledger._entries) == 2
+        assert ledger.lookup("10001", "group:1", "c") is None
+        assert ledger.lookup("10001", "group:1", "e") is not None
+
+
 class TestSinkThrottle:
     @pytest.mark.asyncio
     async def test_acquire_happens_before_send(self, monkeypatch):

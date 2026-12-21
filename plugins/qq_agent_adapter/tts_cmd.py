@@ -13,7 +13,6 @@ import os
 import re
 from collections.abc import Callable
 
-from nonebot import on_command
 from nonebot.adapters.onebot.v11 import MessageEvent
 
 from agentcore.workspace.utils import is_superuser
@@ -21,6 +20,7 @@ from agentcore.workspace.utils import is_superuser
 from . import config_write as cw
 from .acl import deny, is_allowed
 from .admin import _not_self_message
+from .command_levels import MEDIUM, on_command
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +34,14 @@ USAGE = (
     "概率 0=关闭，100=每轮语音。"
 )
 
-tts_cmd = on_command("tts", priority=5, block=True, rule=_not_self_message)
+tts_cmd = on_command(
+    "tts",
+    priority=5,
+    block=True,
+    rule=_not_self_message,
+    min_level=MEDIUM,
+    read_only=False,
+)
 
 _COMMAND_PREFIX = re.compile(r"^/?tts(?:\s+|$)", re.IGNORECASE)
 _INTEGER = re.compile(r"[0-9]{1,3}")

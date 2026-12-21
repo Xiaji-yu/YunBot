@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from nonebot import on_command, on_message
+from nonebot import on_message
 from nonebot.adapters.onebot.v11 import MessageEvent
 from nonebot.rule import Rule
 
@@ -13,6 +13,7 @@ from agentcore.workspace.utils import is_superuser
 from . import _get_driver
 from .acl import deny, is_allowed
 from .admin_common import _not_self_message, logger
+from .command_levels import DENY_MESSAGE, MEDIUM, action_allowed, on_command
 
 # ============================================================
 #  人格成长确认：bot 回顾对话提议成长 → 管理员回复「确认成长 XXXXXXXX」
@@ -27,12 +28,8 @@ def _growth_confirm_rule(event: MessageEvent) -> bool:
     # self 过滤与权限门同删除确认（评审 L-2 的纵深防御）
     if not _not_self_message(event):
         return False
-    if not is_allowed(event):
-        return False
-    # M5（REVIEW-6ec3f7c..a36ea1d）：commit 140ed63a 声称「管理员确认」，但旧实现
-    # 只过 is_allowed ——对群消息而言那只判断**群号**，白名单群里任意成员都能兑换
-    # 确认码。确认码是私聊发给 SUPERUSERS 的，故门槛必须收到 superuser。
-    if not is_superuser(str(event.get_user_id())):
+    # 与 /growth clear 同为 medium 写动作：仅 superuser、群须白名单、low 不写。
+    if not action_allowed(event, MEDIUM, read_only=False):
         return False
     return bool(_GROWTH_CONFIRM_PATTERN.match(str(event.get_message()).strip()))
 
@@ -42,10 +39,9 @@ _growth_confirm_matcher = on_message(rule=_growth_confirm_rule, priority=8, bloc
 
 @_growth_confirm_matcher.handle()
 async def handle_growth_confirm(event: MessageEvent):
-    if not is_allowed(event):
-        await deny(_growth_confirm_matcher, event, "无权限")
-    if not is_superuser(str(event.get_user_id())):
-        await _growth_confirm_matcher.finish("仅管理员可确认人格成长。")
+    # rule 之后的纵深防御：直接调用 handler 也必须先过同一门禁。
+    if not action_allowed(event, MEDIUM, read_only=False):
+        await deny(_growth_confirm_matcher, event, DENY_MESSAGE)
     if growth is None:
         await _growth_confirm_matcher.finish("人格成长功能未启用。")
     m = _GROWTH_CONFIRM_PATTERN.match(str(event.get_message()).strip())
@@ -78,7 +74,9 @@ _GROWTH_CMD_PATTERN = re.compile(r"^/?(?:growth)(?:\s+(clear))?(?:\s+([0-9]{5,12
 
 def _growth_cmd_rule(event: MessageEvent) -> bool:
     # self 过滤由共享的 _not_self_message 显式挂在 rule 上（仓库守卫测试
-    # test_all_on_commands_have_self_filter 按 checker 名字识别，漏挂会红）
+    # test_all_on_commands_have_self_filter 按 checker 名字识别，漏挂会红）。
+    # 身份粗筛保留既有 rule 语义；真实级别与群写上限由 command_levels 的
+    # handler wrapper 统一收口。
     if not is_allowed(event):
         return False
     if not is_superuser(str(event.get_user_id())):
@@ -91,6 +89,8 @@ growth_cmd = on_command(
     priority=5,
     block=True,
     rule=Rule(_not_self_message) & _growth_cmd_rule,
+    min_level=MEDIUM,
+    read_only=False,
 )
 
 

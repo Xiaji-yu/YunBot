@@ -121,6 +121,9 @@ def register_workspace_skills(registry: SkillRegistry) -> None:
             "required": ["executable"],
         },
         permission="superuser",
+        # low 档仅披露/执行 handler 强制只读的子集；read_only 仍为 False，
+        # medium/high 的命令执行能力与不可并行属性不变。
+        low_readonly=True,
     )
     async def run_command_skill(
         executable: str, args: list[str] | None = None, user_id: str = ""

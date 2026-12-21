@@ -17,8 +17,10 @@ class TestM2PermissionDenied:
 
     @pytest.fixture
     def engine(self):
+        from agentcore.skills.permissions import PermissionChecker
+
         llm = FakeLLM([])
-        skills = SkillRegistry()
+        skills = SkillRegistry(permission_checker=PermissionChecker(superusers={"111"}))
         memory = InMemoryMemoryStore()
         return AgentEngine(llm, skills, memory)
 
@@ -123,7 +125,9 @@ class TestPermissionDeniedTemplate:
                 {"choices": [{"message": {"content": "好的"}}]},
             ]
         )
-        skills = SkillRegistry()
+        from agentcore.skills.permissions import PermissionChecker
+
+        skills = SkillRegistry(permission_checker=PermissionChecker(superusers={"1"}))
         engine = AgentEngine(llm, skills, InMemoryMemoryStore())
         skills.register("fetch_page", "抓取", {"type": "object"}, permission="public")(
             fetch_page

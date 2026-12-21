@@ -47,7 +47,7 @@ import math
 import os
 import re
 import time
-from collections import deque
+from collections import OrderedDict, deque
 
 from agentcore import identity
 from agentcore.boolenv import env_bool
@@ -95,6 +95,169 @@ MODE_FILE_UNCONFIRMED = "file-unconfirmed"
 FORWARD_OK = "ok"
 FORWARD_FAILED = "failed"
 FORWARD_UNCERTAIN = "uncertain"
+
+
+# ---------------------------------------------------------------------------
+# 自身消息台账
+# ---------------------------------------------------------------------------
+# 只登记「已确认成功」的投递，且必须拿到协议端返回的 message_id。文件接口可能
+# 只返回 file_id（它不是可 delete_msg 的消息 id），这种一律不登记，避免把
+# file_id 冒充消息 id 后撤回错误对象。台账永不写日志、不存正文。
+DEFAULT_SELF_MESSAGE_TTL = 600.0
+DEFAULT_SELF_MESSAGE_CAPACITY = 2048
+
+
+def _self_message_ttl() -> float:
+    try:
+        value = float(os.getenv("AGENT_SELF_MESSAGE_TTL", DEFAULT_SELF_MESSAGE_TTL))
+    except ValueError:
+        return DEFAULT_SELF_MESSAGE_TTL
+    return value if math.isfinite(value) and value > 0 else DEFAULT_SELF_MESSAGE_TTL
+
+
+def _self_message_capacity() -> int:
+    try:
+        value = int(
+            os.getenv("AGENT_SELF_MESSAGE_CAPACITY", DEFAULT_SELF_MESSAGE_CAPACITY)
+        )
+    except ValueError:
+        return DEFAULT_SELF_MESSAGE_CAPACITY
+    return value if value > 0 else DEFAULT_SELF_MESSAGE_CAPACITY
+
+
+class SelfMessageLedger:
+    """有界、TTL 的自身成功消息台账（内存态，不落盘）。
+
+    键是 ``(self_id, target, message_id)``：多账号与跨群/私聊都不能互相命中。
+    ``lookup`` 会顺手清理过期项；容量溢出时淘汰最早一条。
+    """
+
+    def __init__(
+        self,
+        *,
+        ttl: float | None = None,
+        max_entries: int | None = None,
+        clock=time.monotonic,
+    ) -> None:
+        self._ttl = ttl
+        self._max_entries = max_entries
+        self._clock = clock
+        self._entries: OrderedDict[tuple[str, str, str], dict] = OrderedDict()
+
+    @property
+    def ttl(self) -> float:
+        return _self_message_ttl() if self._ttl is None else float(self._ttl)
+
+    @property
+    def max_entries(self) -> int:
+        return (
+            _self_message_capacity()
+            if self._max_entries is None
+            else int(self._max_entries)
+        )
+
+    def _prune(self, now: float) -> None:
+        for key, entry in list(self._entries.items()):
+            if now - entry["recorded_at"] >= self.ttl:
+                self._entries.pop(key, None)
+
+    def record(
+        self,
+        self_id: str | int,
+        kind: str,
+        target: str,
+        message_id: str | int,
+        *,
+        ttl: float | None = None,
+    ) -> dict | None:
+        sid = str(self_id or "").strip()
+        mid = str(message_id or "").strip()
+        if not sid or not mid or not target:
+            return None
+        now = self._clock()
+        lifetime = self.ttl if ttl is None else float(ttl)
+        if not math.isfinite(lifetime) or lifetime <= 0:
+            return None
+        self._prune(now)
+        entry = {
+            "recorded_at": now,
+            "self_id": sid,
+            "kind": str(kind),
+            "target": str(target),
+            "message_id": mid,
+            "ttl": lifetime,
+        }
+        self._entries[(sid, str(target), mid)] = entry
+        while len(self._entries) > self.max_entries:
+            self._entries.popitem(last=False)
+        return dict(entry)
+
+    def lookup(
+        self,
+        self_id: str | int,
+        target: str,
+        message_id: str | int,
+    ) -> dict | None:
+        key = (str(self_id or ""), str(target), str(message_id or ""))
+        self._prune(self._clock())
+        entry = self._entries.get(key)
+        return dict(entry) if entry is not None else None
+
+    def snapshot(self, self_id: str | int | None = None) -> list[dict]:
+        self._prune(self._clock())
+        sid = None if self_id is None else str(self_id)
+        return [
+            dict(entry)
+            for entry in self._entries.values()
+            if sid is None or entry["self_id"] == sid
+        ]
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+
+_self_message_ledger: SelfMessageLedger | None = None
+
+
+def self_message_ledger() -> SelfMessageLedger:
+    global _self_message_ledger
+    if _self_message_ledger is None:
+        _self_message_ledger = SelfMessageLedger()
+    return _self_message_ledger
+
+
+def _response_message_id(response) -> str:
+    if isinstance(response, dict):
+        value = response.get("message_id")
+        if value is None:
+            nested = response.get("data")
+            value = nested.get("message_id") if isinstance(nested, dict) else None
+    else:
+        value = getattr(response, "message_id", None)
+    if value is None or isinstance(value, bool):
+        return ""
+    text = str(value).strip()
+    return text if re.fullmatch(r"-?[0-9]+", text) else ""
+
+
+def note_sent_message(
+    bot,
+    kind: str,
+    ident: int,
+    message_kind: str,
+    response,
+    *,
+    ttl: float | None = None,
+) -> dict | None:
+    """成功响应后登记；调用方不得把返回值/异常内容带 message_id 写日志。"""
+    self_id = str(getattr(bot, "self_id", "") or "").strip()
+    message_id = _response_message_id(response)
+    if not self_id or not message_id:
+        return None
+    target = f"{kind}:{ident}"
+    return self_message_ledger().record(
+        self_id, message_kind, target, message_id, ttl=ttl
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -575,9 +738,10 @@ async def _send_text(
     await _resolve_throttle(throttle).acquire(f"{kind}:{ident}")
     try:
         if kind == "group":
-            await bot.send_group_msg(group_id=ident, message=text)
+            response = await bot.send_group_msg(group_id=ident, message=text)
         else:
-            await bot.send_private_msg(user_id=ident, message=text)
+            response = await bot.send_private_msg(user_id=ident, message=text)
+        note_sent_message(bot, kind, ident, "text", response)
     except Exception as e:
         if _is_uncertain_failure(e):
             logger.error(
@@ -606,9 +770,10 @@ async def _send_image(
     await _resolve_throttle(throttle).acquire(f"{kind}:{ident}")
     seg = MessageSegment.image(f"base64://{base64.b64encode(png).decode('ascii')}")
     if kind == "group":
-        await bot.send_group_msg(group_id=ident, message=seg)
+        response = await bot.send_group_msg(group_id=ident, message=seg)
     else:
-        await bot.send_private_msg(user_id=ident, message=seg)
+        response = await bot.send_private_msg(user_id=ident, message=seg)
+    note_sent_message(bot, kind, ident, "image", response)
     logger.info(
         "[reply] %s:%s | mode=%s | %d bytes",
         kind,
@@ -672,7 +837,8 @@ async def _try_forward(
     await throttle_obj.acquire(f"{kind}:{ident}")
     for api, params in attempts:
         try:
-            await bot.call_api(api, **params)
+            response = await bot.call_api(api, **params)
+            note_sent_message(bot, kind, ident, "forward", response)
             logger.info(
                 "合并转发成功：%s api=%s nodes=%d", f"{kind}:{ident}", api, len(nodes)
             )
@@ -719,9 +885,10 @@ async def _send_file(
     if kind == "group":
         try:
             encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
-            await bot.upload_group_file(
+            response = await bot.upload_group_file(
                 group_id=int(ident), file=f"base64://{encoded}", name=filename
             )
+            note_sent_message(bot, kind, ident, "file", response)
             logger.info(
                 "长回复以群文件发送：%s (%d 字符)", f"{kind}:{ident}", len(text)
             )

@@ -64,6 +64,55 @@ class TestAtLeast:
             L.at_least("ultra")
 
 
+class TestAtLevel:
+    @pytest.mark.parametrize(
+        ("level", "required", "expected"),
+        [
+            ("low", "low", True),
+            ("low", "medium", False),
+            ("medium", "low", True),
+            ("medium", "medium", True),
+            ("medium", "high", False),
+            ("high", "medium", True),
+            ("high", "high", True),
+        ],
+    )
+    def test_pure_comparison(self, level, required, expected):
+        assert L.at_level(level, required) is expected
+
+    def test_unknown_names_rejected(self):
+        with pytest.raises(ValueError):
+            L.at_level("ultra", "low")
+        with pytest.raises(ValueError):
+            L.at_level("low", "ultra")
+
+
+class TestLevelOverride:
+    def test_override_takes_precedence_and_resets(self, monkeypatch):
+        monkeypatch.setenv(L.LEVEL_ENV, "high")
+        with L.permission_level_override("medium"):
+            assert L.current_level() == "medium"
+            assert L.at_least("medium") is True
+            assert L.at_least("high") is False
+        assert L.current_level() == "high"
+
+    def test_none_override_does_not_change_level(self, monkeypatch):
+        monkeypatch.setenv(L.LEVEL_ENV, "low")
+        with L.permission_level_override(None):
+            assert L.current_level() == "low"
+
+    def test_none_override_inherits_outer_cap(self, monkeypatch):
+        monkeypatch.setenv(L.LEVEL_ENV, "high")
+        with L.permission_level_override("medium"):
+            with L.permission_level_override(None):
+                assert L.current_level() == "medium"
+
+    def test_invalid_override_rejected(self):
+        with pytest.raises(ValueError):
+            with L.permission_level_override("ultra"):
+                pass
+
+
 class TestNormalize:
     def test_normalize(self):
         assert L.normalize_level(" low ") == "low"

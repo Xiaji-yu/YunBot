@@ -8,7 +8,9 @@ from agentcore.skills.registry import SkillRegistry
 class TestSkillRegistry:
     @pytest.fixture
     def reg(self):
-        return SkillRegistry()
+        from agentcore.skills.permissions import PermissionChecker
+
+        return SkillRegistry(permission_checker=PermissionChecker(superusers={"222"}))
 
     @pytest.fixture
     def reg_with_checker(self):
@@ -21,7 +23,7 @@ class TestSkillRegistry:
         reg.register("calc", "计算器", {"type": "object"}, permission="public")(
             lambda expr="": expr
         )
-        schemas = reg.get_schemas()
+        schemas = reg.get_schemas("222")
         assert len(schemas) == 1
         assert schemas[0]["function"]["name"] == "calc"
 
@@ -114,13 +116,17 @@ class TestInstalledGuestAxis:
     def _registry():
         from agentcore.skills.permissions import PermissionChecker
 
-        return SkillRegistry(permission_checker=PermissionChecker(superusers={"111"}))
+        return SkillRegistry(
+            permission_checker=PermissionChecker(
+                superusers={"111"}, allowed_groups={"456"}
+            )
+        )
 
     @staticmethod
     def _manifest(guest: bool):
         from agentcore.skills.manifest import SkillManifest
 
-        return SkillManifest(
+        manifest = SkillManifest(
             name="installed_public",
             description="x",
             type="tool",
@@ -128,6 +134,8 @@ class TestInstalledGuestAxis:
             permission="public",
             guest=guest,
         )
+        manifest.read_only = True
+        return manifest
 
     @pytest.mark.asyncio
     async def test_public_manifest_guest_false_is_private_in_group(self):
@@ -137,12 +145,12 @@ class TestInstalledGuestAxis:
             return text
 
         reg.install(self._manifest(False), handler=handler)
-        names = [s["function"]["name"] for s in reg.get_schemas("222", "456")]
+        names = [s["function"]["name"] for s in reg.get_schemas("111", "456")]
         assert "installed_public" not in names
         assert "unknown skill" in await reg.execute(
-            "installed_public", user_id="222", group_id="456", text="x"
+            "installed_public", user_id="111", group_id="456", text="x"
         )
-        assert await reg.execute("installed_public", user_id="222", text="x") == "x"
+        assert await reg.execute("installed_public", user_id="111", text="x") == "x"
 
     @pytest.mark.asyncio
     async def test_public_manifest_guest_true_is_allowed_in_group(self):
@@ -152,11 +160,11 @@ class TestInstalledGuestAxis:
             return text
 
         reg.install(self._manifest(True), handler=handler)
-        names = [s["function"]["name"] for s in reg.get_schemas("222", "456")]
+        names = [s["function"]["name"] for s in reg.get_schemas("111", "456")]
         assert "installed_public" in names
         assert (
             await reg.execute(
-                "installed_public", user_id="222", group_id="456", text="x"
+                "installed_public", user_id="111", group_id="456", text="x"
             )
             == "x"
         )
@@ -230,7 +238,9 @@ class TestInstallToolGuard:
 
     @pytest.fixture
     def reg(self):
-        return SkillRegistry()
+        from agentcore.skills.permissions import PermissionChecker
+
+        return SkillRegistry(permission_checker=PermissionChecker(superusers={"1"}))
 
     @staticmethod
     def _tool_manifest(name="search_web"):
@@ -344,8 +354,445 @@ class TestReadOnlyFlag:
         assert reg.is_read_only("nope") is False
         reg.mark_read_only("nope")  # 条件注册的技能：静默跳过不报错
 
+    def test_low_readonly_defaults_false_on_constructor_and_register(self):
+        from agentcore.skills.registry import Skill
+
+        async def handler():
+            return "ok"
+
+        direct = Skill("direct", "直接", {}, handler)
+        assert direct.low_readonly is False
+        reg = SkillRegistry()
+        reg.register("registered", "注册", {})(handler)
+        assert reg.skills["registered"].low_readonly is False
+
+
+class TestMinLevelGate:
+    @staticmethod
+    def _registry():
+        from agentcore.skills.permissions import PermissionChecker
+
+        return SkillRegistry(
+            permission_checker=PermissionChecker(
+                superusers={"111"}, allowed_groups={"456"}
+            )
+        )
+
+    @pytest.mark.parametrize(
+        ("level", "allowed"),
+        [("low", False), ("medium", True), ("high", True)],
+    )
+    @pytest.mark.asyncio
+    async def test_schema_and_execute_share_min_level_gate(
+        self, monkeypatch, level, allowed
+    ):
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", level)
+        reg = self._registry()
+
+        @reg.register(
+            "medium_tool",
+            "中档工具",
+            {"type": "object"},
+            permission="superuser",
+            min_level="medium",
+        )
+        async def handler():
+            return "ok"
+
+        names = [s["function"]["name"] for s in reg.get_schemas("111", None)]
+        assert ("medium_tool" in names) is allowed
+        out = await reg.execute("medium_tool", user_id="111")
+        assert out == ("ok" if allowed else "Error: unknown skill medium_tool")
+
+    @pytest.mark.asyncio
+    async def test_group_high_write_denied_but_high_read_only_allowed(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        reg = self._registry()
+
+        @reg.register(
+            "high_write",
+            "高档写",
+            {"type": "object"},
+            permission="superuser",
+            min_level="high",
+        )
+        async def write():
+            return "written"
+
+        @reg.register(
+            "high_read",
+            "高档只读",
+            {"type": "object"},
+            permission="superuser",
+            min_level="high",
+            read_only=True,
+        )
+        async def read():
+            return "read"
+
+        names = [s["function"]["name"] for s in reg.get_schemas("111", "456")]
+        assert "high_write" not in names
+        assert "high_read" in names
+        assert await reg.execute("high_write", user_id="111", group_id="456") == (
+            "Error: unknown skill high_write"
+        )
+        assert await reg.execute("high_read", user_id="111", group_id="456") == "read"
+
+    @pytest.mark.asyncio
+    async def test_non_superuser_level_does_not_grant_management(self, monkeypatch):
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        reg = self._registry()
+
+        @reg.register(
+            "admin_tool",
+            "管理",
+            {"type": "object"},
+            permission="superuser",
+            min_level="low",
+        )
+        async def admin():
+            return "secret"
+
+        assert reg.get_schemas("222", "456") == []
+        assert await reg.execute("admin_tool", user_id="222", group_id="456") == (
+            "Error: unknown skill admin_tool"
+        )
+
+    @pytest.mark.asyncio
+    async def test_ordinary_group_member_gets_no_agent_skills(self, monkeypatch):
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        reg = self._registry()
+
+        @reg.register("public_write", "公开写", {})
+        async def write():
+            return "written"
+
+        @reg.register("public_read", "公开只读", {}, read_only=True)
+        async def read():
+            return "read"
+
+        names = [s["function"]["name"] for s in reg.get_schemas("222", "456")]
+        assert names == []
+        assert await reg.execute("public_write", user_id="222", group_id="456") == (
+            "Error: unknown skill public_write"
+        )
+        assert await reg.execute("public_read", user_id="222", group_id="456") == (
+            "Error: unknown skill public_read"
+        )
+
+    @pytest.mark.asyncio
+    async def test_bare_registry_denies_ordinary_user_in_allowed_group(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("SUPERUSERS", "111")
+        monkeypatch.setenv("ALLOWED_GROUPS", "456")
+        reg = SkillRegistry()
+
+        @reg.register("public_low", "公开低档", {}, read_only=True)
+        async def handler():
+            return "ok"
+
+        assert reg.get_schemas("222", "456") == []
+        assert await reg.execute("public_low", user_id="222", group_id="456") == (
+            "Error: unknown skill public_low"
+        )
+
+    @pytest.mark.asyncio
+    async def test_low_readonly_passthrough_without_checker(self, monkeypatch):
+        monkeypatch.setenv("SUPERUSERS", "111")
+        monkeypatch.setenv("ALLOWED_GROUPS", "456")
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "low")
+        reg = SkillRegistry()  # 无 checker fallback 也必须透传元数据
+
+        @reg.register(
+            "declared_subset",
+            "声明只读子集",
+            {},
+            permission="superuser",
+            read_only=False,
+            low_readonly=True,
+        )
+        async def handler():
+            return "ok"
+
+        assert reg.skills["declared_subset"].read_only is False
+        assert reg.skills["declared_subset"].low_readonly is True
+        for group_id in (None, "456"):
+            names = [s["function"]["name"] for s in reg.get_schemas("111", group_id)]
+            assert "declared_subset" in names
+            assert (
+                await reg.execute("declared_subset", user_id="111", group_id=group_id)
+                == "ok"
+            )
+        assert reg.get_schemas("222", "456") == []
+        assert reg.get_schemas("111", "999") == []
+
+    @pytest.mark.asyncio
+    async def test_low_private_denies_real_cron_job_add(self, monkeypatch, tmp_path):
+        from agentcore.skills import cron_skills
+
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "low")
+        reg = self._registry()
+        jobs_path = tmp_path / "jobs.json"
+        cron_skills.register_cron_skills(reg, jobs_path=jobs_path)
+
+        def _boom(*args, **kwargs):
+            raise AssertionError("low 档不允许进入 cron_job_add handler")
+
+        monkeypatch.setattr(cron_skills, "save", _boom)
+        names = [s["function"]["name"] for s in reg.get_schemas("111", None)]
+        assert "cron_job_add" not in names
+        out = await reg.execute(
+            "cron_job_add",
+            user_id="111",
+            when="not-a-cron",
+            task="x",
+        )
+        assert out == "Error: unknown skill cron_job_add"
+        assert not jobs_path.exists()
+
+    def test_manifest_min_level_round_trip_and_install_gate(self, monkeypatch):
+        from agentcore.skills.manifest import SkillManifest
+
+        manifest = SkillManifest.from_yaml(
+            "name: m\ndescription: d\ntype: prompt\nprompt: p\nmin_level: high\n"
+        )
+        assert manifest.min_level == "high"
+        assert SkillManifest.from_yaml(manifest.to_yaml()).min_level == "high"
+        assert (
+            SkillManifest.from_yaml(
+                manifest.to_yaml().replace("min_level: high", "")
+            ).min_level
+            == "low"
+        )
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
+        reg = self._registry()
+        reg.install(manifest)
+        assert reg.skills["m"].min_level == "high"
+        assert reg.get_schemas("111", None) == []
+
+    def test_invalid_min_level_rejected(self):
+        from agentcore.skills.manifest import SkillManifest
+
+        with pytest.raises(ValueError, match="min_level"):
+            SkillManifest(
+                name="x", description="x", type="prompt", prompt="p", min_level="ultra"
+            )
+        with pytest.raises(ValueError, match="未知级别"):
+            SkillRegistry().register("x", "x", {}, min_level="ultra")(lambda: "x")
+
+
+class TestHandlerLevelOverride:
+    @staticmethod
+    def _registry():
+        from agentcore.skills.permissions import PermissionChecker
+
+        return SkillRegistry(
+            permission_checker=PermissionChecker(
+                superusers={"111"}, allowed_groups={"456"}
+            )
+        )
+
+    @pytest.mark.asyncio
+    async def test_group_superuser_high_is_capped_to_medium_for_handler(
+        self, monkeypatch
+    ):
+        from agentcore.skills.levels import current_level
+
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        reg = self._registry()
+
+        @reg.register(
+            "level_probe",
+            "级别探针",
+            {"type": "object"},
+            permission="superuser",
+            min_level="high",
+            read_only=True,
+        )
+        async def probe(user_id: str = "") -> str:
+            return f"{current_level()}:{user_id}"
+
+        assert await reg.execute("level_probe", user_id="111", group_id="456") == (
+            "medium:111"
+        )
+        # 私聊不覆盖：真实全局级别仍为 high。
+        assert await reg.execute("level_probe", user_id="111") == "high:111"
+        assert current_level() == "high"
+
+    @pytest.mark.asyncio
+    async def test_ordinary_group_member_handler_is_never_called(self, monkeypatch):
+        from agentcore.skills.levels import current_level
+
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        reg = self._registry()
+        called = []
+
+        @reg.register("read_probe", "只读探针", {}, read_only=True)
+        async def probe():
+            called.append(True)
+            return current_level()
+
+        assert await reg.execute("read_probe", user_id="222", group_id="456") == (
+            "Error: unknown skill read_probe"
+        )
+        assert called == []
+        assert current_level() == "high"
+
+    @pytest.mark.asyncio
+    async def test_trusted_cron_group_uses_permission_identity_for_cap(
+        self, monkeypatch
+    ):
+        import json
+
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        reg = self._registry()
+
+        @reg.register(
+            "cron_level_probe",
+            "cron 级别探针",
+            {"type": "object"},
+            permission="superuser",
+            min_level="high",
+            read_only=True,
+        )
+        async def probe(user_id: str = "") -> str:
+            from agentcore.skills.levels import current_level
+
+            return json.dumps({"level": current_level(), "user_id": user_id})
+
+        out = await reg.execute(
+            "cron_level_probe",
+            user_id="cron:j1",
+            group_id="456",
+            perm_user_id="111",
+        )
+        assert json.loads(out) == {"level": "medium", "user_id": "cron:j1"}
+
+    @pytest.mark.asyncio
+    async def test_exception_restores_global_level(self, monkeypatch):
+        from agentcore.skills.levels import current_level
+
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        reg = self._registry()
+
+        @reg.register(
+            "boom_probe",
+            "异常探针",
+            {},
+            permission="superuser",
+            read_only=True,
+        )
+        async def probe():
+            raise RuntimeError("boom")
+
+        assert "执行失败" in await reg.execute(
+            "boom_probe", user_id="111", group_id="456"
+        )
+        assert current_level() == "high"
+
+    @pytest.mark.asyncio
+    async def test_real_run_command_group_high_uses_readonly_subset(
+        self, monkeypatch, tmp_path
+    ):
+        import agentcore.skills.workspace_skills as ws
+
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        monkeypatch.setenv("SUPERUSERS", "111")
+        monkeypatch.setenv("WORKSPACE_DIR", str(tmp_path / "ws"))
+        reg = self._registry()
+        ws.register_workspace_skills(reg)
+        seen = []
+        seen_levels = []
+        real_at_least = ws.at_least
+
+        def _spy_at_least(level):
+            from agentcore.skills.levels import current_level
+
+            seen_levels.append(current_level())
+            return real_at_least(level)
+
+        monkeypatch.setattr(ws, "at_least", _spy_at_least)
+
+        class _Runner:
+            def __init__(self, root):
+                pass
+
+            async def run(self, executable, args, *, uid, readonly_only):
+                seen.append((executable, readonly_only))
+                return "ok"
+
+        monkeypatch.setattr(ws, "CommandRunner", _Runner)
+        assert (
+            await reg.execute(
+                "run_command", user_id="111", group_id="456", executable="git"
+            )
+            == "ok"
+        )
+        assert seen == [("git", False)]  # medium 档仍属执行能力
+        assert seen_levels == ["medium"]
+        assert await reg.execute("run_command", user_id="111", executable="git") == "ok"
+        assert seen[-1] == ("git", False)
+        assert seen_levels[-1] == "high"
+
+    @pytest.mark.asyncio
+    async def test_low_group_capabilities_do_not_leak_medium_skill(self, monkeypatch):
+        from agentcore.skills.self_awareness import register_self_skills
+
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "low")
+        reg = self._registry()
+        register_self_skills(reg)
+
+        @reg.register(
+            "medium_read",
+            "中档只读",
+            {},
+            permission="public",
+            min_level="medium",
+            read_only=True,
+        )
+        async def medium_read():
+            return "ok"
+
+        out = await reg.execute("self_capabilities", user_id="111", group_id="456")
+        assert "self_capabilities" in out
+        assert "medium_read" not in out
+
+    @pytest.mark.asyncio
+    async def test_concurrent_group_and_private_are_isolated(self, monkeypatch):
+        import asyncio
+
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        reg = self._registry()
+
+        @reg.register(
+            "concurrent_probe",
+            "并发探针",
+            {},
+            permission="superuser",
+            read_only=True,
+        )
+        async def probe():
+            from agentcore.skills.levels import current_level
+
+            await asyncio.sleep(0)
+            return current_level()
+
+        group_level, private_level = await asyncio.gather(
+            reg.execute("concurrent_probe", user_id="111", group_id="456"),
+            reg.execute("concurrent_probe", user_id="111"),
+        )
+        assert group_level == "medium"
+        assert private_level == "high"
+
 
 class TestMultiTargetDelivery:
+    @pytest.fixture(autouse=True)
+    def _cron_superuser(self, monkeypatch):
+        monkeypatch.setenv("SUPERUSERS", "cron:j1")
+
     @pytest.mark.asyncio
     async def test_singular_delivery_handler_rejected_for_multi_target(self):
         reg = SkillRegistry()

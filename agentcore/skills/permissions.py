@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 
+from agentcore.skills.access import AccessPolicy
+
 logger = logging.getLogger(__name__)
 
 
@@ -25,6 +27,7 @@ class PermissionChecker:
         group_skills: dict[str, set[str]] | None = None,
         user_skills: dict[str, set[str]] | None = None,
         default_permission: str = "public",
+        allowed_groups: set[str] | None = None,
     ):
         self.superusers = set(superusers or [])
         if "*" in self.superusers:
@@ -36,6 +39,16 @@ class PermissionChecker:
         self.group_skills = {k: set(v) for k, v in (group_skills or {}).items()}
         self.user_skills = {k: set(v) for k, v in (user_skills or {}).items()}
         self.default_permission = default_permission
+        # 群白名单沿用 ALLOWED_GROUPS；显式注入便于适配层与测试隔离。
+        self.allowed_groups = (
+            AccessPolicy(superusers=self.superusers).allowed_groups
+            if allowed_groups is None
+            else {str(group) for group in allowed_groups}
+        )
+        self.policy = AccessPolicy(
+            superusers=self.superusers,
+            allowed_groups=self.allowed_groups,
+        )
 
     def is_allowed(
         self,
@@ -43,24 +56,42 @@ class PermissionChecker:
         user_id: str | None,
         group_id: str | None,
         skill_permission: str = "public",
+        *,
+        min_level: str = "low",
+        read_only: bool = False,
+        low_readonly: bool = False,
+        sessions: str = "all",
+        group_extra: bool = False,
     ) -> bool:
-        # superusers 全开（精确匹配；"*" 通配已在构造期剔除——M5）
-        if user_id and user_id in self.superusers:
+        context = self.policy.evaluate(user_id, group_id)
+        if context.allows_skill(
+            permission=skill_permission,
+            min_level=min_level,
+            read_only=read_only,
+            low_readonly=low_readonly,
+            sessions=sessions,
+            group_extra=group_extra,
+            default_permission=self.default_permission,
+        ):
             return True
-        # user 级覆盖
+        # group_skills / user_skills 通配或显式项只能授权 public 技能，
+        # 且不能突破身份/场景/群白名单/级别门禁。superuser 的能力只由 policy
+        # 决定，grant 不得把 low 档写技能或 high 写技能在群内放行。
+        if (
+            skill_permission != "public"
+            or context.is_superuser
+            or not context.identity_allowed
+            or min_level != "low"
+            or (sessions == "private" and not (group_extra and read_only))
+        ):
+            return False
         if user_id and user_id in self.user_skills:
             if self._matches(self.user_skills[user_id], skill_name):
                 return True
-        # group 级覆盖
         if group_id and group_id in self.group_skills:
             if self._matches(self.group_skills[group_id], skill_name):
                 return True
-        # 非 public 技能（如 superuser）：仅显式授权（超管/user/group 配置）可见，
-        # 不受 default_permission 影响——管理员工具的 schema 不再对普通用户暴露
-        if skill_permission != "public":
-            return False
-        # 默认：仅 public
-        return self.default_permission == "public"
+        return False
 
     def _matches(self, allowed: set[str], skill_name: str) -> bool:
         if "*" in allowed:

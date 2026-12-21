@@ -6,9 +6,20 @@ import pytest
 
 from agentcore.loop.engine import AgentEngine
 from agentcore.memory.store import InMemoryMemoryStore
+from agentcore.skills.permissions import PermissionChecker
 from agentcore.skills.registry import SkillRegistry
 from tests.engine_support import FakeEmbedding as FakeEmbedding
 from tests.engine_support import FakeLLM as FakeLLM
+
+
+@pytest.fixture(autouse=True)
+def _permission_level(monkeypatch):
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
+
+
+def _superuser_registry():
+    return SkillRegistry(permission_checker=PermissionChecker(superusers={"1"}))
+
 
 # ==========================================================================
 # REVIEW-a604023..679c9b3 M：facts 进 system prompt 前打散围栏
@@ -66,7 +77,7 @@ class TestSearchResultFence:
                 {"choices": [{"message": {"content": "好的"}}]},
             ]
         )
-        skills = SkillRegistry()
+        skills = _superuser_registry()
         engine = AgentEngine(llm, skills, InMemoryMemoryStore())
 
         async def search_web(query="", max_results=None):
@@ -93,7 +104,7 @@ class TestSearchResultFence:
                 {"choices": [{"message": {"content": "好的"}}]},
             ]
         )
-        skills = SkillRegistry()
+        skills = _superuser_registry()
         engine = AgentEngine(llm, skills, InMemoryMemoryStore())
 
         async def search_multi(queries=None):
@@ -117,7 +128,7 @@ class TestSearchResultFence:
                 {"choices": [{"message": {"content": "好的"}}]},
             ]
         )
-        skills = SkillRegistry()
+        skills = _superuser_registry()
         engine = AgentEngine(llm, skills, InMemoryMemoryStore())
 
         async def calc(expr=""):
@@ -144,7 +155,7 @@ class TestSearchResultFence:
                 {"choices": [{"message": {"content": "好的"}}]},
             ]
         )
-        skills = SkillRegistry()
+        skills = _superuser_registry()
         engine = AgentEngine(llm, skills, InMemoryMemoryStore())
 
         async def ssh_run(alias="", action=""):
@@ -201,7 +212,7 @@ class TestSearchResultFence:
                 {"choices": [{"message": {"content": "好的"}}]},
             ]
         )
-        skills = SkillRegistry()
+        skills = _superuser_registry()
         engine = AgentEngine(llm, skills, InMemoryMemoryStore())
 
         async def external_output(**_kw):
@@ -436,7 +447,7 @@ class TestToolResultStorageFence:
             ]
         }
         llm = FakeLLM([step, {"choices": [{"message": {"content": "好的"}}]}])
-        registry = SkillRegistry()
+        registry = _superuser_registry()
         memory = InMemoryMemoryStore()
         engine = AgentEngine(llm, registry, memory)
 

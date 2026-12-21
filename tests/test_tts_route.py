@@ -113,14 +113,14 @@ class TestRegistration:
 
 class TestAcl:
     @staticmethod
-    def _registry(service, monkeypatch, *, superusers=None, groups=None):
+    def _registry(service, monkeypatch, *, superusers=None, allowed_groups=None):
         monkeypatch.setattr(tr, "get_tts_service", lambda: service)
         monkeypatch.setattr(
             tr, "is_superuser_id", lambda uid: uid in (superusers or set())
         )
         checker = PermissionChecker(
             superusers=set(superusers or set()),
-            group_skills={key: set(value) for key, value in (groups or {}).items()},
+            allowed_groups=set(allowed_groups or set()),
         )
         registry = SkillRegistry(checker)
         tr.register_tts_skill(registry)
@@ -131,7 +131,12 @@ class TestAcl:
         service = _FakeService()
         monkeypatch.setattr(tr, "load_config", lambda: _config(tmp_path))
         monkeypatch.setattr(tr, "_missing_deps", lambda: [])
-        registry = self._registry(service, monkeypatch, groups={"456": {tr.SKILL_NAME}})
+        registry = self._registry(
+            service,
+            monkeypatch,
+            superusers={"123"},
+            allowed_groups={"456"},
+        )
         result = await registry.execute(
             tr.SKILL_NAME, user_id="123", group_id="456", text="你好"
         )
@@ -144,6 +149,20 @@ class TestAcl:
                 "config": _config(tmp_path),
             }
         ]
+
+    @pytest.mark.asyncio
+    async def test_group_grant_cannot_open_restricted_for_non_superuser(
+        self, monkeypatch, tmp_path
+    ):
+        service = _FakeService()
+        monkeypatch.setattr(tr, "load_config", lambda: _config(tmp_path))
+        monkeypatch.setattr(tr, "_missing_deps", lambda: [])
+        registry = self._registry(service, monkeypatch, allowed_groups={"456"})
+        result = await registry.execute(
+            tr.SKILL_NAME, user_id="123", group_id="456", text="你好"
+        )
+        assert result == "Error: unknown skill text_to_speech"
+        assert service.calls == []
 
     @pytest.mark.asyncio
     async def test_private_superuser_can_execute(self, monkeypatch, tmp_path):
@@ -189,7 +208,9 @@ class TestAcl:
         service = _FakeService()
         monkeypatch.setattr(tr, "load_config", lambda: _config(tmp_path))
         monkeypatch.setattr(tr, "_missing_deps", lambda: [])
-        registry = self._registry(service, monkeypatch, superusers={"123"})
+        registry = self._registry(
+            service, monkeypatch, superusers={"123"}, allowed_groups={"789"}
+        )
         result = await registry.execute(
             tr.SKILL_NAME, user_id="123", group_id="789", text="你好"
         )
@@ -204,7 +225,9 @@ class TestAcl:
         cfg = _config(tmp_path, allowed_groups=frozenset())
         monkeypatch.setattr(tr, "load_config", lambda: cfg)
         monkeypatch.setattr(tr, "_missing_deps", lambda: [])
-        registry = self._registry(service, monkeypatch, superusers={"123"})
+        registry = self._registry(
+            service, monkeypatch, superusers={"123"}, allowed_groups={"456"}
+        )
         result = await registry.execute(
             tr.SKILL_NAME, user_id="123", group_id="456", text="你好"
         )
@@ -222,7 +245,7 @@ class TestAcl:
             service,
             monkeypatch,
             superusers={"123"},
-            groups={"456": {tr.SKILL_NAME}},
+            allowed_groups={"456"},
         )
         result = await registry.execute(
             tr.SKILL_NAME,

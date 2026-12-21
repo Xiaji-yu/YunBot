@@ -68,7 +68,7 @@ def _load_font(size: int):
     return None
 
 
-def render_help_image() -> bytes | None:
+def render_help_image(sections=None, footer: str | None = None) -> bytes | None:
     """渲染帮助菜单卡片，返回 PNG 字节。
 
     未开启、缺 Pillow、缺中文字体时返回 None，调用方退回纯文本；渲染主体
@@ -84,13 +84,18 @@ def render_help_image() -> bytes | None:
         return None
 
     try:
-        return _render(Image, ImageDraw)
+        return _render(
+            Image,
+            ImageDraw,
+            _SECTIONS if sections is None else sections,
+            _FOOTER if footer is None else footer,
+        )
     except Exception:
         # 字体加载成功但绘制/编码阶段仍可能失败（如极端内存、Pillow 版本差异）
         return None
 
 
-def _render(Image, ImageDraw) -> bytes | None:
+def _render(Image, ImageDraw, sections, footer) -> bytes | None:
     from agentcore.render.branding import draw_brand_label
     from agentcore.render.style import (
         INK,
@@ -125,7 +130,7 @@ def _render(Image, ImageDraw) -> bytes | None:
 
     height = pad + brand_h + scale_px(10, s) + title_h + scale_px(12, s) + hatch_h
     height += scale_px(22, s)
-    for _, rows in _SECTIONS:
+    for _, rows in sections:
         height += head_h + row_h * len(rows) + sec_gap
     height += scale_px(14, s) + scale_px(28, s) + pad
 
@@ -163,7 +168,7 @@ def _render(Image, ImageDraw) -> bytes | None:
     )
 
     y = hatch_y + hatch_h + scale_px(22, s)
-    for head, rows in _SECTIONS:
+    for head, rows in sections:
         # 节头：墨色标题 + 1px 墨线下划（web .sec-head 的 border-bottom）
         draw.text((pad, y), head, font=head_f, fill=INK)
         draw.line(
@@ -201,7 +206,7 @@ def _render(Image, ImageDraw) -> bytes | None:
             y += row_h
         y += sec_gap
 
-    draw.text((pad, height - pad - scale_px(28, s)), _FOOTER, font=small_f, fill=MUTED)
+    draw.text((pad, height - pad - scale_px(28, s)), footer, font=small_f, fill=MUTED)
 
     buf = io.BytesIO()
     img.save(buf, format="PNG")

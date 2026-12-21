@@ -1688,6 +1688,31 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         cluster="outbound",
     ),
     EnvSpec(
+        "AGENT_SELF_MESSAGE_CAPACITY",
+        "int",
+        "出站投递",
+        "自身消息台账容量",
+        "自身成功消息撤回台账的最大条数（正整数，默认 2048）；超出后淘汰最旧记录。"
+        "仅内存，重启清零；脏值或非正值由读取端回退默认值",
+        "2048",
+        live=True,
+        min_value=1,
+        cluster="outbound",
+    ),
+    EnvSpec(
+        "AGENT_SELF_MESSAGE_TTL",
+        "float",
+        "出站投递",
+        "自身消息台账 TTL",
+        "自身成功消息撤回台账的条目保留秒数（默认 600，须为正数）；"
+        "仅记录 self_id/kind/target/message_id/ttl，不存正文。仅内存，重启清零；"
+        "脏值、非有限值或非正值由读取端回退默认值",
+        "600",
+        live=True,
+        min_value=0.0,
+        cluster="outbound",
+    ),
+    EnvSpec(
         "AGENT_DEBOUNCE_MAX_PARTS",
         "int",
         "消息路由",
@@ -1965,9 +1990,9 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         "csv",
         "权限",
         "群内额外只读技能",
-        "群聊里 superuser 额外可见的**只读**工具名（逗号分隔，如 system_status）。"
-        "默认空 = 群内只能看到访客面；写进这里的非只读或未知技能会被忽略并告警。"
-        "agentcore 管理员工具（fs_*/run_command 等）**不受影响**，永远不给群聊",
+        "只加开已注册的 public 且 read_only 技能（逗号分隔，如 self_capabilities）。"
+        "非只读或未知技能会被忽略并告警；它不是用户白名单，不突破 ALLOWED_GROUPS，"
+        "也不给普通群成员新增授权。superuser 群聊仍受 ALLOWED_GROUPS 限制",
         "",
         writable=False,
         cluster="advanced",
@@ -2550,7 +2575,7 @@ _DANGER: dict[str, str] = {
     "ALLOWED_GROUPS": "群准入白名单；写错会让群静默失联（未授权只记日志、不回话）。",
     "BLOCKED_USERS": "用户黑名单；写错会静默拒绝正常用户（superuser 豁免）。",
     "AGENT_PERMISSION_LEVEL": "high 会开放 run_shell（任意命令执行）；low 会关闭写工作区等管理员动作。",
-    "AGENT_GROUP_EXTRA_SKILLS": "群聊额外开放的技能；写错会让群成员看到本应仅私聊可用的技能。",
+    "AGENT_GROUP_EXTRA_SKILLS": "只加开 public 且 read_only 技能；非只读/未知忽略并告警。不是用户白名单，不突破 ALLOWED_GROUPS。",
     # —— 启动与连接 ——
     "DRIVER": _STARTUP_WARN,
     "HOST": _STARTUP_WARN,

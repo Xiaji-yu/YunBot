@@ -10,7 +10,7 @@
 |---|---|---|---|
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | **必配**（全局） | 示例值为占位符 | 对话与判定所用模型（OpenAI 兼容） |
 | `DATABASE_URL` | **必配**（全局） | 留空 = 内存模式，重启清零 | 会话与消息持久化 |
-| `ALLOWED_GROUPS` | **必配**（群聊） | 空 = 所有群不响应 | 群白名单，fail-closed |
+| `ALLOWED_GROUPS` | **必配**（superuser 群聊） | 空 = 所有群不响应 | 现有群白名单，fail-closed；不是用户白名单，普通群成员命中也不能进入 agent |
 | `ONEBOT_ONEV11_ACCESS_TOKEN` | **必配**（协议端启用鉴权时） | 空 | 反向 WS 鉴权 |
 | `AGENT_WAKE_WORDS` | 选配 | 空（`.env.example` 随附 `小助手,助手`） | 群聊唤醒词（与 @机器人 等效）；不配 = 群聊只能 @机器人 |
 | `BLOCKED_USERS` | 选配 | 空 | 用户黑名单（命中静默拒绝） |
@@ -23,6 +23,7 @@
 | `AGENT_IMAGE_HOSTS` / `AGENT_IMAGE_ALLOW_ANY_HOST` | 选配 | 常见图床 / `0` | 图片下载域名白名单 |
 | `AGENT_REPLY_SINGLE_MAX` / `_MERGE_SEGMENTS` / `_FORWARD` / `_FORWARD_MAX` / `_FORWARD_MAX_NODES` / `_FILE_IN_GROUP` | 选配 | `100` / `3` / `1` / `1500` / `30` / `1` | 长回复分层投递阈值 |
 | `AGENT_OUTBOUND_MIN_INTERVAL` / `_GLOBAL_MIN_INTERVAL` / `_PER_MIN` / `_MAX_WAIT` / `_MAX_TARGETS` | 选配 | `1.0` / `0.4` / `20` / `10` / `4096` | 出站节流 |
+| `AGENT_SELF_MESSAGE_TTL` / `AGENT_SELF_MESSAGE_CAPACITY` | 选配 | `600` / `2048` | 自身成功消息撤回台账的保留秒数 / 最大条数；仅内存，重启清零 |
 | `AGENT_TABLE_TO_IMAGE` | 选配 | `1` | 表格渲染为图片 |
 | `AGENT_RENDER_FONT_SCALE` | 选配 | `1.0` | 渲染图字号倍率（1.0 标准 / 1.25 大 / 1.5 特大，重启生效） |
 | `AGENT_BOT_NICKNAME` | 选配 | `助手` | 合并转发显示名 + 渲染图片左上角署名 |
@@ -31,8 +32,13 @@
 
 ## 消息路由规则
 
-- **私聊**：直接对话，无需任何前缀
-- **群聊**：只有两种方式进入处理——**命中自定义唤醒词** 或 **@机器人**
+- **私聊**：无需前缀；agent 只面向 `SUPERUSERS`，普通用户私聊不可用。
+  superuser 私聊可用且不受 `ALLOWED_GROUPS` 限制
+- **群聊**：可命中**自定义唤醒词**或 **@机器人**，但 agent 入口只允许
+  superuser，且群号必须命中现有 `ALLOWED_GROUPS`。普通群成员即使命中群白名单
+  也不能进入 agent；不存在普通用户白名单。
+  superuser 群内 high 档只读上限（保留 medium 命令）、medium 档可执行命令，
+  详见[工具与权限](features-skills.md)「入口、群白名单与三道门禁」
   （防抖合并/图片记忆等特性在群里同样受此限制，见「消息防抖」一节）
 - **用户黑名单**：在 `.env` 中设置 `BLOCKED_USERS=123456,234567`（逗号分隔 QQ 号），
   命中者**所有入口**（主聊天、管理指令等全部 `is_allowed` 门）一律拒绝且**静默**——
@@ -40,11 +46,18 @@
   `SUPERUSERS` 豁免（主人永远可用，防误拉黑把自己锁死）。留空 = 不启用；
   启动时读取，改后需重启进程。非黑名单的越界消息（不在白名单群/非 superuser 私聊）
   仍按原样回复「你没有权限使用这个功能。」
+- **QQ 命令**：全部只面向 `SUPERUSERS`，包括 `/help` 等 low 只读命令；
+  普通群成员即使命中 `ALLOWED_GROUPS` 也一律拒绝（黑名单静默）。
+  superuser 私聊按 `AGENT_PERMISSION_LEVEL`，群内必须命中 `ALLOWED_GROUPS`；
+  `ALLOWED_GROUPS` 仅决定 superuser 的群准入，不是用户白名单。
+  superuser 群内 high 只读（保留 medium 可执行命令）、medium 可执行命令；
+  high 专属写权限不开放。low 为纯只读。
 - **管理指令**：`/help`（发「帮助」/ `/aihelp` 同效，返回图片版指令菜单）、`/reset`、`/status`、
   `/skills`、`/kb`、`/usage`、`/push`、`/growth`、`/model`、`/reboot`、`/export`，以及 skill 管理命令
   `/skill catalog|install|list|uninstall|info`
   （群聊中带 `/` 前缀即可触发，**无需**先 @机器人 或带唤醒词——`on_command`
-  只做命令名匹配；ACL 仍会校验群白名单与黑名单，未授权群静默不理）；
+  只做命令名匹配；门禁仍会校验 superuser 身份、群白名单、级别与黑名单，
+  未授权请求统一拒绝，黑名单静默）；
   发「帮助」会返回**图片版指令菜单**（Pillow 渲染，失败自动退回文本，`AGENT_HELP_IMAGE=0` 可关闭）。
   图片渲染默认使用仓库内置的**屏显臻宋**（`data/fonts/屏显臻宋-瘦金风格.ttf`，2026-10-31
   起为项目默认字体，源自 xiaji-home 同款），其字面缺 ▲▼°/假名等符号，动态文本
@@ -80,6 +93,55 @@
   配置了也不会生效；需要类似效果请在 `AGENT_WAKE_WORDS` 里把 `ai` 列为唤醒词
 - **戳一戳**（notice，不是消息）：**不**走上面这套路由与防抖，也不进 LLM/历史；
   戳 bot 直接回一张本机概览图——范围与门槛见 [features-interaction.md](features-interaction.md) 的「本机概览（戳一戳出图）」一节
+
+## NoneBot 消息管理
+
+以下管理能力只面向 `SUPERUSERS`：agent 入口与 QQ 命令都先做 superuser 校验，
+普通用户不会获得这些工具。superuser 私聊可用；群内还要求当前群命中
+`ALLOWED_GROUPS`，并按命令/工具权限执行：high 只读、medium 可执行、low 纯只读，
+不开放 high 专属写权限。工具自身不接收模型传入的 bot、用户、群号，均绑定当前轮身份。
+
+- **`qq_recall_own`（撤回自身消息）**：只接受**当前 bot 在本会话成功发出、且仍在本进程
+  台账内**的 `message_id`，按 bot 的 `self_id` 与私聊/群会话联合匹配，不能撤回其他账号、
+  其他会话或bot 未成功投递的消息。台账默认保留 600 秒、最多 2048 条，仅内存，重启清零；
+  可用 `AGENT_SELF_MESSAGE_TTL`（秒）与 `AGENT_SELF_MESSAGE_CAPACITY`（条数）调整。
+  **`file_id` 不是 `message_id`，不能拿来撤回**；协议端只返回 `file_id`、拿不到
+  `message_id` 的投递不支持撤回。撤回超时或结果不确定时返回 `uncertain`，不重试、不声称成功。
+- **`qq_recall_group_member`（撤回群成员消息）**：仅 superuser 在 `ALLOWED_GROUPS` 内的
+  当前群使用。必须先用 `get_msg` 回查，确认是**同群的普通成员消息**（不是bot 自己、
+  不是私聊/其他群消息），才调用 `delete_msg`；查不到或身份不符不会删除。
+  回查/删除超时或结果不确定时返回 `uncertain`，不重试、不声称成功。
+- **`qq_group_file_list` / `qq_group_file_get` / `qq_group_file_download`（群文件）**：
+  仅 superuser 在 `ALLOWED_GROUPS` 内的当前群使用；`file_id` 应来自**本群文件列举**结果。
+  列举与获取声明为只读，下载会写本地文件。已知属于其他群的 `file_id` 硬拒绝；本地未知的
+  `file_id` 会先调用当前群文件列表确认，确认不存在则不调用下载地址 API。获取下载地址
+  本身也以当前群为作用域，协议端不支持时如实返回错误，不编造下载地址。
+  下载默认落入 `AGENT_DOC_DIR/group-files/<group_id>/<safe_filename>`，不同群同名文件隔离，
+  返回本地路径；下载 URL 一律视为不可信内容，
+  复用文档下载的 SSRF 防护、DNS pinning、大小与超时限制，文件名拒绝路径穿越。
+  下载失败或超时不重试，结果不确定时返回 `uncertain`。
+- **QQ 空间（SnowLuma）**：生产协议端 SnowLuma `1.14.15-node` 源码确认支持
+  OneBot 自定义 action `get_qzone_msg_list`、`get_qzone_feeds`、`send_qzone_msg`、
+  `delete_qzone_msg`、`set_qzone_msg_right`（及 like/unlike/comment/set_qzone_ban）。
+  本版只接入下列 superuser 技能，不暴露其余 action：
+  - **`qq_zone_probe`（能力探测，只读/low）**：调用 `get_qzone_msg_list(pos=0, num=1)`
+    做真实只读探测；成功返回 `ok` + `supported=true`。该 SnowLuma 版本**不支持
+    `get_qzone_profile`**，本版不调用它，避免把旧版的固定 `unsupported` 当成现状。
+  - **`qq_zone_list`（列举，只读/low）**：`get_qzone_msg_list`，`pos` 为 `>=0` 整数
+    （默认 0），`num` 为 1–100 整数（默认 20）。
+  - **`qq_zone_send`（发纯文字，写/medium）**：`send_qzone_msg`，仅接受非空字符串
+    `content`；**本版仅支持纯文字，不接受 `images` / `target_uins`**，不引入任意 URL、
+    文件路径或权限名单。`ugc_right` 枚举 `1/4/16/64/128`，默认 **64 = 仅自己可见**
+    （安全默认）；成功返回协议端的 `tid` / `time`。
+  - **`qq_zone_delete`（删除，写/medium）**：`delete_qzone_msg`，接受非空字符串 `tid`，
+    用于测试清理/管理。
+  - 全部技能 `permission=superuser`、schema `additionalProperties=false`，bot 只从
+    当前轮 `RoundContext` 取；群内 low 纯只读、medium 可写，沿用现有 registry 策略
+    （不开放 `min_level=high` 的专属写技能）。
+  - **风控与不重试**：空间写操作每次调用只发一次；超时/断连等无法确认送达时返回
+    `uncertain`，**不重试、不声称成功**。未知 action / 协议端不支持返回 `unsupported`，
+    技能降级为不可用，不得改用其他发送路径绕过；其他异常同样不会伪称成功。
+    日志只记 action 与异常类型，不记录正文等参数内容。
 
 ## 消息防抖
 
