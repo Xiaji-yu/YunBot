@@ -4,6 +4,80 @@ from agentcore.skills.permissions import PermissionChecker
 from agentcore.skills.registry import SkillRegistry
 
 
+@pytest.mark.asyncio
+async def test_public_read_only_skills_visible_to_ordinary_group_member(monkeypatch):
+    """M15：真实 checker 下普通白名单群 low 成员能看能调公开只读能力。"""
+    from agentcore.skills.doc_skills import register_doc_skills
+    from agentcore.skills.llm_info import register_llm_info_skills
+
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "low")
+    monkeypatch.setenv("SUPERUSERS", "111")
+    monkeypatch.setenv("ALLOWED_GROUPS", "123")
+    reg = SkillRegistry(PermissionChecker(superusers={"111"}, allowed_groups={"123"}))
+
+    class _LLM:
+        def model_status(self):
+            return {"active": "test-model"}
+
+    register_llm_info_skills(reg, _LLM())
+    register_doc_skills(reg)
+    for name in ("current_model", "doc_list", "doc_read"):
+        assert reg.skills[name].read_only is True
+    names = {s["function"]["name"] for s in reg.get_schemas("222", "123")}
+    assert {"current_model", "doc_list", "doc_read"} <= names
+    assert "test-model" in await reg.execute(
+        "current_model", user_id="222", group_id="123"
+    )
+    assert "没有上传" in await reg.execute("doc_list", user_id="222", group_id="123")
+    # 普通用户私聊仍不可见、不可调。
+    assert "current_model" not in {
+        s["function"]["name"] for s in reg.get_schemas("222")
+    }
+    assert "unknown skill" in await reg.execute("current_model", user_id="222")
+
+
+@pytest.mark.asyncio
+async def test_guest_public_prompt_is_read_only_and_group_visible(monkeypatch):
+    """M15：guest public prompt 只调 LLM、无写入能力，应给普通群 low 成员可见。"""
+    from agentcore.skills.manifest import SkillManifest
+
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "low")
+    reg = SkillRegistry(PermissionChecker(superusers={"111"}, allowed_groups={"123"}))
+    reg.install(
+        SkillManifest(
+            name="guest_prompt",
+            description="x",
+            prompt="y",
+            permission="public",
+            guest=True,
+        )
+    )
+    assert reg.skills["guest_prompt"].read_only is True
+    assert "guest_prompt" in {
+        s["function"]["name"] for s in reg.get_schemas("222", "123")
+    }
+
+    class _LLM:
+        async def chat(self, messages, tools=None):
+            assert tools is None
+            return {"choices": [{"message": {"content": "prompt-ok"}}]}
+
+    import importlib
+
+    registry_module = importlib.import_module("agentcore.skills.registry")
+    monkeypatch.setattr(registry_module, "get_shared_llm_client", lambda: _LLM())
+    out = await reg.execute("guest_prompt", user_id="222", group_id="123")
+    assert out == "prompt-ok"
+    # 非 guest 的安装型技能不能借只读声明穿透 sessions 轴。
+    reg.install(SkillManifest(name="private_prompt", description="x", prompt="y"))
+    assert "private_prompt" not in {
+        s["function"]["name"] for s in reg.get_schemas("222", "123")
+    }
+    assert "private_prompt" not in {
+        s["function"]["name"] for s in reg.get_schemas("222")
+    }
+
+
 def test_config_yaml_has_no_permissions_section():
     """P0 回归锁：config.yaml 不再提供 skills.permissions 段。
 

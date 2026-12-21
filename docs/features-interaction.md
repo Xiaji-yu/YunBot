@@ -559,7 +559,8 @@ Web 导入条目）——
 
 **重启（`/api/reboot`，默认关闭）**：设置 tab「受控写入」面板底部「重启」按钮——
 与写面同门禁（`AGENT_WEB_WRITE=1` + CIDR）+ 浏览器内两段确认；服务端先跑
-`lifecycle.shutdown_agent`（防抖 flush → 存储 aclose，幂等）再执行重启，期间bot
+`lifecycle.shutdown_agent`（防抖 flush → 存储 aclose；同进程双 hook 共享预算与报告，
+标准步骤幂等）再执行重启，期间bot
 不应答。策略链（每步失败自动退下一步）：`AGENT_REBOOT_CMD`（白名单 argv：
 systemctl/docker/supervisorctl/service）> 进程内自替换 > 退出等 supervisor
 拉起。进程内自替换是 `os.execve` + **出生环境快照**（`agentcore/env_snapshot.py`：

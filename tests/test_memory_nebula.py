@@ -151,7 +151,7 @@ class TestLayout:
         assert all(c["shown"] == 1 for _, c in users)
         expected = {}
         for row in inventory()["users"]["by_user"]:
-            h = hashlib.blake2b(row["key"].encode(), digest_size=8).hexdigest()[:4]
+            h = hashlib.blake2b(row["key"].encode(), digest_size=8).hexdigest()[:8]
             expected["用户 #" + h] = row["token"]
         for cid, user_cluster in users:
             match = next(c for c in facts if c["label"] == user_cluster["label"])
@@ -232,8 +232,103 @@ class TestLayout:
         assert d["clusters"] == []
         assert [t["count"] for t in d["tiers"]] == [0, 0, 0, 0]
 
+    def test_user_labels_do_not_hide_other_users_facts(self):
+        """L1：4 位短哈希碰撞时，用户恒星不得再吞掉另一用户的事实恒星。"""
+        inv = inventory(
+            facts={
+                "total": 2,
+                "by_user": [
+                    {"key": "100075", "count": 1, "ids": [1]},
+                    {"key": "100372", "count": 1, "ids": [2]},
+                ],
+            },
+            users={
+                "total": 2,
+                "by_user": [
+                    {
+                        "key": "100075",
+                        "token": "t" * 16,
+                        "facts": 1,
+                        "sessions": 0,
+                        "messages": 0,
+                        "chat_count": 0,
+                        "has_persona": False,
+                        "has_growth": False,
+                    },
+                    {
+                        "key": "100372",
+                        "token": "z" * 16,
+                        "facts": 1,
+                        "sessions": 0,
+                        "messages": 0,
+                        "chat_count": 0,
+                        "has_persona": False,
+                        "has_growth": False,
+                    },
+                ],
+            },
+        )
+        d = build_payload(inv, generated_at=1.0)
+        facts = [c for c in d["clusters"] if c["tier"] == 0]
+        users = [c for c in d["clusters"] if c["tier"] == 3]
+        assert len(users) == 2
+        assert facts[0]["label"] != facts[1]["label"], "两个用户的标签仍碰撞"
+
+    def test_user_core_top_n_is_deterministic_and_keeps_totals(self):
+        """L5：核心星有界；总数不截断，按记忆量降序、同量按 key 稳定排序。"""
+        rows = [
+            {
+                "key": f"u{i:04d}",
+                "token": f"token-{i}",
+                "facts": i % 3,
+                "sessions": 0,
+                "messages": 0,
+                "chat_count": 0,
+                "has_persona": False,
+                "has_growth": False,
+            }
+            for i in range(2000)
+        ]
+        inv = inventory(
+            facts={"total": 0, "by_user": []},
+            sessions={"total": 0, "by_session": []},
+            messages={"total": 0},
+            users={"total": 2000, "by_user": rows},
+            user_state=0,
+        )
+        d = build_payload(inv, generated_at=1.0)
+        cores = [c for c in d["clusters"] if c["tier"] == 3]
+        assert len(cores) == 512
+        assert sum(1 for p in d["points"] if p[3] == 3) == 512
+        assert d["tiers"][3]["count"] == 2000
+        assert d["tiers"][3]["shown"] == 512
+        assert d["db"]["users"] == 2000
+        ranked = sorted(rows, key=lambda r: (-r["facts"], r["key"]))[:512]
+        expected = [r["key"] for r in ranked]
+        assert [c["label"] for c in cores] == [
+            "用户 #" + hashlib.blake2b(key.encode(), digest_size=8).hexdigest()[:8]
+            for key in expected
+        ]
+        assert [c["size"] for c in cores] == [max(1, r["facts"]) for r in ranked]
+        assert d["sampling"]["user_core_shown"] == 512
+        assert d["sampling"]["user_core_total"] == 2000
+        assert d["sampling"]["user_core_limit"] == 512
+        reversed_inv = {
+            **inv,
+            "users": {"total": 2000, "by_user": list(reversed(rows))},
+        }
+        assert (
+            build_payload(reversed_inv, generated_at=1.0)["clusters"] == d["clusters"]
+        )
+        small = build_payload(inv, generated_at=1.0, user_core_limit=3)
+        assert [c["label"] for c in small["clusters"] if c["tier"] == 3] == [
+            c["label"] for c in cores[:3]
+        ]
+        assert small["tiers"][3]["count"] == 2000
+        assert small["db"]["users"] == 2000
+
     def test_labels_never_contain_raw_user_id(self):
-        """用户 QQ 号不能直接上图：标签只留不可逆的 4 位哈希前缀。"""
+        """用户 QQ 号不能直接上图：标签只留不可逆的 8 位哈希前缀。"""
         inv = inventory(
             facts={
                 "total": 1,
@@ -388,6 +483,20 @@ class TestInventory:
         assert short["persona_growth"] == "关系逐渐亲近"[:2]
         assert await store.nebula_item("user", "not-a-token") is None
         assert await store.nebula_item("fact", "not-an-int") is None
+
+    @pytest.mark.asyncio
+    async def test_user_core_limit_does_not_hide_user_detail(self):
+        """L5：未上屏核心星的详情仍可读，Top N 不是数据删除。"""
+        store = InMemoryMemoryStore()
+        for i in range(5):
+            await store.bump_chat_count(f"u{i}")
+        inv = await store.nebula_inventory()
+        d = build_payload(inv, generated_at=1.0, user_core_limit=2)
+        assert d["db"]["users"] == 5
+        last = inv["users"]["by_user"][-1]
+        detail = await store.nebula_item("user", last["token"])
+        assert detail is not None and detail["user_id"] == last["key"]
+        assert detail["chat_count"] == 1
 
     @pytest.mark.asyncio
     async def test_layout_from_memory_store_keeps_all_sources(self):

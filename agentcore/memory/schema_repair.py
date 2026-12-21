@@ -80,6 +80,7 @@ async def _ensure_vector_dim(
     allow_destructive: bool | None = None,
     dim_verified: bool = False,
     blocked: list[str] | None = None,
+    skipped: list[dict] | None = None,
 ) -> bool:
     """维度不一致时按开关 TRUNCATE+ALTER；返回是否真的改过列类型。
 
@@ -88,6 +89,8 @@ async def _ensure_vector_dim(
     不可逆且热更后无法回退。因此即使 ``allow_destructive`` 放行，只要维度
     未证实就拒绝该表的 vector DDL（TRUNCATE/ALTER），并把表名记入
     ``blocked`` 回报调用方；此前已执行的去重/唯一索引修复不受影响。
+    未授权破坏性操作时，把维度不匹配记入 ``skipped``（与「未证实被拒」区分），
+    供 CLI 非零退出并明确告知 schema 仍未对齐。
     """
     if allow_destructive is None:
         allow_destructive = _vector_migration_enabled()
@@ -111,6 +114,10 @@ async def _ensure_vector_dim(
             cur,
             dim,
         )
+        if skipped is not None:
+            skipped.append(
+                {"table": table, "current_dim": cur, "expected_dim": int(dim)}
+            )
         return False
     if not dim_verified:
         logger.error(
@@ -292,6 +299,7 @@ async def repair_schema(
                     "facts_unique_index_ok": False,
                     "vector_migrated": [],
                     "vector_blocked": [],
+                    "vector_skipped": [],
                     "hnsw_failed": 0,
                     "skipped": True,
                 }
@@ -314,6 +322,7 @@ async def repair_schema(
 
                 vector_migrated: list[str] = []
                 vector_blocked: list[str] = []
+                vector_skipped: list[dict] = []
                 for table in ("facts", "kb_chunks"):
                     if await _ensure_vector_dim(
                         conn,
@@ -322,6 +331,7 @@ async def repair_schema(
                         allow_destructive=allow_destructive,
                         dim_verified=dim_verified,
                         blocked=vector_blocked,
+                        skipped=vector_skipped,
                     ):
                         vector_migrated.append(table)
 
@@ -350,6 +360,7 @@ async def repair_schema(
         "facts_unique_index_ok": facts_unique_index_ok,
         "vector_migrated": vector_migrated,
         "vector_blocked": vector_blocked,
+        "vector_skipped": vector_skipped,
         "hnsw_failed": hnsw_failed,
         "skipped": False,
     }

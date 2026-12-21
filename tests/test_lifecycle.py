@@ -219,13 +219,75 @@ class TestShutdownOrder:
 
     @pytest.mark.asyncio
     async def test_idempotent_second_call(self):
+        """M2：同一事件循环内两个 shutdown hook 共享预算/报告，不重复标准步骤。"""
         from plugins.qq_agent_adapter.lifecycle import shutdown_agent
 
         order: list[str] = []
         deb, mem = _Recorder("deb", order), _Recorder("mem", order)
         await shutdown_agent(debouncer=deb, memory=mem)
         await shutdown_agent(debouncer=deb, memory=mem)
-        assert order == ["deb:flush", "mem:aclose", "deb:flush", "mem:aclose"]
+        assert order == ["deb:flush", "mem:aclose"]
+
+    @pytest.mark.asyncio
+    async def test_two_hooks_share_budget_and_report(self, monkeypatch, tmp_path):
+        """M2：双 hook 不各建完整预算，报告保留两轮步骤。"""
+        import time
+
+        from plugins.qq_agent_adapter.lifecycle import shutdown_agent
+
+        report = tmp_path / "shutdown.json"
+        monkeypatch.setenv("AGENT_SHUTDOWN_REPORT", str(report))
+
+        class SlowScheduler:
+            async def drain(self, timeout):
+                await asyncio.sleep(0.15)
+
+        closed: list[str] = []
+
+        async def first_closer():
+            await asyncio.sleep(0.01)
+            closed.append("first")
+
+        async def second_closer():
+            await asyncio.sleep(0.01)
+            closed.append("second")
+
+        started = time.monotonic()
+        await shutdown_agent(
+            scheduler=SlowScheduler(),
+            extra_closers=(first_closer,),
+            budget=0.2,
+            close_reserve=0.1,
+        )
+        await shutdown_agent(
+            extra_closers=(second_closer,), budget=0.2, close_reserve=0.1
+        )
+        elapsed = time.monotonic() - started
+
+        payload = json.loads(report.read_text(encoding="utf-8"))
+        labels = [step["label"] for step in payload["steps"]]
+        assert "scheduler.drain" in labels
+        assert any(label.startswith("extra.aclose") for label in labels)
+        assert elapsed < 0.29, f"双 hook 总耗时 {elapsed:.3f}s 超过共享预算"
+        assert closed == ["first", "second"]
+
+    @pytest.mark.asyncio
+    async def test_invalid_report_path_does_not_block_cleanup(self, monkeypatch):
+        """M3：诊断报告路径解析失败只能禁用报告，不能跳过全部 closer。"""
+        import plugins.qq_agent_adapter.lifecycle as lc
+
+        def bad_path():
+            raise RuntimeError("no such user")
+
+        monkeypatch.setattr(lc, "_report_path", bad_path)
+        closed: list[str] = []
+
+        class FakeMemory:
+            async def aclose(self):
+                closed.append("memory")
+
+        await shutdown_agent(memory=FakeMemory(), budget=1.0)
+        assert closed == ["memory"]
 
     @pytest.mark.asyncio
     async def test_none_objects_are_noop(self):
@@ -288,6 +350,26 @@ class TestShutdownFlushDeadline:
             debouncer=FakeDebouncer(), memory=FakeMemory(), scheduler=None
         )
         assert flushed == [5.0] and closed == ["memory"]
+
+    @pytest.mark.asyncio
+    async def test_zero_budget_never_passes_none_to_scheduler(self, monkeypatch):
+        """M5：0=不限时不能把 timeout=None 传给要求有限数值的 scheduler。"""
+        seen: list[float | None] = []
+        closed: list[str] = []
+
+        class FakeScheduler:
+            async def drain(self, timeout):
+                seen.append(timeout)
+                await asyncio.sleep(0.2)
+
+        class FakeMemory:
+            async def aclose(self):
+                closed.append("memory")
+
+        monkeypatch.setenv("AGENT_SHUTDOWN_FLUSH_TIMEOUT", "0")
+        await shutdown_agent(scheduler=FakeScheduler(), memory=FakeMemory(), budget=0)
+        assert None not in seen
+        assert closed == ["memory"]
 
     @pytest.mark.asyncio
     async def test_zero_timeout_and_zero_budget_means_unlimited_legacy(
@@ -547,6 +629,8 @@ class TestInitMemoryFallback:
         monkeypatch.setattr("agentcore.memory.store.PgMemoryStore", FakePg)
         memory = await _init_memory("postgresql://x", dim=64)
         assert isinstance(memory, InMemoryMemoryStore)
+        assert memory.db_url == "postgresql://x", "M6：降级必须保留已配置 DB 标记"
+        assert memory.db_mode == "memory-fallback"
         assert closed == [1], "回退前必须 aclose 失败的 PG 存储"
 
     @pytest.mark.asyncio

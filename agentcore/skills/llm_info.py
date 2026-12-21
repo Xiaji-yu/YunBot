@@ -38,6 +38,7 @@ def register_llm_info_skills(registry: SkillRegistry, llm) -> None:
             "required": [],
         },
         permission="public",
+        read_only=True,
     )
     async def current_model_skill() -> str:
         try:

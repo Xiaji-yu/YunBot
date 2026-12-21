@@ -848,6 +848,28 @@ async def test_session_summary_watermark_is_monotonic(store):
 
 
 @pytest.mark.asyncio
+async def test_reset_chat_count_does_not_create_unknown_user(store):
+    """L2：未知用户 reset 是幂等 no-op，内存/PG 都不得产生零值用户行。"""
+    await store.reset_chat_count("unknown")
+    inv = await store.nebula_inventory()
+    assert inv["users"]["total"] == 0
+    assert inv["users"]["by_user"] == []
+    assert inv["user_state"] == 0
+    # 已有用户仍清零，不能把 reset 整个删掉。
+    assert await store.bump_chat_count("known") == 1
+    assert await store.bump_chat_count("known") == 2
+    await store.reset_chat_count("known")
+    inv = await store.nebula_inventory()
+    assert inv["users"]["total"] == 1, "已有用户行保留为零值，不能从聚合中消失"
+    assert inv["users"]["by_user"][0]["chat_count"] == 0
+    assert await store.bump_chat_count("known") == 1
+    inv = await store.nebula_inventory()
+    assert inv["users"]["total"] == 1
+    assert inv["users"]["by_user"][0]["key"] == "known"
+    assert inv["users"]["by_user"][0]["chat_count"] == 1
+
+
+@pytest.mark.asyncio
 async def test_persona_growth_contract(store):
     """人格成长层字段契约：计数与成长文本的双实现一致性。"""
     # 计数：0 → +1 → +2 → reset → 从 0 重新 +1

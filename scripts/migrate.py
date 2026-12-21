@@ -198,19 +198,36 @@ async def _repair(url: str, allow_destructive: bool) -> None:
 
 
 def _report_blocked(repaired: dict) -> None:
-    """破坏性 vector 维度迁移被拒时必须非零退出，且 stdout 不得先报成功。"""
+    """vector 维度未对齐（跳过或拒绝）都必须非零退出，且 stdout 不得先报成功。"""
     blocked = repaired.get("vector_blocked") or []
-    if not blocked:
+    skipped = repaired.get("vector_skipped") or []
+    if not blocked and not skipped:
         return
-    print(
-        "❌ 维度迁移被拒绝（"
-        + ", ".join(blocked)
-        + "）：运行期维度未证实（探测失败/超时/畸形响应回落的配置值）。\n"
-        "   为避免按错误维度 TRUNCATE 清空已有数据，未执行 vector TRUNCATE/ALTER；"
-        "会话合并、事实去重、唯一索引与 HNSW 等修复步骤仍可能已执行。\n"
-        "   请先修复 embedding 服务端点，确认探测成功后再次运行 up/repair。",
-        file=sys.stderr,
-    )
+    if skipped:
+        details = ", ".join(
+            f"{item['table']} vector({item['current_dim']}) -> vector({item['expected_dim']})"
+            for item in skipped
+        )
+        print(
+            "❌ 维度不匹配，破坏性迁移已跳过（"
+            + details
+            + "）：未执行 vector TRUNCATE/ALTER，现有维度与运行期不一致，"
+            "写入仍可能失败。\n"
+            "   会话合并、事实去重、唯一索引与 HNSW 等修复步骤仍可能已执行。\n"
+            "   确认数据已备份且维度正确后，可加 --allow-destructive --yes 重跑；"
+            "仅放行而维度未证实时仍会拒绝。",
+            file=sys.stderr,
+        )
+    if blocked:
+        print(
+            "❌ 维度迁移被拒绝（"
+            + ", ".join(blocked)
+            + "）：运行期维度未证实（探测失败/超时/畸形响应回落的配置值）。\n"
+            "   为避免按错误维度 TRUNCATE 清空已有数据，未执行 vector TRUNCATE/ALTER；"
+            "会话合并、事实去重、唯一索引与 HNSW 等修复步骤仍可能已执行。\n"
+            "   请先修复 embedding 服务端点，确认探测成功后再次运行 up/repair。",
+            file=sys.stderr,
+        )
     raise SystemExit(1)
 
 

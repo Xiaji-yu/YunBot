@@ -447,6 +447,26 @@ class TestSchemaRollbackGuard:
         assert "无法确认数据库迁移状态" in reason
         assert not reset
 
+    def test_allows_rollback_when_no_database_is_configured(
+        self, monkeypatch, tmp_path
+    ):
+        """M13：空账本 tuple 是确定的“无数据库”，不能与查询失败 None 混同。"""
+        monkeypatch.setattr(update, "ROOT", tmp_path)
+        monkeypatch.setattr(update, "LOG_FILE", tmp_path / "update.log")
+        monkeypatch.setattr(update, "_schema_versions", lambda: ())
+        monkeypatch.setattr(update, "_backup_runtime_changes", lambda _prev: "")
+        reset = []
+        monkeypatch.setattr(
+            update, "git", lambda *a, **k: (reset.append(a), _proc())[1]
+        )
+        monkeypatch.setattr(update, "_sync_and_smoke", lambda: (True, ""))
+        monkeypatch.setattr(update, "_restart_and_wait", lambda _sha: (True, ""))
+
+        ok, reason = update._rollback("a" * 40, schema_before=None, verify_schema=True)
+
+        assert ok, reason
+        assert any(a[:2] == ("reset", "--hard") for a in reset)
+
     def test_allows_rollback_when_schema_unchanged(self, monkeypatch, tmp_path):
         monkeypatch.setattr(update, "ROOT", tmp_path)
         monkeypatch.setattr(update, "LOG_FILE", tmp_path / "update.log")
@@ -527,6 +547,33 @@ class TestSchemaVersions:
 
         monkeypatch.setattr(update, "_run", fake_run)
         assert update._schema_versions() == ("0001", "0002")
+
+    def test_missing_database_url_is_empty_schema_not_failure(
+        self, monkeypatch, tmp_path
+    ):
+        (tmp_path / ".env").write_text("", encoding="utf-8")
+        py = tmp_path / ".venv" / "bin" / "python"
+        py.parent.mkdir(parents=True)
+        py.write_text("", encoding="utf-8")
+        monkeypatch.setattr(update, "ROOT", tmp_path)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+
+        def forbidden(*_args, **_kwargs):
+            raise AssertionError("未配置数据库时不应尝试连接")
+
+        monkeypatch.setitem(sys.modules, "asyncpg", types.ModuleType("asyncpg"))
+
+        def fake_run(argv, **_kwargs):
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                exec(
+                    compile(argv[2], "<schema-versions>", "exec"),
+                    {"__name__": "__main__"},
+                )
+            return _proc(stdout=stdout.getvalue())
+
+        monkeypatch.setattr(update, "_run", fake_run)
+        assert update._schema_versions() == ()
 
 
 class TestHealthStable:

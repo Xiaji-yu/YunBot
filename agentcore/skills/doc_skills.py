@@ -62,6 +62,7 @@ def register_doc_skills(registry: SkillRegistry) -> None:
         "上传者、页数与时间。不确定用户说的是哪份文件时先调用它。",
         {"type": "object", "properties": {}, "required": []},
         permission="public",
+        read_only=True,
     )
     async def doc_list_skill(
         user_id: str | None = None, group_id: str | None = None
@@ -101,6 +102,7 @@ def register_doc_skills(registry: SkillRegistry) -> None:
             "required": [],
         },
         permission="public",
+        read_only=True,
     )
     async def doc_read_skill(
         file: str = "1",

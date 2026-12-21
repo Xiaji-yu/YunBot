@@ -67,6 +67,9 @@ _MAX_QUOTED_TEXT = 300
 # 线上 2026-12-19：用户常引用“对原帖的总结”，只取一层会丢掉结论指向的对象。
 # 递归取引用链，但限制层数并记录已访问 id，防止畸形消息形成无限链/环。
 _MAX_NESTED_QUOTE_DEPTH = 3
+# L6：深度之外再限制全轮 get_msg 节点总数与耗时，防分叉引用放大协议端调用。
+_MAX_NESTED_QUOTE_NODES = 16
+_MAX_NESTED_QUOTE_SECONDS = 2.0
 # NapCat 把引用消息的图片段文本化后的占位痕迹（正文里没有它就不是图消息）
 _IMAGE_PLACEHOLDER_RE = re.compile(r"\[图片\]|\[CQ:image")
 
@@ -605,6 +608,8 @@ async def _expand_nested_quotes(
     message_type=None,
     depth: int = 0,
     seen: frozenset[str] = frozenset(),
+    node_budget: list[int] | None = None,
+    deadline: float | None = None,
 ) -> tuple[str, list[MediaItem], list[dict]]:
     """递归展开引用中的引用，返回应插在当前引用正文前的上下文。
 
@@ -613,20 +618,31 @@ async def _expand_nested_quotes(
     """
     if bot is None or depth >= _MAX_NESTED_QUOTE_DEPTH:
         return "", [], []
+    if node_budget is None:
+        node_budget = [_MAX_NESTED_QUOTE_NODES]
+    if deadline is None:
+        deadline = time.monotonic() + _MAX_NESTED_QUOTE_SECONDS
     parts: list[str] = []
     images: list[MediaItem] = []
     files: list[dict] = []
     for reply_id in _nested_reply_ids(segs):
-        if reply_id in seen:
-            continue
-        quoted = await resolve_quoted_media(
-            bot,
-            reply_id,
-            group_id=group_id,
-            user_id=user_id,
-            message_type=message_type,
-            include_raw=True,
-        )
+        if reply_id in seen or node_budget[0] <= 0 or time.monotonic() >= deadline:
+            break
+        node_budget[0] -= 1
+        try:
+            quoted = await asyncio.wait_for(
+                resolve_quoted_media(
+                    bot,
+                    reply_id,
+                    group_id=group_id,
+                    user_id=user_id,
+                    message_type=message_type,
+                    include_raw=True,
+                ),
+                timeout=max(0.0, deadline - time.monotonic()),
+            )
+        except TimeoutError:
+            break
         nested_segs = quoted.get("message") or []
         child_text, child_images, child_files = await _expand_nested_quotes(
             nested_segs,
@@ -636,22 +652,61 @@ async def _expand_nested_quotes(
             message_type=message_type,
             depth=depth + 1,
             seen=seen | {reply_id},
+            node_budget=node_budget,
+            deadline=deadline,
         )
         own_text = quoted.get("text") or ""
-        if not (own_text or child_text):
+        own_images = quoted.get("images") or []
+        own_files = quoted.get("files") or []
+        forward_id = quoted.get("forward_id") or extract_forward_id(nested_segs)
+        if forward_id and not (
+            own_text
+            or child_text
+            or child_images
+            or child_files
+            or own_images
+            or own_files
+        ):
+            try:
+                fwd_text, fwd_images, fwd_files = await asyncio.wait_for(
+                    _quoted_forward_content(
+                        bot,
+                        forward_id,
+                        group_id,
+                        user_id=user_id,
+                        message_type=message_type,
+                    ),
+                    timeout=max(0.0, deadline - time.monotonic()),
+                )
+            except TimeoutError:
+                break
+            child_text = fwd_text
+            child_images = child_images + fwd_images
+            child_files = child_files + fwd_files
+        if not (
+            own_text
+            or child_text
+            or own_images
+            or own_files
+            or child_images
+            or child_files
+        ):
             continue
         sender_desc = _quoted_sender_desc(quoted.get("sender"))
         label = f"（引用链：{sender_desc}）" if sender_desc else "（引用链）"
         block = "\n".join(
             part
-            for part in (child_text, f"{label}\n{own_text}" if own_text else "")
+            for part in (
+                child_text,
+                f"{label}\n{own_text}" if own_text else label,
+            )
             if part
         )
         parts.append(block)
-        for image in child_images + (quoted.get("images") or []):
+        for image in child_images + own_images:
             if image.kind == "image" and all(image.key != item.key for item in images):
                 images.append(image)
-        for file in child_files + (quoted.get("files") or []):
+        for file in child_files + own_files:
             if file not in files:
                 files.append(file)
     return "\n\n".join(parts), images, files
@@ -669,7 +724,13 @@ async def _prepend_nested_quotes(
 ) -> tuple[str, list[MediaItem], list[dict]]:
     """把嵌套引用上下文拼到当前引用正文前，并合并其媒体。"""
     nested_text, nested_images, nested_files = await _expand_nested_quotes(
-        segs, bot, group_id, user_id, message_type
+        segs,
+        bot,
+        group_id,
+        user_id,
+        message_type,
+        node_budget=[_MAX_NESTED_QUOTE_NODES],
+        deadline=time.monotonic() + _MAX_NESTED_QUOTE_SECONDS,
     )
     merged_images = list(images)
     for image in nested_images:

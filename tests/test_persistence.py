@@ -505,6 +505,92 @@ class TestFeedRestoreStdinFilter:
         assert out.index(b"schema_migrations") < out.index(b"CREATE TABLE t")
 
 
+_TEST_PG_CONTAINER_ENV = "YUNBOT_TEST_PG_CONTAINER"
+
+
+def _isolated_pg_tool_specs(monkeypatch):
+    """测试专用：只允许宿主机工具或显式 scratch 容器，绝不扫描已有容器。
+
+    生产备份语义保持不变；本 helper 只在本测试进程内替换工具发现结果。
+    """
+    import shutil
+
+    from agentcore.backup import db_backup
+
+    container = os.environ.get(_TEST_PG_CONTAINER_ENV, "").strip()
+
+    def local_or_explicit(tool: str):
+        if shutil.which(tool):
+            return ([tool], f"local {tool}")
+        if not container:
+            pytest.skip(
+                "本机无 pg_dump/psql，且未设置 "
+                f"{_TEST_PG_CONTAINER_ENV} 显式指向本次 scratch 容器；"
+                "拒绝自动扫描/选择已有容器"
+            )
+        return (
+            ["docker", "exec", "-i", container, tool],
+            f"explicit test container {container}",
+        )
+
+    dump_spec = local_or_explicit("pg_dump")
+    psql_spec = local_or_explicit("psql")
+    monkeypatch.setattr(db_backup, "find_pg_dump", lambda: dump_spec)
+
+    def safe_container_tool(tool: str):
+        # restore 只应使用上面已显式确认的 psql 容器；其它工具不返回候选。
+        return psql_spec if tool == "psql" else None
+
+    monkeypatch.setattr(db_backup, "_container_tool", safe_container_tool)
+    return dump_spec, psql_spec
+
+
+def test_pg_tool_selection_skips_without_host_or_explicit_container(monkeypatch):
+    """没有宿主机工具且未显式指定容器时必须 skip，不能落到通用容器扫描。"""
+    import shutil
+
+    from agentcore.backup import db_backup
+
+    monkeypatch.setattr(shutil, "which", lambda _tool: None)
+    monkeypatch.delenv(_TEST_PG_CONTAINER_ENV, raising=False)
+
+    def forbidden(tool: str):
+        raise AssertionError(f"不得扫描/选择已有容器：{tool}")
+
+    monkeypatch.setattr(db_backup, "_container_tool", forbidden)
+    with pytest.raises(pytest.skip.Exception):
+        _isolated_pg_tool_specs(monkeypatch)
+
+
+def test_pg_tool_selection_uses_only_explicit_container(monkeypatch):
+    """显式测试容器只能产生确定的 docker exec 前缀，不触发通用候选列表。"""
+    import shutil
+
+    from agentcore.backup import db_backup
+
+    monkeypatch.setattr(shutil, "which", lambda _tool: None)
+    monkeypatch.setenv(_TEST_PG_CONTAINER_ENV, "yunbot-test-scratch-only")
+
+    dump_spec, psql_spec = _isolated_pg_tool_specs(monkeypatch)
+    assert dump_spec[0] == [
+        "docker",
+        "exec",
+        "-i",
+        "yunbot-test-scratch-only",
+        "pg_dump",
+    ]
+    assert psql_spec[0] == [
+        "docker",
+        "exec",
+        "-i",
+        "yunbot-test-scratch-only",
+        "psql",
+    ]
+    assert db_backup.find_pg_dump() == dump_spec
+    assert db_backup._container_tool("pg_dump") is None
+    assert db_backup._container_tool("psql") == psql_spec
+
+
 @pg_only
 class TestBackupRestore:
     @pytest.mark.asyncio
@@ -743,13 +829,11 @@ class TestBackupRestore:
             await store.aclose()
 
     @pytest.mark.asyncio
-    async def test_pg_dump_backup_and_restore(self, tmp_path):
-        """pg_dump 路径（宿主机或容器内）。不可用则跳过。"""
+    async def test_pg_dump_backup_and_restore(self, tmp_path, monkeypatch):
+        """pg_dump 路径：仅宿主机工具或显式测试 scratch 容器，不扫描已有容器。"""
         from agentcore.backup import backup_database, restore_database
-        from agentcore.backup.db_backup import find_pg_dump
 
-        if find_pg_dump() is None:
-            pytest.skip("本机无 pg_dump / docker 可用")
+        _isolated_pg_tool_specs(monkeypatch)
         from agentcore.memory.store import PgMemoryStore
 
         store = PgMemoryStore(PG, dim=8)

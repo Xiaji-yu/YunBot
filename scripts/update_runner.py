@@ -70,6 +70,9 @@ def write_state(payload: dict) -> None:
 
 
 def write_notice(payload: dict) -> None:
+    if payload.get("status") == "skipped":
+        # 锁占用意味着本轮未检查，不是“检查通过”；保留上一轮真实告警。
+        return
     if payload.get("status") not in NOTICE_STATUSES:
         try:
             NOTICE_FILE.unlink()
@@ -87,8 +90,11 @@ def write_notice(payload: dict) -> None:
     )
 
 
-def migration_changes(prev_sha: str, target_sha: str) -> list[str]:
-    """目标提交是否改动了迁移注册表或新增/修改了迁移 SQL。"""
+def migration_changes(prev_sha: str, target_sha: str) -> tuple[bool, list[str]]:
+    """目标提交是否改动了迁移注册表或新增/修改了迁移 SQL。
+
+    返回 ``(是否可比较, 变更列表)``；diff 失败不是“需要迁移”，由调用方记 failed。
+    """
     proc = su.git(
         "diff",
         "--name-only",
@@ -98,8 +104,8 @@ def migration_changes(prev_sha: str, target_sha: str) -> list[str]:
         "agentcore/memory/migrations.py",
     )
     if proc.returncode != 0:
-        return [f"(无法比较 migration: {(proc.stderr or proc.stdout).strip()[:200]})"]
-    return [line for line in proc.stdout.splitlines() if line.strip()]
+        return False, []
+    return True, [line for line in proc.stdout.splitlines() if line.strip()]
 
 
 def run() -> dict:
@@ -165,8 +171,12 @@ def run() -> dict:
             )
             return payload
 
-        changed_migrations = migration_changes(prev_sha, target_sha)
+        comparable, changed_migrations = migration_changes(prev_sha, target_sha)
+        payload["migration_comparable"] = comparable
         payload["migration_changes"] = changed_migrations
+        if not comparable:
+            payload.update(status="failed", reason="无法比较目标提交的 migration 变更")
+            return payload
         if changed_migrations:
             payload.update(
                 status="migration_required",

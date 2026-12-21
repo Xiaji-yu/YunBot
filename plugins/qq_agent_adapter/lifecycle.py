@@ -23,8 +23,10 @@ import math
 import os
 import tempfile
 import time
+import weakref
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
+from itertools import count
 from pathlib import Path
 from typing import Any
 
@@ -153,6 +155,7 @@ class _ShutdownContext:
     work_deadline: float | None
     flush_timeout: float
     close_reserve: float
+    completed: set[str] = field(default_factory=set)
 
     @staticmethod
     def _remaining(deadline: float | None) -> float | None:
@@ -184,33 +187,44 @@ class _ShutdownContext:
         deadline: float | None,
         per_step: float | None = None,
         native_param: str | None = None,
+        native_none_ok: bool = False,
     ) -> Any:
         """执行单步；超时/异常都记账后继续。native_param 用于 debounce/drain。"""
+        if label in self.completed:
+            return None
         timeout = self._timeout(deadline, per_step)
         step_id = self.report.begin(label)
         if timeout is not None and timeout <= 0:
+            self.completed.add(label)
             self.report.finish(step_id, status="timeout", timeout=timeout)
             logger.error("shutdown step %s 超出总预算，跳过", label)
             return None
         try:
-            if native_param is not None:
-                result = await factory(**{native_param: timeout})
+            if native_param is not None and not (timeout is None and native_none_ok):
+                # scheduler.drain(timeout=...) 要求有限数值；0=不限时不能传 None。
+                if timeout is None:
+                    result = await factory()
+                else:
+                    result = await factory(**{native_param: timeout})
             elif timeout is None:
                 result = await factory()
             else:
                 result = await asyncio.wait_for(factory(), timeout)
         except TimeoutError:
+            self.completed.add(label)
             self.report.finish(step_id, status="timeout", timeout=timeout)
             hint = "，AGENT_SHUTDOWN_FLUSH_TIMEOUT" if per_step is not None else ""
             logger.error(
                 "shutdown step %s 超时（%.3fs%s）", label, timeout or 0.0, hint
             )
         except Exception as exc:
+            self.completed.add(label)
             self.report.finish(
                 step_id, status="error", error=f"{type(exc).__name__}: {exc}"
             )
             logger.exception("shutdown step failed: %s", label)
         else:
+            self.completed.add(label)
             self.report.finish(step_id, status="ok", timeout=timeout)
             return result
         return None
@@ -243,20 +257,38 @@ async def shutdown_agent(
     reserve = (
         min(max(0.0, close_reserve), total_budget / 2) if total_budget > 0 else 0.0
     )
-    deadline = time.monotonic() + total_budget if total_budget > 0 else None
-    work_deadline = deadline - reserve if deadline is not None else None
-    report = ShutdownReport(
-        path=report_path if report_path is not None else _report_path(),
-        budget=total_budget,
-        close_reserve=reserve,
-    )
-    ctx = _ShutdownContext(
-        report=report,
-        deadline=deadline,
-        work_deadline=work_deadline,
-        flush_timeout=_flush_timeout(),
-        close_reserve=reserve,
-    )
+    # 两个 NoneBot shutdown hook 在同一事件循环内顺序调用；共享绝对 deadline 与
+    # 报告，标准步骤只执行一次，第二 hook 的新 closer 仍使用剩余预算。
+    loop = asyncio.get_running_loop()
+    ctx = _SHUTDOWN_CONTEXTS.get(loop)
+    if ctx is None:
+        try:
+            effective_report_path = (
+                report_path if report_path is not None else _report_path()
+            )
+        except (OSError, RuntimeError, ValueError):
+            logger.warning(
+                "shutdown report path invalid; report disabled", exc_info=True
+            )
+            effective_report_path = None
+        deadline = time.monotonic() + total_budget if total_budget > 0 else None
+        work_deadline = deadline - reserve if deadline is not None else None
+        ctx = _ShutdownContext(
+            report=ShutdownReport(
+                path=effective_report_path,
+                budget=total_budget,
+                close_reserve=reserve,
+            ),
+            deadline=deadline,
+            work_deadline=work_deadline,
+            flush_timeout=_flush_timeout(),
+            close_reserve=reserve,
+        )
+        _SHUTDOWN_CONTEXTS[loop] = ctx
+    deadline = ctx.deadline
+    work_deadline = ctx.work_deadline
+    total_budget = ctx.report.budget
+    reserve = ctx.report.close_reserve
 
     try:
         if scheduler is not None:
@@ -291,6 +323,7 @@ async def shutdown_agent(
                     deadline=work_deadline,
                     per_step=ctx.flush_timeout,
                     native_param="deadline",
+                    native_none_ok=True,
                 )
             elif flush_all is not None:
                 result = await ctx.run(
@@ -324,16 +357,18 @@ async def shutdown_agent(
         await ctx.run("growth.aclose", growth_aclose or _noop, deadline=work_deadline)
         await ctx.run("memory.aclose", _memory_aclose(memory), deadline=deadline)
         for closer in extra_closers:
-            await ctx.run("extra.aclose", closer, deadline=deadline)
+            await ctx.run(
+                f"extra.aclose:{next(_EXTRA_STEP_INDEX)}", closer, deadline=deadline
+            )
     finally:
-        report.write()
-        if report.steps:
+        ctx.report.write()
+        if ctx.report.steps:
             logger.info(
                 "shutdown finished in %.3fs（budget=%ss reserve=%ss，%d steps）",
-                time.monotonic() - report.steps[0]["started_at"],
+                time.monotonic() - ctx.report.steps[0]["started_at"],
                 total_budget or "∞",
                 reserve or "0",
-                len(report.steps),
+                len(ctx.report.steps),
             )
 
 
@@ -348,6 +383,13 @@ def _memory_aclose(memory: Any) -> Callable[[], Awaitable[None]]:
             await aclose()
 
     return close
+
+
+# 按事件循环隔离，避免测试/热重载的独立循环互相污染；生产两个 hook 共享同一循环。
+_SHUTDOWN_CONTEXTS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, _ShutdownContext
+] = weakref.WeakKeyDictionary()
+_EXTRA_STEP_INDEX = count()
 
 
 def _supports_deadline(func) -> bool:

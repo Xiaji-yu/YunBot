@@ -297,7 +297,7 @@ docker compose -p yunbot-test up -d
 
 **命令面**（superuser 直执行，与 `/reboot` 同口径）：
 
-- `/update`：拉 `main` → CI/工作树/migration 门禁 → `uv sync --locked` → `import bot` 冒烟 → 重启 → 等新 boot marker → 启动宽限期内等待首次健康样本 → 连续健康稳定 30s
+- `/update`：拉 `main` → CI/工作树门禁 → `uv sync --locked` → `import bot` 冒烟 → 重启 → 等新 boot marker → 启动宽限期内等待首次健康样本 → 连续健康稳定 30s（可用 `AGENT_UPDATE_HEALTH_STABLE_SEC` 调整，`/update` 会显式传给脚本；0 表示只等 boot marker）
 - `/update status`：当前提交/版本/启动时间 + 上次更新结果（只读）
 
 脚本 `scripts/self_update.py` 的前置检查全部 fail-closed：`AGENT_UPDATE_OK=1`
@@ -305,15 +305,23 @@ docker compose -p yunbot-test up -d
 工作树检查**只对代码/配置严格**：`data/`（装技能、渲染产物）与 `agentcore/personas/`
 （web 编辑人格）是运行时可写的，允许有改动——真正的门是「本次上游改动的文件集」
 与这些改动有没有交集，有交集才拒绝（否则 `merge --ff-only` 会覆盖运行态文件）。
+**`/update` 没有合并前的 migration 门禁**：合并前只校验 CI 与工作树/运行态冲突；
+数据库 migration 在新进程启动时执行。需要提前人工评估 migration 时，查看每日
+check-only runner 的 `migration_required` 结果，或自行演练；自更新不会因为目标包含
+migration 而阻止合并，也不会自动创建/恢复数据库快照。
+
 **自动回滚只回滚代码/依赖，不包含数据库迁移**。重启前脚本只读记录
 `schema_migrations` 的版本账本；只有「依赖同步或冒烟失败」、「重启后 90 秒内没等到新
 boot marker」、「启动宽限期（默认 30s，且不小于稳定窗）内没等到首次健康样本」或
 「新进程健康连续 30s 不达标」会尝试 `git reset --hard <更新前提交>` + 重建依赖 + 再重启。
 健康探测使用固定超时，探测耗时不会挤占连续稳定窗口；总等待上限为启动宽限期与稳定窗之和，
-末次探测最多再占用一个探测超时（默认 10s）。启动失败时若迁移账本已前进，或无法连接数据库确认账本，则**禁止
-自动回滚代码**（旧代码会因 schema 较新 fail-closed，假回滚只会扩大故障）；回滚也失败
-时状态记为 `unhealthy` 并给出人工恢复指引。结果写进 `data/state/update.json`（0600），
-由新进程在 `on_bot_connect` 时回执。成功回执为
+末次探测最多再占用一个探测超时（默认 10s）。账本查询有三态：未配置 `DATABASE_URL`
+返回空 tuple（无数据库，允许回滚）；查询成功返回版本 tuple；查询失败返回 `None`。
+启动失败时若迁移账本已前进，或查询失败无法确认账本，则**禁止自动回滚代码**
+（旧代码会因 schema 较新 fail-closed，假回滚只会扩大故障）；回滚也失败
+时状态记为 `unhealthy` 并给出人工恢复指引。结果写进 `data/state/update.json`（0600）。
+依赖同步/冒烟失败及 `rolling_back` 阶段的回滚结果由旧进程 watcher 回执；进入
+`restarting` 后由新进程在 `on_bot_connect` 时回执。成功回执为
 `✅ 已升级成 <版本> 版本（<12 位提交哈希>）`；版本取 merge 后新代码的
 `pyproject.toml`，缺省时回退为通用更新完成文案。
 
@@ -344,6 +352,11 @@ success 才继续；查询失败（gh 没装、没登录、`api.github.com` 不�
 - 旧进程 watcher 的预算（1500s）覆盖脚本重启前的最长合法链（fetch 180s +
   merge 120s + `uv sync` 900s + 冒烟 180s = 1380s）。原值 180s 与 fetch 超时压线，
   fetch 挂满后脚本才写 `failed`，watcher 早已退出，「更新前失败」没人回执。
+  watcher 遇到 `rolling_back` 会继续等 `failed`/`rolled_back`，因为重启前的 schema/reset
+  失败不会产生新连接；只有进入不可逆的 `restarting` 才交接新进程。
+- 新进程回执不再固定等 120s，而是按 boot 90s + 健康启动宽限/稳定窗 + 探测超时，
+  再加一次完整失败回滚（再次启动/健康 + `uv sync` 900s + 冒烟 180s）动态计算预算。
+  超预算仍为运行态时不发送伪结果，留待 `/update status` 排查。
 
 **`/reboot` 与 `/update` 互锁**（M4）：更新窗口内（脚本持 `data/state/update.lock`）
 QQ `/reboot` 与 web 重启一律拒绝——`os.execve` 自替换 **PID 不变**，会让脚本的
@@ -356,12 +369,18 @@ QQ `/reboot` 与 web 重启一律拒绝——`os.execve` 自替换 **PID 不变*
 它是「现在跑的是哪个提交」的唯一权威答案——`/reboot` 走 `os.execve`，PID 与 systemd
 的启动时间都不变，看进程启动时间会被骗。
 
-**健康心跳与本地探测**：插件启动后每 `AGENT_HEALTH_INTERVAL`（默认 5s）原子写
-`data/state/health.json`（0600），记录 PID/SHA、OneBot 连接、Web 挂载、DB `SELECT 1`、
-scheduler 状态与错误。`python scripts/health_check.py --expected-sha <sha>` 会校验心跳
-新鲜度（`AGENT_HEALTH_MAX_AGE`，默认 15s）、PID 归属、SHA、组件状态，并在
-`DATABASE_URL` 存在时独立复核 DB；退出码 0 才健康。停机时先写 `shutting_down=true`
-再收尾，避免把正常停机误判为崩溃。
+**健康心跳与本地探测**：插件启动后每 `AGENT_HEALTH_INTERVAL`（默认 5s，构造时固化，
+修改后需重启）原子写 `data/state/health.json`（0600），记录 PID/SHA、OneBot 连接、
+Web 挂载、DB `SELECT 1`、`db_configured`/`db_mode`、scheduler 状态与错误。DB 探测有
+5s 总超时；单轮采样异常会写明确不健康的最小心跳并继续周期任务。PG 初始化失败降级
+内存时保留 `db_configured=true`，不会把降级伪装成“未配置 DB”。`python
+scripts/health_check.py --expected-sha <sha>` 会校验心跳新鲜度（`AGENT_HEALTH_MAX_AGE`，
+默认 15s）、PID 归属、SHA、组件状态，并在 `DATABASE_URL` 存在时以独立总超时复核 DB；
+退出码 0 才健康。停机时先写 `shutting_down=true` 再收尾，避免把正常停机误判为崩溃。
+两个 shutdown hook 在同一进程内共享绝对 deadline 与 JSON 报告，标准步骤只执行一次，
+第二 hook 的新 closer 仍受剩余预算约束；非法 `AGENT_SHUTDOWN_REPORT` 路径只禁用报告，
+不阻断清理。`AGENT_SHUTDOWN_BUDGET=0` 的 unlimited 诊断模式不会把 `timeout=None`
+传给要求有限数值的 scheduler。
 
 **更新 runner（check-only 影子模式）**：`scripts/update_runner.py` 每天低峰执行
 `preflight → fetch → 比较 main → GitHub Checks → 工作树 → migration`，**不 merge、不
@@ -369,7 +388,9 @@ scheduler 状态与错误。`python scripts/health_check.py --expected-sha <sha>
 `data/state/update-runner.json`（0600）；`update_available`、`ci_failed`、
 `migration_required`、`dirty`、`refused`、`failed` 会写
 `update-runner-notice.json`。它与手动 `/update` 共用 `data/state/update.lock`，锁被占用
-时记 `skipped` 且不通知。systemd 模板见 `scripts/systemd/yunbot-update-runner.{service,timer}`
+时记 `skipped`：状态文件照常更新，但保留上一轮 notice（本轮未检查，不能当作检查通过
+而清空告警）。migration diff 无法比较时记 `failed` 与 `migration_comparable=false`，
+不伪装成 `migration_required`。systemd 模板见 `scripts/systemd/yunbot-update-runner.{service,timer}`
 （每日 04:20，`Persistent=true`，`RandomizedDelaySec=300`）；安装后仍只是检查，不会自动
 应用更新：
 
@@ -663,6 +684,9 @@ embedding client 并 `probe_dim()`（远程模型以真实输出为准，探测�
 以退出码 1 结束（stdout 不会先打印成功）并提示先让探测成功。判定依据是 `agentcore.embedding.dim_is_verified()`
 （只有远程探测成功 `probe` 与未配置远程的本地模式 `config` 算证实）。运行时启动路径
 （`plugins/qq_agent_adapter/__init__.py`）与 CLI 用同一判定，探测超时同样按未证实处理。
+若数据库 vector 维度与证实值不匹配但未加 `--allow-destructive`，结果单独记录
+`vector_skipped={table,current_dim,expected_dim}`，CLI 以退出码 1 结束并明确说明“跳过未对齐”，
+不会把“未获授权执行”伪装成“已证实被拒”，也不会打印“修复完成”。
 
 Runner 的五条硬保证：
 

@@ -619,10 +619,11 @@ def _backup_runtime_changes(prev: str) -> str:
 
 
 def _schema_versions() -> tuple[str, ...] | None:
-    """只读查询已应用迁移版本；失败返回 None（调用方必须 fail-closed）。
+    """只读查询已应用迁移版本，返回三态。
 
-    不打印 DSN/凭据，stdout 只有版本 JSON。用 venv 里的 asyncpg + dotenv，
-    与 bot 的 .env 加载口径一致；systemd-run 用户单元不继承 EnvironmentFile。
+    ``()`` = 明确未配置数据库（无库可迁移）；``tuple`` = 查询成功；
+    ``None`` = 查询失败/无法确认（调用方必须 fail-closed）。不打印 DSN/凭据，
+    stdout 只有版本 JSON。用 venv 里的 asyncpg + dotenv，与 bot 的 .env 口径一致。
     """
     py = ROOT / ".venv" / "bin" / "python"
     if not py.is_file():
@@ -635,6 +636,9 @@ def _schema_versions() -> tuple[str, ...] | None:
             f"load_dotenv({dotenv_path!r})",
             "",
             "async def main():",
+            "    if not os.environ.get('DATABASE_URL'):",
+            "        print('[]')",
+            "        return",
             "    import asyncpg",
             "    conn = await asyncpg.connect(os.environ['DATABASE_URL'])",
             "    try:",
@@ -664,7 +668,11 @@ def _rollback(
     schema_before: tuple[str, ...] | None = None,
     verify_schema: bool = False,
 ) -> tuple[bool, str]:
-    """只回滚代码/依赖；数据库迁移前进后禁止假自动回滚（M14）。"""
+    """只回滚代码/依赖；数据库迁移前进后禁止假自动回滚（M14）。
+
+    未配置数据库时账本确定为 ``()``，不是查询失败，允许回滚；只有 ``None``
+    （查询失败/无法确认）或账本实际变化才拒绝。
+    """
     if verify_schema:
         current = _schema_versions()
         if current is None:
@@ -672,7 +680,7 @@ def _rollback(
                 "无法确认数据库迁移状态，拒绝自动回滚代码（旧代码可能无法读取新 schema）。"
                 "请人工核对数据库并恢复备份，见 docs/operations.md"
             )
-        if current != schema_before:
+        if current != () and current != schema_before:
             return False, (
                 "数据库迁移账本已变化，拒绝自动回滚代码（旧代码可能 fail-closed）。"
                 "请保持当前代码并人工核对数据库/恢复备份，见 docs/operations.md"

@@ -176,15 +176,15 @@ class TestRepoTree:
 
     @pytest.mark.asyncio
     async def test_explicit_deny_wins_over_allow(self, registry, project, monkeypatch):
-        (project / "private").mkdir()
-        (project / "private" / "note.md").write_text("private", encoding="utf-8")
-        monkeypatch.setenv("AGENT_REPO_READ_ALLOW", "private")
-        monkeypatch.setenv("AGENT_REPO_READ_DENY", "private")
+        (project / "vendor").mkdir()
+        (project / "vendor" / "note.md").write_text("vendor", encoding="utf-8")
+        monkeypatch.setenv("AGENT_REPO_READ_ALLOW", "vendor")
+        monkeypatch.setenv("AGENT_REPO_READ_DENY", "vendor")
         reg = SkillRegistry(permission_checker=PermissionChecker(superusers={"10000"}))
         register_self_skills(reg)
-        out = await reg.execute("repo_tree", user_id="10000", path="private")
+        out = await reg.execute("repo_tree", user_id="10000", path="vendor")
         assert "拒绝" in out
-        out = await reg.execute("repo_read", user_id="10000", path="private/note.md")
+        out = await reg.execute("repo_read", user_id="10000", path="vendor/note.md")
         assert "拒绝" in out
 
     @pytest.mark.asyncio
@@ -206,13 +206,13 @@ class TestRepoTree:
     async def test_explicit_allow_opens_private_dir_but_not_secrets(
         self, registry, project, monkeypatch
     ):
-        (project / "private").mkdir()
-        (project / "private" / "note.md").write_text("private", encoding="utf-8")
-        monkeypatch.setenv("AGENT_REPO_READ_ALLOW", "private")
+        (project / "vendor").mkdir()
+        (project / "vendor" / "note.md").write_text("vendor", encoding="utf-8")
+        monkeypatch.setenv("AGENT_REPO_READ_ALLOW", "vendor")
         reg = SkillRegistry(permission_checker=PermissionChecker(superusers={"10000"}))
         register_self_skills(reg)
 
-        out = await reg.execute("repo_tree", user_id="10000", path="private")
+        out = await reg.execute("repo_tree", user_id="10000", path="vendor")
         assert "note.md" in out
         out = await reg.execute("repo_read", user_id="10000", path=".env")
         assert "拒绝" in out
@@ -221,6 +221,50 @@ class TestRepoTree:
 
 
 class TestRepoRead:
+    @pytest.mark.asyncio
+    async def test_secret_directories_denied_even_with_allow(
+        self, registry, project, monkeypatch
+    ):
+        canary = "CANARY-MUST-NOT-LEAK"
+        for rel in (
+            ".aws/credentials.json",
+            ".config/service/token.txt",
+            "secrets/api-token.txt",
+            "private/notes.md",
+            "backups/database.txt",
+        ):
+            path = project / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(canary, encoding="utf-8")
+            for allow in (None, ".aws,.config,secrets,private,backups"):
+                if allow is not None:
+                    monkeypatch.setenv("AGENT_REPO_READ_ALLOW", allow)
+                    reg = SkillRegistry(
+                        permission_checker=PermissionChecker(superusers={"10000"})
+                    )
+                    register_self_skills(reg)
+                else:
+                    reg = registry
+                out = await reg.execute("repo_read", user_id="10000", path=rel)
+                assert "拒绝" in out, (rel, allow, out)
+                assert canary not in out, (rel, allow, out)
+
+    @pytest.mark.asyncio
+    async def test_unknown_top_level_dir_denied_until_explicit_allow(
+        self, registry, project, monkeypatch
+    ):
+        (project / "vendor").mkdir()
+        (project / "vendor" / "note.md").write_text("vendor", encoding="utf-8")
+        out = await registry.execute(
+            "repo_read", user_id="10000", path="vendor/note.md"
+        )
+        assert "拒绝" in out
+        monkeypatch.setenv("AGENT_REPO_READ_ALLOW", "vendor")
+        reg = SkillRegistry(permission_checker=PermissionChecker(superusers={"10000"}))
+        register_self_skills(reg)
+        out = await reg.execute("repo_read", user_id="10000", path="vendor/note.md")
+        assert "vendor" in out
+
     @pytest.mark.asyncio
     async def test_reads_text_relative_to_root(self, registry):
         out = await registry.execute("repo_read", user_id="10000", path="docs/guide.md")

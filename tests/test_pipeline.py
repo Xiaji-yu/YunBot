@@ -591,6 +591,99 @@ class TestReplyResolution:
         assert "不是向大陆提供服务" not in p["user_text"]
 
     @pytest.mark.asyncio
+    async def test_nested_pure_image_is_not_dropped(self, monkeypatch):
+        """M11：无文字但含图片/文件的嵌套引用必须保留媒体。"""
+        from plugins.qq_agent_adapter.media import MediaItem
+
+        image = MediaItem("image", url="https://gchat.qpic.cn/a.jpg")
+
+        async def fake_resolve(bot, reply_id, **kwargs):
+            if reply_id == "pure-image":
+                return {"text": "", "images": [image], "files": [], "message": []}
+            return {"text": "总结", "images": [], "files": [], "message": []}
+
+        monkeypatch.setattr(pl, "resolve_quoted_media", fake_resolve)
+        text, images, files = await pl._expand_nested_quotes(
+            [_Seg("reply", {"id": "pure-image"})], object()
+        )
+        assert text  # 至少保留发送者/引用链标签
+        assert images == [image]
+        assert files == []
+
+    @pytest.mark.asyncio
+    async def test_nested_forward_is_resolved(self, monkeypatch):
+        """M11：内层 forward_id 复用二段解析，而不是因无正文被丢弃。"""
+
+        async def fake_resolve(bot, reply_id, **kwargs):
+            return {
+                "text": "",
+                "images": [],
+                "files": [],
+                "forward_id": "fwd-1",
+                "message": [_Seg("forward", {"id": "fwd-1"})],
+            }
+
+        async def fake_forward(bot, forward_id, *args, **kwargs):
+            assert forward_id == "fwd-1"
+            return {
+                "count": 1,
+                "shown": 1,
+                "texts": ["转发正文"],
+                "images": [],
+                "files": [],
+            }
+
+        monkeypatch.setattr(pl, "resolve_quoted_media", fake_resolve)
+        monkeypatch.setattr(pl, "_resolve_forward", fake_forward)
+        text, images, files = await pl._expand_nested_quotes(
+            [_Seg("reply", {"id": "quoted-forward"})], object()
+        )
+        assert "转发正文" in text
+        assert images == [] and files == []
+
+    @pytest.mark.asyncio
+    async def test_nested_quote_total_node_budget(self, monkeypatch):
+        """L6：深度之外还要有全轮节点/API 预算，二叉链不得指数放大。"""
+        monkeypatch.setattr(pl, "_MAX_NESTED_QUOTE_NODES", 2, raising=False)
+        calls: list[str] = []
+
+        class _Bot:
+            async def get_msg(self, message_id):
+                calls.append(str(message_id))
+                nxt = {"a": "b", "b": "a"}
+                return {
+                    "sender": {"card": "u", "user_id": message_id},
+                    "message": [
+                        _Seg("reply", {"id": nxt[str(message_id)]}),
+                        _Seg("reply", {"id": nxt[str(message_id)]}),
+                        _txt(f"正文{message_id}"),
+                    ],
+                }
+
+        await pl._expand_nested_quotes(
+            [_Seg("reply", {"id": "a"}), _Seg("reply", {"id": "b"})], _Bot()
+        )
+        assert len(calls) <= 2, f"节点预算未生效：{calls}"
+
+    @pytest.mark.asyncio
+    async def test_nested_quote_deadline_bounds_single_api_call(self, monkeypatch):
+        """L6：总 deadline 也要约束单次 get_msg，不能只在调用间检查。"""
+        import asyncio
+        import time
+
+        monkeypatch.setattr(pl, "_MAX_NESTED_QUOTE_SECONDS", 0.01, raising=False)
+
+        async def slow_resolve(*args, **kwargs):
+            await asyncio.sleep(1)
+            return {"text": "late", "message": []}
+
+        monkeypatch.setattr(pl, "resolve_quoted_media", slow_resolve)
+
+        started = time.monotonic()
+        await pl._expand_nested_quotes([_Seg("reply", {"id": "slow"})], object())
+        assert time.monotonic() - started < 0.5
+
+    @pytest.mark.asyncio
     async def test_nested_quote_depth_and_cycle_are_bounded(self, monkeypatch):
         """递归必须有界：深度到顶不再取消息，出现环不得无限递归。"""
 

@@ -25,6 +25,7 @@ from agentcore import build_info
 logger = logging.getLogger(__name__)
 
 DEFAULT_PATH = Path(__file__).resolve().parents[2] / "data/state/health.json"
+_DB_PROBE_TIMEOUT = 5.0
 
 
 def _env_interval() -> float:
@@ -80,11 +81,26 @@ class HealthMonitor:
                 await self._task
             except asyncio.CancelledError:
                 pass
-            self._task = None
+            except Exception:
+                logger.exception("health heartbeat task failed during stop")
+            finally:
+                self._task = None
 
     async def _loop(self) -> None:
         while True:
-            self._last = await self._snapshot()
+            try:
+                self._last = await self._snapshot()
+            except Exception as exc:
+                # 单轮探测异常不能让心跳永久停写；写一个明确不健康的最小快照。
+                logger.exception("health snapshot failed")
+                self._last = {
+                    "schema": 1,
+                    "pid": os.getpid(),
+                    "heartbeat_at": time.time(),
+                    "healthy": False,
+                    "shutting_down": self._shutting_down,
+                    "errors": [f"health: {type(exc).__name__}"],
+                }
             self._write(self._last)
             await asyncio.sleep(self._interval)
 
@@ -107,17 +123,22 @@ class HealthMonitor:
         )
 
         db: bool | None = None
+        db_configured = bool(getattr(self._memory, "db_url", None))
         pool = getattr(self._memory, "pool", None)
         if pool is not None:
             try:
-                await pool.fetchval("SELECT 1")
+                async with asyncio.timeout(_DB_PROBE_TIMEOUT):
+                    await pool.fetchval("SELECT 1")
                 db = True
             except Exception as exc:
                 db = False
                 errors.append(f"db: {type(exc).__name__}")
-        elif getattr(self._memory, "db_url", None):
+        elif db_configured:
             db = False
             errors.append("db: pool unavailable")
+        db_mode = str(getattr(self._memory, "db_mode", "")) or (
+            "pg" if pool is not None else "memory"
+        )
 
         healthy = bool(
             onebot
@@ -138,6 +159,8 @@ class HealthMonitor:
             "onebot": onebot,
             "web": web,
             "db": db,
+            "db_configured": db_configured,
+            "db_mode": db_mode,
             "scheduler": scheduler_ok,
             "shutting_down": self._shutting_down,
             "errors": errors,

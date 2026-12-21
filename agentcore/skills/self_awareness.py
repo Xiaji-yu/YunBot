@@ -68,6 +68,24 @@ _SECRET_NAMES = frozenset(
 _HIDDEN_PARTS = frozenset(
     {".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", "node_modules"}
 )
+# 这些目录无论 allow 名单如何都拒绝；名称匹配忽略大小写与尾部点/空格。
+_SECRET_DIRS = frozenset(
+    {
+        ".aws",
+        ".config",
+        ".ssh",
+        ".gnupg",
+        ".kube",
+        ".docker",
+        "secrets",
+        "secret",
+        "private",
+        "backups",
+        "backup",
+    }
+)
+# 默认只公开项目代码/文档模块；其它顶层目录需 AGENT_REPO_READ_ALLOW 显式开放。
+_PUBLIC_ROOT_DIRS = frozenset({"agentcore", "plugins", "tests", "docs", "scripts"})
 # data/ 下只有这两类是代码/语料性质，其余运行数据默认拒绝。
 _PUBLIC_DATA_SUBDIRS = frozenset({"skills", "kb_samples"})
 _TEXT_SUFFIXES = frozenset(
@@ -130,6 +148,8 @@ def _secret_denied(rel: Path) -> str | None:
     for part in parts:
         if part in _HIDDEN_PARTS:
             return f"{part}/ 是代码元数据或缓存目录，不允许浏览"
+        if part in _SECRET_DIRS:
+            return f"{part}/ 是秘密/私有目录，禁止浏览"
         if part == ".env" or part.startswith(".env."):
             return "环境变量文件可能包含凭据，禁止读取"
     if parts[-1] in _SECRET_NAMES:
@@ -160,6 +180,14 @@ def _parse_path_list(root: Path, env_name: str) -> tuple[Path, ...]:
         if not rel.parts:
             logger.warning("%s：不允许把整个项目根列入名单", env_name)
             continue
+        # allow 只接受目录，避免把单个文件当目录白名单使用。
+        try:
+            if not resolved.is_dir():
+                logger.warning("%s：只允许目录，拒绝 %r", env_name, item)
+                continue
+        except OSError:
+            logger.warning("%s：无法确认目录，拒绝 %r", env_name, item)
+            continue
         allowed.append(rel)
     return tuple(allowed)
 
@@ -177,11 +205,16 @@ def _denied_reason(
         return "目录在显式拒绝名单中，禁止访问"
     if any(_is_under(rel, prefix) for prefix in allowed):
         return None
-    if rel.parts and _norm_part(rel.parts[0]) == "data":
+    if not rel.parts:
+        return None
+    top = _norm_part(rel.parts[0])
+    if top == "data":
         if len(rel.parts) == 1:
             return "data/ 是运行数据根目录，默认受限；可浏览其中的公开模块说明"
         if _norm_part(rel.parts[1]) not in _PUBLIC_DATA_SUBDIRS:
             return "运行数据目录默认受限，不向模型披露内容"
+    elif len(rel.parts) > 1 and top not in _PUBLIC_ROOT_DIRS:
+        return "非公开目录默认受限；如需浏览请显式配置 AGENT_REPO_READ_ALLOW"
     return None
 
 
