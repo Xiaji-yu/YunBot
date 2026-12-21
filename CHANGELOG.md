@@ -9,7 +9,7 @@
 
 - **NoneBot 消息管理**：新增自身消息撤回、当前白名单群普通成员消息撤回、群文件列举/获取/下载；撤回绑定当前 self_id、当前会话与当前群，跨群 file_id 硬拒绝，下载复用 SSRF/DNS pinning 与大小/超时限制。
 - **SnowLuma QQ 空间**：接入 `qq_zone_probe`、`qq_zone_list`、`qq_zone_send`、`qq_zone_delete`；发送仅支持纯文字，默认仅自己可见，写操作超时/断连不重试，未确认成功不得声称已发布。
-- **自身消息台账**：只记录成功投递且拿到数字 message_id 的文本/图片/转发/群文件/Sink，有界容量与 TTL，不记录正文；`file_id` 永不冒充 `message_id`。
+- **自身消息台账**：只记录成功投递且拿到数字 message_id 的文本/图片/转发/群文件/Sink，有界容量与 TTL，不记录正文；`file_id` 永不冒充 `message_id`。新增用户面配置 `AGENT_SELF_MESSAGE_CAPACITY`（默认 `2048` 条）与 `AGENT_SELF_MESSAGE_TTL`（默认 `600` 秒），可在 Web 设置或 `.env` 中调整。
 
 ### 安全
 
