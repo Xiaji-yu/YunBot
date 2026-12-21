@@ -1,8 +1,8 @@
 """入口 ACL 与 agent 轮次授权接线集成测试。
 
-确认语义：agent 只面向 SUPERUSERS，不存在普通用户白名单；superuser 私聊
-不受 ALLOWED_GROUPS 限制，superuser 群聊必须在现有群白名单内。普通用户
-（包括命中群白名单的群成员）私聊/群聊均不得进入 agent。
+确认语义：superuser 私聊不受 ALLOWED_GROUPS 限制，群聊必须在现有群白名单内；
+普通数字用户在白名单群内可进入 agent，但仅获得 public low 只读技能与 low
+只读 QQ 命令。普通用户私聊、非白名单群仍不可用，黑名单静默。
 """
 
 import asyncio
@@ -38,9 +38,13 @@ class TestEntryAcl:
         assert matcher.is_allowed(_event("10001", "20002"))
         assert not matcher.is_allowed(_event("10001", "99999"))
 
-    @pytest.mark.parametrize("group_id", ["20002", "99999"])
-    def test_ordinary_group_member_never_enters_agent(self, gate, group_id):
-        assert not matcher.is_allowed(_event("30003", group_id))
+    def test_ordinary_group_member_enters_only_allowed_group(self, gate):
+        assert matcher.is_allowed(_event("30003", "20002"))
+        assert not matcher.is_allowed(_event("30003", "99999"))
+
+    @pytest.mark.parametrize("user_id", ["", "cron:j1"])
+    def test_non_numeric_identity_never_enters_agent_group(self, gate, user_id):
+        assert not matcher.is_allowed(_event(user_id, "20002"))
 
     def test_non_superuser_private_remains_denied(self, gate):
         assert not matcher.is_allowed(_event("30003", None))
@@ -53,6 +57,28 @@ class TestEntryAcl:
     def test_blocked_member_denied_in_allowlisted_group(self, gate, monkeypatch):
         monkeypatch.setattr(acl, "BLOCKED_USERS", {"30003"})
         assert not matcher.is_allowed(_event("30003", "20002"))
+
+    @pytest.mark.asyncio
+    async def test_blocked_member_is_silent_before_payload(self, gate, monkeypatch):
+        from nonebot.exception import FinishedException
+
+        monkeypatch.setattr(acl, "BLOCKED_USERS", {"30003"})
+        finished = []
+
+        class FakeMatcher:
+            async def finish(self, message=None):
+                finished.append(message)
+                raise FinishedException(message)
+
+        monkeypatch.setattr(matcher, "chat_matcher", FakeMatcher())
+
+        def boom(*args, **kwargs):
+            raise AssertionError("黑名单消息不得组装 payload")
+
+        monkeypatch.setattr(matcher, "build_payload", boom)
+        with pytest.raises(FinishedException):
+            await matcher.handle_chat(_event("30003", "20002"))
+        assert finished == [None]
 
 
 class TestPolicyWiring:
@@ -83,6 +109,37 @@ class TestPolicyWiring:
         registry.register(
             "shell_tool", "任意 shell", {}, min_level="high", read_only=False
         )(handler)
+        registry.register(
+            "private_tool", "私聊技能", {}, permission="private", read_only=True
+        )(handler)
+        registry.register(
+            "restricted_tool",
+            "受限技能",
+            {},
+            permission="restricted",
+            read_only=True,
+        )(handler)
+        registry.register(
+            "medium_read_tool", "中档只读", {}, min_level="medium", read_only=True
+        )(handler)
+        registry.register(
+            "low_write_tool", "低档写技能", {}, min_level="low", read_only=False
+        )(handler)
+        registry.register(
+            "low_readonly_subset",
+            "低档只读子集",
+            {},
+            min_level="low",
+            low_readonly=True,
+        )(handler)
+        registry.register(
+            "run_command",
+            "命令执行",
+            {},
+            permission="superuser",
+            min_level="medium",
+            read_only=False,
+        )(handler)
         return registry
 
     def test_superuser_group_high_read_only_denies_high_commands(self, monkeypatch):
@@ -100,6 +157,149 @@ class TestPolicyWiring:
         names = {s["function"]["name"] for s in registry.get_schemas("10001", "20002")}
         assert "read_tool" in names and "command_tool" in names
         assert "shell_tool" not in names
+
+    @pytest.mark.asyncio
+    async def test_ordinary_member_only_executes_public_low_readonly(self, monkeypatch):
+        from agentcore.skills import search as search_mod
+        from agentcore.skills.permissions import PermissionChecker
+        from agentcore.skills.registry import SkillRegistry
+
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+
+        async def fake_search(query: str, max_results: int | None = None) -> str:
+            return f"hit:{query}"
+
+        monkeypatch.setattr(search_mod, "search_web", fake_search)
+        manifest, _ = search_mod.create_search_skill()
+        registry = SkillRegistry(
+            PermissionChecker(
+                superusers={"10001"},
+                allowed_groups={"20002"},
+                default_permission="public",
+            )
+        )
+        registry.install(manifest, handler=fake_search)
+        registry.mark_read_only("search_web")
+        registry.register("public_read", "公开只读", {}, read_only=True)(fake_search)
+        registry.register(
+            "private_read", "私聊技能", {}, permission="private", read_only=True
+        )(fake_search)
+        registry.register(
+            "restricted_read",
+            "受限技能",
+            {},
+            permission="restricted",
+            read_only=True,
+        )(fake_search)
+        registry.register(
+            "superuser_read",
+            "管理技能",
+            {},
+            permission="superuser",
+            read_only=True,
+        )(fake_search)
+        registry.register(
+            "medium_read", "中档只读", {}, min_level="medium", read_only=True
+        )(fake_search)
+        registry.register("public_write", "公开写", {})(fake_search)
+        registry.register(
+            "run_shell", "任意 shell", {}, min_level="high", read_only=False
+        )(fake_search)
+        registry.register(
+            "run_command",
+            "命令执行",
+            {},
+            permission="superuser",
+            min_level="medium",
+            read_only=False,
+        )(fake_search)
+        registry.register(
+            "low_readonly_subset",
+            "低档只读子集",
+            {},
+            min_level="low",
+            low_readonly=True,
+        )(fake_search)
+
+        names = {s["function"]["name"] for s in registry.get_schemas("30003", "20002")}
+        assert names == {"search_web", "public_read"}
+        assert (
+            await registry.execute(
+                "search_web", user_id="30003", group_id="20002", query="yunbot"
+            )
+            == "hit:yunbot"
+        )
+        assert (
+            await registry.execute(
+                "public_read", user_id="30003", group_id="20002", query="basic"
+            )
+            == "hit:basic"
+        )
+        for name in (
+            "private_read",
+            "restricted_read",
+            "superuser_read",
+            "medium_read",
+            "public_write",
+            "run_shell",
+            "run_command",
+            "low_readonly_subset",
+        ):
+            assert (
+                await registry.execute(
+                    name, user_id="30003", group_id="20002", query="x"
+                )
+                == f"Error: unknown skill {name}"
+            )
+
+    @pytest.mark.asyncio
+    async def test_ordinary_member_handler_level_is_low(self, monkeypatch):
+        from agentcore.skills.levels import current_level
+        from agentcore.skills.permissions import PermissionChecker
+        from agentcore.skills.registry import SkillRegistry
+
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        registry = SkillRegistry(
+            PermissionChecker(superusers={"10001"}, allowed_groups={"20002"})
+        )
+
+        @registry.register("level_probe", "级别探针", {}, read_only=True)
+        async def probe() -> str:
+            return current_level()
+
+        assert (
+            await registry.execute("level_probe", user_id="30003", group_id="20002")
+            == "low"
+        )
+        assert current_level() == "high"
+
+    @pytest.mark.asyncio
+    async def test_non_trusted_cron_gets_no_skill_in_allowed_group(self, monkeypatch):
+        from agentcore.skills.permissions import PermissionChecker
+        from agentcore.skills.registry import SkillRegistry
+
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        registry = SkillRegistry(
+            PermissionChecker(superusers={"10001"}, allowed_groups={"20002"})
+        )
+
+        async def handler(**kwargs):
+            return "ok"
+
+        registry.register("public_read", "公开只读", {}, read_only=True)(handler)
+        registry.register("search_web", "网页搜索", {}, read_only=True)(handler)
+        for user_id in ("cron:j1", "cron:j2"):
+            assert registry.get_schemas(user_id, "20002") == []
+            assert (
+                await registry.execute("public_read", user_id=user_id, group_id="20002")
+                == "Error: unknown skill public_read"
+            )
+            assert (
+                await registry.execute(
+                    "search_web", user_id=user_id, group_id="20002", query="x"
+                )
+                == "Error: unknown skill search_web"
+            )
 
     def test_ordinary_member_gains_no_admin_skill(self, monkeypatch):
         from agentcore.skills.permissions import PermissionChecker

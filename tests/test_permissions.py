@@ -167,9 +167,9 @@ class TestPermissionChecker:
             )
             is False
         )
-        # 普通用户即使命中群白名单，也不进入 agent 执行器。
+        # 普通用户即使命中群白名单，也只进入 agent 的 public low 只读面。
         assert (
-            checker.is_allowed("calc", "222", "123", "public", read_only=True) is False
+            checker.is_allowed("calc", "222", "123", "public", read_only=True) is True
         )
         assert checker.is_allowed("calc", "222", None, "public") is False
         assert caplog.records, "剔除通配必须告警，让错误配置及时暴露"
@@ -181,14 +181,16 @@ class TestPermissionChecker:
         assert checker.is_allowed("log_tail", "111", None, "superuser") is True
         assert checker.is_allowed("log_tail", "222", None, "superuser") is False
 
-    def test_group_grant_cannot_admit_ordinary_user(self):
+    def test_group_grant_cannot_expand_ordinary_user(self):
         checker = PermissionChecker(
             superusers=set(),
             group_skills={"123": {"search_web", "calc"}},
             default_permission="public",
             allowed_groups={"123"},
         )
-        assert checker.is_allowed("search_web", "222", "123", read_only=True) is False
+        # public low 只读本就准入，不需要 grant；grant 不能加开写技能。
+        assert checker.is_allowed("search_web", "222", "123", read_only=True) is True
+        assert checker.is_allowed("calc", "222", "123") is False
 
     def test_group_skill_denied_for_private(self):
         checker = PermissionChecker(
@@ -198,14 +200,15 @@ class TestPermissionChecker:
         )
         assert checker.is_allowed("calc", "222", "123") is False
 
-    def test_user_grant_cannot_admit_ordinary_user(self):
+    def test_user_grant_cannot_expand_ordinary_user(self):
         checker = PermissionChecker(
             superusers=set(),
             user_skills={"222": {"calc"}},
             default_permission="private",
             allowed_groups={"123"},
         )
-        assert checker.is_allowed("calc", "222", "123", read_only=True) is False
+        assert checker.is_allowed("calc", "222", "123", read_only=True) is True
+        assert checker.is_allowed("calc", "222", "123") is False
         assert checker.is_allowed("calc", "222", None) is False
         assert checker.is_allowed("calc", "222", "456") is False
 
@@ -221,7 +224,7 @@ class TestPermissionChecker:
         checker = PermissionChecker(
             superusers=set(), default_permission="public", allowed_groups={"123"}
         )
-        assert checker.is_allowed("search_web", "222", "123", read_only=True) is False
+        assert checker.is_allowed("search_web", "222", "123", read_only=True) is True
         assert checker.is_allowed("search_web", "222", None) is False
 
     def test_default_permission_private(self):
@@ -238,11 +241,9 @@ class TestPermissionChecker:
             allowed_groups={"123"},
         )
         assert (
-            checker.is_allowed("web.search_web", "222", "123", read_only=True) is False
+            checker.is_allowed("web.search_web", "222", "123", read_only=True) is True
         )
-        assert (
-            checker.is_allowed("web.fetch_url", "222", "123", read_only=True) is False
-        )
+        assert checker.is_allowed("web.fetch_url", "222", "123", read_only=True) is True
         assert checker.is_allowed("calc", "222", "123") is False
 
     def test_empty_superusers_denies_private(self):
@@ -270,7 +271,8 @@ class TestPermissionChecker:
             )
             is False
         )
-        assert checker.is_allowed("public_skill", "222", "123", read_only=True) is False
+        assert checker.is_allowed("public_skill", "222", "123", read_only=True) is True
+        assert checker.is_allowed("public_skill", "222", "123") is False
 
     def test_grants_cannot_bypass_level_or_sessions(self, monkeypatch):
         monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "low")

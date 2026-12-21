@@ -10,7 +10,7 @@
 |---|---|---|---|
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | **必配**（全局） | 示例值为占位符 | 对话与判定所用模型（OpenAI 兼容） |
 | `DATABASE_URL` | **必配**（全局） | 留空 = 内存模式，重启清零 | 会话与消息持久化 |
-| `ALLOWED_GROUPS` | **必配**（superuser 群聊） | 空 = 所有群不响应 | 现有群白名单，fail-closed；不是用户白名单，普通群成员命中也不能进入 agent |
+| `ALLOWED_GROUPS` | **必配**（群聊） | 空 = 所有群不响应 | 现有群白名单，fail-closed；普通数字群成员命中后仅获得 public low 只读 agent/命令能力，不是用户白名单 |
 | `ONEBOT_ONEV11_ACCESS_TOKEN` | **必配**（协议端启用鉴权时） | 空 | 反向 WS 鉴权 |
 | `AGENT_WAKE_WORDS` | 选配 | 空（`.env.example` 随附 `小助手,助手`） | 群聊唤醒词（与 @机器人 等效）；不配 = 群聊只能 @机器人 |
 | `BLOCKED_USERS` | 选配 | 空 | 用户黑名单（命中静默拒绝） |
@@ -32,11 +32,12 @@
 
 ## 消息路由规则
 
-- **私聊**：无需前缀；agent 只面向 `SUPERUSERS`，普通用户私聊不可用。
+- **私聊**：无需前缀；agent 管理权限只面向 `SUPERUSERS`，普通用户私聊不可用。
   superuser 私聊可用且不受 `ALLOWED_GROUPS` 限制
-- **群聊**：可命中**自定义唤醒词**或 **@机器人**，但 agent 入口只允许
-  superuser，且群号必须命中现有 `ALLOWED_GROUPS`。普通群成员即使命中群白名单
-  也不能进入 agent；不存在普通用户白名单。
+- **群聊**：可命中**自定义唤醒词**或 **@机器人**，且群号必须命中现有
+  `ALLOWED_GROUPS`。superuser 获得其三级权限能力；普通数字群成员可进入 agent，
+  但仅可用 public low 只读技能（如网页搜索、基本信息查询），写技能、执行工具、
+  管理技能与 medium/high 技能均不可用。非白名单群仍不响应，不存在普通用户白名单。
   superuser 群内 high 档只读上限（保留 medium 命令）、medium 档可执行命令，
   详见[工具与权限](features-skills.md)「入口、群白名单与三道门禁」
   （防抖合并/图片记忆等特性在群里同样受此限制，见「消息防抖」一节）
@@ -46,18 +47,19 @@
   `SUPERUSERS` 豁免（主人永远可用，防误拉黑把自己锁死）。留空 = 不启用；
   启动时读取，改后需重启进程。非黑名单的越界消息（不在白名单群/非 superuser 私聊）
   仍按原样回复「你没有权限使用这个功能。」
-- **QQ 命令**：全部只面向 `SUPERUSERS`，包括 `/help` 等 low 只读命令；
-  普通群成员即使命中 `ALLOWED_GROUPS` 也一律拒绝（黑名单静默）。
+- **QQ 命令**：管理权限只面向 `SUPERUSERS`。普通数字群成员在 `ALLOWED_GROUPS`
+  群内仅可用 `min_level=low` 且只读的命令（如 `/help`、`/status`）；medium/high
+  命令、写命令与私聊命令一律拒绝（黑名单静默）。
   superuser 私聊按 `AGENT_PERMISSION_LEVEL`，群内必须命中 `ALLOWED_GROUPS`；
-  `ALLOWED_GROUPS` 仅决定 superuser 的群准入，不是用户白名单。
+  `ALLOWED_GROUPS` 是群白名单，不是用户白名单。
   superuser 群内 high 只读（保留 medium 可执行命令）、medium 可执行命令；
   high 专属写权限不开放。low 为纯只读。
 - **管理指令**：`/help`（发「帮助」/ `/aihelp` 同效，返回图片版指令菜单）、`/reset`、`/status`、
   `/skills`、`/kb`、`/usage`、`/push`、`/growth`、`/model`、`/reboot`、`/export`，以及 skill 管理命令
   `/skill catalog|install|list|uninstall|info`
   （群聊中带 `/` 前缀即可触发，**无需**先 @机器人 或带唤醒词——`on_command`
-  只做命令名匹配；门禁仍会校验 superuser 身份、群白名单、级别与黑名单，
-  未授权请求统一拒绝，黑名单静默）；
+  只做命令名匹配；门禁会校验身份、群白名单、命令级别与黑名单——普通成员
+  仅能在白名单群使用 low 只读命令，未授权请求统一拒绝，黑名单静默）；
   发「帮助」会返回**图片版指令菜单**（Pillow 渲染，失败自动退回文本，`AGENT_HELP_IMAGE=0` 可关闭）。
   图片渲染默认使用仓库内置的**屏显臻宋**（`data/fonts/屏显臻宋-瘦金风格.ttf`，2026-10-31
   起为项目默认字体，源自 xiaji-home 同款），其字面缺 ▲▼°/假名等符号，动态文本
@@ -96,8 +98,9 @@
 
 ## NoneBot 消息管理
 
-以下管理能力只面向 `SUPERUSERS`：agent 入口与 QQ 命令都先做 superuser 校验，
-普通用户不会获得这些工具。superuser 私聊可用；群内还要求当前群命中
+以下管理能力只面向 `SUPERUSERS`：普通群成员在 `ALLOWED_GROUPS` 群内仅能获得
+public low 只读 agent 能力与 low 只读 QQ 命令，不会获得这些管理工具。
+superuser 私聊可用；群内还要求当前群命中
 `ALLOWED_GROUPS`，并按命令/工具权限执行：high 只读、medium 可执行、low 纯只读，
 不开放 high 专属写权限。工具自身不接收模型传入的 bot、用户、群号，均绑定当前轮身份。
 

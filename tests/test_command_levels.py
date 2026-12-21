@@ -139,17 +139,18 @@ def test_sensitive_and_read_only_classification(registered):
 @pytest.mark.parametrize(
     ("user_id", "group_id", "name", "expected"),
     [
-        ("20002", "456", "help", False),
-        ("20002", "456", "status", False),
-        ("20002", "456", "usage", False),
-        ("20002", "456", "skills", False),
-        ("20002", "456", "词云", False),
+        ("20002", "456", "help", True),
+        ("20002", "456", "status", True),
+        ("20002", "456", "usage", True),
+        ("20002", "456", "skills", True),
+        ("20002", "456", "词云", True),
         ("20002", "456", "memory", False),
         ("20002", "456", "reboot", False),
         ("20002", "456", "2fa", False),
         ("20002", "456", "export", False),
         ("20002", "999", "help", False),
         ("20002", None, "help", False),
+        ("cron:j1", "456", "help", False),
         ("10000", None, "help", True),
         ("10000", None, "reboot", True),
         ("10000", None, "2fa", True),
@@ -170,8 +171,36 @@ def test_identity_scene_level_matrix(registered, user_id, group_id, name, expect
 
 
 @pytest.mark.parametrize("name", sorted(LOW_READ_ONLY))
-def test_ordinary_user_in_allowed_group_cannot_use_low_read_only(registered, name):
-    assert not command_levels.command_allowed(_event("20002", "456"), registered[name])
+def test_ordinary_user_in_allowed_group_can_use_low_read_only(registered, name):
+    assert command_levels.command_allowed(_event("20002", "456"), registered[name])
+
+
+@pytest.mark.parametrize(
+    ("group_id", "min_level", "read_only", "expected"),
+    [
+        ("456", "low", True, True),
+        ("456", "low", False, False),
+        ("456", "medium", True, False),
+        ("456", "medium", False, False),
+        ("456", "high", True, False),
+        ("999", "low", True, False),
+        (None, "low", True, False),
+    ],
+)
+def test_ordinary_member_command_scope_is_low_readonly_allowed_group(
+    registered, monkeypatch, group_id, min_level, read_only, expected
+):
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+    assert (
+        command_levels.action_allowed(_event("20002", group_id), min_level, read_only)
+        is expected
+    )
+
+
+def test_ordinary_member_non_numeric_identity_has_no_commands(registered):
+    assert not command_levels.command_allowed(
+        _event("cron:j1", "456"), registered["help"]
+    )
 
 
 def test_superuser_level_comes_from_env(registered, monkeypatch):
@@ -208,6 +237,26 @@ def test_group_high_read_only_is_allowed(registered, monkeypatch):
     assert command_levels.command_allowed(_event("10000", "456"), spec)
     monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
     assert not command_levels.command_allowed(_event("10000", "456"), spec)
+
+
+@pytest.mark.asyncio
+async def test_ordinary_member_low_readonly_reaches_handler(registered, monkeypatch):
+    from plugins.qq_agent_adapter import admin_general, help_menu, help_render
+
+    finished = []
+
+    async def finish(message=None):
+        finished.append(message)
+        raise FinishedException(message)
+
+    monkeypatch.setattr(admin_general.help_cmd, "finish", finish)
+    monkeypatch.setattr(help_menu, "sections_for", lambda event: ())
+    monkeypatch.setattr(help_menu, "render_text", lambda event: "menu")
+    monkeypatch.setattr(help_render, "render_help_image", lambda *a, **k: None)
+    guarded = admin_general.help_cmd.handlers[-1].call
+    with pytest.raises(FinishedException):
+        await guarded(_event("20002", "456"))
+    assert finished == ["menu"]
 
 
 @pytest.mark.asyncio
@@ -308,10 +357,10 @@ def test_help_availability_matches_execution(registered):
     from plugins.qq_agent_adapter import help_menu
 
     ordinary = help_menu.render_text(_event("20002", "456"))
-    assert "[不可用] /help" in ordinary
-    assert "[不可用] /status" in ordinary
+    assert "[可用] /help" in ordinary
+    assert "[可用] /status" in ordinary
     assert "[不可用] /reboot" in ordinary
-    assert "本菜单" not in ordinary
+    assert "本菜单" in ordinary
     assert "重启 bot" not in ordinary
     assert "web 登录验证码" not in ordinary
     assert "导出当前会话" not in ordinary

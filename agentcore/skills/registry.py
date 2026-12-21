@@ -374,8 +374,8 @@ class SkillRegistry:
                 sessions=skill.sessions,
                 group_extra=group_extra,
             )
-        # 未注入 checker 的底层注册表也必须 fail-closed：与生产入口使用同一
-        # AccessPolicy，普通成员/非白名单群一律拒绝，不能因 public+low 放行。
+        # 未注入 checker 的底层注册表也必须使用同一 AccessPolicy：普通成员
+        # 只在白名单群获得 public low 只读面，非白名单群/私聊仍拒绝。
         policy = AccessPolicy()
         context = policy.evaluate(user_id, group_id)
         if not context.identity_allowed:

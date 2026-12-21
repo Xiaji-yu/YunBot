@@ -69,14 +69,21 @@ class TestWhereAxis:
         assert denied == "Error: unknown skill ops_tool"
         assert unknown == "Error: unknown skill no_such_tool"
 
-    def test_ordinary_group_member_is_not_admitted_by_where_axis(self):
+    def test_ordinary_group_member_only_gets_public_read(self):
         from agentcore.skills.permissions import PermissionChecker
 
         r = SkillRegistry(PermissionChecker(superusers={"111"}, allowed_groups={"999"}))
         r.register("public_read", "公开只读", {}, read_only=True)(_handler)
-        assert r.get_schemas("guest", "999") == []
+        r.register("ops_tool", "运维技能", {}, permission="superuser")(_handler)
+        assert [s["function"]["name"] for s in r.get_schemas("20002", "999")] == [
+            "public_read"
+        ]
+        assert (
+            asyncio.run(r.execute("public_read", user_id="20002", group_id="999"))
+            == "ok"
+        )
         assert "unknown skill" in asyncio.run(
-            r.execute("public_read", user_id="guest", group_id="999")
+            r.execute("ops_tool", user_id="20002", group_id="999")
         )
 
     def test_a2_group_guest_public_skill_still_works(self, registry):
