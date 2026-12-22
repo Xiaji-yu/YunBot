@@ -26,7 +26,11 @@ def conftest_module():
         "postgresql://u:p@127.0.0.1:5432/other_test",
     ],
 )
-def test_production_endpoint_is_rejected_even_with_test_db_name(conftest_module, url):
+def test_production_endpoint_is_rejected_even_with_test_db_name(
+    conftest_module, monkeypatch, url
+):
+    # CI 会设置 GITHUB_ACTIONS=true；本用例专门验证非 CI 环境的生产端点拦截。
+    monkeypatch.setenv("GITHUB_ACTIONS", "false")
     assert conftest_module._is_production_db_endpoint(url) is True
 
 
@@ -38,7 +42,8 @@ def test_production_endpoint_is_rejected_even_with_test_db_name(conftest_module,
         "postgresql://u:p@db.example/yunbot_test",
     ],
 )
-def test_independent_test_endpoint_is_allowed(conftest_module, url):
+def test_independent_test_endpoint_is_allowed(conftest_module, monkeypatch, url):
+    monkeypatch.setenv("GITHUB_ACTIONS", "false")
     assert conftest_module._is_production_db_endpoint(url) is False
 
 
