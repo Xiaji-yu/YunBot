@@ -153,6 +153,24 @@ def _normalize_superusers_env():
         )
 
 
+def _is_production_db_endpoint(test_url: str) -> bool:
+    """当前生产 yunbot.service 使用 127.0.0.1:5432；测试库不得复用该端点。
+
+    仅凭库名含 test/scratch 不足以证明隔离：同一实例上也能建同名测试库。
+    GitHub Actions 的 PG service 是隔离 runner，显式豁免以保持 CI 可跑。
+    """
+    import os
+    import urllib.parse as up
+
+    if os.getenv("GITHUB_ACTIONS", "").lower() == "true":
+        return False
+    parsed = up.urlparse(test_url)
+    host = (parsed.hostname or "").lower()
+    if host in {"localhost", "127.0.0.1", "::1"}:
+        host = "127.0.0.1"
+    return host == "127.0.0.1" and (parsed.port or 5432) == 5432
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _guard_destructive_pg_tests():
     """PG 集成测试会 TRUNCATE 表，绝不允许指向生产库。
@@ -176,6 +194,10 @@ def _guard_destructive_pg_tests():
     assert test_url != prod_url, (
         "TEST_DATABASE_URL 不能与 DATABASE_URL 相同：这些测试会清空表数据。"
         "请用 scripts/scratch_db.py create 建独立临时库。"
+    )
+    assert not _is_production_db_endpoint(test_url), (
+        "TEST_DATABASE_URL 不得指向当前生产端点 127.0.0.1:5432：这些测试会清空表数据。"
+        "请使用独立测试实例（如 127.0.0.1:55432/yunbot_test）。"
     )
     db_name = up.urlparse(test_url).path.lstrip("/").lower()
     assert any(t in db_name for t in ("test", "scratch")), (
