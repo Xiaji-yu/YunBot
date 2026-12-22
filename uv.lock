@@ -3002,6 +3002,7 @@ dependencies = [
     { name = "pyyaml" },
     { name = "silk-python" },
     { name = "trafilatura" },
+    { name = "websockets" },
     { name = "wikitextparser" },
 ]
 
@@ -3035,6 +3036,7 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = "==0.17.6" },
     { name = "silk-python", specifier = ">=0.2.6" },
     { name = "trafilatura", specifier = ">=1.6" },
+    { name = "websockets", specifier = ">=17,<18" },
     { name = "wikitextparser", specifier = ">=0.11" },
 ]
 provides-extras = ["dev"]

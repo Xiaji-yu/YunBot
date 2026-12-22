@@ -128,7 +128,7 @@ class TestDimensionDefault:
 
         monkeypatch.delenv("EMBEDDING_DIM", raising=False)
         monkeypatch.setattr(seed, "_read_env_file", lambda: {})
-        assert seed._resolve_dim(None) == DEFAULT_DIM == 2048
+        assert seed._resolve_dim(None) == DEFAULT_DIM == 1024
 
 
 class TestDataset:

@@ -586,7 +586,7 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         "Embedding",
         "向量维度",
         "向量维度（本地降级时使用）",
-        "2048",
+        "1024",
         min_value=0,
         cluster="embedding",
     ),

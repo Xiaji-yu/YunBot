@@ -1,9 +1,9 @@
-"""Home Assistant 技能（ha_state / ha_control）契约与安全边界。
+"""Home Assistant 技能（ha_*）契约与安全边界。
 
 锁定的面：
 1. 配置关闭 / 级别过滤 / superuser 双层门（registry schema + handler）；
-2. 实体登记表：读与写都只认 AGENT_HA_ENTITIES；
-3. 动作与数值参数白名单（没有任意 service 调用面）；
+2. 实体登记表：所有读与写都只认 AGENT_HA_ENTITIES；
+3. 历史/统计的时间窗、单实体与只读接口限制；动作与参数白名单；
 4. 敏感域两段确认：确认码与参数绑定、单次消费、错误码拒绝、过期拒绝；
 5. 结果围栏（设备文本进 prompt 前必须过 fence）；
 6. 错误路径不泄漏 token / base_url。
@@ -35,7 +35,9 @@ def _env(monkeypatch):
     monkeypatch.setenv("AGENT_HA_BASE_URL", "https://ha.example.com")
     monkeypatch.setenv("AGENT_HA_TOKEN", "secret-token")
     monkeypatch.setenv(
-        "AGENT_HA_ENTITIES", "light.living_room,lock.front_door,climate.bedroom"
+        "AGENT_HA_ENTITIES",
+        "light.living_room,lock.front_door,climate.bedroom,"
+        "sensor.cuco_cn_2027970733_v3_power_consumption_p_11_1",
     )
     yield
     hs._PENDING.clear()
@@ -69,6 +71,36 @@ def _state(entity_id: str, state: str, **attrs) -> dict:
 
 
 class TestRegistration:
+    def test_builtin_registers_configured_ha_component(self, monkeypatch):
+        from agentcore.skills.builtin import register_builtin_skills
+
+        monkeypatch.setenv("SEARCH_API_KEY", "")
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
+        reg = SkillRegistry()
+        register_builtin_skills(reg)
+        expected = {
+            "ha_state",
+            "ha_capabilities",
+            "ha_history",
+            "ha_logbook",
+            "ha_statistics",
+            "ha_control",
+        }
+        assert expected <= set(reg.skills)
+        for name in expected:
+            assert reg.skills[name].permission == "superuser", name
+        assert all(reg.is_read_only(name) for name in expected - {"ha_control"})
+        assert not reg.is_read_only("ha_control")
+
+    def test_builtin_skips_unconfigured_ha_component(self, monkeypatch):
+        from agentcore.skills.builtin import register_builtin_skills
+
+        monkeypatch.setenv("SEARCH_API_KEY", "")
+        monkeypatch.delenv("AGENT_HA_TOKEN")
+        reg = SkillRegistry()
+        register_builtin_skills(reg)
+        assert not any(name.startswith("ha_") for name in reg.skills)
+
     def test_disabled_without_config(self, monkeypatch):
         monkeypatch.delenv("AGENT_HA_TOKEN")
         reg = SkillRegistry()
@@ -78,25 +110,45 @@ class TestRegistration:
     def test_control_requires_medium_level(self, monkeypatch):
         monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "low")
         reg = SkillRegistry()
-        assert hs.register_homeassistant_skills(reg) == ["ha_state"]
+        assert set(hs.register_homeassistant_skills(reg)) == {
+            "ha_state",
+            "ha_capabilities",
+            "ha_history",
+            "ha_logbook",
+            "ha_statistics",
+        }
         assert "ha_control" not in reg.skills
 
-    def test_medium_registers_both_as_superuser(self):
+    def test_medium_registers_all_as_superuser(self):
         reg = _registry()
-        assert set(reg.skills) == {"ha_state", "ha_control"}
-        for name in ("ha_state", "ha_control"):
+        assert set(reg.skills) == {
+            "ha_state",
+            "ha_capabilities",
+            "ha_history",
+            "ha_logbook",
+            "ha_statistics",
+            "ha_control",
+        }
+        for name in reg.skills:
             assert reg.skills[name].permission == "superuser"
             # 只读标记集中在 builtin.py 的 mark_read_only 审计点
             assert reg.skills[name].read_only is False
 
-    def test_builtin_marks_state_readonly_only(self, monkeypatch):
-        """集中审计点：ha_state 只读可并行；ha_control 有副作用，永不进名单。"""
+    def test_builtin_marks_queries_readonly_only(self, monkeypatch):
+        """集中审计点：ha_* 查询只读可并行；ha_control 有副作用，永不进名单。"""
         import agentcore.skills.builtin as B
 
         monkeypatch.delenv("SEARCH_API_KEY", raising=False)
         reg = SkillRegistry()
         B.register_builtin_skills(reg)
-        assert reg.is_read_only("ha_state") is True
+        for name in (
+            "ha_state",
+            "ha_capabilities",
+            "ha_history",
+            "ha_logbook",
+            "ha_statistics",
+        ):
+            assert reg.is_read_only(name) is True
         assert "ha_control" in reg.skills
         assert reg.is_read_only("ha_control") is False
 
@@ -106,7 +158,7 @@ class TestPermission:
     async def test_registry_hides_schema_from_non_superuser(self):
         reg = _registry()
         names = {s["function"]["name"] for s in reg.get_schemas(user_id=OTHER)}
-        assert "ha_state" not in names and "ha_control" not in names
+        assert not any(name.startswith("ha_") for name in names)
         names = {s["function"]["name"] for s in reg.get_schemas(user_id=ADMIN)}
         assert {"ha_state", "ha_control"} <= names
 
@@ -409,3 +461,258 @@ class TestTransportErrors:
         out = await reg.execute("ha_state", user_id=ADMIN)
         assert "重定向" in out
         assert len(calls) == 1, "不得跟随重定向（防被反代/中间人引到内网）"
+
+
+class TestReadAPIs:
+    @pytest.mark.asyncio
+    async def test_history_uses_single_entity_and_time_bounds(self, monkeypatch):
+        calls = _install(
+            monkeypatch,
+            lambda req: httpx.Response(
+                200,
+                json=[
+                    [
+                        {
+                            "entity_id": "light.living_room",
+                            "state": "on",
+                            "last_changed": "2026-12-21T10:00:00+00:00",
+                            "last_updated": "2026-12-21T10:00:00+00:00",
+                            "attributes": {},
+                        },
+                        {
+                            "entity_id": "light.living_room",
+                            "state": "off",
+                            "last_changed": "2026-12-21T11:00:00+00:00",
+                            "last_updated": "2026-12-21T11:00:00+00:00",
+                            "attributes": {},
+                        },
+                    ]
+                ],
+            ),
+        )
+        reg = _registry()
+        out = await reg.execute(
+            "ha_history",
+            user_id=ADMIN,
+            entity_id="light.living_room",
+            start_time="2026-12-21T00:00:00+00:00",
+            end_time="2026-12-22T00:00:00+00:00",
+        )
+        assert "2026-12-21T10:00:00+00:00 on" in out
+        req = calls[0]
+        assert req.url.path.startswith("/api/history/period/")
+        assert req.url.params["filter_entity_id"] == "light.living_room"
+        assert req.url.params["end_time"] == "2026-12-22T00:00:00Z"
+        assert out.startswith("----- Home Assistant 历史状态开始")
+
+    @pytest.mark.asyncio
+    async def test_history_rejects_unregistered_and_long_window(self, monkeypatch):
+        calls = _install(monkeypatch, lambda req: httpx.Response(200, json=[]))
+        reg = _registry()
+        out = await reg.execute("ha_history", user_id=ADMIN, entity_id="sensor.private")
+        assert "不在 AGENT_HA_ENTITIES" in out
+        out = await reg.execute(
+            "ha_history",
+            user_id=ADMIN,
+            entity_id="light.living_room",
+            start_time="2026-01-01T00:00:00+00:00",
+            end_time="2026-12-22T00:00:00+00:00",
+        )
+        assert "时间跨度不能超过 31 天" in out
+        assert calls == []
+
+    @pytest.mark.asyncio
+    async def test_logbook_filters_entity(self, monkeypatch):
+        calls = _install(
+            monkeypatch,
+            lambda req: httpx.Response(
+                200,
+                json=[
+                    {
+                        "when": "2026-12-21T10:00:00+00:00",
+                        "what": "turned on",
+                    }
+                ],
+            ),
+        )
+        reg = _registry()
+        out = await reg.execute(
+            "ha_logbook",
+            user_id=ADMIN,
+            entity_id="light.living_room",
+            start_time="2026-12-21T00:00:00+00:00",
+            end_time="2026-12-22T00:00:00+00:00",
+        )
+        assert "turned on" in out
+        assert calls[0].url.path.startswith("/api/logbook/")
+        assert calls[0].url.params["entity"] == "light.living_room"
+
+    @pytest.mark.asyncio
+    async def test_statistics_uses_websocket_recorder(self, monkeypatch):
+        seen = {}
+
+        async def fake_ws(command, message):
+            seen["command"] = command
+            seen["message"] = message
+            if command == "recorder/get_statistics_metadata":
+                return [{"statistic_id": message["statistic_ids"][0]}], ""
+            return {
+                message["statistic_ids"][0]: [
+                    {
+                        "start": "2026-12-21T10:00:00+00:00",
+                        "state": 12.5,
+                        "sum": 25.0,
+                        "mean": 12.5,
+                    }
+                ]
+            }, ""
+
+        monkeypatch.setattr(hs, "_ws_call", fake_ws)
+        reg = _registry()
+        out = await reg.execute(
+            "ha_statistics",
+            user_id=ADMIN,
+            entity_id="sensor.cuco_cn_2027970733_v3_power_consumption_p_11_1",
+            start_time="2026-12-21T00:00:00+00:00",
+            end_time="2026-12-22T00:00:00+00:00",
+            interval="daily",
+        )
+        assert seen["command"] == "recorder/statistics_during_period"
+        assert seen["message"]["period"] == "day"
+        assert seen["message"]["statistic_ids"] == [
+            "sensor.cuco_cn_2027970733_v3_power_consumption_p_11_1"
+        ]
+        assert "sum=25.0" in out
+        assert out.startswith("----- Home Assistant 长期统计开始")
+
+    @pytest.mark.asyncio
+    async def test_statistics_without_metadata_reports_no_data(self, monkeypatch):
+        async def fake_ws(command, message):
+            return [], ""
+
+        monkeypatch.setattr(hs, "_ws_call", fake_ws)
+        out = await _registry().execute(
+            "ha_statistics",
+            user_id=ADMIN,
+            entity_id="sensor.cuco_cn_2027970733_v3_power_consumption_p_11_1",
+        )
+        assert "没有长期统计" in out
+
+    @pytest.mark.asyncio
+    async def test_ws_command_fields_are_top_level(self, monkeypatch):
+        sent = []
+
+        class FakeWS:
+            def __init__(self):
+                self.received = 0
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def send(self, raw):
+                sent.append(json.loads(raw))
+
+            async def recv(self):
+                self.received += 1
+                if self.received == 1:
+                    return json.dumps({"type": "auth_required"})
+                if self.received == 2:
+                    return json.dumps({"type": "auth_ok"})
+                return json.dumps(
+                    {"type": "result", "id": 1, "success": True, "result": {}}
+                )
+
+        monkeypatch.setattr(hs, "connect", lambda *args, **kwargs: FakeWS())
+        result, err = await hs._ws_call("recorder/list_statistic_ids", {})
+        assert result == {} and err == ""
+        assert sent[-1] == {"id": 1, "type": "recorder/list_statistic_ids"}
+
+    @pytest.mark.asyncio
+    async def test_statistics_rejects_bad_interval(self, monkeypatch):
+        reg = _registry()
+        out = await reg.execute(
+            "ha_statistics",
+            user_id=ADMIN,
+            entity_id="sensor.cuco_cn_2027970733_v3_power_consumption_p_11_1",
+            interval="minute",
+        )
+        assert "interval 仅支持" in out
+
+    @pytest.mark.asyncio
+    async def test_capabilities_filters_states_and_lists_services(self, monkeypatch):
+        calls = _install(
+            monkeypatch,
+            lambda req: httpx.Response(
+                200,
+                json=[
+                    _state("light.living_room", "on", friendly_name="客厅灯"),
+                    _state("sensor.private", "42", friendly_name="不该出现"),
+                ]
+                if req.url.path == "/api/states"
+                else [
+                    {"service": "turn_on", "fields": {"brightness": {}}},
+                    {"service": "turn_off", "fields": {}},
+                ],
+            ),
+        )
+        reg = _registry()
+        out = await reg.execute("ha_capabilities", user_id=ADMIN)
+        assert "light.living_room" in out
+        assert "sensor.private" not in out
+        assert "YunBot 可执行" in out
+        assert any("/api/services/light" in str(c.url) for c in calls)
+
+
+class TestControlData:
+    @pytest.mark.asyncio
+    async def test_structured_data_payload(self, monkeypatch):
+        calls = _install(
+            monkeypatch,
+            lambda req: httpx.Response(200, json=[]),
+        )
+        reg = _registry()
+        out = await reg.execute(
+            "ha_control",
+            user_id=ADMIN,
+            entity_id="light.living_room",
+            action="turn_on",
+            data={"brightness_pct": 40, "transition": 2.5},
+        )
+        assert "已执行 light.turn_on" in out
+        assert json.loads(calls[0].content) == {
+            "brightness_pct": 40,
+            "transition": 2.5,
+            "entity_id": "light.living_room",
+        }
+
+    @pytest.mark.asyncio
+    async def test_unknown_data_field_rejected(self, monkeypatch):
+        calls = _install(monkeypatch, lambda req: httpx.Response(200, json=[]))
+        reg = _registry()
+        out = await reg.execute(
+            "ha_control",
+            user_id=ADMIN,
+            entity_id="light.living_room",
+            action="turn_on",
+            data={"effect": "police"},
+        )
+        assert "不支持字段 effect" in out
+        assert calls == []
+
+    @pytest.mark.asyncio
+    async def test_value_and_data_are_mutually_exclusive(self, monkeypatch):
+        calls = _install(monkeypatch, lambda req: httpx.Response(200, json=[]))
+        reg = _registry()
+        out = await reg.execute(
+            "ha_control",
+            user_id=ADMIN,
+            entity_id="light.living_room",
+            action="turn_on",
+            value="40",
+            data={"transition": 1},
+        )
+        assert "只能二选一" in out
+        assert calls == []

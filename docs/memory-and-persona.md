@@ -403,12 +403,12 @@ erDiagram
 | `schedules_due_idx` | schedules | `(enabled, next_run)`，调度器取到期任务 |
 | `messages_session_id_idx` | messages | `(session_id, id)`，历史窗口不再全表扫描 |
 | `facts_user_id_idx` | facts | 按用户召回 |
-| `facts_embedding_idx` (hnsw) | facts | 向量相似度检索；老版本 pgvector 不支持 hnsw 时降级为纯 btree，不阻塞启动 |
+| `facts_embedding_idx` (hnsw) | facts | 向量相似度检索；老版本 pgvector 不支持 hnsw、或列维度 >2000（pgvector 对 `vector` 列的 hnsw 上限）时该表无 ANN 索引、检索走精确扫描，不阻塞启动 |
 | `kb_chunks_source_id_idx` | kb_chunks | 按来源删除/统计 |
 | `kb_chunks_embedding_idx` (hnsw) | kb_chunks | 知识库语义检索（同样可降级） |
 
 > `vector` 的维度 = 启动时探测到的 embedding 模型输出维度（仓库默认模板
-> `EMBEDDING_DIM=2048`；实际以 probe 探测的模型真实输出为准，作者部署实测 1024）；与库中
+> `EMBEDDING_DIM=1024`，必须 ≤2000；实际以 probe 探测的模型真实输出为准，作者部署实测 1024）；与库中
 > 已有列不一致时默认只告警、不静默改列（避免悄悄清空记忆），要迁移须显式
 > `allow_destructive`。老库的新列靠基线里的幂等 `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`
 > 补齐（`summary_upto_id`、`chat_count`、`persona_growth`、schedules 的提醒字段都是这么来的）。
