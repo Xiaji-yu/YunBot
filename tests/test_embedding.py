@@ -107,6 +107,8 @@ class TestRemoteEmbedding:
     @pytest.mark.asyncio
     async def test_error_surfaces_body_and_batch_range(self, monkeypatch):
         monkeypatch.setenv("AGENT_LOG_CONTENT", "1")
+        # 400 现在走「上游拒绝」分支：批量路径有界重试，退避归零避免测试空转
+        monkeypatch.setenv("EMBEDDING_RETRY_BASE_DELAY", "0")
 
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(
@@ -125,6 +127,7 @@ class TestRemoteEmbedding:
         import logging
 
         monkeypatch.setenv("AGENT_LOG_CONTENT", "0")
+        monkeypatch.setenv("EMBEDDING_RETRY_BASE_DELAY", "0")
         canary = "CANARY-embedding-error-body"
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -436,7 +439,9 @@ class TestRemoteRetryAndFail:
     """远程失败的运行期语义（评审复盘 P1 落地，对应 FIX-embedding-deploy-20260918）：
 
     - 429 限流 / 5xx / 超时 / 断连 → **退避重试**（重发而非降级）
-    - 4xx（404 模型名错等配置错误）→ **响亮失败**（raise）
+    - 401/403（鉴权）与 404（模型名错）→ **响亮失败**（raise），指引各自准确
+    - 其余 4xx（400 等）→ 批量路径有界重试、交互路径快速失败（见
+      ``TestUpstream4xxAttribution``）
     - **任何情况都不再降级 hash**——hash 曾把硅基流动 TPM 限流期间导入的
       KB 块污染成垃圾向量（实测 42119 块中 3854 块）
     """
@@ -1069,3 +1074,107 @@ class TestDimSource:
             assert dim_is_verified(bad) is False, bad
         assert dim_is_verified("probe") is True
         assert dim_is_verified("config") is True
+
+
+class TestUpstream4xxAttribution:
+    """上游 4xx 的归因与重试口径（2026-12-22 生产 400 / code 20015 复盘）。
+
+    生产实测：328 次对话里 2 次 embeddings 400，两次输入都是正常短句——上游对
+    合法请求间歇性返回 400。旧实现把一切 4xx 都归因为「配置错误不重试」，既误导
+    运维，也让批量路径白白放弃重试。
+
+    - 400 等上游拒绝类 4xx：批量路径**有界重试**，交互路径**快速失败**；
+      消息不得再指向 EMBEDDING_MODEL / EMBEDDING_BASE_URL。
+    - 404（模型不存在）与 401/403（鉴权）仍立即失败，并给各自准确的指引。
+    - 失败日志只记输入长度，不记正文。
+    """
+
+    @pytest.fixture
+    def no_delay(self, monkeypatch):
+        monkeypatch.setenv("EMBEDDING_RETRY_BASE_DELAY", "0")
+
+    @staticmethod
+    def _client():
+        return EmbeddingClient(base_url="https://api.test", api_key="k", dim=2)
+
+    @pytest.mark.asyncio
+    async def test_400_retries_on_batch_path_without_config_blame(
+        self, monkeypatch, no_delay
+    ):
+        n = {"c": 0}
+
+        async def always_400(self, client, batch, **_kw):
+            n["c"] += 1
+            return _FakeResp(
+                400,
+                text='{"code":20015,"message":"The parameter is invalid. Please check again."}',
+            )
+
+        monkeypatch.setattr(EmbeddingClient, "_post_once", always_400)
+        client = self._client()
+        with pytest.raises(RuntimeError) as ei:
+            await client.embed_many(["也是冬至吗"])
+        msg = str(ei.value)
+        assert n["c"] == client.retry_count + 1 == 6, "批量路径应有界重试"
+        assert "400" in msg
+        assert "EMBEDDING_MODEL" not in msg
+        assert "EMBEDDING_BASE_URL" not in msg
+        assert "配置错误" not in msg
+
+    @pytest.mark.asyncio
+    async def test_400_interactive_fails_fast_without_retry(self, monkeypatch):
+        n = {"c": 0}
+
+        async def always_400(self, client, batch, **_kw):
+            n["c"] += 1
+            return _FakeResp(400, text='{"code":20015}')
+
+        monkeypatch.setattr(EmbeddingClient, "_post_once", always_400)
+        client = self._client()
+        with pytest.raises(RuntimeError) as ei:
+            await client.embed_many(["x"], interactive=True)
+        assert n["c"] == 1, "交互路径必须快速失败"
+        assert "EMBEDDING_MODEL" not in str(ei.value)
+
+    @pytest.mark.asyncio
+    async def test_404_and_401_keep_accurate_hints(self, monkeypatch):
+        calls = {"n": 0}
+
+        async def not_found(self, client, batch, **_kw):
+            calls["n"] += 1
+            return _FakeResp(404, text='{"error":{"message":"model not found"}}')
+
+        monkeypatch.setattr(EmbeddingClient, "_post_once", not_found)
+        with pytest.raises(RuntimeError) as ei:
+            await self._client().embed_many(["x"])
+        assert calls["n"] == 1
+        assert "EMBEDDING_MODEL" in str(ei.value)
+
+        calls["n"] = 0
+
+        async def unauthorized(self, client, batch, **_kw):
+            calls["n"] += 1
+            return _FakeResp(401, text='{"error":{"message":"invalid api key"}}')
+
+        monkeypatch.setattr(EmbeddingClient, "_post_once", unauthorized)
+        with pytest.raises(RuntimeError) as ei2:
+            await self._client().embed_many(["x"])
+        assert calls["n"] == 1
+        assert "EMBEDDING_API_KEY" in str(ei2.value)
+
+    @pytest.mark.asyncio
+    async def test_400_logs_input_length_without_content(self, monkeypatch, caplog):
+        import logging
+
+        async def always_400(self, client, batch, **_kw):
+            return _FakeResp(400, text='{"code":20015}')
+
+        monkeypatch.setattr(EmbeddingClient, "_post_once", always_400)
+        client = self._client()
+        client.retry_count = 0
+        secret = "不该进日志的正文"
+        with caplog.at_level(logging.WARNING, logger="agentcore.embedding.client"):
+            with pytest.raises(RuntimeError):
+                await client.embed_many([secret])
+        assert "输入长度" in caplog.text
+        assert secret not in caplog.text

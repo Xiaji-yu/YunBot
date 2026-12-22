@@ -356,10 +356,10 @@ class TestFactsEmbedInteractiveBudget:
 
 
 class TestFactsVectorCountMismatch:
-    """上游 200 但向量条数不符：告警并跳过本批，不得静默丢事实。"""
+    """上游 200 但向量条数不符：告警并把事实落为待补嵌（不写向量），不得静默丢事实。"""
 
     @pytest.mark.asyncio
-    async def test_mismatch_skips_batch_with_warning(self, caplog):
+    async def test_mismatch_saves_pending_with_warning(self, caplog):
         import logging
 
         class ShortEmbedding(FakeEmbedding):
@@ -386,7 +386,13 @@ class TestFactsVectorCountMismatch:
         with caplog.at_level(logging.WARNING):
             await engine.run({"user_id": "111"}, "我叫小明，住在北京")
         assert "count mismatch" in caplog.text
-        assert await engine.memory.list_facts("111") == []
+        # 事实文本不丢：先以「无向量」落库，召回排除，等下次触发抽取时补嵌
+        facts = await engine.memory.list_facts("111")
+        pending = await engine.memory.list_pending_facts()
+        assert facts, "事实文本不得因条数不符被静默丢弃"
+        assert sorted(p["content"] for p in pending) == sorted(facts)
+        assert set(facts) <= {"用户住在北京", "用户叫小明"}
+        assert await engine.memory.recall_facts("111", [1.0, 2.0], threshold=0.0) == []
 
 
 class TestExtractionScope:

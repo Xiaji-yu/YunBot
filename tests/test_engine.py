@@ -1755,3 +1755,67 @@ class TestSessionOverrideResolution:
 
         assert memory.appended
         assert memory.appended[0] == memory.resolved[("1", None)]
+
+
+class TestPendingFactBackfill:
+    """embedding 失败时事实不得静默丢弃（2026-12-22 生产 400 / code 20015 复盘）。
+
+    旧实现：``_remember_facts`` 里 ``embed_many`` 抛错 → 只记一行
+    ``remember facts failed``，该轮已抽取的事实直接丢。现状：先以「无向量」落库
+    （文本保住、去重预筛可见、召回排除），再由补嵌把向量补上。
+    """
+
+    @pytest.fixture
+    def engine(self):
+        return AgentEngine(FakeLLM([]), SkillRegistry(), InMemoryMemoryStore())
+
+    @staticmethod
+    def _patch_extract(monkeypatch, facts):
+        async def extract(_llm, _message):
+            return list(facts)
+
+        monkeypatch.setattr(
+            "agentcore.memory.facts.extract_facts_from_message", extract
+        )
+
+    class _Boom:
+        async def embed_many(self, texts, interactive: bool = False):
+            raise RuntimeError("embeddings API 400（code 20015）")
+
+    @pytest.mark.asyncio
+    async def test_facts_saved_pending_when_embedding_fails(self, engine, monkeypatch):
+        self._patch_extract(monkeypatch, ["事实甲", "事实乙"])
+        engine.embedding = self._Boom()
+        sid = await engine.memory.resolve_session("111", None)
+        await engine._remember_facts("111", sid, "记住两条事实")
+        pending = await engine.memory.list_pending_facts()
+        assert {p["content"] for p in pending} == {"事实甲", "事实乙"}
+        assert set(await engine.memory.list_facts("111")) == {"事实甲", "事实乙"}
+        assert await engine.memory.recall_facts("111", [1.0, 0.0]) == []
+
+    @pytest.mark.asyncio
+    async def test_count_mismatch_saves_pending(self, engine, monkeypatch):
+        self._patch_extract(monkeypatch, ["事实甲", "事实乙"])
+
+        class _Short:
+            async def embed_many(self, texts, interactive: bool = False):
+                return [[1.0, 2.0]]
+
+        engine.embedding = _Short()
+        sid = await engine.memory.resolve_session("111", None)
+        await engine._remember_facts("111", sid, "记住两条事实")
+        pending = await engine.memory.list_pending_facts()
+        assert {p["content"] for p in pending} == {"事实甲", "事实乙"}
+
+    @pytest.mark.asyncio
+    async def test_backfill_fills_pending_vectors(self, engine, monkeypatch):
+        self._patch_extract(monkeypatch, ["事实甲"])
+        engine.embedding = self._Boom()
+        sid = await engine.memory.resolve_session("111", None)
+        await engine._remember_facts("111", sid, "记住一条事实")
+        engine.embedding = FakeEmbedding()
+        filled = await engine._backfill_pending_facts()
+        assert filled == 1
+        assert await engine.memory.list_pending_facts() == []
+        hits = await engine.memory.recall_facts("111", [1.0, 3.0], threshold=0.0)
+        assert [h["content"] for h in hits] == ["事实甲"]
