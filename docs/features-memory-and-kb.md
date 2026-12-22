@@ -9,7 +9,7 @@
 | 配置项 | 标注 | 默认 | 说明 |
 |---|---|---|---|
 | `DATABASE_URL` | **必配**（全局） | 留空 = 内存，重启清零 | 记忆与知识库持久化 |
-| `EMBEDDING_BASE_URL` / `_API_KEY` / `_MODEL` / `_DIM` | 选配（留空降级本地 hash） | 空 / 空 / `text-embedding-3-small` / `2048` | 语义向量 |
+| `EMBEDDING_BASE_URL` / `_API_KEY` / `_MODEL` / `_DIM` | 选配（留空降级本地 hash） | 空 / 空 / `text-embedding-3-small` / `1024` | 语义向量（`_DIM` 必须 ≤ 2000，见下） |
 | `EMBEDDING_BATCH` / `_TIMEOUT` | 选配 | `10` / `30` | 批大小 / 单请求超时 |
 | `EMBEDDING_RETRY_COUNT` / `_BASE_DELAY` / `_INTERACTIVE_RETRY_COUNT` / `_INTERACTIVE_BUDGET` / `_PROBE_TIMEOUT` | 选配 | `5` / `60` / `1` / `30` / `10` | 远程 embedding 退避与探测 |
 | `AGENT_MIGRATE_VECTOR` | 选配 | `0` | 向量列维度迁移（仅在维度已证实为模型真实输出时才会执行） |
@@ -34,12 +34,12 @@
 EMBEDDING_BASE_URL=
 EMBEDDING_API_KEY=
 EMBEDDING_MODEL=text-embedding-3-small
-EMBEDDING_DIM=2048
+EMBEDDING_DIM=1024
 EMBEDDING_BATCH=10        # 单次请求最多几条文本（服务商有批量上限时调小）
 EMBEDDING_TIMEOUT=30      # 单次请求超时（秒）；纯 CPU 推理必须调大（见下）
 ```
 
-启动会探测模型真实维度并按此建表。**若库中已有 vector 列的维度与模型不一致**：默认只打告警、不改库（避免悄悄清空记忆）；确认可接受清空 `facts`/`kb_chunks` 后，设 `AGENT_MIGRATE_VECTOR=1` 才会执行 TRUNCATE + ALTER 迁移（有数据丢失风险）。
+启动会探测模型真实维度并按此建表。**维度上限**：pgvector 的 hnsw/ivfflat 索引只接受 **≤2000 维**的 `vector` 列；超过 2000 维的列建不出 ANN 索引（修复步骤会跳过并告警，向量检索退化为精确扫描），所以 `EMBEDDING_DIM` 与所选模型的输出维度都应 ≤2000。**若库中已有 vector 列的维度与模型不一致**：默认只打告警、不改库（避免悄悄清空记忆）；确认可接受清空 `facts`/`kb_chunks` 后，设 `AGENT_MIGRATE_VECTOR=1` 才会执行 TRUNCATE + ALTER 迁移（有数据丢失风险）。
 
 **维度未证实时一律拒绝破坏性迁移（2026-12-17）**：只有探测**真的拿到远程模型输出**（或未配置远程、合法的本地 hash 模式）时维度才算证实；探测失败、超时、返回空向量而回落到 `EMBEDDING_DIM` 的情况下，即使设了 `AGENT_MIGRATE_VECTOR=1`，修复步骤也**只打 ERROR、不执行 vector 维度的 TRUNCATE/ALTER**，并在结果里报告 `vector_blocked`。注意：这不代表数据库完全未动——会话合并、事实去重、唯一索引和 HNSW 等修复步骤仍可能已执行。理由：回落到配置值意味着"我们并不知道模型真实维度"，此时清表改维度等于用猜测值毁掉已有记忆——热更/重启期间探测抖动（网络、限流、模型服务重启）就会触发这条路径。运维要先让探测成功（`python scripts/migrate.py status` 只读；`up` / `repair` 会重新探测），再显式执行破坏性迁移。
 

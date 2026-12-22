@@ -118,7 +118,7 @@ def test_merge_parts_latency_many_images():
 
 def test_local_embedding_latency():
     """本地 hash 降级 embedding：长文本 × 多条应保持线性。"""
-    from agentcore.embedding.client import EmbeddingClient
+    from agentcore.embedding.client import DEFAULT_DIM, EmbeddingClient
 
     client = EmbeddingClient()
     texts = ["中文性能测试样本" * 200 for _ in range(40)]
@@ -128,7 +128,7 @@ def test_local_embedding_latency():
         unit="40×1600 字符本地向量",
     )
     print(f"\n[perf] local_embed: 40 × {len(texts[0])} 字符 -> {cost * 1000:.0f} ms")
-    assert len(vecs) == 40 and len(vecs[0]) == 2048
+    assert len(vecs) == 40 and len(vecs[0]) == DEFAULT_DIM
     assert cost < 5.0
 
 

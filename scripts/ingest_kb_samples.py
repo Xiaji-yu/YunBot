@@ -363,13 +363,14 @@ async def main(
     config = _load_config()
 
     from agentcore.embedding import dim_is_verified, load_embedding_client_from_env
+    from agentcore.embedding.client import DEFAULT_DIM
     from agentcore.memory.store import InMemoryMemoryStore, PgMemoryStore
 
     embedding = load_embedding_client_from_env()
     try:
         dim = await embedding.probe_dim()
     except Exception:
-        dim = getattr(embedding, "dim", 2048)
+        dim = getattr(embedding, "dim", DEFAULT_DIM)
     dim_verified = dim_is_verified(getattr(embedding, "dim_source", None))
 
     db_url = os.getenv("DATABASE_URL", "")

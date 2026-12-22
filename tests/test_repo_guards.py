@@ -41,6 +41,11 @@ ENV_DOC_EXEMPTIONS = {
     "SUDO_USER",
     # 标准进程搜索路径，用于探测 ffmpeg 等外部工具，不是应用配置。
     "PATH",
+    # 测试/基准专用 DSN：只有 tests/ 与 scripts/bench_vector_scale.py 读，bot 运行期
+    # 不读；刻意不进 .env.example——conftest 在 .env 存在时会 load_dotenv 注入全部键，
+    # 把测试库 DSN 写进 .env 等于让套件随手连上任意库（见 TestConftestEnvHygiene）。
+    "TEST_DATABASE_URL",
+    "BENCH_DATABASE_URL",
 }
 
 # AGENTS.md §4 路由不变量：越界拒绝统一走 acl.deny，不允许各命令自行 finish 掉

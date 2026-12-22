@@ -142,7 +142,7 @@ self_id / 提问者        ────►  运行时                           
 | `AGENT_PERSONA_GROWTH_INTERVAL` | `30` | 成长触发轮数；`0` = 关闭 |
 | `AGENT_PERSONA_GROWTH_MAX_CHARS` | `500` | 成长层字符上限 |
 | `AGENT_GROUP_CONTEXT` / `_LINES` / `_TTL` | `true` / `10` / `900` | 群聊片段 |
-| `EMBEDDING_BASE_URL` / `_API_KEY` / `_MODEL` / `_DIM` | 空 / 空 / `text-embedding-3-small` / `2048` | 留空走本地 hash；维度以启动 probe 为准 |
+| `EMBEDDING_BASE_URL` / `_API_KEY` / `_MODEL` / `_DIM` | 空 / 空 / `text-embedding-3-small` / `1024` | 留空走本地 hash；维度以启动 probe 为准，且必须 ≤2000（pgvector hnsw 上限） |
 | `AGENT_ARCHIVE_KEEP_DAYS` | `7` | 聊天归档保留天数 |
 
 ---

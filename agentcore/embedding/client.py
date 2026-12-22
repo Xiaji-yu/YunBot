@@ -24,7 +24,10 @@ from agentcore.logging_setup import log_text
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_DIM = 2048  # 与 facts 表 vector(2048) 一致
+# 列维度以运行期为准（远程探测到的真实输出维度，或本地 hash 的配置维度），
+# 不存在固定的 vector(2048) 表。默认值必须 ≤ 2000：pgvector 的 hnsw/ivfflat
+# 索引只接受 ≤2000 维的 vector 列，超限的列永远建不出 ANN 索引。
+DEFAULT_DIM = 1024
 DEFAULT_EMBED_BATCH = 10  # 单次请求的文本条数上限：DashScope 等服务超限直接 400
 DEFAULT_EMBED_TIMEOUT = 30.0  # 单次请求超时（秒）；本地 CPU 推理需要调大
 DEFAULT_EMBED_PROGRESS_EVERY = 200  # 每嵌入多少块打一条进度日志（0 = 关闭）

@@ -62,12 +62,16 @@ def _target_label(url: str) -> str:
 
 
 def _config_dim() -> int:
+    # 默认值与运行时同源（agentcore.embedding.client.DEFAULT_DIM）；惰性 import 以
+    # 保持 `create` 等纯文件子命令离线可用。
+    from agentcore.embedding.client import DEFAULT_DIM
+
     raw = (os.getenv("EMBEDDING_DIM") or "").strip()
     try:
-        value = int(raw) if raw else 2048
+        value = int(raw) if raw else DEFAULT_DIM
     except ValueError:
-        print(f"⚠ EMBEDDING_DIM={raw!r} 不是整数，使用 2048")
-        value = 2048
+        print(f"⚠ EMBEDDING_DIM={raw!r} 不是整数，使用 {DEFAULT_DIM}")
+        value = DEFAULT_DIM
     return max(1, min(value, 100000))
 
 
@@ -178,6 +182,12 @@ async def _up(url: str, allow_destructive: bool) -> None:
         "   修复：合并会话 {sessions_merged} | 唯一索引 {unique_index_ok} | "
         "维度迁移 {vector_migrated} | HNSW 失败 {hnsw_failed}".format(**repaired)
     )
+    if repaired.get("hnsw_skipped"):
+        print(
+            "   ⚠ HNSW 已跳过（列维度超过 pgvector 对 vector 列的 2000 维上限，"
+            "这些表没有 ANN 索引、检索走精确扫描）："
+            + ", ".join(repaired["hnsw_skipped"])
+        )
     print(f"   current={result.current or '(none)'} latest={result.latest} dim={dim}")
 
 

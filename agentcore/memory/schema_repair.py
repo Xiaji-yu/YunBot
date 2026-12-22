@@ -5,7 +5,8 @@
 - vector 维度来自运行期 embedding 探测，不是固定的 schema 版本，且 TRUNCATE+ALTER
   会丢数据，必须由 ``AGENT_MIGRATE_VECTOR=1`` / CLI 显式放行，**并且**调用方
   证明维度可信（``dim_verified=True``）——探测失败回落的配置值不得用于截断；
-- HNSW 索引依赖 pgvector 版本，建不出来只降级，不应阻塞 schema 基线。
+- HNSW 索引依赖 pgvector 版本与列维度（vector 列 ≤2000 维），建不出来只降级为
+  无 ANN 索引（精确扫描），不应阻塞 schema 基线。
 
 顺序不能变：先合并重复会话，再建唯一索引；否则老库的重复行会让启动失败。
 """
@@ -39,10 +40,21 @@ _VECTOR_DIM_MIGRATE_SQL = {
     ),
 }
 
-# hnsw 索引单独建（老版本 pgvector 可能不支持 hnsw，失败降级为仅 btree，不阻塞启动）
+# pgvector 的 hnsw（以及 ivfflat）索引只接受 ≤2000 维的 vector 列：超限的列建索引
+# 必然失败，且根因是维度上限而不是「pgvector 太老」，必须跳过并说清原因。
+_HNSW_MAX_VECTOR_DIM = 2000
+
+# hnsw 索引单独建：老版本 pgvector 可能不支持 hnsw，列维度也可能超上限——两种情况
+# 都只降级为「该表无 ANN 索引」（向量检索走精确扫描），不阻塞启动。
 _HNSW_INDEXES = [
-    "CREATE INDEX IF NOT EXISTS facts_embedding_idx ON facts USING hnsw (embedding vector_cosine_ops)",
-    "CREATE INDEX IF NOT EXISTS kb_chunks_embedding_idx ON kb_chunks USING hnsw (embedding vector_cosine_ops)",
+    (
+        "facts",
+        "CREATE INDEX IF NOT EXISTS facts_embedding_idx ON facts USING hnsw (embedding vector_cosine_ops)",
+    ),
+    (
+        "kb_chunks",
+        "CREATE INDEX IF NOT EXISTS kb_chunks_embedding_idx ON kb_chunks USING hnsw (embedding vector_cosine_ops)",
+    ),
 ]
 
 # 重复会话合并用：每组 (user_id, COALESCE(group_id,''), scope) 保留最早的一行
@@ -60,6 +72,18 @@ def _vector_dim_of(col_type: str | None) -> int | None:
         return None
     m = _VECTOR_RE.match(col_type)
     return int(m.group(1)) if m else None
+
+
+async def _column_vector_dim(conn, table: str) -> int | None:
+    """读取 ``table.embedding`` 的**实际**维度；列不存在或类型无法解析返回 None。"""
+    row = await conn.fetchrow(
+        "SELECT format_type(atttypid, atttypmod) AS t "
+        "FROM pg_attribute WHERE attrelid=$1::regclass AND attname='embedding'",
+        table,
+    )
+    if not row:
+        return None
+    return _vector_dim_of(row["t"] or "")
 
 
 def _vector_migration_enabled() -> bool:
@@ -94,16 +118,9 @@ async def _ensure_vector_dim(
     """
     if allow_destructive is None:
         allow_destructive = _vector_migration_enabled()
-    row = await conn.fetchrow(
-        "SELECT format_type(atttypid, atttypmod) AS t "
-        "FROM pg_attribute WHERE attrelid=$1::regclass AND attname='embedding'",
-        table,
-    )
-    if not row:
-        return False  # 无 embedding 列（表刚建或不存在）
-    cur = _vector_dim_of(row["t"] or "")
+    cur = await _column_vector_dim(conn, table)
     if cur is None or cur == dim:
-        return False
+        return False  # 无 embedding 列（表刚建或不存在）、类型不可解析或已对齐
     if not allow_destructive:
         logger.error(
             "embedding dim mismatch: %s.embedding is vector(%s) but runtime wants vector(%s). "
@@ -301,6 +318,7 @@ async def repair_schema(
                     "vector_blocked": [],
                     "vector_skipped": [],
                     "hnsw_failed": 0,
+                    "hnsw_skipped": [],
                     "skipped": True,
                 }
             try:
@@ -336,15 +354,43 @@ async def repair_schema(
                         vector_migrated.append(table)
 
                 hnsw_failed = 0
-                for idx_sql in _HNSW_INDEXES:
+                hnsw_skipped: list[str] = []
+                for table, idx_sql in _HNSW_INDEXES:
+                    try:
+                        col_dim = await _column_vector_dim(conn, table)
+                    except Exception:
+                        # 读不到列类型时不改变既有行为：照常尝试建索引，失败走下面的降级分支
+                        col_dim = None
+                    if col_dim is not None and col_dim > _HNSW_MAX_VECTOR_DIM:
+                        hnsw_failed += 1
+                        hnsw_skipped.append(table)
+                        logger.warning(
+                            "hnsw index skipped for %s: embedding is vector(%s), above "
+                            "pgvector's %s-dim limit for hnsw on vector columns. This "
+                            "table has no ANN index and vector search falls back to an "
+                            "exact scan. Use an embedding model with <= %s dims (or a "
+                            "halfvec expression index on pgvector >= 0.7.0).",
+                            table,
+                            col_dim,
+                            _HNSW_MAX_VECTOR_DIM,
+                            _HNSW_MAX_VECTOR_DIM,
+                        )
+                        continue
                     try:
                         async with conn.transaction():
                             await conn.execute("SET LOCAL lock_timeout = '30s'")
                             await conn.execute(idx_sql)
-                    except Exception:
+                    except Exception as exc:
                         hnsw_failed += 1
                         logger.warning(
-                            "hnsw index creation failed (pgvector too old?), fallback to btree only: %s",
+                            "hnsw index creation failed for %s (%s: %s): this table has "
+                            "no ANN index and vector search falls back to an exact scan. "
+                            "Check pgvector version (hnsw support) and that the column "
+                            "dim is <= %s: %s",
+                            table,
+                            type(exc).__name__,
+                            exc,
+                            _HNSW_MAX_VECTOR_DIM,
                             idx_sql[:60],
                         )
             finally:
@@ -362,5 +408,6 @@ async def repair_schema(
         "vector_blocked": vector_blocked,
         "vector_skipped": vector_skipped,
         "hnsw_failed": hnsw_failed,
+        "hnsw_skipped": hnsw_skipped,
         "skipped": False,
     }

@@ -5,6 +5,7 @@ service）。PG 用例使用**独立 schema**（search_path）而不是 TRUNCATE
 避免与其他 PG 套件互相干扰；schema 名由 uuid 生成，不使用任何外部输入拼 DDL。
 """
 
+import logging
 import os
 import re
 import uuid
@@ -14,6 +15,7 @@ import asyncpg
 import pytest
 import pytest_asyncio
 
+from agentcore.embedding.client import DEFAULT_DIM
 from agentcore.memory.migrate import (
     MIGRATION_LOCK_KEY,
     ChecksumMismatchError,
@@ -894,6 +896,63 @@ async def test_disabled_destructive_repair_reports_dim_mismatch_as_skipped():
     assert skipped == [{"table": "facts", "current_dim": 1024, "expected_dim": 8}]
 
 
+class _HnswDimConn:
+    """按表返回 embedding 列类型的连接替身（hnsw 维度上限回归用）。"""
+
+    def __init__(self, col_types: dict[str, str]):
+        self.col_types = col_types
+        self.executed: list[str] = []
+
+    async def fetchval(self, sql, *args):
+        if "pg_try_advisory_lock" in sql:
+            return True
+        if "SUM(n - 1)" in sql:
+            return 0
+        return None
+
+    async def fetch(self, sql, *args):
+        return []
+
+    async def fetchrow(self, sql, *args):
+        return {"t": self.col_types.get(args[0] if args else "", "vector(1024)")}
+
+    def transaction(self):
+        return _FakeTransaction()
+
+    async def execute(self, sql, *args):
+        self.executed.append(sql)
+
+
+@pytest.mark.asyncio
+async def test_repair_skips_hnsw_when_column_dim_exceeds_pgvector_limit(caplog):
+    """pgvector 的 hnsw 只接受 ≤2000 维的 vector 列。
+
+    超限的表不得发出 hnsw DDL（必然失败），且告警必须说清是维度超限——
+    旧实现把任何失败都归因「pgvector too old」，运维会往错误方向排查。
+    未超限的表仍照常尝试建索引。
+    """
+    conn = _HnswDimConn({"facts": "vector(2048)", "kb_chunks": "vector(1024)"})
+    with caplog.at_level(logging.WARNING, logger="agentcore.memory.schema_repair"):
+        result = await repair_schema(_FakePool(conn), dim=1024, allow_destructive=False)
+
+    hnsw_sql = [sql for sql in conn.executed if "USING hnsw" in sql]
+    assert not any("facts" in sql for sql in hnsw_sql), "超维度的表不得尝试建 hnsw"
+    assert any("kb_chunks" in sql for sql in hnsw_sql), "未超限的表仍应尝试建 hnsw"
+    assert result["hnsw_failed"] == 1
+    assert result.get("hnsw_skipped") == ["facts"]
+
+    facts_hnsw_logs = [
+        r.getMessage()
+        for r in caplog.records
+        if "hnsw" in r.getMessage().lower() and "facts" in r.getMessage()
+    ]
+    assert facts_hnsw_logs, "被跳过的表必须打出告警"
+    assert any("2000" in msg for msg in facts_hnsw_logs), "告警必须点明 2000 维上限"
+    assert not any("too old" in msg for msg in facts_hnsw_logs), (
+        "维度超限不得再归因 pgvector 太老"
+    )
+
+
 @pytest.mark.asyncio
 async def test_repair_schema_returns_vector_skipped_without_destructive_flag():
     conn = _FakeConn(fail_on="")
@@ -1041,3 +1100,89 @@ async def test_repair_skips_when_lock_held(monkeypatch):
     assert result["skipped"] is True
     assert result["vector_migrated"] == []
     assert result["vector_blocked"] == []
+
+
+# ---------------------------------------------------------------------------
+# PG 用例：默认维度与 hnsw 上限（真 pgvector，验证守卫不是纸面契约）
+# ---------------------------------------------------------------------------
+
+
+async def _pgvector_version(conn) -> tuple[int, ...]:
+    raw = await conn.fetchval(
+        "SELECT extversion FROM pg_extension WHERE extname='vector'"
+    )
+    return tuple(int(p) for p in (raw or "0").split(".") if p.isdigit())
+
+
+@pytest.mark.asyncio
+@_PG_MARK
+async def test_pg_default_dim_creates_hnsw_index(schema_pool):
+    """默认配置（``DEFAULT_DIM``）在真 pgvector 上必须真的建出 hnsw 索引。
+
+    假连接替身只能证明「发了 DDL」；这里证明默认维度落在 pgvector 对 vector 列的
+    2000 维上限之内，且索引确实建成（``hnsw_failed == 0``）。
+    """
+    pool, _ = schema_pool
+    assert DEFAULT_DIM <= 2000, "默认维度必须在 pgvector hnsw 上限之内"
+    async with pool.acquire() as conn:
+        version = await _pgvector_version(conn)
+    if version < (0, 5, 0):
+        pytest.skip(f"pgvector {version} 没有 hnsw 访问方法（需 >= 0.5.0）")
+
+    await migrate(pool, dim=DEFAULT_DIM)
+    result = await repair_schema(pool, dim=DEFAULT_DIM)
+
+    assert result["skipped"] is False
+    assert result["hnsw_failed"] == 0
+    assert result["hnsw_skipped"] == []
+    async with pool.acquire() as conn:
+        defs = {
+            r["indexname"]: r["indexdef"]
+            for r in await conn.fetch(
+                "SELECT indexname, indexdef FROM pg_indexes "
+                "WHERE schemaname=current_schema()"
+            )
+        }
+    for name in ("facts_embedding_idx", "kb_chunks_embedding_idx"):
+        assert name in defs, f"默认维度下必须建出 {name}，实际索引：{sorted(defs)}"
+        assert "USING hnsw" in defs[name]
+
+
+@pytest.mark.asyncio
+@_PG_MARK
+async def test_pg_repair_skips_hnsw_for_over_limit_columns(schema_pool, caplog):
+    """``vector(2048)`` 列在真 pgvector 上建不出 hnsw：修复必须跳过并说清原因。"""
+    pool, _ = schema_pool
+    await migrate(pool, dim=2048)
+    with caplog.at_level(logging.WARNING, logger="agentcore.memory.schema_repair"):
+        result = await repair_schema(pool, dim=2048, allow_destructive=False)
+
+    assert result["skipped"] is False
+    assert result["hnsw_skipped"] == ["facts", "kb_chunks"]
+    assert result["hnsw_failed"] == 2
+
+    async with pool.acquire() as conn:
+        names = {
+            r["indexname"]
+            for r in await conn.fetch(
+                "SELECT indexname FROM pg_indexes WHERE schemaname=current_schema()"
+            )
+        }
+        if await _pgvector_version(conn) >= (0, 5, 0):
+            # 前提核实：这一版 pgvector 确实拒绝超限维度（守卫不是多余的）。
+            # 若将来 pgvector 放开上限，这里会失败——那时该重新评估守卫。
+            with pytest.raises(asyncpg.PostgresError):
+                async with conn.transaction():
+                    await conn.execute(
+                        "CREATE INDEX over_limit_probe ON facts "
+                        "USING hnsw (embedding vector_cosine_ops)"
+                    )
+    assert "facts_embedding_idx" not in names
+    assert "kb_chunks_embedding_idx" not in names
+
+    hnsw_logs = [
+        r.getMessage() for r in caplog.records if "hnsw" in r.getMessage().lower()
+    ]
+    assert len(hnsw_logs) == 2
+    assert all("2000" in msg for msg in hnsw_logs)
+    assert not any("too old" in msg for msg in hnsw_logs)

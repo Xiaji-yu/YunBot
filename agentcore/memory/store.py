@@ -1625,10 +1625,12 @@ class InMemoryMemoryStore(BaseMemoryStore):
 class PgMemoryStore(BaseMemoryStore):
     """M1+：PostgreSQL + pgvector 持久化。"""
 
-    def __init__(self, db_url: str, dim: int = 2048, *, dim_verified: bool = False):
+    def __init__(self, db_url: str, dim: int = 1024, *, dim_verified: bool = False):
         self.db_url = db_url
         self.pool = None
-        self.dim = int(dim or 2048)
+        # 兜底维度与 embedding 客户端 DEFAULT_DIM 保持一致（1024 ≤ pgvector hnsw
+        # 对 vector 列的 2000 维上限）；正常路径由调用方传入探测到的真实维度。
+        self.dim = int(dim or 1024)
         # 维度是否可信（探测成功 / 本地确定性来源）。默认 False：未证实的维度
         # 不得用于 TRUNCATE+ALTER 式的破坏性维度迁移（见 schema_repair）。
         self.dim_verified = bool(dim_verified)

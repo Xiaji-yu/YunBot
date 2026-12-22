@@ -11,6 +11,7 @@
 
 ### 修复
 
+- **向量维度默认与 HNSW 上限**：默认维度从 2048 降为 1024（`DEFAULT_DIM`、`PgMemoryStore` 兜底、`scripts/migrate.py`、`.env.example`、Web 设置默认值与占位符），与生产使用的 bge-m3 一致，且落在 pgvector hnsw/ivfflat 对 `vector` 列的 **2000 维上限**内；`client.py` 里「与 facts 表 vector(2048) 一致」的过期注释已改（列维度以运行期探测为准）。`schema_repair` 建 HNSW 前先读该表 `embedding` 列的实际维度，超过 2000 维不再发 DDL，改为跳过并告警「维度超上限」（结果新增 `hnsw_skipped`，仍计入 `hnsw_failed`）；真正建失败时告警带上异常类型与消息，不再一律归因「pgvector 太老」。**升级注意**：本地 hash 模式下已建出 `vector(2048)` 列的部署，升级后运行期维度 1024 与列不匹配（默认只 ERROR 不迁移），需显式 `AGENT_MIGRATE_VECTOR=1` 迁移（会清空 facts/kb_chunks）或显式保留 `EMBEDDING_DIM=2048`（那样仍无 HNSW 索引）。
 - **QQ 空间图片发送**：`qq_zone_send` 增加可选 `images`，只接受工作区 `media/` 直属图片文件的相对路径（最多 3 张、单张 20 MiB），拒绝 URL、绝对路径、路径穿越、符号链接与非图片；读成 `base64://` 交给 SnowLuma 自动上传（兼容两端独立容器），默认仍仅自己可见，写操作不重试。
 
 ## [2.0.1] - 2026-12-22

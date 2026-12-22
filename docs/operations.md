@@ -704,6 +704,15 @@ Runner 的五条硬保证：
 事务内**（ALTER 失败时表不会被清空），DDL 均带 `lock_timeout=30s`，不会无限期排在别人的
 长事务后面。
 
+**HNSW 只接受 ≤2000 维的 `vector` 列**：pgvector 的 hnsw/ivfflat 索引对 `vector` 类型的
+维度上限是 2000（`halfvec` 才是 4000）。修复步骤在建索引前先读该表 `embedding` 列的
+**实际**维度，超过 2000 就**不发出 HNSW DDL**（必然失败），只打一条说明「维度超上限」的
+WARNING，并在结果里记 `hnsw_skipped`（同时计入 `hnsw_failed`）——该表因此没有 ANN 索引，
+向量检索退化为精确扫描。真正建失败（老版本 pgvector 不支持 hnsw、权限等）时，告警会带上
+异常类型与消息，不再一律归因「pgvector 太老」。要拿回 ANN 索引：换用输出维度 ≤2000 的
+embedding 模型（必要时按上文做维度迁移），或在 pgvector ≥0.7.0 上改用 halfvec 表达式索引
+（本仓库未实现，需要同时改查询 SQL）。
+
 **和备份/恢复的关系**：
 
 - pg_dump 与 JSONL 都**排除 `schema_migrations`**（`--exclude-table=schema_migrations`）：
@@ -723,6 +732,41 @@ Runner 的五条硬保证：
 > （`scripts/scratch_db.py create --yes`）跑 `up` 验证 → 跑全套件 → 再动生产库。
 > 老库上永远测不出 DDL 错误（`CREATE TABLE IF NOT EXISTS` 是 no-op），这条是历史教训。
 
+
+## 规模基准（实测，一次性）
+
+`scripts/bench_vector_scale.py` 在独立 scratch 库上用**默认维度（1024）**灌合成数据，量 HNSW 与精确扫描的
+延迟、召回与索引体积，用来回答「默认配置 + 真实数据量」这类问题。**不进 CI**（数字机器相关，且需要真 PG）。
+
+复跑（DSN 依次取 `--dsn` / `BENCH_DATABASE_URL` / `TEST_DATABASE_URL`；必须指向独立测试库：目标库
+`public` 下已有 `facts`/`kb_chunks` 直接拒绝，库名需含 test/bench/scratch/ctest，DSN 端口 5432 拒绝；
+所有对象建在自建 `bench_<uuid8>` schema，结束即 `DROP SCHEMA CASCADE`，`--keep` 可保留）：
+
+    set -a; . ~/.config/yunbot/test-db.env; set +a
+    .venv/bin/python scripts/bench_vector_scale.py --rows 10000,50000 --over-limit-dims 2048 --queries 200
+
+口径：客户端往返延迟（p50/p95，查询向量以 1024 维文本参数随请求上行，约 11KB）；1024 维向量被 TOAST
+（表体积按 `pg_total_relation_size` 报）；`ef_search=40`（pgvector 默认）；建索引时
+`maintenance_work_mem=512MB`；数据是 50 个质心 + ±0.1 噪声的合成簇（`--clusters 0` 为纯随机向量，属 ANN
+最坏情况，recall 无参考意义）。下表来自 PostgreSQL 16.16 / pgvector 0.8.7、宿主机约 12GB 内存、
+`shared_buffers=128MB`，换机器会变：
+
+| 维度 | 行数 | 灌数 | 建 HNSW | 索引 | 表 | ANN p50/p95 | 精确 p50/p95 | recall@10 |
+|---|---|---|---|---|---|---|---|---|
+| 1024 | 10000 | 2.4s | 4.1s | 78MB | 54MB | 0.91 / 1.34 ms | 39.3 / 59.3 ms | 0.997 |
+| 1024 | 50000 | 9.4s | 35.7s | 391MB | 268MB | 2.80 / 4.19 ms | 293.3 / 396.3 ms | 0.882 |
+| 2048 | 10000 | 3.1s | 建不出（超 2000 维上限） | – | 83MB | 无 ANN | 52.4 / 85.2 ms | – |
+
+结论：
+
+- 默认 1024 维下，HNSW 把 top-10 检索从 39ms（1 万行）/ 293ms（5 万行）压到 0.9ms / 2.8ms，约 43× / 105×。
+- 索引体积随行数近似线性（78MB → 391MB），5 万行建索引约 36s：大批量导入时先灌数据再建索引更省事。
+- `ef_search=40` 在 5 万行时 recall@10 约 0.88；调到 `ef_search=100` recall 回到 0.97，ANN p50 从 2.80ms
+  升到 3.90ms（延迟换召回）。
+- **超过 2000 维的列没有 ANN 索引**：2048 维 1 万行只能精确扫描（52ms，比 1024 维同规模慢约 1.3×），
+  且随行数线性变慢——这是默认维度必须 ≤2000 的实际代价。
+- 精确扫描的耗时主要在 detoast 与逐行距离计算，与表体积同阶；`EXPLAIN` 核对过 ANN 走 `Index Scan`、
+  精确阶段走 `Seq Scan`（脚本会强制核对，走错就直接失败）。
 
 ## 性能测试规范
 
