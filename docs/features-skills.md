@@ -193,9 +193,9 @@ AGENT_SSH_KEY_MYSERVER=/home/you/.ssh/id_ed25519   # 私钥路径（推荐）
 - **输出按不可信内容处理**：远端主机的回显（dmesg/logread 等）进 prompt 前过 `safety.py` 围栏——失陷设备构造的提示注入无法直接驱使后续工具调用
 - > 如实披露：`accept-new` 的**首次**连接可被同网段攻击者 MITM（换来一次远程只读命令执行权）；要收紧就预置 known_hosts 指纹。**不要把密码贴进聊天**——密码应待在 `.env` 里
 
-## Home Assistant 智能家居（ha_state / ha_control，仅管理员）
+## Home Assistant 智能家居（ha_*，仅管理员）
 
-让管理员在 QQ 里查家里设备状态、开关灯/插座，不需要暴露 HA 到公网：
+让管理员在 QQ 里查家里设备状态、历史与统计、开关灯/插座，不需要暴露 HA 到公网：
 
 ```bash
 # .env（三项都配才启用；缺任一 = 整个功能关闭，fail-closed）
@@ -204,12 +204,13 @@ AGENT_HA_TOKEN=eyJhbGciOi...               # HA「长期访问令牌」
 AGENT_HA_ENTITIES=light.living_room,switch.desk_plug,sensor.living_temp
 ```
 
+- **权限**：`ha_state` / `ha_capabilities` / `ha_history` / `ha_logbook` / `ha_statistics` / `ha_control` 均为 `superuser`（schema 过滤 + handler 复查）；`ha_control` 另需 `AGENT_PERMISSION_LEVEL` ≥ `medium`（`low` 档不注册）。superuser 私聊可用；在群里仍只限 `ALLOWED_GROUPS` 白名单群
 - **连接参数只来自 `.env`**：LLM 无法指定地址（没有 SSRF/内网漫游面）；token 不进日志、不入返回值、不走 Web 写面。`AGENT_HA_BASE_URL` 必须是 `http/https` 且不带凭据/查询串，非法配置记 WARNING 并整体禁用；技能不跟随重定向（3xx 直接报错，请把地址配成最终地址）
-- **实体登记表制**：`ha_state` 与 `ha_control` 都只认 `AGENT_HA_ENTITIES` 里的 entity_id，未登记一律拒绝（读也只读登记过的）；实体 ID 形态按 `domain.object_id` 校验
-- **动作按 domain 枚举**：`light/switch/input_boolean/fan`（turn_on/off/toggle）、`climate`（turn_on/off/set_temperature）、`cover`（open/close/stop）、`lock`（lock/unlock）、`scene`（activate）。数值参数只有两个：`light.turn_on` 的亮度 1~100、`climate.set_temperature` 的 5~35°C；没有任意 service 调用面
-- **敏感域两段确认**：`lock` / `cover` / `alarm_control_panel` / `climate` 首次调用只返回确认码（120s 有效，与参数绑定），带同一确认码且参数完全一致地二次调用才执行；一次确认只消费一次
-- **结果过围栏**：设备上报的状态、friendly_name 与属性属于设备侧可控文本，技能内用 `safety.fence_untrusted` 包裹后再返回（写入历史的 tool 结果同样带围栏）
-- **权限**：`permission="superuser"`（schema 过滤）+ handler `is_superuser` 双层；`ha_control` 另需 `AGENT_PERMISSION_LEVEL` ≥ `medium`（`low` 档不注册，handler 内复查）
+- **实体登记表制**：所有 `ha_*` 工具都只认 `AGENT_HA_ENTITIES` 里的 entity_id，未登记一律拒绝；实体 ID 形态按 `domain.object_id` 校验
+- **查询工具**：`ha_state` 当前状态；`ha_capabilities` 登记实体与其 domain 支持的服务（标出 YunBot 可执行动作）；`ha_history` 详细状态历史；`ha_logbook` 事件/自动化日志；`ha_statistics` 长期统计。历史/日志单实体、默认 24h、上限 31 天；统计单实体、默认 24h、上限 366 天，支持 hourly/daily/monthly。时间参数必须带时区 ISO8601，拒绝未来/倒置/超窗请求。历史与事件记录走 HA REST API，统计通过本地 HA 的 WebSocket `recorder/get_statistics_metadata` 解析 statistic_id，再用 `recorder/statistics_during_period` 获取；Recorder 未记录的实体没有历史，统计按实体类型提供的 measurement 返回
+- **动作按 domain + action + 字段枚举**：覆盖灯/开关/风扇/温控/窗帘/门锁/场景/媒体播放器等常见域，参数按动作白名单校验类型、范围和枚举；`ha_control` 接受 `data` 对象（旧 `value` 亮度参数兼容），未知字段拒绝。没有任意 service、template、fire_event 或 set_state 调用面
+- **敏感域两段确认**：`lock` / `cover` / `alarm_control_panel` / `climate` / `scene` 首次调用只返回确认码（120s 有效，与完整参数绑定），带同一确认码且参数完全一致地二次调用才执行；一次确认只消费一次
+- **结果过围栏**：设备上报的状态、friendly_name、属性、历史与日志属于设备侧可控文本，技能内用 `safety.fence_untrusted` 包裹后再返回，单次输出 4000 字符截断
 
 ## 入口、群白名单与三道门禁
 

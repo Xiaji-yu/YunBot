@@ -243,4 +243,8 @@ def register_builtin_skills(registry: SkillRegistry) -> None:
         "docker_stats",
         # HA 只读查询；ha_control 有副作用（即使只是开灯），永远不进本名单
         "ha_state",
+        "ha_capabilities",
+        "ha_history",
+        "ha_logbook",
+        "ha_statistics",
     )

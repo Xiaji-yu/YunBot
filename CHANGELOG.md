@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **Home Assistant API 完善**：在 `ha_state` / `ha_control` 之外新增 `ha_capabilities`（实体能力与服务发现）、`ha_history`（详细状态历史）、`ha_logbook`（事件记录）与 `ha_statistics`（长期统计，通过本地 WebSocket 获取）；历史/日志限单实体、31 天，统计限单实体、366 天。`ha_control` 支持按 domain/action 白名单的 `data` 参数（亮度等类型、范围、枚举校验），覆盖更多设备域，仍无任意 service/template/fire_event 调用面；敏感域（含 scene）继续两段确认。所有工具仍限管理员与实体登记表，设备输出过不可信围栏。
+
 ### 修复
 
 - **QQ 空间图片发送**：`qq_zone_send` 增加可选 `images`，只接受工作区 `media/` 直属图片文件的相对路径（最多 3 张、单张 20 MiB），拒绝 URL、绝对路径、路径穿越、符号链接与非图片；读成 `base64://` 交给 SnowLuma 自动上传（兼容两端独立容器），默认仍仅自己可见，写操作不重试。
