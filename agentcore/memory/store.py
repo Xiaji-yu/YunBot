@@ -318,7 +318,7 @@ class BaseMemoryStore(ABC):
         self,
         user_id: str,
         content: str,
-        embedding: list[float],
+        embedding: list[float] | None,
         source: str = "",
         session_id: str | None = None,
         *,
@@ -328,6 +328,29 @@ class BaseMemoryStore(ABC):
 
         ``created_at`` 仅供测试与历史数据导入指定入库时间（epoch 秒）；缺省取当前
         时间。时间维度只影响召回排序，不参与去重。
+
+        ``embedding`` 允许为 None：向量服务失败时事实先以「无向量」落库（文本保住、
+        去重预筛可见），后续由 ``list_pending_facts`` / ``set_fact_embedding`` 补嵌；
+        无向量的事实在补嵌前**不参与召回**。
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    async def list_pending_facts(self, limit: int = 100) -> list[dict]:
+        """列出尚未补嵌向量的事实（embedding 为空），按 id 升序。
+
+        返回 ``[{"id", "user_id", "content"}]``；``limit`` 非正 → 空列表。
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    async def set_fact_embedding(
+        self, fact_id: int, embedding: list[float], *, user_id: str | None = None
+    ) -> bool:
+        """给仍缺向量的事实补上 embedding；成功 True，已补过或不存在 False。
+
+        ``user_id`` 可选：给出时只在该用户名下查找（内存实现按用户分桶，PG 侧追加
+        ``AND user_id=$3``）。只更新仍为空的行，避免并发补嵌互相覆盖。
         """
         raise NotImplementedError
 
@@ -813,13 +836,16 @@ class InMemoryMemoryStore(BaseMemoryStore):
         self,
         user_id: str,
         content: str,
-        embedding: list[float],
+        embedding: list[float] | None,
         source: str = "",
         session_id: str | None = None,
         *,
         created_at: float | None = None,
     ) -> bool:
-        """保存事实。同一会话内内容重复则跳过；不同会话可各存一份（作用域隔离）。"""
+        """保存事实。同一会话内内容重复则跳过；不同会话可各存一份（作用域隔离）。
+
+        ``embedding`` 为 None → 待补嵌：文本入库、召回排除，等 ``set_fact_embedding``。
+        """
         facts = self.facts.setdefault(user_id, [])
         scope = str(session_id or "")
         for f in facts:
@@ -829,15 +855,46 @@ class InMemoryMemoryStore(BaseMemoryStore):
             {
                 "id": self._next_fact_id(facts),
                 "content": content,
-                "embedding": list(embedding),
+                "embedding": None if embedding is None else list(embedding),
                 # 预计算模长：召回时只做一次点积，不再每个候选重算 L2
-                "norm": _norm(embedding),
+                "norm": None if embedding is None else _norm(embedding),
                 "source": source,
                 "session_id": session_id,
                 "created_at": time.time() if created_at is None else float(created_at),
             }
         )
         return True
+
+    async def list_pending_facts(self, limit: int = 100) -> list[dict]:
+        if limit <= 0:
+            return []
+        pending = [
+            {"id": int(f.get("id") or 0), "user_id": uid, "content": f["content"]}
+            for uid, facts in self.facts.items()
+            for f in facts
+            if f.get("embedding") is None
+        ]
+        pending.sort(key=lambda it: it["id"])
+        return pending[:limit]
+
+    async def set_fact_embedding(
+        self, fact_id: int, embedding: list[float], *, user_id: str | None = None
+    ) -> bool:
+        buckets = (
+            [(user_id, self.facts.get(user_id, []))]
+            if user_id is not None
+            else list(self.facts.items())
+        )
+        for _uid, facts in buckets:
+            for f in facts:
+                if int(f.get("id") or 0) != int(fact_id):
+                    continue
+                if f.get("embedding") is not None:
+                    return False
+                f["embedding"] = list(embedding)
+                f["norm"] = _norm(embedding)
+                return True
+        return False
 
     async def recall_facts(
         self,
@@ -871,6 +928,8 @@ class InMemoryMemoryStore(BaseMemoryStore):
         scored = []
         for f in facts:
             emb = f["embedding"]
+            if emb is None:  # 待补嵌（无向量）：补上之前不参与召回
+                continue
             emb_norm = f.get("norm")
             if emb_norm is None:  # 直接写入 self.facts 的旧数据/测试替身：退回原口径
                 sim = _cosine_sim(query_embedding, emb)
@@ -1915,7 +1974,7 @@ class PgMemoryStore(BaseMemoryStore):
         self,
         user_id: str,
         content: str,
-        embedding: list[float],
+        embedding: list[float] | None,
         source: str = "",
         session_id: str | None = None,
         *,
@@ -1936,11 +1995,37 @@ class PgMemoryStore(BaseMemoryStore):
                 user_id,
                 sid,
                 content,
-                _fmt_vector(embedding),
+                None if embedding is None else _fmt_vector(embedding),
                 source or "",
                 _to_dt(created_at),
             )
         return inserted is not None
+
+    async def list_pending_facts(self, limit: int = 100) -> list[dict]:
+        if limit <= 0:
+            return []
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT id, user_id, content FROM facts "
+                "WHERE embedding IS NULL ORDER BY id LIMIT $1",
+                int(limit),
+            )
+        return [
+            {"id": int(r["id"]), "user_id": r["user_id"], "content": r["content"]}
+            for r in rows
+        ]
+
+    async def set_fact_embedding(
+        self, fact_id: int, embedding: list[float], *, user_id: str | None = None
+    ) -> bool:
+        sql = "UPDATE facts SET embedding=$2::vector WHERE id=$1 AND embedding IS NULL"
+        params: list = [int(fact_id), _fmt_vector(embedding)]
+        if user_id is not None:
+            sql += " AND user_id=$3"
+            params.append(user_id)
+        async with self._pool.acquire() as conn:
+            updated = await conn.fetchval(f"{sql} RETURNING id", *params)
+        return updated is not None
 
     async def recall_facts(
         self,
@@ -1969,7 +2054,7 @@ class PgMemoryStore(BaseMemoryStore):
             rows = await conn.fetch(
                 "SELECT id, content, source, created_at, "
                 "1 - (embedding <=> $2::vector) AS score "
-                f"FROM facts WHERE user_id=$1 {scope_sql}"
+                f"FROM facts WHERE user_id=$1 AND embedding IS NOT NULL {scope_sql}"
                 "ORDER BY embedding <=> $2::vector, id LIMIT $3",
                 user_id,
                 _fmt_vector(query_embedding),

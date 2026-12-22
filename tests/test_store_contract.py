@@ -1173,3 +1173,25 @@ async def test_kb_source_id_leading_zeros_normalize_like_pg(store):
     assert await store.kb_delete_source(sid) == 1, (
         "按归一后的 sid 删除必须能删到刚写入的块（否则前导零落成了别的来源）"
     )
+
+
+@pytest.mark.asyncio
+async def test_pending_facts_contract(store):
+    """无向量（NULL embedding）的事实：文本可查、召回排除、补嵌后可召回。
+
+    embedding 失败时事实先落库、后补向量（2026-12-22 生产 400/20015 复盘）；
+    补嵌前不得进入召回，否则会把「没算过向量」的文本当成相关结果注入提示词。
+    """
+    sid = await store.resolve_session("u1", None)
+    assert await store.save_fact("u1", "待补嵌事实", None, session_id=sid) is True
+    assert await store.save_fact("u1", "待补嵌事实", None, session_id=sid) is False
+    assert await store.list_facts("u1", session_id=sid) == ["待补嵌事实"]
+    assert await store.recall_facts("u1", onehot(0), top_k=5, threshold=0.0) == []
+    pending = await store.list_pending_facts()
+    assert [p["content"] for p in pending] == ["待补嵌事实"]
+    fact_id = pending[0]["id"]
+    assert await store.set_fact_embedding(fact_id, onehot(0)) is True
+    assert await store.set_fact_embedding(fact_id, onehot(1)) is False
+    assert await store.list_pending_facts() == []
+    hits = await store.recall_facts("u1", onehot(0), top_k=5, threshold=0.0)
+    assert [h["content"] for h in hits] == ["待补嵌事实"]

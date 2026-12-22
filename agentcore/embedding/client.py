@@ -402,7 +402,10 @@ class EmbeddingClient:
         retry_count: int | None = None,
         deadline: float | None = None,
     ) -> list[list[float]]:
-        """单批请求：429/5xx/超时/断连**退避重试**，4xx 配置错误**响亮失败**。
+        """单批请求：429/5xx/超时/断连**退避重试**，401/403/404 **响亮失败**。
+
+        其余 4xx（400 等）按「上游拒绝/瞬时异常」处理：批量路径有界重试，交互路径
+        （``deadline`` 存在）立即失败，且归因不指向本地配置（2026-12-22 复盘）。
 
         评审复盘 P1 落地：429（限流）与临时故障重发而非降级——旧实现撞到
         硅基流动 TPM 限流就降级 hash 300 秒，把导入的 KB 块污染成垃圾向量
@@ -530,14 +533,56 @@ class EmbeddingClient:
                     f"{log_text(resp.text, 300)}"
                     f"（请求被拒：请调小 EMBEDDING_BATCH={self.batch} 或缩短单条文本）"
                 )
-            if resp.status_code >= 400:
-                # 4xx（404 模型名错等配置错误）：响亮失败，不重试不降级。
-                # 响应体里有上游真实原因，原样透出片段便于排障。
+            if resp.status_code in (401, 403):
+                # 鉴权失败：重试无意义，指引必须指向密钥而非模型名（2026-12-22 复盘：
+                # 旧实现把一切 4xx 都归因为「检查 MODEL/BASE_URL」，运维会被带偏）。
+                raise RuntimeError(
+                    f"embeddings API {resp.status_code}"
+                    f"（第 {start + 1}-{start + len(batch)} 条 / 共 {total} 条）："
+                    f"{log_text(resp.text, 300)}"
+                    "（鉴权失败不重试：请检查 EMBEDDING_API_KEY 是否有效）"
+                )
+            if resp.status_code == 404:
+                # 模型不存在 / 地址错：重试无意义，保留模型名与地址指引。
                 raise RuntimeError(
                     f"embeddings API {resp.status_code}"
                     f"（第 {start + 1}-{start + len(batch)} 条 / 共 {total} 条）："
                     f"{log_text(resp.text, 300)}"
                     "（配置错误不重试：请检查 EMBEDDING_MODEL / EMBEDDING_BASE_URL 与服务商一致）"
+                )
+            if resp.status_code >= 400:
+                # 其余 4xx（400/402/405/409…）：上游拒绝或瞬时校验异常。生产实测 328 次
+                # 对话里 2 次对**合法短句**返回 400 / code 20015 —— 批量路径有界重试，
+                # 交互路径（deadline 存在）立即失败以守住预算；归因不得指向本地配置。
+                lengths = [len(t) for t in batch]
+                if deadline is None and _can_retry(attempt):
+                    logger.warning(
+                        "embedding 上游返回 %d（第 %d-%d 条 / 共 %d 条），"
+                        "输入长度=%s，%.0fs 后重试（%d/%d）",
+                        resp.status_code,
+                        start + 1,
+                        start + len(batch),
+                        total,
+                        lengths,
+                        self.retry_delay * attempt,
+                        attempt,
+                        budget,
+                    )
+                    if await _backoff(attempt, f"HTTP {resp.status_code}"):
+                        continue
+                logger.warning(
+                    "embedding 上游返回 %d（第 %d-%d 条 / 共 %d 条）放弃，输入长度=%s",
+                    resp.status_code,
+                    start + 1,
+                    start + len(batch),
+                    total,
+                    lengths,
+                )
+                raise RuntimeError(
+                    f"embeddings API {resp.status_code}"
+                    f"（第 {start + 1}-{start + len(batch)} 条 / 共 {total} 条）："
+                    f"{log_text(resp.text, 300)}"
+                    f"（上游拒绝或瞬时异常，不是本地配置问题；已尝试 {attempt} 次）"
                 )
             try:
                 data = resp.json()

@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [2.0.2] - 2026-12-23
+
 ### 新增
 
 - **Home Assistant API 完善**：在 `ha_state` / `ha_control` 之外新增 `ha_capabilities`（实体能力与服务发现）、`ha_history`（详细状态历史）、`ha_logbook`（事件记录）与 `ha_statistics`（长期统计，通过本地 WebSocket 获取）；历史/日志限单实体、31 天，统计限单实体、366 天。`ha_control` 支持按 domain/action 白名单的 `data` 参数（亮度等类型、范围、枚举校验），覆盖更多设备域，仍无任意 service/template/fire_event 调用面；敏感域（含 scene）继续两段确认。所有工具仍限管理员与实体登记表，设备输出过不可信围栏。
@@ -12,6 +14,7 @@
 ### 修复
 
 - **向量维度默认与 HNSW 上限**：默认维度从 2048 降为 1024（`DEFAULT_DIM`、`PgMemoryStore` 兜底、`scripts/migrate.py`、`.env.example`、Web 设置默认值与占位符），与生产使用的 bge-m3 一致，且落在 pgvector hnsw/ivfflat 对 `vector` 列的 **2000 维上限**内；`client.py` 里「与 facts 表 vector(2048) 一致」的过期注释已改（列维度以运行期探测为准）。`schema_repair` 建 HNSW 前先读该表 `embedding` 列的实际维度，超过 2000 维不再发 DDL，改为跳过并告警「维度超上限」（结果新增 `hnsw_skipped`，仍计入 `hnsw_failed`）；真正建失败时告警带上异常类型与消息，不再一律归因「pgvector 太老」。**升级注意**：本地 hash 模式下已建出 `vector(2048)` 列的部署，升级后运行期维度 1024 与列不匹配（默认只 ERROR 不迁移），需显式 `AGENT_MIGRATE_VECTOR=1` 迁移（会清空 facts/kb_chunks）或显式保留 `EMBEDDING_DIM=2048`（那样仍无 HNSW 索引）。
+- **embedding 上游间歇 400 与事实漏记**：非鉴权/非配置的 4xx 不再一律归因「请检查 EMBEDDING_MODEL / EMBEDDING_BASE_URL」——401/403 提示 `EMBEDDING_API_KEY`、404 保留模型名/地址指引并立即失败，其余 4xx（如上游对合法请求间歇返回 `400 / code 20015`）在批量路径按既有退避预算有界重试、交互路径（召回/事实抽取）仍快速失败，失败日志只记各条输入长度、不记正文。embedding 失败或返回条数不符时，已抽取的事实不再静默丢弃：先以「无向量」落库（`facts.embedding IS NULL`，向量召回排除），下次触发事实抽取前补嵌向量（`_backfill_pending_facts`；存储新增 `list_pending_facts` / `set_fact_embedding`，内存与 PG 双实现）。实测来源：2026-12-14 与 2026-12-22 两次合法短句被上游间歇性 400 拒绝（328 轮对话中 2 次），旧行为会丢掉该轮事实并误报配置错误。
 - **QQ 空间图片发送**：`qq_zone_send` 增加可选 `images`，只接受工作区 `media/` 直属图片文件的相对路径（最多 3 张、单张 20 MiB），拒绝 URL、绝对路径、路径穿越、符号链接与非图片；读成 `base64://` 交给 SnowLuma 自动上传（兼容两端独立容器），默认仍仅自己可见，写操作不重试。
 
 ## [2.0.1] - 2026-12-22

@@ -962,6 +962,10 @@ class AgentEngine:
             self.config, "memory_facts_threshold", 0.15, low=0.0, high=1.0
         )
         self.extract_facts = bool(self.config.get("extract_facts", True))
+        # 事实待补嵌：embedding 失败时事实先以「无向量」落库（文本保住、召回排除），
+        # 脏标记为真时在下次抽取前先补嵌——避免一次上游抖动就静默漏记关键信息。
+        self._pending_facts_dirty = True
+        self._backfill_lock = asyncio.Lock()
         # M5 公共知识库（可选）：检索结果按不可信数据围栏注入 prompt
         self.kb = kb
         # A2 历史裁剪 + 滚动摘要：无 tokenizer，用保守估算把单 turn 历史
@@ -1304,6 +1308,12 @@ class AgentEngine:
     ) -> None:
         if self.embedding is None or not self.extract_facts:
             return
+        if self._pending_facts_dirty:
+            # 先把之前欠着向量的事实补上，再抽新的（不阻塞：交互预算，快速失败）
+            try:
+                await self._backfill_pending_facts()
+            except Exception:
+                logger.exception("pending facts backfill failed")
         if not _should_extract_facts(message):
             return
         try:
@@ -1323,7 +1333,20 @@ class AgentEngine:
             # interactive=True：事实抽取在用户回复的等待路径上，必须走交互
             # 短预算（快速失败、不重试）——批量退避（5×60s）会把一次普通发言
             # 挂到 ~15 分钟，且与 embedding 客户端文档承诺的交互路径相反
-            embeddings = await self.embedding.embed_many(new_facts, interactive=True)
+            try:
+                embeddings = await self.embedding.embed_many(
+                    new_facts, interactive=True
+                )
+            except Exception:
+                # 事实已经抽出来了，只是向量失败：先以「无向量」落库保住文本，等
+                # 后续补嵌——静默丢弃会让后续召回/判断缺这条关键信息。
+                logger.warning(
+                    "facts embedding failed; saving %d fact(s) pending embedding",
+                    len(new_facts),
+                    exc_info=True,
+                )
+                await self._save_pending_facts(user_id, session_id, new_facts)
+                return
             if len(embeddings) != len(new_facts):
                 # 上游 200 但条数不符：静默 zip 会丢事实且无任何痕迹
                 logger.warning(
@@ -1331,6 +1354,7 @@ class AgentEngine:
                     len(new_facts),
                     len(embeddings),
                 )
+                await self._save_pending_facts(user_id, session_id, new_facts)
                 return
             remembered = 0
             for content, emb in zip(new_facts, embeddings, strict=False):
@@ -1348,6 +1372,92 @@ class AgentEngine:
             logger.info("remembered %d new fact(s) for user %s", remembered, user_id)
         except Exception:
             logger.exception("remember facts failed")
+
+    async def _save_pending_facts(
+        self, user_id: str, session_id: str, facts: list[str]
+    ) -> int:
+        """把已抽取但没有向量的事实以「无向量」落库，返回真正入库的条数。
+
+        文本入库后去重预筛（``list_facts``）可见，召回（``recall_facts``）排除，
+        等 ``_backfill_pending_facts`` 补上向量。逐条失败只记日志，不影响其他条。
+        """
+        pending = 0
+        for content in facts:
+            try:
+                if await self.memory.save_fact(
+                    user_id,
+                    content,
+                    None,
+                    source="user_message",
+                    session_id=session_id,
+                ):
+                    pending += 1
+            except Exception:
+                logger.exception("save pending fact failed: %s", log_text(content, 80))
+        if pending:
+            self._pending_facts_dirty = True
+            logger.info(
+                "saved %d fact(s) pending embedding for user %s", pending, user_id
+            )
+        return pending
+
+    async def _backfill_pending_facts(self) -> int:
+        """给「无向量」的事实补嵌向量，返回本次补嵌成功的条数。
+
+        失败或条数不符时保持待补嵌，等下次再试；补完后若仍有欠账则脏标记保持真。
+        走交互预算（快速失败），避免在用户回复路径上挂起。
+        """
+        if self.embedding is None or self.memory is None:
+            return 0
+        list_pending = getattr(self.memory, "list_pending_facts", None)
+        set_embedding = getattr(self.memory, "set_fact_embedding", None)
+        if list_pending is None or set_embedding is None:
+            # 鸭子类型的 memory 替身没有补嵌接口：退回旧行为（不落待补嵌）
+            return 0
+        async with self._backfill_lock:
+            try:
+                pending = await list_pending(limit=50)
+            except Exception:
+                logger.exception("pending facts lookup failed")
+                return 0
+            if not pending:
+                self._pending_facts_dirty = False
+                return 0
+            texts = [str(item.get("content") or "") for item in pending]
+            try:
+                embeddings = await self.embedding.embed_many(texts, interactive=True)
+            except Exception:
+                logger.warning(
+                    "pending facts backfill embedding failed; %d fact(s) stay pending",
+                    len(pending),
+                    exc_info=True,
+                )
+                return 0
+            if len(embeddings) != len(pending):
+                logger.warning(
+                    "pending facts backfill count mismatch: %d facts, %d vectors; stay pending",
+                    len(pending),
+                    len(embeddings),
+                )
+                return 0
+            filled = 0
+            for item, emb in zip(pending, embeddings, strict=True):
+                try:
+                    if await set_embedding(
+                        int(item["id"]), emb, user_id=item.get("user_id")
+                    ):
+                        filled += 1
+                except Exception:
+                    logger.exception(
+                        "backfill fact failed: %s",
+                        log_text(str(item.get("content") or ""), 80),
+                    )
+            logger.info("backfilled embeddings for %d pending fact(s)", filled)
+            try:
+                self._pending_facts_dirty = bool(await list_pending(limit=1))
+            except Exception:
+                self._pending_facts_dirty = True
+            return filled
 
     async def _load_persona_text(
         self, user_id: str, group_id: str | None = None
