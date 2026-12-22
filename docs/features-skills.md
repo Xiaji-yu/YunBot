@@ -63,7 +63,7 @@
 | 数据 | `db_query` | **superuser** | 在 `.env` 的 PostgreSQL 上执行**一条只读** SELECT/WITH，结果表格过围栏（未配 `DATABASE_URL` 即关闭；medium+ 级别） |
 | 工作区 | `fs_list/read/write/mkdir/delete`、`send_workspace_file`、`run_command` | **superuser** | 沙箱工作区（low 档只有读与只读命令子集，见「权限级别」一节） |
 | 远程 | `ssh_run` | **superuser** | SSH 登录 `.env` 登记的内网主机执行写死的只读诊断（见「SSH 远程只读诊断」一节） |
-| 家居 | `ha_state` / `ha_control` | **superuser** | Home Assistant 状态查询与设备控制：实体白名单登记、动作按 domain 枚举、敏感域两段确认（见「Home Assistant 智能家居」一节） |
+| 家居 | `ha_state` / `ha_capabilities` / `ha_history` / `ha_logbook` / `ha_statistics` / `ha_control` | **superuser** | Home Assistant 标准内置组件：状态/能力/历史/事件/长期统计查询与设备控制；实体白名单、动作按 domain 枚举、敏感域两段确认（见「Home Assistant 智能家居」一节） |
 | MCP | `mcp_<server>_<tool>` / `mcp_resources_*` / `mcp_prompts_*` / `mcp_complete` | **superuser** | 通用 MCP 客户端：动态工具 + 资源/提示/补全 + 订阅/采样/roots/elicitation；每次远端调用需同一 user+chat 自然语言确认（见 [features-mcp.md](features-mcp.md)） |
 | MCP 本地辅助 | `mcp_draft` / `mcp_status` | **superuser** | 长正文一次性草稿句柄 / 连接与能力状态；草稿正文不进历史与日志 |
 | MCP 配置 | `mcp_config_list` / `mcp_config_show` / `mcp_config_save` / `mcp_config_remove` / `mcp_config_enable` / `mcp_config_reload` | **superuser** | 超管私聊聊天内管理 MCP server；写操作二次确认，保存后热重载；仅 HTTP/SSE，stdio 仍走 SSH |
@@ -193,7 +193,11 @@ AGENT_SSH_KEY_MYSERVER=/home/you/.ssh/id_ed25519   # 私钥路径（推荐）
 - **输出按不可信内容处理**：远端主机的回显（dmesg/logread 等）进 prompt 前过 `safety.py` 围栏——失陷设备构造的提示注入无法直接驱使后续工具调用
 - > 如实披露：`accept-new` 的**首次**连接可被同网段攻击者 MITM（换来一次远程只读命令执行权）；要收紧就预置 known_hosts 指纹。**不要把密码贴进聊天**——密码应待在 `.env` 里
 
-## Home Assistant 智能家居（ha_*，仅管理员）
+## Home Assistant 智能家居（ha_*，标准内置组件，仅管理员）
+
+`ha_*` 是 YunBot 标准内置组件，由 `agentcore/skills/builtin.py` 在启动时统一注册，
+不需要从 skill 市场安装，也不是 `data/skills/*.py` 自定义技能。连接配置来自 `.env`；
+**三项都配置才启用，缺任一即整体关闭（fail-closed）**，因此新部署不会默认连接任何 HA。
 
 让管理员在 QQ 里查家里设备状态、历史与统计、开关灯/插座，不需要暴露 HA 到公网：
 

@@ -15,6 +15,7 @@
 - **聊天与交互**：私聊直答；群聊只认唤醒词或 @机器人；防抖合并、群聊上下文、图片识图与引用/转发解析、人格与成长层、文字/歌词渲染成长图
 - **记忆与知识**：长期事实按会话作用域隔离，配合滚动摘要、对话时间线、pgvector 语义检索、每日蒸馏与 MediaWiki 直查，让机器人记住上下文也能持续积累知识
 - **服务器运维**：查看主机/进程/端口/磁盘/容器与服务状态，读取日志，执行白名单只读诊断与 SSH 只读检查，并提供归档、备份、恢复和异地镜像
+- **智能家居**：标准内置 Home Assistant 组件，管理员可查询设备状态、能力、历史、事件与长期统计，并在实体白名单内控制灯光、插座、风扇、空调等设备
 - **群组与自动化**：发言榜/词云、原文归档、定时提醒与内容推送、主动联系（沉默检测器）、Web 总览与全部设置、成本预算
 - **安全与可运维**：命令白名单沙箱、权限三级制（low/medium/high）、不可信内容围栏与脱敏、性能与内存基线、启动自检
 
@@ -26,7 +27,7 @@
 | [docs/features-messaging.md](docs/features-messaging.md) | 消息路由与唤醒词、防抖合并、群聊上下文、图片识别与引用/转发解析、长回复分层投递 |
 | [docs/features-memory-and-kb.md](docs/features-memory-and-kb.md) | 长期记忆、历史裁剪与滚动摘要、对话时间线、公共知识库（RAG）、MediaWiki 直查 |
 | [docs/features-community.md](docs/features-community.md) | 群发言榜与词云、群消息原文归档、定时提醒、定时内容推送、主动联系 |
-| [docs/features-skills.md](docs/features-skills.md) | 工具集（skills）、LLM 沙箱工作区、SSH 只读诊断、权限级别与管理员动作、run_shell、db_query、自定义 *.py 工具技能 |
+| [docs/features-skills.md](docs/features-skills.md) | 工具集（skills）、LLM 沙箱工作区、SSH 只读诊断、Home Assistant 标准内置组件、权限级别与管理员动作、run_shell、db_query、自定义 *.py 工具技能 |
 | [docs/features-mcp.md](docs/features-mcp.md) | 通用 MCP 客户端：HTTP/SSE/stdio、动态工具、资源/提示/补全、订阅、sampling/roots/elicitation、自然语言确认、Web 配置页 |
 | [docs/features-interaction.md](docs/features-interaction.md) | 人格系统与成长层、点歌/放歌、TTS 文字转语音、Web 总览与全部设置、本机概览（戳一戳） |
 | [docs/plan-tts.md](docs/plan-tts.md) | TTS 云 MVP 实施记录、配置/权限/验收与本地模型备选 |
@@ -253,7 +254,7 @@ B 步的 `os.execve` 只带启动时抓的出生环境快照，不会重读文�
 | 消息与媒体 | 私聊直答 / 群聊唤醒词或 @ / 防抖合并 / 群聊上下文 / 图片识别 / PDF 与文本读取 / 引用与转发解析 / 长回复分层投递与出站节流 |
 | 记忆与知识库 | 长期事实（按会话作用域） / 会话导出（`/export`，superuser，Markdown 文件） / 历史裁剪与滚动摘要 / 对话时间线警示 / 公共知识库（摄取·蒸馏·检索） / MediaWiki 直查 |
 | 群组与社区 | 群发言榜与词云（opt-in） / 群消息原文归档（opt-in、仅 PG） / 定时提醒 / 定时内容推送 / 主动联系（沉默检测器，默认关闭） |
-| 工具、沙箱与权限 | skills 工具集 / 工作区与命令白名单 / SSH 只读诊断 / 权限级别（low/medium/high）与管理员动作类 / run_shell / db_query / 自定义 *.py 工具技能（data/skills） / 通用 MCP 客户端（含 Web 配置页） |
+| 工具、沙箱与权限 | skills 工具集 / 工作区与命令白名单 / SSH 只读诊断 / Home Assistant 标准内置组件（状态·历史·统计·控制） / 权限级别（low/medium/high）与管理员动作类 / run_shell / db_query / 自定义 *.py 工具技能（data/skills） / 通用 MCP 客户端（含 Web 配置页） |
 | 人格、语音与总览面 | 人格系统与 per-user 成长层 / 群人格（每群独立、群内共享） / 人格 Web 导入（`/agent-web`「人格」标签） / 点歌放歌 / TTS 文字转语音（`text_to_speech` + 0–100% 自动语音概率，`/tts on|off|N`，默认关闭，群独立白名单 + 私聊超管） / Web 总览与全部设置（`/agent-web`，含「模型」provider 管理 + Embedding/搜索配置标签 + 「语音」TTS 配置页 + 「记忆」星云视图 + 「定时」cron/提醒表单；设置写面覆盖全部 215 env + 36 yaml、secret 键只写不回显且审计不记值、危险键带护栏；移动端 ≤640px 横滑导航 / 表格卡片化 / 全屏弹窗） / 本机概览（戳一戳出图） |
 
 ## 运维速查
@@ -323,7 +324,7 @@ yunbot/
 │  ├─ embedding/           # Embedding 客户端（OpenAI 兼容 / 本地降级）
 │  ├─ loop/                # tool-loop 引擎
 │  ├─ personas/            # 人格系统（md 定义 + manager）
-│  ├─ skills/              # 技能注册表 + 内置工具 + data/skills/*.py 自定义加载器（旧 agentcore/tools 已并入）
+│  ├─ skills/              # 技能注册表 + 内置工具（含 Home Assistant 标准组件）+ data/skills/*.py 自定义加载器（旧 agentcore/tools 已并入）
 │  ├─ memory/              # 会话/记忆存储（内存/PG）+ 归档
 │  ├─ rag/                 # RAG 摄取/检索/脱敏/蒸馏（M5）
 │  ├─ workspace/           # LLM 沙箱工作区（白名单命令 + fs）

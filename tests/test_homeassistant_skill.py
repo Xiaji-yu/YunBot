@@ -71,6 +71,36 @@ def _state(entity_id: str, state: str, **attrs) -> dict:
 
 
 class TestRegistration:
+    def test_builtin_registers_configured_ha_component(self, monkeypatch):
+        from agentcore.skills.builtin import register_builtin_skills
+
+        monkeypatch.setenv("SEARCH_API_KEY", "")
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
+        reg = SkillRegistry()
+        register_builtin_skills(reg)
+        expected = {
+            "ha_state",
+            "ha_capabilities",
+            "ha_history",
+            "ha_logbook",
+            "ha_statistics",
+            "ha_control",
+        }
+        assert expected <= set(reg.skills)
+        for name in expected:
+            assert reg.skills[name].permission == "superuser", name
+        assert all(reg.is_read_only(name) for name in expected - {"ha_control"})
+        assert not reg.is_read_only("ha_control")
+
+    def test_builtin_skips_unconfigured_ha_component(self, monkeypatch):
+        from agentcore.skills.builtin import register_builtin_skills
+
+        monkeypatch.setenv("SEARCH_API_KEY", "")
+        monkeypatch.delenv("AGENT_HA_TOKEN")
+        reg = SkillRegistry()
+        register_builtin_skills(reg)
+        assert not any(name.startswith("ha_") for name in reg.skills)
+
     def test_disabled_without_config(self, monkeypatch):
         monkeypatch.delenv("AGENT_HA_TOKEN")
         reg = SkillRegistry()
