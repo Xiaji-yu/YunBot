@@ -704,6 +704,15 @@ Runner 的五条硬保证：
 事务内**（ALTER 失败时表不会被清空），DDL 均带 `lock_timeout=30s`，不会无限期排在别人的
 长事务后面。
 
+**HNSW 只接受 ≤2000 维的 `vector` 列**：pgvector 的 hnsw/ivfflat 索引对 `vector` 类型的
+维度上限是 2000（`halfvec` 才是 4000）。修复步骤在建索引前先读该表 `embedding` 列的
+**实际**维度，超过 2000 就**不发出 HNSW DDL**（必然失败），只打一条说明「维度超上限」的
+WARNING，并在结果里记 `hnsw_skipped`（同时计入 `hnsw_failed`）——该表因此没有 ANN 索引，
+向量检索退化为精确扫描。真正建失败（老版本 pgvector 不支持 hnsw、权限等）时，告警会带上
+异常类型与消息，不再一律归因「pgvector 太老」。要拿回 ANN 索引：换用输出维度 ≤2000 的
+embedding 模型（必要时按上文做维度迁移），或在 pgvector ≥0.7.0 上改用 halfvec 表达式索引
+（本仓库未实现，需要同时改查询 SQL）。
+
 **和备份/恢复的关系**：
 
 - pg_dump 与 JSONL 都**排除 `schema_migrations`**（`--exclude-table=schema_migrations`）：

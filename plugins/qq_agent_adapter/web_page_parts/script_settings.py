@@ -438,7 +438,7 @@ function embeddingEdit() {
   const emb = ((lastSettings.model_config || {}).embedding) || {};
   const body =
     field("模型名", '<input id="emModel" class="mfield__input" value="' + esc(emb.model || "") + '" placeholder="text-embedding-3-small">') +
-    field("维度", '<input id="emDim" class="mfield__input" value="' + esc(emb.dim || "") + '" placeholder="2048">') +
+    field("维度", '<input id="emDim" class="mfield__input" value="' + esc(emb.dim || "") + '" placeholder="1024">') +
     field("端点", '<input id="emEndpoint" class="mfield__input" type="password" value="" placeholder="' +
       (emb.endpoint_set ? "已设置；留空 = 保持不变" : "https://...（留空走本地 hash 降级）") + '">') +
     field("API Key", '<input id="emKey" class="mfield__input" type="password" value="" placeholder="' +

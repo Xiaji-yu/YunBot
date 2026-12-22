@@ -5,10 +5,23 @@ import httpx
 import pytest
 
 from agentcore.embedding.client import (
+    DEFAULT_DIM,
     EmbeddingClient,
     EmbeddingDimensionError,
     load_embedding_client_from_env,
 )
+
+
+def test_default_dim_within_pgvector_hnsw_limit():
+    """pgvector 的 hnsw/ivfflat 只接受 ≤2000 维的 vector 列。
+
+    默认维度一旦超过 2000，默认部署就永远建不出 ANN 索引（只能精确扫描），
+    所以默认值必须落在上限内，并与生产使用的 bge-m3（1024 维）一致。
+    """
+    from agentcore.embedding.client import DEFAULT_DIM
+
+    assert DEFAULT_DIM == 1024
+    assert DEFAULT_DIM <= 2000
 
 
 class TestLocalEmbedding:
@@ -21,7 +34,7 @@ class TestLocalEmbedding:
     def test_dimension(self):
         client = EmbeddingClient()
         v = client._local_embed("测试")
-        assert len(v) == 2048
+        assert len(v) == DEFAULT_DIM
 
     def test_normalized(self):
         client = EmbeddingClient()
@@ -45,7 +58,7 @@ class TestLocalEmbedding:
         client = EmbeddingClient()
         vecs = await client.embed_many(["a", "b"])
         assert len(vecs) == 2
-        assert all(len(v) == 2048 for v in vecs)
+        assert all(len(v) == DEFAULT_DIM for v in vecs)
 
     @pytest.mark.asyncio
     async def test_probe_dim_local(self):
