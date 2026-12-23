@@ -15,7 +15,7 @@ from agentcore.workspace.utils import is_superuser
 
 from .acl import deny, is_allowed
 from .admin_common import _live_registry, _not_self_message, _skill_arg, logger
-from .command_levels import HIGH, LOW, MEDIUM, on_command
+from .command_levels import LOW, MEDIUM, on_command
 
 DEFAULT_SKILLS_DIR = Path("data/skills")
 
@@ -64,7 +64,7 @@ market_cmd = on_command(
     priority=5,
     block=True,
     rule=_not_self_message,
-    min_level=HIGH,
+    min_level=MEDIUM,
     read_only=False,
     private_only=True,
 )
@@ -193,7 +193,7 @@ install_cmd = on_command(
     priority=6,
     block=True,
     rule=_not_self_message,
-    min_level=HIGH,
+    min_level=MEDIUM,
     read_only=False,
 )
 
@@ -241,7 +241,7 @@ uninstall_cmd = on_command(
     priority=6,
     block=True,
     rule=_not_self_message,
-    min_level=HIGH,
+    min_level=MEDIUM,
     read_only=False,
 )
 

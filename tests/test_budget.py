@@ -209,6 +209,74 @@ class TestUsageHooks:
         )
 
     @pytest.mark.asyncio
+    async def test_openai_cache_usage_is_recorded(self, tmp_path, monkeypatch):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"role": "assistant", "content": "hi"}}],
+                    "usage": {
+                        "prompt_tokens": 100,
+                        "completion_tokens": 7,
+                        "prompt_tokens_details": {"cached_tokens": 60},
+                    },
+                },
+            )
+
+        client = LLMClient()
+        client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(budget_mod, "_default", CostBudget(root=tmp_path))
+        await client.chat([{"role": "user", "content": "hi"}])
+        day = budget_mod._default.today()
+        assert day["prompt"] == 100, "缓存统计不得改变原有输入 token 口径"
+        assert day["cache_read_tokens"] == 60
+        assert day["cache_write_tokens"] == 0
+        assert day["cache_input_tokens"] == 100
+        assert day["cache_reported_requests"] == 1
+
+    @pytest.mark.asyncio
+    async def test_anthropic_cache_usage_survives_normalization(
+        self, tmp_path, monkeypatch
+    ):
+        from agentcore.llm.protocols import get_protocol
+
+        parsed = get_protocol("anthropic").parse(
+            {
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {
+                    "input_tokens": 40,
+                    "output_tokens": 5,
+                    "cache_read_input_tokens": 60,
+                    "cache_creation_input_tokens": 10,
+                },
+            }
+        )
+        monkeypatch.setattr(budget_mod, "_default", CostBudget(root=tmp_path))
+        budget_mod.record_chat_usage(parsed["usage"], model="claude")
+        day = budget_mod._default.today()
+        assert day["prompt"] == 40
+        assert day["cache_read_tokens"] == 60
+        assert day["cache_write_tokens"] == 10
+        assert day["cache_input_tokens"] == 110
+        assert day["cache_reported_requests"] == 1
+
+    def test_cache_stats_persist_and_old_ledger_defaults_to_unknown(self, tmp_path):
+        b = CostBudget(root=tmp_path)
+        b.record(
+            "chat",
+            prompt_tokens=100,
+            cache_read_tokens=60,
+            cache_write_tokens=10,
+            cache_input_tokens=110,
+        )
+        assert CostBudget(root=tmp_path).today()["cache_read_tokens"] == 60
+        assert b.total()["cache_input_tokens"] == 110
+
+        old = CostBudget(root=tmp_path / "old")
+        old.record("chat", prompt_tokens=100)
+        assert old.today()["cache_reported_requests"] == 0
+
+    @pytest.mark.asyncio
     async def test_embedding_records_usage(self, tmp_path, monkeypatch):
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(

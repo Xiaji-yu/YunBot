@@ -144,6 +144,12 @@ def _blank_day() -> dict:
         "embedding_requests": 0,
         "by_model": {},  # model -> {prompt, completion, requests}
         "by_route": {},  # route -> {prompt, completion, requests}
+        # 缓存是独立于原输入口径的统计维度：OpenAI 的 prompt_tokens 已含缓存读，
+        # Anthropic 的 input_tokens 不含缓存读写，故单独记 cache_input_tokens。
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "cache_input_tokens": 0,
+        "cache_reported_requests": 0,
     }
 
 
@@ -329,6 +335,9 @@ class CostBudget:
         *,
         model: str | None = None,
         route: str | None = None,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        cache_input_tokens: int = 0,
     ) -> None:
         """累加一次调用。kind="chat" 计入对话 token；kind="embedding" 的 token
         只记入 embedding_tokens，不参与对话预算的判定。
@@ -355,6 +364,11 @@ class CostBudget:
                     self._bump(day["by_model"], model, p, c)
                 if route:
                     self._bump(day["by_route"], route, p, c)
+                if cache_input_tokens > 0:
+                    day["cache_read_tokens"] += max(0, int(cache_read_tokens))
+                    day["cache_write_tokens"] += max(0, int(cache_write_tokens))
+                    day["cache_input_tokens"] += max(0, int(cache_input_tokens))
+                    day["cache_reported_requests"] += 1
             used = day["prompt"] + day["completion"]
             if (
                 self.daily_tokens > 0
@@ -382,6 +396,10 @@ class CostBudget:
             "embedding_requests": day["embedding_requests"],
             "by_model": _normalize_bucket(day["by_model"]),
             "by_route": _normalize_bucket(day["by_route"]),
+            "cache_read_tokens": day["cache_read_tokens"],
+            "cache_write_tokens": day["cache_write_tokens"],
+            "cache_input_tokens": day["cache_input_tokens"],
+            "cache_reported_requests": day["cache_reported_requests"],
             "total": day["prompt"] + day["completion"],
         }
 
@@ -406,6 +424,10 @@ class CostBudget:
                     "embedding_tokens",
                     "chat_requests",
                     "embedding_requests",
+                    "cache_read_tokens",
+                    "cache_write_tokens",
+                    "cache_input_tokens",
+                    "cache_reported_requests",
                 ):
                     v = day.get(k)
                     if isinstance(v, int) and not isinstance(v, bool):
@@ -582,21 +604,65 @@ def get_budget() -> CostBudget:
     return _default
 
 
+def _token_count(value: object) -> int:
+    """usage 里的 token 数只接受非负整数；bool、字符串、负数一律按 0。"""
+    return (
+        value
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        else 0
+    )
+
+
+def _cache_usage(usage: dict) -> tuple[int, int, int]:
+    """提取 OpenAI / Anthropic 缓存字段，返回 (读, 写, 缓存口径总输入)。
+
+    字段缺失返回 (0, 0, 0)，调用方据此不把这次请求计入「已上报缓存」，
+    避免把供应商不支持统计伪装成 0% 命中。OpenAI 的 prompt_tokens 含缓存读；
+    Anthropic 的 input_tokens 不含缓存读写，需相加。
+    """
+    details = usage.get("prompt_tokens_details")
+    read = 0
+    write = 0
+    reported = False
+    if isinstance(details, dict) and "cached_tokens" in details:
+        read = _token_count(details.get("cached_tokens"))
+        reported = True
+    if "cache_read_input_tokens" in usage:
+        read = _token_count(usage.get("cache_read_input_tokens"))
+        write = _token_count(usage.get("cache_creation_input_tokens"))
+        reported = True
+    if not reported:
+        return 0, 0, 0
+    prompt = _token_count(usage.get("prompt_tokens") or usage.get("input_tokens"))
+    input_tokens = (
+        prompt + read + write if "cache_read_input_tokens" in usage else prompt
+    )
+    return min(read, input_tokens), write, input_tokens
+
+
 def record_chat_usage(usage: dict | None, *, model: str | None = None) -> None:
     """记录一次对话补全的 usage；任何失败都不影响主流程。
 
     路由（route）取当前 contextvar（engine.run 设置）；模型由调用方传入
     （含 fallback 时的 fallback 模型名）。
     """
-    if not usage:
+    if not isinstance(usage, dict) or not usage:
         return
     try:
+        cache_read, cache_write, cache_input = _cache_usage(usage)
         _default.record(
             "chat",
-            prompt_tokens=int(usage.get("prompt_tokens") or 0),
-            completion_tokens=int(usage.get("completion_tokens") or 0),
+            prompt_tokens=int(
+                usage.get("prompt_tokens") or usage.get("input_tokens") or 0
+            ),
+            completion_tokens=int(
+                usage.get("completion_tokens") or usage.get("output_tokens") or 0
+            ),
             model=model,
             route=current_route.get(),
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
+            cache_input_tokens=cache_input,
         )
     except Exception:
         logger.warning("budget: record chat usage failed", exc_info=True)

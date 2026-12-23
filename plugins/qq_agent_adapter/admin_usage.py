@@ -7,6 +7,7 @@ import base64
 
 from nonebot.adapters.onebot.v11 import MessageEvent
 
+from agentcore.boolenv import env_bool
 from agentcore.workspace.utils import is_superuser
 
 from .acl import deny, is_allowed
@@ -53,6 +54,13 @@ def _render_usage_table(budget, *, include_routes: bool = True) -> str:
         f"| 对话请求 | {today['chat_requests']:,} | {total['chat_requests']:,} |",
         f"| embedding 请求 | {today['embedding_requests']:,} | {total['embedding_requests']:,} |",
     ]
+    if today.get("cache_reported_requests"):
+        hit_rate = (
+            f"{today.get('cache_read_tokens', 0) / today['cache_input_tokens']:.1%}"
+            if today.get("cache_input_tokens")
+            else "0.0%"
+        )
+        lines.append(f"| 缓存命中率 | {hit_rate} | — |")
     if include_routes and today["by_route"]:
         lines += [
             "",
@@ -143,13 +151,17 @@ async def handle_usage(event: MessageEvent):
     # 且整个"取账本 → 渲染"都要包异常隔离——旧实现任一抛错都冒泡出 handler，
     # 用户什么都收不到（对照 handle_status 与 outbound 的表格分支都包了）。
     admin_view = is_superuser(str(event.get_user_id()))
+    show_routes = admin_view and env_bool("AGENT_USAGE_SHOW_ROUTES", True)
     try:
         budget = get_budget()
-        table = _render_usage_table(budget, include_routes=admin_view)
+        table = _render_usage_table(budget, include_routes=show_routes)
     except Exception:
         logger.exception("/usage: 读取账本失败")
         await usage_cmd.finish("读取用量账本失败，请稍后再试。")
-    if not admin_view:
+    if admin_view and not show_routes:
+        # 管理员主动关闭明细时不附管理员专属提示。
+        table += "\n\n（按路由明细已在 Web 设置中隐藏）"
+    elif not admin_view:
         # L25：非管理员不显示按路由明细（含他人 QQ 号）
         table += "\n\n（按路由明细仅管理员可见）"
     try:

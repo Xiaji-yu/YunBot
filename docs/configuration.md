@@ -174,16 +174,27 @@ LLM/embedding 每次调用的 token 用量（响应 `usage` 字段）按日累�
 **`/usage`（别名 `/用量`）**——只发**一张合并图**：上半部分是用量统计表，下半部分是近 7 天趋势折线图（上下两张：对话 token 实线 vs embedding token 虚线、对话请求 vs embedding 请求）。表与图共用左右网格、标题字号与面板内边距。统计表渲染失败回退纯文本；趋势图取数或绘制失败时只发上方的统计表，命令照常回复。统计表包含：
 
 - 今日 / 历史总：对话 token（输入/输出）、embedding token、请求数
-- **今日按路由**：每个群 / 私聊的请求与 token（明细自启用新版本起累积）
+- **缓存命中率**（仅当日）：供应商上报缓存字段时显示，等于缓存读 token ÷ 缓存口径总输入。
+  OpenAI 的 `prompt_tokens_details.cached_tokens` 与 Anthropic 的
+  `cache_read_input_tokens` / `cache_creation_input_tokens` 均支持；字段缺失时不显示，
+  不把「供应商未上报」误报成 0%。此为独立统计维度，不改变原输入 token 与预算口径。
+- **今日按路由**：每个群 / 私聊的请求与 token（明细自启用新版本起累积）。整段可隐藏，
+  见下方 `AGENT_USAGE_SHOW_ROUTES`；按管理员权限限制始终保留。
 - **今日按模型**：每个模型的请求与 token（fallback 以其模型名自然区分）
 
 ```env
 AGENT_BUDGET_DAILY_TOKENS=0      # 每日 token 预算（prompt+completion 合计）；0 = 只记录不限流
 AGENT_BUDGET_ENFORCE=0           # 1 = 超预算后聊天/蒸馏直接返回提示（硬闸门）；0 = 只告警
+AGENT_USAGE_SHOW_ROUTES=1        # /usage 是否显示整段「今日按路由」明细（1=显示，0=隐藏）
+AGENT_USAGE_SHOW_CRON=1          # /status 是否显示定时任务数量与 ID 行（1=显示，0=隐藏）
 AGENT_PRICE_PROMPT_PER_M=        # 可选单价（元/百万 token），用于 /status 估算当日成本
 AGENT_PRICE_COMPLETION_PER_M=
 AGENT_BUDGET_DIR=data/budget     # 账本目录（相对路径按 CWD；部署建议用绝对路径）
 ```
+
+`AGENT_USAGE_SHOW_ROUTES` 与 `AGENT_USAGE_SHOW_CRON` 可在 Web「模型与 LLM → 用量展示」
+中切换，默认均为 `1`（保持原显示行为），保存后下一次命令生效。两者只控制展示，不影响
+路由执行、定时任务调度或用量记录；路由明细仍受超级管理员权限保护。
 
 超预算的默认行为是**打 WARNING 继续**；只有显式 `AGENT_BUDGET_ENFORCE=1` 才拦截——
 命中时新的对话轮次直接收到「今日预算已用完」提示（**不含内部 token 数字**，避免向普通

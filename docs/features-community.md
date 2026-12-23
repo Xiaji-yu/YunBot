@@ -186,8 +186,7 @@ AGENT_GROUP_ARCHIVE_BUFFER_MAX=50000     # 内存缓冲行数上限（超了丢�
 `data/cron/jobs.json` 里的自主任务到点会让 agent 跑一轮对话、调用工具并把结果投递到目标会话。
 仅 `SUPERUSERS` 可管理，私聊或 `ALLOWED_GROUPS` 白名单群内可用，要求
 `AGENT_PERMISSION_LEVEL=medium` 及以上；群内同样按真实级别放行。`medium` 档即可
-使用 `/cron` 与 `cron_job_*` 管理技能，`high` 档额外可用 `/export`、`/openclaw`
-等 high 写命令，`low` 档纯只读：
+使用 `/cron`、`cron_job_*`、`/export`、`/openclaw` 等写命令，`low` 档纯只读：
 
 - 查看：`/cron list`
 - 新增：`/cron add <JSON>` → 两段确认 → `/cron run <id>` 试跑 → `/cron on <id>` 启用

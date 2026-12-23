@@ -1,5 +1,6 @@
 """用量统计命令（/usage）：表格生成 + 边界。"""
 
+import os
 from datetime import date
 
 import pytest
@@ -78,6 +79,21 @@ class TestRenderUsageTable:
         assert "# 用量统计" in table
         assert "| 对话 token | 0 | 0 |" in table
         assert "## 今日按路由" not in table  # 空明细不渲染章节
+
+    def test_cache_hit_rate_shown_only_when_reported(self, tmp_path, render_table):
+        b = CostBudget(root=tmp_path)
+        b.record("chat", 100, 0)
+        assert "缓存命中率" not in render_table(b), "未上报缓存字段不能伪装成 0%"
+        b.record(
+            "chat",
+            100,
+            0,
+            cache_read_tokens=60,
+            cache_write_tokens=10,
+            cache_input_tokens=110,
+        )
+        table = render_table(b)
+        assert "| 缓存命中率 | 54.5% |" in table
 
     def test_cost_shown_when_priced(self, tmp_path, render_table):
         b = CostBudget(
@@ -259,6 +275,64 @@ class TestUsageHandlerOffload:
                 "reply": None,
             }
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_admin", [True, False])
+    async def test_route_toggle_hides_section(
+        self, nb_driver, monkeypatch, tmp_path, is_admin
+    ):
+        """Web 开关关闭后整段按路由消失；非管理员权限限制仍优先。"""
+        admin = self._admin()
+        module = _admin_domain("usage")
+        monkeypatch.setattr(module, "is_allowed", lambda ev: True)
+        monkeypatch.setattr(module, "is_superuser", lambda uid: is_admin)
+        monkeypatch.setenv("AGENT_USAGE_SHOW_ROUTES", "0")
+
+        class _B:
+            today = staticmethod(_seeded(tmp_path).today)
+            total = staticmethod(_seeded(tmp_path).total)
+            estimate_cost = staticmethod(lambda: None)
+
+            def daily_series(self, days):
+                return []
+
+        monkeypatch.setattr("agentcore.budget.get_budget", lambda: _B())
+        monkeypatch.setattr(
+            "agentcore.render.table.render_table_png",
+            lambda table, **kw: table.encode(),
+        )
+        monkeypatch.setattr(
+            "agentcore.render.usage_charts.render_usage_report_png",
+            lambda table_png, rows: table_png,
+        )
+        import base64
+
+        calls = []
+
+        async def fake_finish(msg=None, **kw):
+            calls.append(
+                base64.b64decode(msg.data["file"].removeprefix("base64://")).decode()
+            )
+            from nonebot.exception import FinishedException
+
+            raise FinishedException()
+
+        monkeypatch.setattr(admin.usage_cmd, "finish", fake_finish)
+        from nonebot.exception import FinishedException
+
+        with pytest.raises(FinishedException):
+            await admin.handle_usage(self._event())
+        table = calls[0]
+        assert os.getenv("AGENT_USAGE_SHOW_ROUTES") == "0", (
+            "环境变量不应被测试或渲染改写"
+        )
+        assert "## 今日按路由" not in table
+        assert "group:123" not in table
+        assert "## 今日按模型" in table
+        if is_admin:
+            assert "已在 Web 设置中隐藏" in table
+        else:
+            assert "仅管理员可见" in table
 
     @pytest.mark.asyncio
     async def test_render_is_offloaded_to_thread(self, nb_driver, monkeypatch):
