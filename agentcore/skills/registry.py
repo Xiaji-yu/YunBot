@@ -293,9 +293,16 @@ class SkillRegistry:
                     self._handler_level_override(user_id, group_id, perm_user_id)
                 ),
             ):
-                return await skill.handler(**params)
+                result = await skill.handler(**params)
+                # 写/执行工具的 None 可能是“已执行但不返回内容”，不能当成
+                # 空字符串成功结果，否则模型会在后续步骤原样重放副作用。
+                if result is None and not skill.read_only:
+                    return f"uncertain: {name} 结果不确定，本轮不再重试。"
+                return result if result is not None else ""
         except Exception:
             logger.exception("skill execution failed: %s", name)
+            if not skill.read_only:
+                return f"uncertain: {name} 执行结果不确定，本轮不再重试。"
             return "Error: skill 执行失败，请稍后再试。"
 
     def is_allowed(

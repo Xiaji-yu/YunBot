@@ -433,6 +433,38 @@ class TestSchemaRollbackGuard:
         assert "迁移账本已变化" in reason
         assert not reset, "schema 前进时绝不能 reset 旧代码"
 
+    def test_refuses_rollback_when_schema_became_empty(self, monkeypatch, tmp_path):
+        """账本从有值变为 ()（表丢失/清空）不是“未配置数据库”。"""
+        monkeypatch.setattr(update, "ROOT", tmp_path)
+        monkeypatch.setattr(update, "LOG_FILE", tmp_path / "update.log")
+        monkeypatch.setattr(update, "_schema_versions", lambda: ())
+        reset = []
+        monkeypatch.setattr(
+            update, "git", lambda *a, **k: (reset.append(a), _proc())[1]
+        )
+        ok, reason = update._rollback(
+            "a" * 40, schema_before=("0001", "0002"), verify_schema=True
+        )
+        assert ok is False
+        assert "迁移账本已变化" in reason
+        assert not reset, "账本丢失时绝不能 reset 旧代码"
+
+    def test_refuses_rollback_when_schema_before_was_unknown(
+        self, monkeypatch, tmp_path
+    ):
+        """提前读取失败不能在后来的空结果面前被当作确定的无库部署。"""
+        monkeypatch.setattr(update, "ROOT", tmp_path)
+        monkeypatch.setattr(update, "LOG_FILE", tmp_path / "update.log")
+        monkeypatch.setattr(update, "_schema_versions", lambda: ())
+        reset = []
+        monkeypatch.setattr(
+            update, "git", lambda *a, **k: (reset.append(a), _proc())[1]
+        )
+        ok, reason = update._rollback("a" * 40, schema_before=None, verify_schema=True)
+        assert ok is False
+        assert "迁移账本已变化" in reason
+        assert not reset
+
     def test_refuses_rollback_when_schema_unknown(self, monkeypatch, tmp_path):
         monkeypatch.setattr(update, "ROOT", tmp_path)
         monkeypatch.setattr(update, "_schema_versions", lambda: None)
@@ -462,7 +494,7 @@ class TestSchemaRollbackGuard:
         monkeypatch.setattr(update, "_sync_and_smoke", lambda: (True, ""))
         monkeypatch.setattr(update, "_restart_and_wait", lambda _sha: (True, ""))
 
-        ok, reason = update._rollback("a" * 40, schema_before=None, verify_schema=True)
+        ok, reason = update._rollback("a" * 40, schema_before=(), verify_schema=True)
 
         assert ok, reason
         assert any(a[:2] == ("reset", "--hard") for a in reset)

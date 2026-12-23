@@ -85,7 +85,7 @@ class TestSkillRegistry:
         reg.register("boom", "爆炸", {"type": "object"}, permission="public")(handler)
         result = await reg.execute("boom", user_id="222", group_id=None)
         assert "internal secret detail" not in result
-        assert "执行失败" in result
+        assert result.startswith("uncertain:")
 
     def test_is_allowed(self, reg):
         reg.register("public_skill", "公开", {"type": "object"}, permission="public")(

@@ -808,6 +808,43 @@ class TestReadAPIs:
         assert sent[-1] == {"id": 1, "type": "recorder/list_statistic_ids"}
 
     @pytest.mark.asyncio
+    async def test_ws_command_has_total_deadline_and_marks_uncertain(self, monkeypatch):
+        """L1：每条 recv 都快但持续无结果，也不能超过整轮时限。"""
+        import asyncio
+
+        monkeypatch.setattr(hs, "_TIMEOUT", 0.02)
+
+        class SlowWS:
+            def __init__(self):
+                self.received = 0
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def send(self, raw):
+                pass
+
+            async def recv(self):
+                self.received += 1
+                if self.received == 1:
+                    return json.dumps({"type": "auth_required"})
+                if self.received == 2:
+                    return json.dumps({"type": "auth_ok"})
+                # 每条消息远短于单条超时，旧实现会无限循环。
+                await asyncio.sleep(0.001)
+                return json.dumps({"type": "event", "event_type": "noise"})
+
+        monkeypatch.setattr(hs, "connect", lambda *args, **kwargs: SlowWS())
+        result, err = await asyncio.wait_for(
+            hs._ws_call("recorder/list_statistic_ids", {}), timeout=0.5
+        )
+        assert result is None
+        assert err.startswith("uncertain:")
+
+    @pytest.mark.asyncio
     async def test_statistics_rejects_bad_interval(self, monkeypatch):
         reg = _registry()
         out = await reg.execute(

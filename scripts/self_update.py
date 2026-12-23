@@ -680,7 +680,10 @@ def _rollback(
                 "无法确认数据库迁移状态，拒绝自动回滚代码（旧代码可能无法读取新 schema）。"
                 "请人工核对数据库并恢复备份，见 docs/operations.md"
             )
-        if current != () and current != schema_before:
+        # 只有“之前和当前都明确未配置数据库”才允许回滚。账本从有值变为
+        # ``()``（表丢失/被清空）或提前读取失败（None）都必须 fail-closed。
+        no_database = current == () and schema_before == ()
+        if not no_database and current != schema_before:
             return False, (
                 "数据库迁移账本已变化，拒绝自动回滚代码（旧代码可能 fail-closed）。"
                 "请保持当前代码并人工核对数据库/恢复备份，见 docs/operations.md"
