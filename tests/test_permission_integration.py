@@ -142,12 +142,11 @@ class TestPolicyWiring:
         )(handler)
         return registry
 
-    def test_superuser_group_high_read_only_denies_high_commands(self, monkeypatch):
+    def test_superuser_group_high_sees_write_and_shell_commands(self, monkeypatch):
         registry = self._registry(monkeypatch, "high")
         names = {s["function"]["name"] for s in registry.get_schemas("10001", "20002")}
         assert "read_tool" in names
-        assert "write_tool" not in names and "shell_tool" not in names
-        # high 是只读上限，但仍保留 medium 档命令能力（复审确认口径）。
+        assert "write_tool" in names and "shell_tool" in names
         assert "command_tool" in names
 
     def test_superuser_group_medium_allows_command_not_arbitrary_shell(
@@ -403,7 +402,7 @@ class TestRoundContext:
         assert wired.current_context() is None
 
     @pytest.mark.asyncio
-    async def test_group_high_is_readonly_and_medium_executes(self, wired, monkeypatch):
+    async def test_group_privileges_follow_real_level(self, wired, monkeypatch):
         seen = []
 
         async def run(context, text, **kwargs):
@@ -417,7 +416,7 @@ class TestRoundContext:
         await matcher._run_and_format(self._payload("20002"), "hi", [], None)
         monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
         await matcher._run_and_format(self._payload("20002"), "hi", [], None)
-        assert seen == ["high_readonly", "medium", "medium"]
+        assert seen == ["high_readonly", "medium", "high"]
         assert wired.current_context() is None
 
     @pytest.mark.asyncio

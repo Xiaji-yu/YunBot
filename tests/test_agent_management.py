@@ -193,7 +193,7 @@ def test_management_group_skill_visibility_matches_declared_min_level(monkeypatc
     for level, expected in (
         ("low", read_only_names),
         ("medium", set(read_only_names) | write_names),
-        # high 群内仍会披露中级写 schema，但 execute 的级别封顶会拒绝写操作。
+        # high 群内同样按真实级别披露并可执行中级写 schema。
         ("high", set(read_only_names) | write_names),
     ):
         monkeypatch.setenv("AGENT_PERMISSION_LEVEL", level)
@@ -215,7 +215,7 @@ async def test_registered_handlers_are_reachable_through_registry(monkeypatch):
         PermissionChecker(superusers={"900"}, allowed_groups={"555"})
     )
     am.register_management_skills(registry)
-    # 写/副作用技能在群内要求 superuser + medium；这里显式注入真实 checker。
+    # 写/副作用技能在群内按真实级别要求 superuser；这里显式注入真实 checker。
     schemas = registry.get_schemas(user_id="900", group_id="555")
     assert {item["function"]["name"] for item in schemas} == set(registry.skills)
 

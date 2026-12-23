@@ -4,9 +4,11 @@
 - 普通数字群成员在 ``ALLOWED_GROUPS`` 群内仅可用 min_level=low 且 read_only
   的命令；私聊、非白名单群、medium/high 命令仍拒绝；
 - ``SUPERUSERS`` 保留私聊与群内三级命令能力；黑名单仍静默；
-- superuser 私聊按 ``AGENT_PERMISSION_LEVEL`` 的真实级别；
-- superuser 群内必须在 ``ALLOWED_GROUPS``，写/执行命令最多 medium，
-  high 只读命令可用。
+- superuser 私聊与群内都按 ``AGENT_PERMISSION_LEVEL`` 的真实级别；
+- superuser 群内必须命中 ``ALLOWED_GROUPS``；群白名单与身份门禁不因级别放宽，
+  但不再对 high 写/执行命令做额外封顶；
+- 涉及秘密或任意安装的命令可声明 ``private_only``，即使 superuser high 也不在
+  群内开放（当前 `/2fa` 与 `/skill`）。
 
 每个 ``on_command`` 必须声明 ``min_level`` 与 ``read_only``。工厂在 matcher
 分发前包裹 handler，权限判断先于任何副作用；直接调用原始 handler 的既有
@@ -47,6 +49,7 @@ class CommandSpec:
     min_level: str
     read_only: bool
     matcher: Any = field(default=None, repr=False, compare=False)
+    private_only: bool = False
 
 
 REGISTRY: dict[str, CommandSpec] = {}
@@ -93,20 +96,24 @@ def action_allowed(event, min_level: str, read_only: bool) -> bool:
         return False
     if not read_only and level == LOW:
         return False
-    if group_id is not None and not read_only:
-        # 群聊是共享场景：即使配置为 high，写/执行命令也最多到 medium；
-        # high 只读命令仍按真实级别放行。
-        if min_level == HIGH:
-            return False
     return True
 
 
 def command_allowed(event, spec: CommandSpec) -> bool:
-    """命令准入委托共享动作判据。"""
+    """命令准入委托共享动作判据，并保留明确的私聊专属命令边界。"""
+    if spec.private_only and getattr(event, "group_id", None) is not None:
+        return False
     return action_allowed(event, spec.min_level, spec.read_only)
 
 
-def on_command(command: str, *, min_level: str, read_only: bool, **kwargs):
+def on_command(
+    command: str,
+    *,
+    min_level: str,
+    read_only: bool,
+    private_only: bool = False,
+    **kwargs,
+):
     """``nonebot.on_command`` 的权限登记包装器。
 
     ``min_level`` / ``read_only`` 是必填声明，漏写会在 import 期直接失败，
@@ -114,11 +121,15 @@ def on_command(command: str, *, min_level: str, read_only: bool, **kwargs):
     """
     if min_level not in _LEVEL_RANK:
         raise ValueError(f"unknown command level: {min_level!r}")
+    if private_only and read_only:
+        raise ValueError("private_only requires a write command")
     if command in REGISTRY:
         raise ValueError(f"command already registered: {command!r}")
 
     matcher = _nonebot_on_command(command, **kwargs)
-    spec = CommandSpec(command, min_level, read_only, matcher)
+    spec = CommandSpec(
+        command, min_level, read_only, matcher, private_only=private_only
+    )
     REGISTRY[command] = spec
     matcher.command_spec = spec
     original_handle = matcher.handle

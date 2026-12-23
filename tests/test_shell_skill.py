@@ -53,10 +53,14 @@ class TestRegisterLevelGate:
         register_shell_skill(reg)
         assert "run_shell" not in reg.skills
 
-    def test_high_private_visible_but_group_hidden(self, monkeypatch):
+    def test_high_visible_in_private_and_allowed_group(self, monkeypatch):
         reg = _reg(monkeypatch, level="high", allowed_groups={"999"})
-        assert "run_shell" in [s["function"]["name"] for s in reg.get_schemas("10001")]
-        assert reg.get_schemas("10001", "999") == []
+        expected = {"run_shell"}
+        assert {s["function"]["name"] for s in reg.get_schemas("10001")} == expected
+        assert {
+            s["function"]["name"] for s in reg.get_schemas("10001", "999")
+        } == expected
+        assert reg.get_schemas("10001", "123") == []
         assert reg.skills["run_shell"].min_level == "high"
 
     def test_default_medium_schema_not_registered(self, monkeypatch):

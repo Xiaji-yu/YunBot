@@ -61,6 +61,7 @@ twofa_cmd = on_command(
     rule=_not_self_message,
     min_level=HIGH,
     read_only=False,
+    private_only=True,
 )
 
 

@@ -40,7 +40,7 @@ from .outbound import self_message_ledger
 
 logger = logging.getLogger(__name__)
 
-PRIVILEGES = frozenset({"high_readonly", "medium", "private"})
+PRIVILEGES = frozenset({"high_readonly", "medium", "high", "private"})
 MAX_GROUP_FILE_LIMIT = 50
 _MAX_KNOWN_GROUP_FILES = 2048
 

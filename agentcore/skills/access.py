@@ -6,11 +6,11 @@
 - superuser 私聊不受群白名单限制；群内必须在白名单群。
 - 普通数字用户在 ALLOWED_GROUPS 群内可进入 agent，但仅获得 public、
   read_only 且 required<=low 的技能；私聊仍仅 superuser。
-- 级别只调节 superuser 的能力上限：群内写/执行技能最多 medium，
-  只读技能可到 high；普通群成员始终按 low 只读面收窄。
-- 用户 2026-12-20 确认的群内特权范围：superuser + 白名单群 +
-  ``permission=superuser`` 技能，只读且 ``min_level<=high`` 可按 high 放行，
-  非只读仍最多 medium；非 superuser 永不得经 grant/extra 获得该技能。
+- 级别只调节 superuser 的能力上限：私聊与白名单群内按真实级别放行，
+  包括 high 写/执行技能；low 档仍只开放只读面。普通群成员始终按 low
+  只读面收窄，不能借全局级别或 grant/extra 获得写/执行能力。
+- 群内特权范围：superuser + 白名单群 + 所需级别；非 superuser 永不得经
+  grant/extra 获得 ``permission=superuser`` 技能。
 
 本模块不导入 NoneBot；调用方可用显式 ``allowed_groups`` 注入配置。
 """
@@ -131,15 +131,12 @@ class AccessContext:
         if permission == "private":
             # 显式策略例外：high 只读 private 技能可在白名单群披露/执行。
             return read_only and min_level == "high" and current >= required
-        # 群内普通写/执行技能要求至少 medium 档，且 min_level 不能超过 medium；
-        # low 档纯只读，连 min_level=low 的写技能也不开放。显式 low_readonly
-        # 只在 low 档按只读子集放行，medium/high 仍按真实 level；普通只读
-        # 技能可到 high。handler 的级别封顶与命令白名单是独立纵深。
+        # 群内 superuser 按真实 level 放行：low 档纯只读，medium/high 可写。
+        # 显式 low_readonly 只在 low 档按只读子集放行；handler 的级别复核与
+        # 命令白名单是独立纵深。普通群成员已在上面被严格收窄。
         if current == LEVELS["low"]:
             return (read_only or low_readonly) and current >= required
-        if read_only or low_readonly:
-            return current >= required
-        return current >= LEVELS["medium"] and required <= LEVELS["medium"]
+        return current >= required
 
 
 class AccessPolicy:
@@ -210,9 +207,19 @@ class AccessPolicy:
             and identity.isascii()
             and identity.isdigit()
         )
+        # 非 trusted 的多目标 cron 仍需要 public low 只读工具（资讯摘要必须能
+        # search/render）。哨兵不是真实群号，目标群已在 runner 处逐个校验；
+        # 这里只给 cron 伪身份一个严格只读准入，写/执行/medium/high 与 private
+        # 技能继续由 allows_skill 的普通成员分支拒绝。
+        cron_multi_public_allowed = (
+            bool(identity)
+            and identity.startswith("cron:")
+            and (scene == "group" and group_id == CRON_MULTI_GROUP)
+        )
         identity_allowed = bool(identity) and (
             (is_superuser and (scene == "private" or group_allowed))
             or ordinary_group_allowed
+            or cron_multi_public_allowed
         )
         return AccessContext(
             user_id=str(user_id or ""),

@@ -95,8 +95,14 @@ SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ADMIN_SECTION,
         (
             ("/2fa", "web 登录验证码（私聊，5 分钟有效）"),
-            ("/cron", "定时任务管理（superuser 私聊；list/add/del/on/off/run）"),
-            ("/openclaw", "OpenClaw 工作区导入（superuser 私聊；import <目录>）"),
+            (
+                "/cron",
+                "定时任务管理（superuser 私聊/白名单群；list/add/del/on/off/run）",
+            ),
+            (
+                "/openclaw",
+                "OpenClaw 工作区导入（superuser 私聊/白名单群；import <目录>）",
+            ),
             ("/push", "管理定时内容推送"),
             ("/nudge", "管理主动联系"),
             ("/growth", "管理人格成长层"),
