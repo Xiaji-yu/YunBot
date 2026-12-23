@@ -146,7 +146,7 @@ jobs:
       - name: Coverage gate
         env:
           TZ: Pacific/Midway
-        run: uv run --no-sync pytest -q --cov=agentcore --cov-report=term-missing --cov-fail-under=80
+        run: uv run --no-sync pytest -q --durations=50 --cov=agentcore --cov-report=term-missing --cov-fail-under=80
 
   docs:
     runs-on: ubuntu-latest

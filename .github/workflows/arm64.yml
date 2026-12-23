@@ -65,10 +65,12 @@ jobs:
         run: uv run --no-sync pyright agentcore
 
       - name: Full test suite (including PostgreSQL contracts)
-        run: uv run --no-sync pytest -q --cov=agentcore --cov-report=term-missing --cov-fail-under=80
+        run: uv run --no-sync pytest -q --durations=50 --cov=agentcore --cov-report=term-missing --cov-fail-under=80
 
+      # 只做无参数结构审计；统计门禁由同一提交的 x86 ci.yml docs job 负责。
+      # 上方已跑含 PG 契约的全量测试，ARM 不再重复跑默认 pytest。
       - name: Review docs audit
-        run: uv run --no-sync python scripts/check_review_docs.py --check-stats
+        run: uv run --no-sync python scripts/check_review_docs.py
 
       - name: Import smoke
         run: |
@@ -94,8 +96,8 @@ jobs:
           push: false
           load: true
           tags: yunbot:arm64-native
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=yunbot-native-arm64
+          cache-to: type=gha,mode=max,scope=yunbot-native-arm64
 
       - name: Verify bot import and silk wheel
         run: |

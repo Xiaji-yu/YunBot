@@ -25,6 +25,11 @@ on:
       - uv.lock
       - scripts/docker-entrypoint.sh
       - .github/workflows/docker-arm64.yml
+      - agentcore/**
+      - plugins/**
+      - bot.py
+      - config.yaml
+      - data/fonts/**
   pull_request:
     paths:
       - Dockerfile
@@ -34,6 +39,11 @@ on:
       - uv.lock
       - scripts/docker-entrypoint.sh
       - .github/workflows/docker-arm64.yml
+      - agentcore/**
+      - plugins/**
+      - bot.py
+      - config.yaml
+      - data/fonts/**
 
 jobs:
   build-arm64:
@@ -59,8 +69,9 @@ jobs:
           push: false
           load: true
           # arm 构建很贵，层缓存必须跨运行复用，否则每次都在 qemu 里重跑 apt
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # 使用独立 scope，避免与原生 ARM/发布构建并发写同一默认 scope
+          cache-from: type=gha,scope=yunbot-qemu-arm64
+          cache-to: type=gha,mode=max,scope=yunbot-qemu-arm64
           tags: yunbot:arm64-check
 
       # COPY 成功只说明路径匹配上了；PG 客户端能不能真正加载被拷进去的 libpq

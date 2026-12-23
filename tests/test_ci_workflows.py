@@ -1,0 +1,95 @@
+from pathlib import Path
+
+import pytest
+import yaml
+
+WORKFLOW_DIR = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+
+DOCKER_CACHE_SCOPES = {
+    "arm64.yml": ("docker-arm64-native", "yunbot-native-arm64"),
+    "docker-arm64.yml": ("build-arm64", "yunbot-qemu-arm64"),
+    "docker-publish.yml": ("build-and-push", "yunbot-publish"),
+}
+
+IMAGE_CONTENT_PATHS = {
+    "agentcore/**",
+    "plugins/**",
+    "bot.py",
+    "config.yaml",
+    "data/fonts/**",
+}
+
+
+def _load_workflow(name: str) -> dict:
+    # BaseLoader 保留 YAML 1.1 的 "on" 键，避免 safe_load 将其解析成布尔值。
+    return yaml.load(
+        (WORKFLOW_DIR / name).read_text(encoding="utf-8"), Loader=yaml.BaseLoader
+    )
+
+
+def _build_step(workflow: dict, job_id: str) -> dict:
+    job = workflow["jobs"][job_id]
+    return next(
+        step
+        for step in job["steps"]
+        if step.get("uses", "").startswith("docker/build-push-action@")
+    )
+
+
+def _cache_scope(cache: str) -> str:
+    return next(
+        entry.split("=", 1)[1]
+        for entry in cache.split(",")
+        if entry.startswith("scope=")
+    )
+
+
+def test_review_docs_stats_check_only_runs_on_x86() -> None:
+    arm64 = (WORKFLOW_DIR / "arm64.yml").read_text(encoding="utf-8")
+    ci = (WORKFLOW_DIR / "ci.yml").read_text(encoding="utf-8")
+
+    assert "--check-stats" not in arm64
+    assert "--check-stats" in ci
+
+
+@pytest.mark.parametrize(
+    ("workflow_name", "job_id", "step_name"),
+    [
+        ("ci.yml", "coverage", "Coverage gate"),
+        ("arm64.yml", "test-arm64", "Full test suite (including PostgreSQL contracts)"),
+    ],
+)
+def test_timing_baseline_is_enabled(
+    workflow_name: str, job_id: str, step_name: str
+) -> None:
+    workflow = _load_workflow(workflow_name)
+    step = next(
+        step
+        for step in workflow["jobs"][job_id]["steps"]
+        if step.get("name") == step_name
+    )
+
+    assert "--durations=50" in step["run"]
+
+
+@pytest.mark.parametrize("event", ["push", "pull_request"])
+def test_docker_arm64_triggers_on_image_content(event: str) -> None:
+    workflow = _load_workflow("docker-arm64.yml")
+    paths = set(workflow["on"][event]["paths"])
+
+    assert IMAGE_CONTENT_PATHS <= paths
+
+
+def test_docker_cache_scopes_are_distinct_and_consistent() -> None:
+    actual_scopes = {}
+
+    for workflow_name, (job_id, expected_scope) in DOCKER_CACHE_SCOPES.items():
+        build = _build_step(_load_workflow(workflow_name), job_id)["with"]
+        cache_from = _cache_scope(build["cache-from"])
+        cache_to = _cache_scope(build["cache-to"])
+
+        assert cache_from == expected_scope
+        assert cache_to == cache_from
+        actual_scopes[workflow_name] = cache_from
+
+    assert len(set(actual_scopes.values())) == len(DOCKER_CACHE_SCOPES)
