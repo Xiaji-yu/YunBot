@@ -72,6 +72,45 @@ def test_timing_baseline_is_enabled(
     assert "--durations=50" in step["run"]
 
 
+@pytest.mark.parametrize("workflow_name", ["ci.yml", "arm64.yml", "docker-arm64.yml"])
+def test_push_only_triggers_on_main(workflow_name: str) -> None:
+    triggers = _load_workflow(workflow_name)["on"]
+
+    assert triggers["push"]["branches"] == ["main"]
+    assert "pull_request" in triggers
+    if workflow_name in {"arm64.yml", "docker-arm64.yml"}:
+        assert "workflow_dispatch" in triggers
+
+
+@pytest.mark.parametrize("workflow_name", ["ci.yml", "arm64.yml"])
+def test_ffmpeg_steps_have_retries_and_timeout(workflow_name: str) -> None:
+    workflow = _load_workflow(workflow_name)
+    ffmpeg_steps = [
+        step
+        for job in workflow["jobs"].values()
+        for step in job["steps"]
+        if step.get("name") == "Install system deps (ffmpeg)"
+    ]
+
+    assert ffmpeg_steps
+    for step in ffmpeg_steps:
+        assert int(step["timeout-minutes"]) <= 10
+        assert step["run"] == (
+            "sudo apt-get -o Acquire::Retries=3 update && "
+            "sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends ffmpeg"
+        )
+
+
+@pytest.mark.parametrize("workflow_name", ["ci.yml", "arm64.yml"])
+def test_workflow_concurrency_cancels_superseded_runs(workflow_name: str) -> None:
+    workflow = _load_workflow(workflow_name)
+
+    assert workflow["concurrency"] == {
+        "group": "${{ github.workflow }}-${{ github.ref }}",
+        "cancel-in-progress": "true",
+    }
+
+
 @pytest.mark.parametrize("event", ["push", "pull_request"])
 def test_docker_arm64_triggers_on_image_content(event: str) -> None:
     workflow = _load_workflow("docker-arm64.yml")

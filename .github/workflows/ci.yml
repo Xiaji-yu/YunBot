@@ -2,7 +2,12 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -61,7 +66,8 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - name: Install system deps (ffmpeg)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+        timeout-minutes: 10
+        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends ffmpeg
       - name: Install dependencies
         run: uv sync --locked --extra dev
       # 不导出 TEST_DATABASE_URL：PG 用例由独立串行 job 负责，避免共享库互踩。
@@ -100,7 +106,8 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - name: Install system deps (ffmpeg)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+        timeout-minutes: 10
+        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends ffmpeg
       - name: Install dependencies
         run: uv sync --locked --extra dev
       # PG 用例会 TRUNCATE 测试库，必须独占一个 job 且串行运行。
@@ -139,7 +146,8 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - name: Install system deps (ffmpeg)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+        timeout-minutes: 10
+        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends ffmpeg
       - name: Install dependencies
         run: uv sync --locked --extra dev
       # 覆盖率门禁保留原串行口径：功能回归并行，覆盖率单独计算，避免 weaken 阈值。
@@ -165,7 +173,8 @@ jobs:
           cache-dependency-glob: uv.lock
       # 与本地/BACKLOG 计数口径一致：缺 ffmpeg 会多出 silk/TTS 跳过项。
       - name: Install system deps (ffmpeg)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+        timeout-minutes: 10
+        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends ffmpeg
       - name: Install dependencies
         run: uv sync --locked --extra dev
       - name: Review docs audit
