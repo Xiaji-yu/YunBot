@@ -592,6 +592,7 @@ def test_pg_tool_selection_uses_only_explicit_container(monkeypatch):
 
 
 @pg_only
+@pytest.mark.pg
 class TestBackupRestore:
     @pytest.mark.asyncio
     async def test_jsonl_export_then_restore_roundtrip(self, tmp_path):
@@ -1232,6 +1233,7 @@ class TestBackupMirror:
         assert ok is False and dst is None
 
     @pytest.mark.skipif(not PG, reason="TEST_DATABASE_URL not set")
+    @pytest.mark.pg
     @pytest.mark.asyncio
     async def test_backup_reports_mirror_result(self, tmp_path):
         from agentcore.backup import backup_database
@@ -1251,6 +1253,7 @@ pg_only2 = pytest.mark.skipif(not PG2, reason="TEST_DATABASE_URL not set")
 
 
 @pg_only2
+@pytest.mark.pg
 class TestArchiveRestore:
     @pytest.mark.asyncio
     async def test_replays_archive_into_empty_database(self, tmp_path):
@@ -1638,6 +1641,7 @@ class TestScratchDbGuards:
 
 
 @pg_only2
+@pytest.mark.pg
 class TestJsonlBackupRestoreRoundtrip:
     """L13（REVIEW-de09478..workdir）：JSONL 备份→恢复真库端到端。
 

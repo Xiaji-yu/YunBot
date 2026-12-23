@@ -30,7 +30,12 @@ python bot.py
 
 - Python 3.11+（`pyproject.toml` 的 `requires-python`；CI 用 3.12）
 - 使用 `ruff` 做格式化/lint：`ruff check .` / `ruff format .`（CI 两者都检查，`ruff` 版本以 `pyproject.toml` 的 pin 为准——本地版本漂移会导致判定不一致）
-- 功能测试：`pytest`（默认套件秒级，`TEST_DATABASE_URL` 门控的 PG 用例显示为 skipped）
+- 功能测试：`pytest`；PG 用例用 `pytest.mark.pg` 标记，CI 由独立串行 job 运行
+  - 本地快速回归（不含 PG、不含 perf）：`pytest -q -m "not pg and not perf"`；多核可加 `-n 4 --dist loadfile`
+  - 耗时敏感基线：`pytest -q -m perf -s`（CI 快速 job 排除，覆盖率 job 串行执行）
+  - PG 回归：显式设置独立测试库的 `TEST_DATABASE_URL` 后 `pytest -q -m pg`（绝不能用生产库）
+- 性能/泄漏基线：`RUN_PERF=1 pytest tests/test_perf.py -s`（默认跳过；阈值宽松，只抓 O(n²) 与无界增长）
+  - 带耗时断言的用例同时标 `perf`，便于并行/独立机器上单独复跑；阈值不放宽
 - 覆盖率：`pytest --cov=agentcore --cov-report=term-missing`（CI 同款，并以
   `--cov-fail-under=80` 门禁；阈值只在 CI 生效，本地跑单个测试文件不会被覆盖率卡住）
 - **存储层改动必须跑 PG 用例**：CI 已加 `pgvector/pgvector:pg16` service 并导出 `TEST_DATABASE_URL`，

@@ -231,11 +231,13 @@ def _stores():
         yield "pg", PgStatsStore(_PG_URL)
 
 
-@pytest_asyncio.fixture(params=[p[0] for p in _stores()])
+@pytest_asyncio.fixture(params=["memory", pytest.param("pg", marks=pytest.mark.pg)])
 async def any_store(request):
     from agentcore.groupstats.store import PgStatsStore
 
     if request.param == "pg":
+        if not _PG_URL:
+            pytest.skip("TEST_DATABASE_URL not set")
         store = PgStatsStore(_PG_URL)
     else:
         store = InMemoryStatsStore()

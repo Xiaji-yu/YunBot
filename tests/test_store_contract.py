@@ -42,7 +42,9 @@ def cosine_vec(cosine: float) -> list[float]:
     return vec
 
 
-@pytest_asyncio.fixture(params=["memory", pytest.param("pg", marks=_PG_MARK)])
+@pytest_asyncio.fixture(
+    params=["memory", pytest.param("pg", marks=[_PG_MARK, pytest.mark.pg])]
+)
 async def store(request):
     if request.param == "memory":
         impl = InMemoryMemoryStore()

@@ -593,6 +593,7 @@ pytest_pg = pytest.mark.skipif(
 
 
 @pytest_pg
+@pytest.mark.pg
 @pytest.mark.asyncio
 async def test_sample_and_vector_sql_on_real_pg():
     import asyncpg

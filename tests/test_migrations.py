@@ -263,6 +263,7 @@ async def schema_pool():
 
 @pytest.mark.asyncio
 @_PG_MARK
+@pytest.mark.pg
 async def test_fresh_database_applies_baseline(schema_pool):
     pool, schema = schema_pool
     result = await migrate(pool, dim=8)
@@ -287,6 +288,7 @@ async def test_fresh_database_applies_baseline(schema_pool):
 
 @pytest.mark.asyncio
 @_PG_MARK
+@pytest.mark.pg
 async def test_second_run_is_noop(schema_pool):
     pool, _ = schema_pool
     await migrate(pool, dim=8)
@@ -297,6 +299,7 @@ async def test_second_run_is_noop(schema_pool):
 
 @pytest.mark.asyncio
 @_PG_MARK
+@pytest.mark.pg
 async def test_status_reports_applied_and_pending(schema_pool):
     pool, _ = schema_pool
     await migrate(pool, dim=8)
@@ -309,6 +312,7 @@ async def test_status_reports_applied_and_pending(schema_pool):
 
 @pytest.mark.asyncio
 @_PG_MARK
+@pytest.mark.pg
 async def test_checksum_mismatch_is_fatal(schema_pool, tmp_path):
     pool, _ = schema_pool
     await migrate(pool, dim=8)
@@ -319,6 +323,7 @@ async def test_checksum_mismatch_is_fatal(schema_pool, tmp_path):
 
 @pytest.mark.asyncio
 @_PG_MARK
+@pytest.mark.pg
 async def test_database_newer_than_code_is_fatal(schema_pool):
     pool, _ = schema_pool
     await migrate(pool, dim=8)
@@ -333,6 +338,7 @@ async def test_database_newer_than_code_is_fatal(schema_pool):
 
 @pytest.mark.asyncio
 @_PG_MARK
+@pytest.mark.pg
 async def test_destructive_migration_requires_explicit_flag(schema_pool, tmp_path):
     pool, _ = schema_pool
     await migrate(pool, dim=8)
@@ -359,6 +365,7 @@ async def test_destructive_migration_requires_explicit_flag(schema_pool, tmp_pat
 
 @pytest.mark.asyncio
 @_PG_MARK
+@pytest.mark.pg
 async def test_failed_migration_rolls_back_and_releases_lock(schema_pool, tmp_path):
     pool, _ = schema_pool
     await migrate(pool, dim=8)
@@ -391,6 +398,7 @@ async def test_failed_migration_rolls_back_and_releases_lock(schema_pool, tmp_pa
 
 @pytest.mark.asyncio
 @_PG_MARK
+@pytest.mark.pg
 async def test_concurrent_migration_waits_or_times_out(schema_pool):
     pool, _ = schema_pool
     async with pool.acquire() as holder:
@@ -410,6 +418,7 @@ async def test_concurrent_migration_waits_or_times_out(schema_pool):
 
 @pytest.mark.asyncio
 @_PG_MARK
+@pytest.mark.pg
 async def test_repair_merges_legacy_sessions(schema_pool):
     pool, _ = schema_pool
     await migrate(pool, dim=8)
@@ -436,6 +445,7 @@ async def test_repair_merges_legacy_sessions(schema_pool):
 
 @pytest.mark.asyncio
 @_PG_MARK
+@pytest.mark.pg
 async def test_repair_dedupe_preserves_most_advanced_summary(schema_pool):
     pool, _ = schema_pool
     await migrate(pool, dim=8)
@@ -468,6 +478,7 @@ async def test_repair_dedupe_preserves_most_advanced_summary(schema_pool):
 
 @pytest.mark.asyncio
 @_PG_MARK
+@pytest.mark.pg
 async def test_repair_facts_unique_index_dedupes_and_blocks_concurrent_inserts(
     schema_pool,
 ):
@@ -515,6 +526,7 @@ async def test_repair_facts_unique_index_dedupes_and_blocks_concurrent_inserts(
 
 @pytest.mark.asyncio
 @_PG_MARK
+@pytest.mark.pg
 async def test_unverified_dim_repair_preserves_existing_facts(schema_pool):
     """热更硬门槛：维度未证实时，repair 不得清空/改写已有记忆。
 
@@ -571,6 +583,7 @@ async def test_unverified_dim_repair_preserves_existing_facts(schema_pool):
 
 @pytest.mark.asyncio
 @_PG_MARK
+@pytest.mark.pg
 async def test_verified_dim_repair_still_migrates_when_authorized(schema_pool):
     """授权路径不被收紧误伤：维度已证实 + 显式放行 → 仍执行 TRUNCATE+ALTER。
 
@@ -1116,6 +1129,7 @@ async def _pgvector_version(conn) -> tuple[int, ...]:
 
 @pytest.mark.asyncio
 @_PG_MARK
+@pytest.mark.pg
 async def test_pg_default_dim_creates_hnsw_index(schema_pool):
     """默认配置（``DEFAULT_DIM``）在真 pgvector 上必须真的建出 hnsw 索引。
 
@@ -1150,6 +1164,7 @@ async def test_pg_default_dim_creates_hnsw_index(schema_pool):
 
 @pytest.mark.asyncio
 @_PG_MARK
+@pytest.mark.pg
 async def test_pg_repair_skips_hnsw_for_over_limit_columns(schema_pool, caplog):
     """``vector(2048)`` 列在真 pgvector 上建不出 hnsw：修复必须跳过并说清原因。"""
     pool, _ = schema_pool

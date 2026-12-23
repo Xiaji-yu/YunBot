@@ -1066,6 +1066,7 @@ class TestRedirectFollowingIsDisabled:
 # ==========================================================================
 
 
+@pytest.mark.perf
 @pytest.mark.skipif(not silk.silk_available()[0], reason="pysilk 或 ffmpeg 不可用")
 class TestSilkPerformance:
     def _wav(self, tmp_path, seconds):

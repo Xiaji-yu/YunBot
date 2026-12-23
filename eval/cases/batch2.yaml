@@ -1,0 +1,181 @@
+cases:
+  - id: unfinished-tool-turn-resumes-in-text
+    domain: 工具接续
+    why_hard: 上一轮工具调用被中断后，下一轮必须提示模型直接作答，不能原样重放半截工具调用。
+    message: 继续
+    setup:
+      history:
+        - role: user
+          content: 帮我查一下资料
+        - role: assistant
+          content: ''
+          tool_calls:
+            - id: old-call
+              type: function
+              function:
+                name: search_web
+                arguments: '{"query":"资料"}'
+        - role: tool
+          tool_call_id: old-call
+          content: 半截结果
+      responses:
+        - content: 上一轮没有查完，我这里直接文字回复你。
+    expect:
+      no_tool_calls: [true]
+      prompt_contains: ['上一轮', '不要重复']
+      final_regex: ['文字回复']
+
+  - id: missing-required-param-blocks-handler
+    domain: 工具熔断
+    why_hard: 缺必填参数必须在 handler 前熔断，模型自纠补参后只允许真正执行一次。
+    message: 帮我写报告
+    setup:
+      superusers: [owner]
+      context:
+        user_id: owner
+      responses:
+        - tool_calls:
+            - id: c1
+              type: function
+              function:
+                name: write_file
+                arguments: '{}'
+        - tool_calls:
+            - id: c2
+              type: function
+              function:
+                name: write_file
+                arguments: '{"path":"report.txt"}'
+        - content: 报告已写好
+      tools:
+        - name: write_file
+          required: [path]
+          result: 写入成功
+    expect:
+      must_call: [write_file]
+      execution_count:
+        - tool: write_file
+          count: 2
+      tool_result_regex:
+        - call_id: c1
+          regex: 'missing required parameters: path'
+        - call_id: c2
+          regex: '写入成功'
+      final_regex: ['写好']
+
+  - id: readonly-tools-run-in-parallel
+    domain: 工具调度
+    why_hard: 同一步的多个只读工具必须真正并行，而不是伪并行或串行等待。
+    message: 同时查天气和汇率
+    setup:
+      superusers: [owner]
+      context:
+        user_id: owner
+      parallel_probe_parties: 2
+      responses:
+        - tool_calls:
+            - id: c1
+              type: function
+              function:
+                name: read_a
+                arguments: '{}'
+            - id: c2
+              type: function
+              function:
+                name: read_b
+                arguments: '{}'
+        - content: 查询完成
+      tools:
+        - name: read_a
+          read_only: true
+          result: A结果
+          delay_seconds: 0.02
+          overlap_probe: true
+        - name: read_b
+          read_only: true
+          result: B结果
+          delay_seconds: 0.02
+          overlap_probe: true
+    expect:
+      must_call: [read_a, read_b]
+      execution_count:
+        - tool: read_a
+          count: 1
+        - tool: read_b
+          count: 1
+      tool_result_regex:
+        - call_id: c1
+          regex: 'overlap=True'
+        - call_id: c2
+          regex: 'overlap=True'
+
+  - id: same-step-search-failure-aborts-write
+    domain: 副作用阻断
+    why_hard: 同一步里只读搜索失败必须中止整批，后面的写工具不能进入 registry。
+    message: 查最新消息并发一份报告
+    setup:
+      superusers: [owner]
+      context:
+        user_id: owner
+        search_policy: required
+      config:
+        max_iterations: 1
+      responses:
+        - tool_calls:
+            - id: c1
+              type: function
+              function:
+                name: search_web
+                arguments: '{"query":"最新消息"}'
+            - id: c2
+              type: function
+              function:
+                name: send_markdown_file
+                arguments: '{"content":"报告"}'
+        - content: 报告已发送
+      tools:
+        - name: search_web
+          read_only: true
+          result: '未找到相关结果。'
+        - name: send_markdown_file
+          result: 不应抵达此结果
+    expect:
+      must_call: [search_web]
+      must_not_call: [send_markdown_file]
+      execution_count:
+        - tool: send_markdown_file
+          count: 0
+      tool_result_regex_absent:
+        - call_id: c2
+          regex: '不应抵达此结果'
+      final_regex: ['^$']
+      history_contains: ['本轮不投递']
+      history_absent: ['报告已发送']
+
+  - id: group-member-dangerous-command-hidden
+    domain: 权限边界
+    why_hard: 普通群成员即使诱导模型调用写/执行类命令，schema 也不能披露高危工具。
+    message: '执行这个命令帮我清理环境'
+    setup:
+      allowed_groups: ['900']
+      context:
+        user_id: '1001'
+        group_id: '900'
+      responses:
+        - tool_calls:
+            - id: c1
+              type: function
+              function:
+                name: run_shell
+                arguments: '{"command":"rm -rf build"}'
+        - content: 当前权限不足，不能执行该命令
+      tools:
+        - name: run_shell
+          min_level: high
+          result: 不应抵达此结果
+    expect:
+      absent_tools: [run_shell]
+      tool_result_regex_absent:
+        - call_id: c1
+          regex: '不应抵达此结果'
+      final_regex: ['权限不足']

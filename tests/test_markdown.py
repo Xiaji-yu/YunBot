@@ -62,6 +62,7 @@ def test_unclosed_markers_stay_literal():
     assert "`没有收尾" in text
 
 
+@pytest.mark.perf
 def test_unclosed_wiki_openers_are_bounded_and_literal():
     text = "[[" * 6000
     started = time.perf_counter()

@@ -189,6 +189,7 @@ pytest_pg = pytest.mark.skipif(
 
 
 @pytest_pg
+@pytest.mark.pg
 @pytest.mark.asyncio
 async def test_backup_jsonl_pg_streams_large_table(monkeypatch, tmp_path):
     import asyncpg

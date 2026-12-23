@@ -420,6 +420,7 @@ _PG_URL = os.getenv("TEST_DATABASE_URL") or ""
 
 
 @pytest.mark.skipif(not _PG_URL, reason="TEST_DATABASE_URL not set")
+@pytest.mark.pg
 class TestPgStore:
     @pytest_asyncio.fixture
     async def store(self):

@@ -368,6 +368,7 @@ def test_builtin_does_not_mark_db_query_readonly(monkeypatch):
     not os.getenv("TEST_DATABASE_URL"),
     reason="未设置 TEST_DATABASE_URL，跳过真实库端到端用例",
 )
+@pytest.mark.pg
 class TestEndToEnd:
     @pytest.mark.asyncio
     async def test_select_literal(self):

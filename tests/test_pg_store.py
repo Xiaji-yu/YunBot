@@ -12,10 +12,13 @@ import asyncpg
 import pytest
 import pytest_asyncio
 
-pytestmark = pytest.mark.skipif(
-    not os.getenv("TEST_DATABASE_URL"),
-    reason="TEST_DATABASE_URL not set; PG integration tests skipped",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        not os.getenv("TEST_DATABASE_URL"),
+        reason="TEST_DATABASE_URL not set; PG integration tests skipped",
+    ),
+    pytest.mark.pg,
+]
 
 from agentcore.memory.store import PgMemoryStore  # noqa: E402
 

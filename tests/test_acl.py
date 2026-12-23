@@ -1,8 +1,63 @@
 import asyncio
+import importlib
 import logging
-import os
+from types import SimpleNamespace
 
 import pytest
+
+
+class _ACLState:
+    """用例内的 ACL 配置；不依赖 NoneBot 是否已被其他测试初始化。"""
+
+    def __init__(self):
+        self.module = importlib.import_module("plugins.qq_agent_adapter.acl")
+        self.superusers = {"111", "222"}
+        self.blocked_users = set()
+        self.allowed_groups = {"333"}
+        self.reload()
+
+    def reload(self):
+        importlib.reload(self.module)
+
+    def configure(self, monkeypatch, **values):
+        if "superusers" in values:
+            self.superusers = set(values["superusers"])
+            monkeypatch.setenv("SUPERUSERS", ",".join(sorted(self.superusers)))
+        if "blocked_users" in values:
+            self.blocked_users = set(values["blocked_users"])
+            monkeypatch.setenv("BLOCKED_USERS", ",".join(sorted(self.blocked_users)))
+        if "allowed_groups" in values:
+            self.allowed_groups = set(values["allowed_groups"])
+            monkeypatch.setenv("ALLOWED_GROUPS", ",".join(sorted(self.allowed_groups)))
+        self.reload()
+
+
+@pytest.fixture(autouse=True)
+def isolated_acl(request, monkeypatch):
+    """隔离 driver 配置与模块级名单，避免 xdist 下依赖测试执行顺序。
+
+    真实优先级是 driver.config 优先、env 仅作无 driver 时的回退；这里显式
+    提供合成 driver，让 env→模块加载的路径在所有 worker 上都一致。
+    """
+    state = _ACLState()
+    if request.cls.__name__ in {"TestBlockedUsers", "TestDeny"}:
+        state.blocked_users = {"999"}
+    with monkeypatch.context() as mp:
+        mp.setenv("SUPERUSERS", ",".join(sorted(state.superusers)))
+        mp.setenv("ALLOWED_GROUPS", "333")
+        mp.setenv("BLOCKED_USERS", ",".join(sorted(state.blocked_users)))
+        mp.setattr(
+            "nonebot.get_driver",
+            lambda: SimpleNamespace(
+                config=SimpleNamespace(superusers=list(state.superusers))
+            ),
+        )
+        state.reload()
+        request.instance.acl = state.module
+        request.instance.configure = lambda **values: state.configure(mp, **values)
+        yield state
+    # 还原环境后再重载，避免本文件的名单泄漏给后续测试。
+    importlib.reload(state.module)
 
 
 class FakePrivateEvent:
@@ -34,26 +89,6 @@ class FakePrivateNoGroupAttr:
 
 
 class TestACL:
-    def setup_method(self):
-        # 保存原值，teardown 恢复——避免污染后续需要 SUPERUSERS 的测试（如 admin import 冒烟）
-        self._orig = {k: os.environ.get(k) for k in ("SUPERUSERS", "ALLOWED_GROUPS")}
-        os.environ["SUPERUSERS"] = "111,222"
-        os.environ["ALLOWED_GROUPS"] = "333"
-        # reload module to pick up env changes
-        import importlib
-
-        import plugins.qq_agent_adapter.acl as acl_mod
-
-        importlib.reload(acl_mod)
-        self.acl = acl_mod
-
-    def teardown_method(self):
-        for k, v in self._orig.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-
     def test_superuser_private_allowed(self):
         assert self.acl.is_allowed(FakePrivateEvent(111)) is True
 
@@ -85,29 +120,6 @@ class TestStrictAllowed:
     is_strict_allowed 必须拒绝（否则本机概览会漏进任意群）。
     """
 
-    def setup_method(self):
-        self._orig = {k: os.environ.get(k) for k in ("SUPERUSERS", "ALLOWED_GROUPS")}
-        os.environ["SUPERUSERS"] = "111,222"
-        os.environ["ALLOWED_GROUPS"] = "333"
-        import importlib
-
-        import plugins.qq_agent_adapter.acl as acl_mod
-
-        importlib.reload(acl_mod)
-        self.acl = acl_mod
-
-    def teardown_method(self):
-        for k, v in self._orig.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        import importlib
-
-        import plugins.qq_agent_adapter.acl as acl_mod
-
-        importlib.reload(acl_mod)
-
     def test_superuser_private_allowed(self):
         assert self.acl.is_strict_allowed(FakePrivateEvent(111)) is True
 
@@ -129,23 +141,13 @@ class TestStrictAllowed:
 
     def test_empty_superusers_denies_everyone(self):
         """空 SUPERUSERS = 谁都不是（fail-closed），不能退化成"人人可戳"。"""
-        import importlib
-
-        os.environ["SUPERUSERS"] = ""
-        import plugins.qq_agent_adapter.acl as acl_mod
-
-        importlib.reload(acl_mod)
-        assert acl_mod.is_strict_allowed(FakePrivateEvent(111)) is False
-        assert acl_mod.is_strict_allowed(FakeGroupEvent(111, 333)) is False
+        self.configure(superusers=set())
+        assert self.acl.is_strict_allowed(FakePrivateEvent(111)) is False
+        assert self.acl.is_strict_allowed(FakeGroupEvent(111, 333)) is False
 
     def test_empty_allowed_groups_denies_group(self):
-        import importlib
-
-        os.environ["ALLOWED_GROUPS"] = ""
-        import plugins.qq_agent_adapter.acl as acl_mod
-
-        importlib.reload(acl_mod)
-        assert acl_mod.is_strict_allowed(FakeGroupEvent(111, 333)) is False
+        self.configure(allowed_groups=set())
+        assert self.acl.is_strict_allowed(FakeGroupEvent(111, 333)) is False
 
 
 class TestBlockedUsers:
@@ -155,33 +157,6 @@ class TestBlockedUsers:
     黑名单检查放在 superuser 判断**之后** → superuser 豁免（防误拉黑锁死）；
     命中者所有 ``is_allowed`` 入口一律拒绝；空名单 = 不启用，行为与旧版一致。
     """
-
-    def setup_method(self):
-        self._orig = {
-            k: os.environ.get(k)
-            for k in ("SUPERUSERS", "ALLOWED_GROUPS", "BLOCKED_USERS")
-        }
-        os.environ["SUPERUSERS"] = "111,222"
-        os.environ["ALLOWED_GROUPS"] = "333"
-        os.environ["BLOCKED_USERS"] = "999"
-        import importlib
-
-        import plugins.qq_agent_adapter.acl as acl_mod
-
-        importlib.reload(acl_mod)
-        self.acl = acl_mod
-
-    def teardown_method(self):
-        for k, v in self._orig.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        import importlib
-
-        import plugins.qq_agent_adapter.acl as acl_mod
-
-        importlib.reload(acl_mod)
 
     def _reload(self):
         import importlib
@@ -194,7 +169,7 @@ class TestBlockedUsers:
 
     def test_blocked_superuser_exempt(self):
         """superuser 豁免：222 同时在 SUPERUSERS 和黑名单里，仍放行（防锁死）。"""
-        os.environ["BLOCKED_USERS"] = "999,222"
+        self.configure(blocked_users={"999", "222"})
         self._reload()
         assert self.acl.is_allowed(FakeGroupEvent(222, 333)) is True
         assert self.acl.is_blocked(FakeGroupEvent(222, 333)) is False
@@ -211,7 +186,7 @@ class TestBlockedUsers:
 
     def test_empty_blocklist_is_noop(self):
         """空黑名单 = 不启用：放行/拒绝与旧版逐分支一致。"""
-        os.environ["BLOCKED_USERS"] = ""
+        self.configure(blocked_users=set())
         self._reload()
         assert self.acl.is_allowed(FakeGroupEvent(999, 333)) is True
         assert self.acl.is_allowed(FakeGroupEvent(999, 444)) is False
@@ -224,7 +199,7 @@ class TestBlockedUsers:
     def test_strict_allowed_unaffected_by_blocklist(self):
         """is_strict_allowed 本就只给 superuser，而 superuser 豁免黑名单——
         两侧判定都不应因黑名单改变（黑名单在该入口是 no-op）。"""
-        os.environ["BLOCKED_USERS"] = "999,222"
+        self.configure(blocked_users={"999", "222"})
         self._reload()
         assert self.acl.is_strict_allowed(FakeGroupEvent(999, 333)) is False
         assert self.acl.is_strict_allowed(FakeGroupEvent(222, 333)) is True
@@ -233,7 +208,7 @@ class TestBlockedUsers:
         """全角数字等非法条目永远无法命中真实 user_id（黑名单静默失效是
         fail-open 方向的配置错误），加载时必须 WARNING 喊出来（AGENTS §5
         「全角数字通过 isdigit」坑）。"""
-        os.environ["BLOCKED_USERS"] = "１２３,999"
+        self.configure(blocked_users={"１２３", "999"})
         with caplog.at_level(logging.WARNING, logger="plugins.qq_agent_adapter.acl"):
             self._reload()
         assert "BLOCKED_USERS" in caplog.text
@@ -265,33 +240,6 @@ class TestDeny:
     断言设计防恒真：静默分支必须证明 finish 被**不带内容**调用（未调用或
     带内容调用都会让用例失败），日志必须含黑名单标识。
     """
-
-    def setup_method(self):
-        self._orig = {
-            k: os.environ.get(k)
-            for k in ("SUPERUSERS", "ALLOWED_GROUPS", "BLOCKED_USERS")
-        }
-        os.environ["SUPERUSERS"] = "111,222"
-        os.environ["ALLOWED_GROUPS"] = "333"
-        os.environ["BLOCKED_USERS"] = "999"
-        import importlib
-
-        import plugins.qq_agent_adapter.acl as acl_mod
-
-        importlib.reload(acl_mod)
-        self.acl = acl_mod
-
-    def teardown_method(self):
-        for k, v in self._orig.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        import importlib
-
-        import plugins.qq_agent_adapter.acl as acl_mod
-
-        importlib.reload(acl_mod)
 
     def test_blocked_user_gets_silence_and_warning(self, caplog):
         m = _StubMatcher()

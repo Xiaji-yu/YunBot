@@ -435,23 +435,22 @@ class TestCITimezone:
     """
 
     @staticmethod
-    def _test_step_timezone(text: str) -> str:
+    def _test_step_timezones(text: str) -> list[str]:
         workflow = yaml.safe_load(text)
-        steps = workflow["jobs"]["lint-and-test"]["steps"]
-        test_step = next(step for step in steps if step.get("name") == "Test")
-        return str(test_step.get("env", {}).get("TZ", ""))
+        return [
+            str(step.get("env", {}).get("TZ", ""))
+            for job in workflow["jobs"].values()
+            for step in job.get("steps", [])
+            if "pytest" in str(step.get("run", ""))
+        ]
 
     def test_detector_flags_missing_timezone(self, tmp_path: Path):
         path = tmp_path / "ci.yml"
         path.write_text(
-            "jobs:\n"
-            "  lint-and-test:\n"
-            "    steps:\n"
-            "      - name: Test\n"
-            "        run: pytest -q\n",
+            "jobs:\n  test:\n    steps:\n      - name: Test\n        run: pytest -q\n",
             encoding="utf-8",
         )
-        assert self._test_step_timezone(path.read_text(encoding="utf-8")) == ""
+        assert self._test_step_timezones(path.read_text(encoding="utf-8")) == [""]
 
     def test_detector_reads_timezone(self, tmp_path: Path):
         path = tmp_path / "ci.yml"
@@ -465,17 +464,17 @@ class TestCITimezone:
             "        run: pytest -q\n",
             encoding="utf-8",
         )
-        assert (
-            self._test_step_timezone(path.read_text(encoding="utf-8"))
-            == "Pacific/Midway"
-        )
+        assert self._test_step_timezones(path.read_text(encoding="utf-8")) == [
+            "Pacific/Midway"
+        ]
 
     def test_real_ci_uses_mismatched_timezone(self):
         text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(
             encoding="utf-8"
         )
-        assert self._test_step_timezone(text) == "Pacific/Midway", (
-            "CI Test 步骤必须设置 TZ=Pacific/Midway，否则日键错误在 UTC runner 上会被日期窗口掩盖"
+        assert self._test_step_timezones(text), "CI 至少需要一个 pytest 步骤"
+        assert set(self._test_step_timezones(text)) == {"Pacific/Midway"}, (
+            "CI 所有 Test 步骤必须设置 TZ=Pacific/Midway，否则日键错误在 UTC runner 上会被日期窗口掩盖"
         )
 
 

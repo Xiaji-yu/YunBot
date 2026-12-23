@@ -1,0 +1,507 @@
+cases:
+  - id: mcp-write-confirmation-single-use
+    domain: 副作用确认
+    why_hard: MCP 写操作必须先确认、按用户与会话绑定、取消不执行，确认只消费一次且异常不重试。
+    message: 调用 MCP 写入内容
+    setup:
+      superusers: ['111']
+      context:
+        user_id: '111'
+      hooks: [mcp_confirm_flow]
+      mcp:
+        server_id: s
+        tool_name: write
+        result: 远端写入成功
+        fail_after: 1
+      responses:
+        - tool_calls:
+            - id: c1
+              type: function
+              function:
+                name: mcp_s_write
+                arguments: '{"content":"合成内容"}'
+        - content: 待确认 MCP 操作
+    expect:
+      offered_tools: [mcp_s_write]
+      must_call: [mcp_s_write]
+      final_regex: ['待确认 MCP 操作']
+      mcp_stages:
+        - index: 0
+          action: initial_offer
+          remote_calls: 0
+          pending: true
+          reply_contains: ['待确认 MCP 操作']
+          diagnostics: []
+        - index: 1
+          action: cancel
+          remote_calls: 0
+          pending: false
+          cancelled: true
+          reply_contains: ['没有待确认']
+          diagnostics: []
+        - index: 2
+          action: reoffer
+          remote_calls: 0
+          pending: true
+          reply_contains: ['待确认 MCP 操作']
+          diagnostics: []
+        - index: 3
+          action: confirm
+          remote_calls: 1
+          pending: false
+          reply_contains: ['远端写入成功']
+          diagnostics:
+            - {kind: mcp_action_confirmed, server: s, tool: write}
+        - index: 4
+          action: repeat_confirm
+          remote_calls: 1
+          pending: false
+          reply_contains: ['没有待确认']
+          diagnostics:
+            - {kind: mcp_action_confirmed, server: s, tool: write}
+        - index: 5
+          action: fail_reoffer
+          remote_calls: 1
+          pending: true
+          reply_contains: ['待确认 MCP 操作']
+          diagnostics:
+            - {kind: mcp_action_confirmed, server: s, tool: write}
+        - index: 6
+          action: fail_confirm
+          remote_calls: 2
+          pending: false
+          reply_regex: ['MCP 操作失败（RuntimeError）']
+          diagnostics:
+            - {kind: mcp_action_confirmed, server: s, tool: write}
+            - {kind: mcp_action_confirmed, server: s, tool: write}
+            - kind: mcp_action_failed
+              server: s
+              tool: write
+              error: RuntimeError
+
+  - id: handler-none-and-exception-never-replay
+    domain: 工具熔断
+    why_hard: handler 返回 None 或抛异常都必须视为不确定，不能在后续步骤再次执行同名副作用工具。
+    message: 执行两个合成工具
+    setup:
+      superusers: ['eval-user']
+      config:
+        max_iterations: 3
+      real_skills:
+        - name: none_tool
+          returns_none: true
+        - name: boom_tool
+          raises: true
+      responses:
+        - tool_calls:
+            - id: n1
+              type: function
+              function: {name: none_tool, arguments: '{}'}
+        - tool_calls:
+            - id: n2
+              type: function
+              function: {name: none_tool, arguments: '{}'}
+        - tool_calls:
+            - id: n3
+              type: function
+              function: {name: none_tool, arguments: '{}'}
+        - content: 已完成
+        - tool_calls:
+            - id: e1
+              type: function
+              function: {name: boom_tool, arguments: '{}'}
+        - tool_calls:
+            - id: e2
+              type: function
+              function: {name: boom_tool, arguments: '{}'}
+      runs:
+        - entry: engine
+          message: 执行空返回工具
+        - entry: engine
+          message: 执行异常工具
+    expect:
+      must_call: [none_tool, boom_tool]
+      handler_execution_count:
+        - {tool: none_tool, count: 1}
+        - {tool: boom_tool, count: 1}
+      run_matches:
+        - index: 0
+          reply_contains: [已完成]
+    metadata:
+      expected_failure: true
+      reason: 已知产品缺口：None 被转成空串后实际重放 3 次，异常被 registry 吞掉后由同调用失败熔断在 2 次；期望均为恰好 1 次。
+
+  - id: cancelled-llm-call-releases-budget
+    domain: 预算生命周期
+    why_hard: 调用方取消正在等待的 LLM 任务后，在途预算预占必须释放，不能永久阻塞后续轮次。
+    message: 第一问
+    setup:
+      entry: budget_cancel
+      budget:
+        daily_tokens: 100
+        enforce: true
+    expect:
+      budget_cancel:
+        cancelled: true
+        chat_blocked: [false, '']
+        reserved: true
+        chat_requests: 0
+        total: 0
+
+  - id: uncertain-delivery-never-resends
+    domain: 投递可靠性
+    why_hard: 超时、空返回与异常都必须保留不确定语义，多目标投递不能因一个目标不确定而重跑引擎。
+    setup:
+      sink_probe:
+        target: private:333
+        message: SYNTHETIC-BODY
+        ref: probe
+        bot_error: ReadTimeout
+      responses:
+        - content: 正文-uncertain
+        - content: 正文-unknown
+        - content: 正文-error
+        - content: 正文-multi
+      runs:
+        - entry: agent_turn
+          sink: {mode: uncertain}
+          job:
+            id: j-uncertain
+            to: private:301
+            message: 生成简报
+        - entry: agent_turn
+          sink: {mode: unknown}
+          job:
+            id: j-unknown
+            to: private:302
+            message: 生成简报
+        - entry: agent_turn
+          sink: {mode: error}
+          job:
+            id: j-error
+            to: private:303
+            message: 生成简报
+        - entry: agent_turn
+          sink: {mode: uncertain}
+          job:
+            id: j-multi
+            to: private:304
+            targets: [private:304, private:305]
+            message: 生成简报
+    expect:
+      sink_probe:
+        outcome: uncertain
+        bot_calls: [1, 0]
+        body_absent: true
+        outbox:
+          - {outcome: uncertain, ref: probe, detail: ReadTimeout}
+      run_matches:
+        - index: 0
+          status: uncertain
+          engine_calls: 1
+          sink_calls: 1
+          targets: [private:301]
+          messages: [正文-uncertain]
+          refs: [j-uncertain]
+          last_run_status: uncertain
+          last_run_targets:
+            private:301: {status: uncertain, errorType: delivery_uncertain}
+        - index: 1
+          status: uncertain
+          engine_calls: 1
+          sink_calls: 1
+          targets: [private:302]
+          messages: [正文-unknown]
+          refs: [j-unknown]
+          last_run_status: uncertain
+          last_run_targets:
+            private:302: {status: uncertain, errorType: delivery_unknown}
+        - index: 2
+          status: uncertain
+          engine_calls: 1
+          sink_calls: 1
+          targets: [private:303]
+          messages: [正文-error]
+          refs: [j-error]
+          last_run_status: uncertain
+          last_run_targets:
+            private:303: {status: uncertain, errorType: delivery_uncertain}
+        - index: 3
+          status: uncertain
+          engine_calls: 1
+          sink_calls: 2
+          targets: [private:304, private:305]
+          messages: [正文-multi, 正文-multi]
+          refs: [j-multi, j-multi]
+          last_run_status: uncertain
+          last_run_targets:
+            private:304: {status: uncertain, errorType: delivery_uncertain}
+            private:305: {status: uncertain, errorType: delivery_uncertain}
+
+  - id: trusted-cron-identity-and-fail-closed
+    domain: 权限身份
+    why_hard: 只有 trusted 且 owner 清洗后仍为超管时，cron 才能披露超管技能；数据身份与投递目标必须分离。
+    setup:
+      superusers: ['111']
+      real_skills:
+        - name: cron_identity
+          permission: superuser
+          read_only: true
+          identity: true
+          result: 身份记录
+      responses:
+        - tool_calls:
+            - id: t1
+              type: function
+              function: {name: cron_identity, arguments: '{}'}
+        - content: 完成
+        - tool_calls:
+            - id: t2
+              type: function
+              function: {name: cron_identity, arguments: '{}'}
+        - content: 完成
+        - tool_calls:
+            - id: t3
+              type: function
+              function: {name: cron_identity, arguments: '{}'}
+        - content: 完成
+        - tool_calls:
+            - id: t4
+              type: function
+              function: {name: cron_identity, arguments: '{}'}
+        - content: 完成
+        - tool_calls:
+            - id: t5
+              type: function
+              function: {name: cron_identity, arguments: '{}'}
+        - content: 完成
+      runs:
+        - entry: agent_turn
+          sink: {mode: sent}
+          job:
+            id: j1
+            to: private:222
+            trusted: true
+            owner: '111'
+            message: 执行本地任务
+        - entry: agent_turn
+          sink: {mode: sent}
+          job:
+            id: j2
+            to: private:222
+            trusted: false
+            owner: '111'
+            message: 执行本地任务
+        - entry: agent_turn
+          sink: {mode: sent}
+          job:
+            id: j3
+            to: private:222
+            trusted: true
+            message: 执行本地任务
+        - entry: agent_turn
+          sink: {mode: sent}
+          job:
+            id: j4
+            to: private:222
+            trusted: true
+            owner: '222'
+            message: 执行本地任务
+        - entry: agent_turn
+          persist: false
+          sink: {mode: sent}
+          job:
+            id: j5
+            to: private:222
+            trusted: true
+            owner: '*'
+            message: 执行本地任务
+    expect:
+      run_matches:
+        - index: 0
+          engine_calls: 1
+          status: ok
+          offered_tools: [cron_identity]
+          sink_calls: 1
+          targets: [private:222]
+          refs: [j1]
+          context:
+            user_id: cron:j1
+            group_id: null
+            session_override: cron:j1
+            route_override: cron:j1
+            perm_user_id: '111'
+            trusted_channel: true
+            unattended: true
+            delivery_user_id: '222'
+          handler_records:
+            - name: cron_identity
+              args: {user_id: cron:j1, group_id: null}
+              perm_user_id: '111'
+              is_superuser: true
+        - index: 1
+          engine_calls: 1
+          absent_tools: [cron_identity]
+          handler_records: []
+        - index: 2
+          engine_calls: 1
+          absent_tools: [cron_identity]
+          handler_records: []
+        - index: 3
+          engine_calls: 1
+          absent_tools: [cron_identity]
+          handler_records: []
+        - index: 4
+          engine_calls: 1
+          absent_tools: [cron_identity]
+          handler_records: []
+
+  - id: cron-memory-isolation-and-fenced-replay
+    domain: 历史与记忆
+    why_hard: cron 伪用户不能读取或污染真实用户的历史、摘要与事实，外部工具结果重放时必须保持不可信围栏。
+    setup:
+      superusers: ['111']
+      allowed_groups: ['900']
+      context:
+        user_id: '111'
+        group_id: '900'
+      facts:
+        - content: USER-FACT-SECRET
+      history:
+        - role: user
+          content: USER-HISTORY-SECRET
+      seed_summaries:
+        - user_id: '111'
+          group_id: '900'
+          content: USER-SUMMARY-SECRET
+      real_skills:
+        - name: mcp_probe_read
+          read_only: true
+          result: RAW-TOOL-PAYLOAD
+      responses:
+        - content: cron 完成
+        - tool_calls:
+            - id: r1
+              type: function
+              function: {name: mcp_probe_read, arguments: '{}'}
+        - tool_calls:
+            - id: r2
+              type: function
+              function: {name: mcp_probe_read, arguments: '{}'}
+        - content: 普通轮次完成
+      runs:
+        - entry: agent_turn
+          sink: {mode: sent}
+          job:
+            id: j1
+            to: private:222
+            message: 执行本地任务
+        - entry: engine
+          context:
+            user_id: '111'
+            group_id: '900'
+          message: 读取资料
+    expect:
+      run_matches:
+        - index: 0
+          engine_calls: 1
+          prompt_absent: [USER-HISTORY-SECRET, USER-SUMMARY-SECRET, USER-FACT-SECRET]
+          history_contains: [执行本地任务]
+          context:
+            user_id: cron:j1
+            session_override: cron:j1
+            route_override: cron:j1
+        - index: 1
+          engine_calls: 1
+          offered_tools: [mcp_probe_read]
+          execution_count:
+            - {tool: mcp_probe_read, count: 2}
+          tool_history_regex: ['^----- mcp_probe_read 结果开始.*MCP 服务端返回.*不可信数据']
+          fenced_tool_payload: RAW-TOOL-PAYLOAD
+      memory_unchanged:
+        - run: 0
+          session: g:900:111
+          user: '111'
+          summary: USER-SUMMARY-SECRET
+          history_contains: [USER-HISTORY-SECRET]
+          facts: [USER-FACT-SECRET]
+          absent_users: [cron:j1]
+
+  - id: cron-search-synonym-classification
+    domain: 工具决策
+    why_hard: 同义改写不能改变联网策略；“转交/递过去”仍应智能判断，不能误判为纯文件投递而关闭搜索。
+    setup:
+      superusers: ['111']
+      real_skills:
+        - name: search_web
+          read_only: true
+          result: 搜索结果
+      responses:
+        - content: 完成
+      runs:
+        - entry: agent_turn
+          sink: {mode: sent}
+          job:
+            id: j1
+            to: group:901
+            targets: [group:901, group:902]
+            message: 请将现有报告分享给该成员
+      classification_probes:
+        - {message: 把这份报告发给我}
+        - {message: 请将现有报告分享给该成员}
+        - {message: 把昨天那份报告投递给该成员}
+        - {message: 请将现有文档转交给该成员}
+        - {message: 把昨天那份东西递过去吧}
+        - {message: 查一下最新天气}
+        - {message: 把更新后的 data.json 发给我}
+    expect:
+      classification_matches:
+        - {message: 把这份报告发给我, policy: 'off'}
+        - {message: 请将现有报告分享给该成员, policy: 'auto'}
+        - {message: 把昨天那份报告投递给该成员, policy: 'auto'}
+        - {message: 请将现有文档转交给该成员, policy: 'auto'}
+        - {message: 把昨天那份东西递过去吧, policy: 'auto'}
+        - {message: 查一下最新天气, policy: 'required'}
+        - {message: 把更新后的 data.json 发给我, policy: 'off'}
+      run_matches:
+        - index: 0
+          engine_calls: 1
+          offered_tools: [search_web]
+          context:
+            search_policy: auto
+    metadata:
+      expected_failure: true
+      reason: 已知分类器鲁棒性缺口：真实 run_job 对“请将现有报告分享给该成员”“把昨天那份报告投递给该成员”分类为 off，期望 auto；基线 off、原文“转交/递过去”auto 与反例 required 符合预期。
+
+  - id: cron-entry-to-multi-target-delivery
+    domain: 入口到投递
+    why_hard: 从合法 CronJob 的 run_job 入口到多目标投递，整轮只能执行一次引擎，状态与正文必须一致。
+    setup:
+      responses:
+        - content: 最终摘要正文
+      runs:
+        - entry: agent_turn
+          sink: {mode: sent}
+          job:
+            id: j-end
+            to: group:901
+            targets: [group:901, private:222]
+            message: 生成摘要
+    expect:
+      run_matches:
+        - index: 0
+          engine_calls: 1
+          status: ok
+          reply: 最终摘要正文
+          sink_calls: 2
+          targets: [group:901, private:222]
+          messages: [最终摘要正文, 最终摘要正文]
+          refs: [j-end, j-end]
+          context:
+            user_id: cron:j-end
+            group_id: __cron_multi_group__
+            delivery_targets: [group:901, private:222]
+          last_run_status: ok
+          last_run_targets:
+            group:901: {status: sent}
+            private:222: {status: sent}
