@@ -39,7 +39,8 @@
   但仅可用 public low 只读技能（如网页搜索、`current_model`、本会话 `doc_list/doc_read`
   与 guest prompt 技能），写技能、执行工具、管理技能与 medium/high 技能均不可用。
   非白名单群仍不响应，不存在普通用户白名单。
-  superuser 群内 high 档只读上限（保留 medium 命令）、medium 档可执行命令，
+  superuser 群内按 `AGENT_PERMISSION_LEVEL` 的真实级别放行，high 档可使用
+  high 写/执行技能与命令，low 档纯只读；
   详见[工具与权限](features-skills.md)「入口、群白名单与三道门禁」
   （防抖合并/图片记忆等特性在群里同样受此限制，见「消息防抖」一节）
 - **用户黑名单**：在 `.env` 中设置 `BLOCKED_USERS=123456,234567`（逗号分隔 QQ 号），
@@ -53,8 +54,9 @@
   命令、写命令与私聊命令一律拒绝（黑名单静默）。
   superuser 私聊按 `AGENT_PERMISSION_LEVEL`，群内必须命中 `ALLOWED_GROUPS`；
   `ALLOWED_GROUPS` 是群白名单，不是用户白名单。
-  superuser 群内 high 只读（保留 medium 可执行命令）、medium 可执行命令；
-  high 专属写权限不开放。low 为纯只读。
+  superuser 群内按 `AGENT_PERMISSION_LEVEL` 的真实级别放行；high 档可使用
+  high 写/执行命令，low 为纯只读。`/2fa` 与 `/skill` 因涉及滚动码泄露与
+  任意技能安装，仍明确限定 superuser 私聊。
 - **管理指令**：`/help`（发「帮助」/ `/aihelp` 同效，返回图片版指令菜单）、`/reset`、`/status`、
   `/skills`、`/kb`、`/usage`、`/push`、`/growth`、`/model`、`/reboot`、`/export`，以及 skill 管理命令
   `/skill catalog|install|list|uninstall|info`
@@ -102,8 +104,8 @@
 以下管理能力只面向 `SUPERUSERS`：普通群成员在 `ALLOWED_GROUPS` 群内仅能获得
 public low 只读 agent 能力与 low 只读 QQ 命令，不会获得这些管理工具。
 superuser 私聊可用；群内还要求当前群命中
-`ALLOWED_GROUPS`，并按命令/工具权限执行：high 只读、medium 可执行、low 纯只读，
-不开放 high 专属写权限。工具自身不接收模型传入的 bot、用户、群号，均绑定当前轮身份。
+`ALLOWED_GROUPS`，并按 `AGENT_PERMISSION_LEVEL` 的真实级别执行：high 含写/执行、
+medium 可执行、low 纯只读。工具自身不接收模型传入的 bot、用户、群号，均绑定当前轮身份。
 
 - **`qq_recall_own`（撤回自身消息）**：只接受**当前 bot 在本会话成功发出、且仍在本进程
   台账内**的 `message_id`，按 bot 的 `self_id` 与私聊/群会话联合匹配，不能撤回其他账号、
@@ -144,8 +146,8 @@ superuser 私聊可用；群内还要求当前群命中
   - **`qq_zone_delete`（删除，写/medium）**：`delete_qzone_msg`，接受非空字符串 `tid`，
     用于测试清理/管理。
   - 全部技能 `permission=superuser`、schema `additionalProperties=false`，bot 只从
-    当前轮 `RoundContext` 取；群内 low 纯只读、medium 可写，沿用现有 registry 策略
-    （不开放 `min_level=high` 的专属写技能）。
+    当前轮 `RoundContext` 取；superuser 私聊与白名单群内按真实级别放行，
+    含 `min_level=high` 的写技能；low 档纯只读，普通群成员始终 low 只读。
   - **风控与不重试**：空间写操作每次调用只发一次；超时/断连等无法确认送达时返回
     `uncertain`，**不重试、不声称成功**。未知 action / 协议端不支持返回 `unsupported`，
     技能降级为不可用，不得改用其他发送路径绕过；其他异常同样不会伪称成功。

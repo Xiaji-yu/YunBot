@@ -191,10 +191,11 @@ class SkillRegistry:
         group_id: str | None,
         perm_user_id: str | None = None,
     ) -> str | None:
-        """群聊按身份封顶 handler 可见级别，私聊不覆盖。
+        """群聊按身份固定 handler 可见级别，私聊不覆盖。
 
         这是纵深防线：run_command 等 handler 内置 ``at_least`` 直接读全局
-        级别，仅有 registry 门禁会在 high 群聊里放行任意命令子集。
+        级别。superuser 在白名单群按真实级别运行；普通群成员固定 low，
+        不能借全局 medium/high 获得写/执行能力。
         """
         if group_id is None:
             return None
@@ -202,10 +203,7 @@ class SkillRegistry:
         context = policy.evaluate(user_id, group_id, permission_user_id=perm_user_id)
         if not context.is_superuser:
             return "low"
-        # 群聊只做封顶，不抬级：low 保持 low，medium/high 封顶 medium。
-        if LEVELS[context.level] <= LEVELS["medium"]:
-            return context.level
-        return "medium"
+        return context.level
 
     async def execute(
         self,

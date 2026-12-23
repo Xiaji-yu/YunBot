@@ -405,9 +405,7 @@ class TestMinLevelGate:
         assert out == ("ok" if allowed else "Error: unknown skill medium_tool")
 
     @pytest.mark.asyncio
-    async def test_group_high_write_denied_but_high_read_only_allowed(
-        self, monkeypatch
-    ):
+    async def test_group_high_write_and_read_only_follow_real_level(self, monkeypatch):
         monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
         reg = self._registry()
 
@@ -433,10 +431,10 @@ class TestMinLevelGate:
             return "read"
 
         names = [s["function"]["name"] for s in reg.get_schemas("111", "456")]
-        assert "high_write" not in names
+        assert "high_write" in names
         assert "high_read" in names
         assert await reg.execute("high_write", user_id="111", group_id="456") == (
-            "Error: unknown skill high_write"
+            "written"
         )
         assert await reg.execute("high_read", user_id="111", group_id="456") == "read"
 
@@ -601,9 +599,7 @@ class TestHandlerLevelOverride:
         )
 
     @pytest.mark.asyncio
-    async def test_group_superuser_high_is_capped_to_medium_for_handler(
-        self, monkeypatch
-    ):
+    async def test_group_superuser_high_handler_keeps_real_level(self, monkeypatch):
         from agentcore.skills.levels import current_level
 
         monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
@@ -621,7 +617,7 @@ class TestHandlerLevelOverride:
             return f"{current_level()}:{user_id}"
 
         assert await reg.execute("level_probe", user_id="111", group_id="456") == (
-            "medium:111"
+            "high:111"
         )
         # 私聊不覆盖：真实全局级别仍为 high。
         assert await reg.execute("level_probe", user_id="111") == "high:111"
@@ -672,7 +668,7 @@ class TestHandlerLevelOverride:
             group_id="456",
             perm_user_id="111",
         )
-        assert json.loads(out) == {"level": "medium", "user_id": "cron:j1"}
+        assert json.loads(out) == {"level": "high", "user_id": "cron:j1"}
 
     @pytest.mark.asyncio
     async def test_exception_restores_global_level(self, monkeypatch):
@@ -697,7 +693,7 @@ class TestHandlerLevelOverride:
         assert current_level() == "high"
 
     @pytest.mark.asyncio
-    async def test_real_run_command_group_high_uses_readonly_subset(
+    async def test_real_run_command_group_high_uses_real_level(
         self, monkeypatch, tmp_path
     ):
         import agentcore.skills.workspace_skills as ws
@@ -734,8 +730,8 @@ class TestHandlerLevelOverride:
             )
             == "ok"
         )
-        assert seen == [("git", False)]  # medium 档仍属执行能力
-        assert seen_levels == ["medium"]
+        assert seen == [("git", False)]  # high 档仍属执行能力
+        assert seen_levels == ["high"]
         assert await reg.execute("run_command", user_id="111", executable="git") == "ok"
         assert seen[-1] == ("git", False)
         assert seen_levels[-1] == "high"
@@ -764,7 +760,9 @@ class TestHandlerLevelOverride:
         assert "medium_read" not in out
 
     @pytest.mark.asyncio
-    async def test_concurrent_group_and_private_are_isolated(self, monkeypatch):
+    async def test_concurrent_group_and_private_do_not_leak_handler_override(
+        self, monkeypatch
+    ):
         import asyncio
 
         monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
@@ -787,7 +785,7 @@ class TestHandlerLevelOverride:
             reg.execute("concurrent_probe", user_id="111", group_id="456"),
             reg.execute("concurrent_probe", user_id="111"),
         )
-        assert group_level == "medium"
+        assert group_level == "high"
         assert private_level == "high"
 
 

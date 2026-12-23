@@ -10,7 +10,7 @@
 |---|---|---|---|
 | `SUPERUSERS` | **必配**（管理权限） | 空 = 无管理员 | 管理权限身份；私聊可用，群聊需另命中 `ALLOWED_GROUPS` |
 | `ALLOWED_GROUPS` | **必配**（群聊） | 空 = 所有群不响应 | 现有群白名单；普通数字群成员命中后仅获得 public low 只读 agent/命令能力，不是用户白名单 |
-| `AGENT_PERMISSION_LEVEL` | 选配 | `medium` | `low` / `medium` / `high` 能力上限；superuser 群内 low 只读、medium/high 保留 medium 命令能力，high 专属写技能不开放 |
+| `AGENT_PERMISSION_LEVEL` | 选配 | `medium` | `low` / `medium` / `high` 能力上限；superuser 私聊与白名单群内按真实级别放行，low 档纯只读；普通群成员始终 low 只读 |
 | `AGENT_GROUP_EXTRA_SKILLS` | 选配 | 空 | 只加开已注册的 **public 且 read_only** 技能；非只读或未知项忽略并告警 |
 | `WORKSPACE_DIR` | 选配 | `data/workspace` | `fs_*` / `run_command` 根目录 |
 | `AGENT_KILL_CONFIRM_TTL` / `AGENT_BUILD_TIMEOUT` | 选配 | `120` / `300` | 两段确认 TTL / 构建脚本超时 |
@@ -55,7 +55,7 @@
 | 音乐 | `play_music` | **restricted** | 群内语音放歌（需 `AGENT_MUSIC_API_URL` + `NAPCAT_HTTP_URL` + pysilk/ffmpeg；**群白名单硬闸**在 handler 内，未开放群调用即拒）。见 [features-interaction.md](features-interaction.md) 的「点歌 / 放歌」一节 |
 | 语音 | `text_to_speech` | **restricted** | 把纯文本合成为 QQ 语音并发送（OpenAI 兼容 provider + pysilk/ffmpeg；默认关闭；群独立白名单、私聊仅管理员、cron 拒绝；正文不进历史/日志，uncertain 不重发）。见 [features-interaction.md](features-interaction.md) 的「TTS 文字转语音」一节 |
 | 阶段 | `reminder_add` / `reminder_list` / `reminder_cancel` | **superuser** | 定时提醒（AC-cron-superuser-only 收窄：仅超管，私聊/群聊均可用，群友自助提醒下线；见 [features-community.md](features-community.md) 的「定时提醒」一节） |
-| 阶段 | `cron_job_add` / `cron_job_list` / `cron_job_update` / `cron_job_cancel` | **superuser** | 定时自主任务（agent_turn）：自然语言创建/查看/修改/取消自主任务（支持「每天下午2点半」「30 14 * * *」等），修改既有任务不新建副本；新增/修改支持 `targets` 多目标（最多 8 个，只跑一次 agent、逐目标投递，`partial` 禁止整轮重跑） |
+| 阶段 | `cron_job_add` / `cron_job_list` / `cron_job_update` / `cron_job_cancel` | **superuser**（管理需 medium+） | 定时自主任务（agent_turn）：自然语言创建/查看/修改/取消自主任务（支持「每天下午2点半」「30 14 * * *」等），修改既有任务不新建副本；新增/修改支持 `targets` 多目标（最多 8 个，只跑一次 agent、逐目标投递，`partial` 禁止整轮重跑） |
 | 社区 | `my_group_review` | public | 群发言周点评（人格化锐评），per-user 冷却 + 完整周缓存（本周刷新）。见 [features-community.md](features-community.md) |
 | 运维 | `system_status` | **superuser** | 主机概览：负载/内存/**swap 归因**/磁盘/进程/GPU/Docker（含本机信息，仅管理员） |
 | 运维 | `proc_detail` / `disk_usage` / `port_check` / `service_status` / `log_tail` | **superuser** | 进程（CPU/内存/**RSS/swap**）、磁盘、端口监听、systemd 服务、日志尾部（全只读） |
@@ -229,15 +229,17 @@ AGENT_HA_ENTITIES=light.living_room,switch.desk_plug,sensor.living_temp
   非白名单群不可用；`ALLOWED_GROUPS` 是群白名单，不是用户白名单。
 - **QQ 命令管理权限面向 `SUPERUSERS`**：普通数字群成员在 `ALLOWED_GROUPS` 群内
   仅可用 `min_level=low` 且 `read_only=true` 的命令（如 `/help`、`/status`）；
-  medium/high 命令、写命令与私聊命令一律拒绝（黑名单静默）。superuser 私聊按
-  `AGENT_PERMISSION_LEVEL`；superuser 群内必须命中 `ALLOWED_GROUPS`，high 档只读、
-  写/执行命令最多 medium。
+  medium/high 命令、写命令与私聊命令一律拒绝（黑名单静默）。superuser 私聊与
+  群内都按 `AGENT_PERMISSION_LEVEL`；superuser 群内必须命中 `ALLOWED_GROUPS`，
+  high 档可使用 high 写/执行命令，low 档纯只读。
 - 一次工具调用经过三道门禁：**入口 ACL**（谁能在哪个会话使用 agent）→
   **registry 可见性/执行检查**（where 轴与 permission）→ **handler 身份与能力
   复查**。模型给出的参数、自称的身份或提示词内容都不能改变授权。
-- superuser 群内按 `AGENT_PERMISSION_LEVEL` 收窄：**high 档只读上限（仍保留
-  medium 档命令能力），medium 档可执行命令，low 档只读**；`run_shell` 等
-  high 专属任意命令能力不因 high 档在群内开放。私聊才沿用下表完整级别能力。
+- superuser 私聊与白名单群内都按 `AGENT_PERMISSION_LEVEL` 放行：**high 档包含
+  high 专属写/执行技能（如 `run_shell`、`run_command`），medium 档可使用
+  medium 写/执行技能，low 档纯只读**。群内放宽只针对已确认的 superuser；
+  群白名单、技能 permission 与 handler 复查仍各自生效；`/2fa` 与 `/skill`
+  等明确的私聊专属命令不随级别放开。
 - `AGENT_GROUP_EXTRA_SKILLS` 只加开已注册的 **public 且 read_only** 技能；
   非只读或未知技能忽略并告警。它不会绕过群白名单，也不是用户白名单。
 - **QQ 空间能力见 [features-messaging.md](features-messaging.md#nonebot-消息管理)**：

@@ -697,8 +697,7 @@ def _turn_timeout_seconds() -> float:
 def _round_privilege(payload: dict) -> str:
     """按访问 policy 计算本轮管理能力档位；模型参数不参与。
 
-    superuser 私聊保留完整管理能力；群内 medium/high 返回 medium（保留
-    medium 命令能力，但 high 专属写技能仍由 registry 拒绝），low/普通群成员
+    superuser 私聊与白名单群内按真实级别保留管理能力；low 与普通群成员
     按只读收窄。具体工具仍由 registry 与 handler 再校验。
     """
     from agentcore.skills.access import AccessPolicy
@@ -718,7 +717,7 @@ def _round_privilege(payload: dict) -> str:
     if context.scene == "private":
         return "private" if context.is_superuser else "high_readonly"
     if context.is_superuser and LEVELS[context.level] >= LEVELS["medium"]:
-        return "medium"
+        return context.level
     return "high_readonly"
 
 

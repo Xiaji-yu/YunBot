@@ -279,7 +279,7 @@ def _load_plugin_modules():
             mcp_route = importlib.import_module(".mcp_route", __name__)
         except Exception:
             logger.exception("MCP 交互模块加载失败，MCP 技能将不可用")
-        # /cron 定时任务管理与 /openclaw 导入（superuser 私聊命令，同口径隔离装载）
+        # /cron 定时任务管理与 /openclaw 导入（均 superuser 私聊/白名单群），同口径隔离装载
         importlib.import_module(".cron_cmd", __name__)
         try:
             importlib.import_module(".tts_cmd", __name__)

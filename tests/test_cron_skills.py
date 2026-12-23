@@ -18,7 +18,7 @@ _SU = "2224513919"
 @pytest.fixture(autouse=True)
 def _superuser_env(monkeypatch):
     monkeypatch.setenv("SUPERUSERS", _SU)
-    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
     # CI 不带本地 .env；显式固定群白名单，避免测试依赖开发机配置。
     monkeypatch.setenv("ALLOWED_GROUPS", "1108838060")
 
@@ -35,17 +35,17 @@ class TestCronSkills:
         "name",
         ["cron_job_add", "cron_job_update", "cron_job_cancel"],
     )
-    def test_cron_mutation_skills_declare_high_min_level(self, tmp_path, name):
+    def test_cron_mutation_skills_declare_medium_min_level(self, tmp_path, name):
         reg = _make_reg(tmp_path / "jobs.json")
-        assert reg.skills[name].min_level == "high"
+        assert reg.skills[name].min_level == "medium"
 
     def test_cron_list_stays_low_min_level(self, tmp_path):
         reg = _make_reg(tmp_path / "jobs.json")
         assert reg.skills["cron_job_list"].min_level == "low"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("level", ["low", "medium"])
-    async def test_cron_mutations_hidden_below_high_but_list_visible(
+    @pytest.mark.parametrize("level", ["low"])
+    async def test_cron_mutations_hidden_below_medium_but_list_visible(
         self, tmp_path, monkeypatch, level
     ):
         monkeypatch.setenv("AGENT_PERMISSION_LEVEL", level)
@@ -61,8 +61,8 @@ class TestCronSkills:
         )
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("level", ["low", "medium"])
-    async def test_cron_handlers_recheck_high_when_registry_bypassed(
+    @pytest.mark.parametrize("level", ["low"])
+    async def test_cron_handlers_recheck_medium_when_registry_bypassed(
         self, tmp_path, monkeypatch, level
     ):
         monkeypatch.setenv("AGENT_PERMISSION_LEVEL", level)
@@ -81,7 +81,7 @@ class TestCronSkills:
         ]
         for skill, kwargs in cases:
             out = await reg.execute(skill, user_id=_SU, **kwargs)
-            assert "无权限" in out and "high" in out, (skill, out)
+            assert "无权限" in out and "medium" in out, (skill, out)
         jobs, _ = jobs_mod.load(p)
         assert jobs == []
 
@@ -129,7 +129,7 @@ class TestCronSkills:
 
     @pytest.mark.asyncio
     async def test_cron_job_add_group_target_and_5part_cron(self, tmp_path):
-        """high 写技能仅私聊可调；显式 group target 仍可创建群投递任务。"""
+        """medium 写技能在私聊与白名单群内均可调；显式 group target 可创建群投递任务。"""
         p = tmp_path / "jobs.json"
         reg = _make_reg(p)
 
@@ -227,7 +227,7 @@ class TestCronSkills:
 
     @pytest.mark.asyncio
     async def test_superuser_visible_in_group_and_private(self, tmp_path):
-        """超管私聊可见全部；群内只读 list 可见，high 写技能按策略隐藏。"""
+        """超管私聊与白名单群内均可见全部 cron 技能。"""
         p = tmp_path / "jobs.json"
         reg = _make_reg(p)
 
@@ -235,21 +235,18 @@ class TestCronSkills:
             schemas = reg.get_schemas(_SU, group_id=gid)
             names = [s["function"]["name"] for s in schemas]
             assert "cron_job_list" in names
-            if gid is None:
-                assert "cron_job_add" in names
-                assert "cron_job_update" in names
-                assert "cron_job_cancel" in names
-            else:
-                assert "cron_job_add" not in names
-                assert "cron_job_update" not in names
-                assert "cron_job_cancel" not in names
-                assert "unknown skill" in await reg.execute(
-                    "cron_job_add",
-                    user_id=_SU,
-                    group_id=gid,
-                    when="每天9点",
-                    task="x",
-                )
+            assert "cron_job_add" in names
+            assert "cron_job_update" in names
+            assert "cron_job_cancel" in names
+
+        res = await reg.execute(
+            "cron_job_add",
+            user_id=_SU,
+            group_id="1108838060",
+            when="每天9点",
+            task="x",
+        )
+        assert "已创建定时任务" in res
 
     @pytest.mark.asyncio
     async def test_one_shot_time_is_rejected(self, tmp_path):

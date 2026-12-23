@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **超管群聊权限放开**：superuser 在 `ALLOWED_GROUPS` 白名单群内，agent 技能、handler 可见级别与 QQ 命令统一按 `AGENT_PERMISSION_LEVEL` 的真实级别放行；`high` 档可在群内使用 high 写/执行技能（如 `run_shell`、`run_command`），`low` 档仍纯只读。群白名单与身份门禁不变；普通群成员仍严格限制为 public low 只读，不能借全局 high 获得写/执行能力。群聊仍不是 trusted 提示通道；`/2fa`（滚动码）与 `/skill`（任意技能安装）继续限定 superuser 私聊。
+- **cron 管理降为 medium**：`/cron` 命令与 `cron_job_add/update/cancel` 技能改为要求 `medium` 而非 `high`，superuser 在默认 medium 档即可在私聊或白名单群管理定时任务；`cron_job_list` 保持 low 只读，`/openclaw` 仍为 high。
+- **多目标 cron 工具面回归**：恢复非 trusted 的群/私混合目标 cron 对 public low 只读技能（`search_web`、`search_multi`、`render_text_image` 等）的可见性，避免请求被过滤成空工具列表后模型输出 DSML 伪调用、强制联网任务被抑制投递；写/执行、medium/high 与 private 技能仍严格隐藏。
+
 ## [2.0.2] - 2026-12-23
 
 ### 新增

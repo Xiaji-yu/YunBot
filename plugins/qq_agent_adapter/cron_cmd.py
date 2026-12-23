@@ -1,9 +1,9 @@
 """cron 定时任务的 QQ 管理命令（/cron）与 /openclaw 导入。
 
-**通道纪律（AC-cron-superuser-only 修订）**：仅 superuser 可用，私聊与群聊
-均可（群聊放开是刻意取舍：命令只有 superuser 调得动，H2 的「任务定义被
-引用/转发扩散」防的是信息扩散而非权限提升）。与 SSH / web 写面并列的
-人通道；LLM 侧另有同样仅 superuser 可用的 `cron_job_*` 技能。
+**通道纪律（AC-cron-superuser-only 修订）**：仅 superuser 可用，私聊或
+``ALLOWED_GROUPS`` 白名单群内均可，要求 ``medium`` 及以上；群内同样按
+``AGENT_PERMISSION_LEVEL`` 的真实级别放行。与 SSH / web 写面并列的人通道；
+LLM 侧另有同样仅 superuser 可用的 `cron_job_*` 技能。
 
 业务逻辑在 agentcore/scheduler/cron_admin.py（纯函数，无 nonebot 依赖），
 本模块是 matcher 薄壳。命令面见 cron_admin 的 parse_cron_cmd docstring。
@@ -23,7 +23,7 @@ from agentcore.scheduler.cron_admin import (
 
 from .acl import deny, is_superuser_id
 from .admin_common import _not_self_message
-from .command_levels import HIGH, on_command
+from .command_levels import HIGH, MEDIUM, on_command
 
 cron_cmd = on_command(
     "cron",
@@ -31,7 +31,7 @@ cron_cmd = on_command(
     priority=5,
     block=True,
     rule=_not_self_message,
-    min_level=HIGH,
+    min_level=MEDIUM,
     read_only=False,
 )
 

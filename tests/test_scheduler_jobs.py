@@ -2037,7 +2037,7 @@ class TestMultiTarget:
 
     @pytest.mark.asyncio
     async def test_mixed_target_where_axis_keeps_public_skills(self, tmp_path):
-        """新口径：非 trusted 伪用户在 mixed sentinel 下没有任何技能权限。"""
+        """非 trusted 多目标 cron 保留 public low 只读工具，但不泄漏写/private。"""
         from agentcore.skills.permissions import PermissionChecker
         from agentcore.skills.registry import SkillRegistry
 
@@ -2055,7 +2055,7 @@ class TestMultiTarget:
 
         for name in ("search_web", "search_multi", "render_text_image"):
 
-            @reg.register(name, "公开技能", {"type": "object"})
+            @reg.register(name, "公开技能", {"type": "object"}, read_only=True)
             async def public_skill():
                 return "ok"
 
@@ -2065,13 +2065,35 @@ class TestMultiTarget:
         async def private_only():
             return "leaked"
 
-        assert reg.get_schemas(user_id="cron:j1", group_id=sentinel) == []
-        assert "unknown skill" in await reg.execute(
+        @reg.register("public_write", "公开写技能", {"type": "object"})
+        async def public_write():
+            return "leaked"
+
+        @reg.register(
+            "public_medium",
+            "公开 medium 技能",
+            {"type": "object"},
+            read_only=True,
+            min_level="medium",
+        )
+        async def public_medium():
+            return "leaked"
+
+        names = {
+            schema["function"]["name"]
+            for schema in reg.get_schemas(user_id="cron:j1", group_id=sentinel)
+        }
+        assert {"search_web", "search_multi", "render_text_image"} <= names
+        assert "private_only" not in names
+        assert "public_write" not in names
+        assert "public_medium" not in names
+        assert "ok" == await reg.execute(
             "search_web", user_id="cron:j1", group_id=sentinel
         )
-        assert "unknown skill" in await reg.execute(
-            "private_only", user_id="cron:j1", group_id=sentinel
-        )
+        for name in ("private_only", "public_write", "public_medium"):
+            assert "unknown skill" in await reg.execute(
+                name, user_id="cron:j1", group_id=sentinel
+            )
 
     @pytest.mark.asyncio
     async def test_mixed_target_trusted_owner_keeps_public_hides_private(
@@ -2102,7 +2124,7 @@ class TestMultiTarget:
 
         for name in ("search_web", "search_multi", "render_text_image"):
 
-            @reg.register(name, "公开技能", {"type": "object"})
+            @reg.register(name, "公开技能", {"type": "object"}, read_only=True)
             async def public_skill():
                 return "ok"
 

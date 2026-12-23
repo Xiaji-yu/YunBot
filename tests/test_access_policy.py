@@ -128,7 +128,43 @@ class TestIdentitySceneTruthTable:
         policy = _policy("high")
         ctx = policy.evaluate("cron:j1", "__cron_multi_group__")
         assert ctx.scene == "group"
-        assert _allows(policy, "cron:j1", "__cron_multi_group__") is False
+        assert ctx.identity_allowed is True
+        # 非 trusted 多目标 cron 只获得 public low 只读面，供资讯任务搜索/渲染。
+        assert (
+            _allows(
+                policy,
+                "cron:j1",
+                "__cron_multi_group__",
+                permission="public",
+                read_only=True,
+                min_level="low",
+            )
+            is True
+        )
+        assert (
+            _allows(policy, "cron:j1", "__cron_multi_group__", min_level="low") is False
+        )
+        assert (
+            _allows(
+                policy,
+                "cron:j1",
+                "__cron_multi_group__",
+                read_only=True,
+                min_level="medium",
+            )
+            is False
+        )
+        assert (
+            _allows(
+                policy,
+                "cron:j1",
+                "__cron_multi_group__",
+                permission="public",
+                read_only=True,
+                sessions="private",
+            )
+            is False
+        )
         assert (
             _allows(
                 policy,
@@ -244,13 +280,13 @@ class TestLevelGate:
         ("level", "expected"),
         [("low", False), ("medium", True), ("high", True)],
     )
-    def test_superuser_group_write_requires_at_least_medium(self, level, expected):
+    def test_superuser_group_write_follows_real_level(self, level, expected):
         policy = _policy(level)
         # min_level=low 的写技能在 low 档也不开放：群内 low 必须纯只读。
         assert _allows(policy, "111", "123", min_level="low") is expected
         assert _allows(policy, "111", "123", min_level="medium") is expected
-        # high 写技能在群内永不开放。
-        assert _allows(policy, "111", "123", min_level="high") is False
+        # 群内 high 写技能与私聊一样按真实级别放行。
+        assert _allows(policy, "111", "123", min_level="high") is (level == "high")
         # 私聊仍按真实 level 与 min_level，但 low 档纯只读，不能写。
         assert _allows(policy, "111", None, min_level="low") is (level != "low")
 
@@ -370,8 +406,8 @@ class TestLevelGate:
             is False
         )
 
-    def test_superuser_group_scope_confirmed_2026_12_20(self):
-        """群内超管技能：只读可到 high，非只读最多 medium；私聊按真实级别。"""
+    def test_superuser_group_scope_follows_real_level(self):
+        """群内超管技能：只读与写技能都按真实级别放行；low 档纯只读。"""
         high = _policy("high")
         assert (
             _allows(
@@ -395,7 +431,7 @@ class TestLevelGate:
                 read_only=False,
                 group_extra=True,
             )
-            is False
+            is True
         )
         assert (
             _allows(
