@@ -499,6 +499,10 @@ class TestClusters:
         envf.write_text("AGENT_VISION=disabled\n", encoding="utf-8")
         import logging as _lg
 
+        from agentcore import boolenv
+
+        # boolenv 按 (key, raw) 全局去重；并行调度下别的用例可能先告警过。
+        boolenv._warned.discard(("AGENT_VISION", "disabled"))
         with caplog.at_level(_lg.WARNING, logger="agentcore.boolenv"):
             assert web._gate_value("AGENT_VISION") is True
         assert "不是布尔值" in caplog.text and "disabled" in caplog.text

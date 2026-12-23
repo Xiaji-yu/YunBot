@@ -163,6 +163,9 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
+      # 与本地/BACKLOG 计数口径一致：缺 ffmpeg 会多出 silk/TTS 跳过项。
+      - name: Install system deps (ffmpeg)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Install dependencies
         run: uv sync --locked --extra dev
       - name: Review docs audit

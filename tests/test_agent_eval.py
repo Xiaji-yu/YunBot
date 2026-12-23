@@ -6,7 +6,16 @@ import pytest
 import yaml
 
 import eval.run as eval_run
+from eval import harness
 from eval.harness import CASE_FILES, CASES_FILE, TraceLLM, judge, load_cases, run_case
+
+
+def test_cli_temp_root_falls_back_when_opencode_dir_missing(tmp_path, monkeypatch):
+    missing = tmp_path / "missing-opencode"
+    monkeypatch.setattr(harness, "_OPENCODE_TMP", missing)
+    assert harness._cli_temp_root() is None
+    missing.mkdir()
+    assert harness._cli_temp_root() == missing
 
 
 def test_fake_model_response_exhaustion_is_loud():
@@ -121,8 +130,8 @@ def test_duplicate_ids_across_files_fail_loudly(tmp_path):
 
 
 @pytest.mark.parametrize("case", load_cases(CASES_FILE), ids=lambda case: case["id"])
-def test_batch1_case_passes_against_real_engine(case):
-    result = asyncio.run(run_case(case))
+def test_batch1_case_passes_against_real_engine(case, tmp_path):
+    result = asyncio.run(run_case(case, tmp_path=tmp_path))
     assert result["passed"], result["failures"]
 
 

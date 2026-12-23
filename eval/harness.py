@@ -30,6 +30,12 @@ from tests.engine_support import FakeEmbedding, FakeLLM
 CASES_DIR = Path(__file__).parent / "cases"
 CASES_FILE = CASES_DIR / "batch1.yaml"
 CASE_FILES = tuple(sorted(CASES_DIR.glob("batch*.yaml")))
+_OPENCODE_TMP = Path("/tmp/opencode")
+
+
+def _cli_temp_root() -> Path | None:
+    """优先使用预建的 /tmp/opencode；CI 等环境不存在时回退系统临时目录。"""
+    return _OPENCODE_TMP if _OPENCODE_TMP.is_dir() else None
 
 
 class TraceLLM(FakeLLM):
@@ -177,13 +183,13 @@ async def run_case(
 ) -> dict[str, Any]:
     """准备合成环境，执行真实引擎/runner，返回可 JSON 序列化的轨迹与判定。
 
-    测试通过 ``tmp_path`` 显式隔离；离线 CLI 没有 pytest fixture 时使用
-    ``/tmp/opencode`` 下的自动清理临时目录，绝不写仓库运行产物。
+    测试通过 ``tmp_path`` 显式隔离；离线 CLI 没有 pytest fixture 时优先使用
+    ``/tmp/opencode``，不存在时回退系统临时目录，绝不写仓库运行产物。
     """
     if tmp_path is not None:
         return await _run_case(case, Path(tmp_path))
     with tempfile.TemporaryDirectory(
-        prefix="yunbot-eval-", dir="/tmp/opencode"
+        prefix="yunbot-eval-", dir=_cli_temp_root()
     ) as root:
         return await _run_case(case, Path(root))
 
