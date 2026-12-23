@@ -8,7 +8,10 @@ M8（REVIEW-6867995..e079b8d）：_changelog_sections 旧实现取
 
 import importlib.util
 import re
+import subprocess
 from pathlib import Path
+
+import pytest
 
 
 def _load():
@@ -272,3 +275,130 @@ def test_check_placement_flags_stray_audit_artifacts(tmp_path, monkeypatch):
     assert any("INSTRUCTION-AUDIT.md" in p for p in problems), problems
     assert any("PR7-disposition.md" in p for p in problems), problems
     assert not any("INSTRUCTION-OK.md" in p for p in problems), problems
+
+
+def _stub_pytest(mod, monkeypatch, tmp_path, stdout, *, returncode=0, stderr=""):
+    """固定 pytest 输出，同时验证数据库 URL 不会传给子进程。"""
+    monkeypatch.setenv("TEST_DATABASE_URL", "not-a-real-dsn")
+    calls = {}
+
+    def fake_run(cmd, **kwargs):
+        calls["cmd"] = cmd
+        calls.update(kwargs)
+        return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(mod, "REPO_ROOT", tmp_path)
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_a.py").write_text("", encoding="utf-8")
+    (tests / "test_b.py").write_text("", encoding="utf-8")
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("summary", "expected"),
+    [
+        (
+            "5886 passed, 124 skipped, 2 xfailed in 12.34s",
+            (2, 6012, 5886, 124, 2, 0),
+        ),
+        (
+            "5887 passed, 124 skipped, 2 xfailed, 1 xpassed in 12.34s",
+            (2, 6014, 5887, 124, 2, 1),
+        ),
+        (
+            "10 passed, 2 skipped in 1.23s",
+            (2, 12, 10, 2, 0, 0),
+        ),
+        (
+            "test_body.py: 999 passed, 1 xpassed\n10 passed, 2 skipped in 1.23s",
+            (2, 12, 10, 2, 0, 0),
+        ),
+    ],
+)
+def test_run_pytest_summary_counts_terminal_states(
+    tmp_path, monkeypatch, summary, expected
+):
+    mod = _load()
+    calls = _stub_pytest(mod, monkeypatch, tmp_path, summary)
+
+    assert mod.run_pytest_summary() == expected
+    assert calls["cmd"] == [mod.sys.executable, "-m", "pytest", "-q"]
+    assert "TEST_DATABASE_URL" not in calls["env"]
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout"),
+    [
+        (1, "1 failed, 5886 passed, 124 skipped, 2 xfailed in 1.00s"),
+        (0, "pytest: command not found"),
+    ],
+)
+def test_run_pytest_summary_rejects_failure_or_unparseable_output(
+    tmp_path, monkeypatch, returncode, stdout
+):
+    mod = _load()
+    _stub_pytest(mod, monkeypatch, tmp_path, stdout, returncode=returncode)
+
+    with pytest.raises(RuntimeError, match="pytest 未通过或输出无法解析"):
+        mod.run_pytest_summary()
+
+
+def test_render_stats_and_parse_include_xfailed_and_xpassed(monkeypatch):
+    mod = _load()
+    monkeypatch.setattr(mod.time, "strftime", lambda _fmt: "2026-12-23")
+
+    rendered = mod._render_stats(2, 14, 10, 2, 1, 1)
+
+    assert rendered == (
+        "测试 2 个文件（**14 收集：10 通过 + 2 跳过 + 1 xfailed + 1 xpassed**"
+        "——`pytest -q` 实测 2026-12-23）"
+    )
+    parsed = mod.STATS_PARSE_RE.search(rendered)
+    assert parsed is not None
+    assert parsed.groups() == ("2", "14", "10", "2", "1", "1", "2026-12-23")
+
+
+def test_write_stats_migrates_legacy_block_and_check_stats_round_trips(
+    tmp_path, monkeypatch
+):
+    mod = _load()
+    backlog = tmp_path / "BACKLOG.md"
+    backlog.write_text(
+        "前言\n"
+        "<!-- DOCS-STATS:BEGIN -->测试 2 个文件（**12 收集：10 通过 + 2 跳过**"
+        "——`pytest -q` 实测 2026-12-22）<!-- DOCS-STATS:END -->\n"
+        "后记\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(mod, "BACKLOG", backlog)
+    monkeypatch.setattr(mod.time, "strftime", lambda _fmt: "2026-12-23")
+    _stub_pytest(
+        mod,
+        monkeypatch,
+        tmp_path,
+        "10 passed, 2 skipped, 1 xfailed, 1 xpassed in 1.23s",
+    )
+
+    code, rendered = mod.write_stats()
+
+    assert code == 0
+    assert rendered == (
+        "测试 2 个文件（**14 收集：10 通过 + 2 跳过 + 1 xfailed + 1 xpassed**"
+        "——`pytest -q` 实测 2026-12-23）"
+    )
+    text = backlog.read_text(encoding="utf-8")
+    assert text.startswith("前言\n")
+    assert text.endswith("\n后记\n")
+    assert text.count(rendered) == 1
+    assert mod.STATS_PARSE_RE.search(text).groups() == (
+        "2",
+        "14",
+        "10",
+        "2",
+        "1",
+        "1",
+        "2026-12-23",
+    )
+    assert mod.check_stats() == ([], mod.STATS_BEGIN_RE.search(text).group(0))
