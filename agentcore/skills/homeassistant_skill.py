@@ -304,38 +304,50 @@ async def _ws_call(command: str, message: dict) -> tuple[object | None, str]:
     if not base or not token or not url:
         return None, "未配置 AGENT_HA_BASE_URL / AGENT_HA_TOKEN，智能家居技能已关闭。"
     try:
-        async with connect(
-            url,
-            open_timeout=_TIMEOUT,
-            close_timeout=1,
-            max_size=_MAX_RESPONSE_BYTES,
-            proxy=None,
-        ) as ws:
-            first = json.loads(await asyncio.wait_for(ws.recv(), _TIMEOUT))
-            if not isinstance(first, dict) or first.get("type") != "auth_required":
-                return None, "Home Assistant WebSocket 握手失败"
-            await ws.send(json.dumps({"type": "auth", "access_token": token}))
-            while True:
-                msg = json.loads(await asyncio.wait_for(ws.recv(), _TIMEOUT))
-                if not isinstance(msg, dict):
-                    continue
-                if msg.get("type") == "auth_invalid":
-                    return None, "认证失败（AGENT_HA_TOKEN 无效或权限不足）"
-                if msg.get("type") == "auth_ok":
-                    break
-            await ws.send(json.dumps({"id": 1, "type": command, **message}))
-            while True:
-                msg = json.loads(await asyncio.wait_for(ws.recv(), _TIMEOUT))
-                if not isinstance(msg, dict) or msg.get("id") != 1:
-                    continue
-                if msg.get("type") != "result":
-                    continue
-                if not msg.get("success"):
-                    err = msg.get("error")
-                    code = err.get("code") if isinstance(err, dict) else None
-                    return None, f"Home Assistant 拒绝命令（{code or 'unknown_error'}）"
-                return msg.get("result"), ""
+        command_sent = False
+        async with asyncio.timeout(_TIMEOUT):
+            async with connect(
+                url,
+                open_timeout=_TIMEOUT,
+                close_timeout=1,
+                max_size=_MAX_RESPONSE_BYTES,
+                proxy=None,
+            ) as ws:
+                first = json.loads(await asyncio.wait_for(ws.recv(), _TIMEOUT))
+                if not isinstance(first, dict) or first.get("type") != "auth_required":
+                    return None, "Home Assistant WebSocket 握手失败"
+                await ws.send(json.dumps({"type": "auth", "access_token": token}))
+                while True:
+                    msg = json.loads(await asyncio.wait_for(ws.recv(), _TIMEOUT))
+                    if not isinstance(msg, dict):
+                        continue
+                    if msg.get("type") == "auth_invalid":
+                        return None, "认证失败（AGENT_HA_TOKEN 无效或权限不足）"
+                    if msg.get("type") == "auth_ok":
+                        break
+                command_sent = True
+                await ws.send(json.dumps({"id": 1, "type": command, **message}))
+                while True:
+                    msg = json.loads(await asyncio.wait_for(ws.recv(), _TIMEOUT))
+                    if not isinstance(msg, dict) or msg.get("id") != 1:
+                        continue
+                    if msg.get("type") != "result":
+                        continue
+                    if not msg.get("success"):
+                        err = msg.get("error")
+                        code = err.get("code") if isinstance(err, dict) else None
+                        return (
+                            None,
+                            f"Home Assistant 拒绝命令（{code or 'unknown_error'}）",
+                        )
+                    return msg.get("result"), ""
     except TimeoutError:
+        if command_sent:
+            # 命令可能已被 HA 执行，不能返回普通失败让引擎重放。
+            return (
+                None,
+                f"uncertain: 请求 Home Assistant WebSocket 超时（{_TIMEOUT:.0f}s），结果不确定，请勿重复执行。",
+            )
         return None, f"请求 Home Assistant WebSocket 超时（{_TIMEOUT:.0f}s）"
     except Exception:
         # 不泄漏底层异常：其中可能带 URL/token。
