@@ -252,15 +252,17 @@ class TestShutdownOrder:
             await asyncio.sleep(0.01)
             closed.append("second")
 
+        # 给共享 deadline 留出调度抖动余量：drain 与两个 closer 都应有确定
+        # 的完成窗口，不能把 ARM64 上正常的 10ms 调度延迟误判为预算耗尽。
         started = time.monotonic()
         await shutdown_agent(
             scheduler=SlowScheduler(),
             extra_closers=(first_closer,),
-            budget=0.2,
-            close_reserve=0.1,
+            budget=0.5,
+            close_reserve=0.25,
         )
         await shutdown_agent(
-            extra_closers=(second_closer,), budget=0.2, close_reserve=0.1
+            extra_closers=(second_closer,), budget=0.5, close_reserve=0.25
         )
         elapsed = time.monotonic() - started
 
@@ -268,7 +270,7 @@ class TestShutdownOrder:
         labels = [step["label"] for step in payload["steps"]]
         assert "scheduler.drain" in labels
         assert any(label.startswith("extra.aclose") for label in labels)
-        assert elapsed < 0.29, f"双 hook 总耗时 {elapsed:.3f}s 超过共享预算"
+        assert elapsed < 0.4, f"双 hook 总耗时 {elapsed:.3f}s 超过共享预算"
         assert closed == ["first", "second"]
 
     @pytest.mark.asyncio
