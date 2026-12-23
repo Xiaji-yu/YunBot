@@ -154,8 +154,8 @@ def register_builtin_skills(registry: SkillRegistry) -> None:
     register_ssh_skills(registry)
     logger.info("SSH skill registered: ssh_run")
 
-    # Home Assistant 标准内置组件（仅管理员）：base_url/token/实体登记表
-    # 全部来自 .env，未配置即整体关闭。五个查询工具 low+ 只读；
+    # Home Assistant 标准内置组件（仅管理员）：base_url/token 来自 .env，
+    # 未配置即整体关闭。五个查询工具 low+ 只读；
     # ha_control 需 medium+，敏感域仍走两段确认。
     ha_names = register_homeassistant_skills(registry)
     if ha_names:
