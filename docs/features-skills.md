@@ -20,7 +20,7 @@
 | `AGENT_LOG_ALLOWLIST` | 选配 | `/var/log` | `log_tail` 允许目录 |
 | `AGENT_SSH_HOSTS` + `AGENT_SSH_KEY_<名>` 或 `AGENT_SSH_PASSWORD_<名>` | **必配**（启用 `ssh_run`） | 空 = 整个功能关闭 | 内网主机清单与凭据（密码不进 argv/日志） |
 | `AGENT_SSH_KNOWN_HOSTS` | 选配 | 默认路径 | 不得落在 fs 可写工作区内 |
-| `AGENT_HA_BASE_URL` + `AGENT_HA_TOKEN` + `AGENT_HA_ENTITIES` | **必配**（启用 `ha_*`） | 空 = 整个功能关闭 | HA 地址 / 长期令牌 / 实体登记表；令牌不进 Web 写面 |
+| `AGENT_HA_BASE_URL` + `AGENT_HA_TOKEN` | **必配**（启用 `ha_*`） | 空 = 整个功能关闭 | HA 地址 / 长期令牌；令牌不进 Web 写面 |
 | `AGENT_HELP_IMAGE` | 选配 | `1` | `/help` 图片菜单（缺 Pillow/字体自动退回文本） |
 | `AGENT_SKILLS_DIR` | 选配 | `data/skills` | prompt 型（`*.yaml`）与自定义代码型（`*.py`）技能共用目录 |
 | `AGENT_PROJECT_DIR` | 选配 | 自动识别源码树 | `repo_tree` / `repo_read` 的项目根；识别不到时这两项不注册 |
@@ -63,7 +63,7 @@
 | 数据 | `db_query` | **superuser** | 在 `.env` 的 PostgreSQL 上执行**一条只读** SELECT/WITH，结果表格过围栏（未配 `DATABASE_URL` 即关闭；medium+ 级别） |
 | 工作区 | `fs_list/read/write/mkdir/delete`、`send_workspace_file`、`run_command` | **superuser** | 沙箱工作区（low 档只有读与只读命令子集，见「权限级别」一节） |
 | 远程 | `ssh_run` | **superuser** | SSH 登录 `.env` 登记的内网主机执行写死的只读诊断（见「SSH 远程只读诊断」一节） |
-| 家居 | `ha_state` / `ha_capabilities` / `ha_history` / `ha_logbook` / `ha_statistics` / `ha_control` | **superuser** | Home Assistant 标准内置组件：状态/能力/历史/事件/长期统计查询与设备控制；实体白名单、动作按 domain 枚举、敏感域两段确认（见「Home Assistant 智能家居」一节） |
+| 家居 | `ha_state` / `ha_capabilities` / `ha_history` / `ha_logbook` / `ha_statistics` / `ha_control` | **superuser** | Home Assistant 标准内置组件：状态/能力/历史/事件/长期统计查询与设备控制；动作按 domain 枚举、敏感域两段确认（见「Home Assistant 智能家居」一节） |
 | MCP | `mcp_<server>_<tool>` / `mcp_resources_*` / `mcp_prompts_*` / `mcp_complete` | **superuser** | 通用 MCP 客户端：动态工具 + 资源/提示/补全 + 订阅/采样/roots/elicitation；每次远端调用需同一 user+chat 自然语言确认（见 [features-mcp.md](features-mcp.md)） |
 | MCP 本地辅助 | `mcp_draft` / `mcp_status` | **superuser** | 长正文一次性草稿句柄 / 连接与能力状态；草稿正文不进历史与日志 |
 | MCP 配置 | `mcp_config_list` / `mcp_config_show` / `mcp_config_save` / `mcp_config_remove` / `mcp_config_enable` / `mcp_config_reload` | **superuser** | 超管私聊聊天内管理 MCP server；写操作二次确认，保存后热重载；仅 HTTP/SSE，stdio 仍走 SSH |
@@ -197,23 +197,23 @@ AGENT_SSH_KEY_MYSERVER=/home/you/.ssh/id_ed25519   # 私钥路径（推荐）
 
 `ha_*` 是 YunBot 标准内置组件，由 `agentcore/skills/builtin.py` 在启动时统一注册，
 不需要从 skill 市场安装，也不是 `data/skills/*.py` 自定义技能。连接配置来自 `.env`；
-**三项都配置才启用，缺任一即整体关闭（fail-closed）**，因此新部署不会默认连接任何 HA。
+**两项都配置才启用，缺任一即整体关闭（fail-closed）**，因此新部署不会默认连接任何 HA。
 
 让管理员在 QQ 里查家里设备状态、历史与统计、开关灯/插座，不需要暴露 HA 到公网：
 
 ```bash
-# .env（三项都配才启用；缺任一 = 整个功能关闭，fail-closed）
+# .env（两项都配才启用；缺任一 = 整个功能关闭，fail-closed）
 AGENT_HA_BASE_URL=https://ha.example.com   # 最终地址；不跟随重定向
 AGENT_HA_TOKEN=eyJhbGciOi...               # HA「长期访问令牌」
-AGENT_HA_ENTITIES=light.living_room,switch.desk_plug,sensor.living_temp
 ```
 
 - **权限**：`ha_state` / `ha_capabilities` / `ha_history` / `ha_logbook` / `ha_statistics` / `ha_control` 均为 `superuser`（schema 过滤 + handler 复查）；`ha_control` 另需 `AGENT_PERMISSION_LEVEL` ≥ `medium`（`low` 档不注册）。superuser 私聊可用；在群里仍只限 `ALLOWED_GROUPS` 白名单群
 - **连接参数只来自 `.env`**：LLM 无法指定地址（没有 SSRF/内网漫游面）；token 不进日志、不入返回值、不走 Web 写面。`AGENT_HA_BASE_URL` 必须是 `http/https` 且不带凭据/查询串，非法配置记 WARNING 并整体禁用；技能不跟随重定向（3xx 直接报错，请把地址配成最终地址）
-- **实体登记表制**：所有 `ha_*` 工具都只认 `AGENT_HA_ENTITIES` 里的 entity_id，未登记一律拒绝；实体 ID 形态按 `domain.object_id` 校验
-- **查询工具**：`ha_state` 当前状态；`ha_capabilities` 登记实体与其 domain 支持的服务（标出 YunBot 可执行动作）；`ha_history` 详细状态历史；`ha_logbook` 事件/自动化日志；`ha_statistics` 长期统计。历史/日志单实体、默认 24h、上限 31 天；统计单实体、默认 24h、上限 366 天，支持 hourly/daily/monthly。时间参数必须带时区 ISO8601，拒绝未来/倒置/超窗请求。历史与事件记录走 HA REST API，统计通过本地 HA 的 WebSocket `recorder/get_statistics_metadata` 解析 statistic_id，再用 `recorder/statistics_during_period` 获取；Recorder 未记录的实体没有历史，统计按实体类型提供的 measurement 返回
+- **实体范围**：不再设置实体登记表，合法 `entity_id`（`domain.object_id`）均可查询；`ha_control` 仍只允许 domain/action 与参数字段白名单中的操作
+- **查询工具**：`ha_state` 当前状态（可用 `domain` 过滤，并返回实体总数/截断提示）；`ha_capabilities` 全部实体与其 domain 支持的服务（可执行动作摘要在最前面，只为实际出现且受支持的 domain 请求 service）；`ha_history` 详细状态历史；`ha_logbook` 事件/自动化日志；`ha_statistics` 长期统计。历史/日志单实体、默认 24h、上限 31 天；统计单实体、默认 24h、上限 366 天，支持 hourly/daily/monthly。时间参数必须带时区 ISO8601，拒绝未来/倒置/超窗请求。历史与事件记录走 HA REST API，统计通过本地 HA 的 WebSocket `recorder/get_statistics_metadata` 解析 statistic_id，再用 `recorder/statistics_during_period` 获取；Recorder 未记录的实体没有历史，统计按实体类型提供的 measurement 返回
 - **动作按 domain + action + 字段枚举**：覆盖灯/开关/风扇/温控/窗帘/门锁/场景/媒体播放器等常见域，参数按动作白名单校验类型、范围和枚举；`ha_control` 接受 `data` 对象（旧 `value` 亮度参数兼容），未知字段拒绝。没有任意 service、template、fire_event 或 set_state 调用面
-- **敏感域两段确认**：`lock` / `cover` / `alarm_control_panel` / `climate` / `scene` 首次调用只返回确认码（120s 有效，与完整参数绑定），带同一确认码且参数完全一致地二次调用才执行；一次确认只消费一次
+- **敏感域两段确认**：`lock` / `cover` / `alarm_control_panel` / `climate` / `scene` 首次调用只返回确认码（120s 有效，与完整参数绑定），带同一确认码且参数完全一致地二次调用才执行；一次确认只消费一次。确认码不进入日志与持久化会话历史（仅当前轮模型上下文可用），确认码签发/消费/拒绝均留审计
+- **控制结果不确定性**：`ha_control` 的 POST 超时、连接错误、5xx、2xx 非 JSON 或空 2xx 响应返回 `uncertain:`；引擎对非只读技能在本轮停用该工具并禁止重试，避免重复开锁/触发场景。4xx 等可确认失败仍按普通错误返回
 - **结果过围栏**：设备上报的状态、friendly_name、属性、历史与日志属于设备侧可控文本，技能内用 `safety.fence_untrusted` 包裹后再返回，单次输出 4000 字符截断
 
 ## 入口、群白名单与三道门禁

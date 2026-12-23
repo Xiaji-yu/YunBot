@@ -210,6 +210,10 @@ _TTS_UNCERTAIN_NUDGE = (
     "语音发送结果不确定，本轮已禁止再次调用语音合成；"
     "不要声称已经发送，也不要重发，先用文字说明情况。"
 )
+_UNCERTAIN_NUDGE = (
+    "有副作用工具的结果不确定，本轮已禁止再次调用该工具；"
+    "不要声称操作已成功，也不要重试，先用文字说明情况。"
+)
 
 
 def _result_needs_fence(func_name: str) -> bool:
@@ -275,36 +279,49 @@ def _canonical_args_text(args: Any) -> str:
         return repr(args)
 
 
-def _redact_mcp_config_tokens(value: Any) -> Any:
-    """mcp_config_save 的 token 是凭据；递归掩码，不依赖模型使用的键形状。"""
+def _redact_token_args(
+    value: Any,
+    *,
+    label: str = "token",
+    args_label: str | None = None,
+    _root: bool = True,
+) -> Any:
+    """隐藏 token 类凭据，同时保留容器内其它字段作为审计线索。"""
     if isinstance(value, dict):
         return {
             key: (
-                "<mcp token hidden>"
+                f"<{label} hidden>"
                 if str(key).lower() == "token"
-                else _redact_mcp_config_tokens(item)
+                else _redact_token_args(
+                    item, label=label, args_label=args_label, _root=False
+                )
             )
             for key, item in value.items()
         }
     if isinstance(value, list):
-        return [_redact_mcp_config_tokens(item) for item in value]
-    if not isinstance(value, dict):
-        return {"arguments": "<mcp arguments hidden>"}
+        return [
+            _redact_token_args(item, label=label, args_label=args_label, _root=False)
+            for item in value
+        ]
+    if _root:
+        return {"arguments": f"<{args_label or label} arguments hidden>"}
     return value
 
 
 def _redact_mcp_args(func_name: str, args: Any) -> Any:
-    """MCP 长正文/编码值与 TTS 正文不进历史与日志。"""
+    """MCP 长正文/编码值、TTS 正文与确认 token 不进历史与日志。"""
     if func_name == _TTS_SKILL_NAME:
         # TTS 的入参整体都是敏感正文。不能只替换 text 键：模型可能改名、
         # 嵌套或直接给数组/字符串，那些形状也必须零原文进入历史与日志。
         raw = _canonical_args_text(args)
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
         return {"text": f"<tts text {len(raw)} chars sha256={digest}>"}
+    if func_name == "ha_control":
+        return _redact_token_args(args)
     if not func_name.startswith(_MCP_SKILL_PREFIX):
         return args
     if func_name == "mcp_config_save":
-        return _redact_mcp_config_tokens(args)
+        return _redact_token_args(args, label="mcp token", args_label="mcp")
     if not isinstance(args, dict):
         return args
     redacted = dict(args)
@@ -331,25 +348,31 @@ def _history_tool_calls(tool_calls: list[dict]) -> list[dict]:
             out.append(tc)
             continue
         name = str(func.get("name") or "")
-        if not name.startswith(_MCP_SKILL_PREFIX) and name != _TTS_SKILL_NAME:
+        if (
+            not name.startswith(_MCP_SKILL_PREFIX)
+            and name != _TTS_SKILL_NAME
+            and name != "ha_control"
+        ):
             out.append(tc)
             continue
         try:
             args = json.loads(func.get("arguments") or "{}")
         except Exception:
-            if name in {_TTS_SKILL_NAME, "mcp_config_save"}:
+            if name in {_TTS_SKILL_NAME, "mcp_config_save", "ha_control"}:
                 raw = str(func.get("arguments") or "")
-                digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+                # 确认码只有 32 位空间；可枚举摘要与原文一样危险，不能落历史。
+                digest = (
+                    ""
+                    if name == "ha_control"
+                    else f" sha256={hashlib.sha256(raw.encode('utf-8')).hexdigest()[:12]}"
+                )
                 func["arguments"] = json.dumps(
                     {
                         (
                             "text"
                             if name == _TTS_SKILL_NAME
                             else name.replace("_", " ")
-                        ): (
-                            f"<{name} arguments unparseable {len(raw)} chars "
-                            f"sha256={digest}>"
-                        )
+                        ): f"<{name} arguments unparseable {len(raw)} chars{digest}>"
                     },
                     ensure_ascii=False,
                 )
@@ -364,6 +387,16 @@ def _history_tool_calls(tool_calls: list[dict]) -> list[dict]:
 def _tool_args_for_log(func_name: str, args: Any) -> str:
     redacted = _redact_mcp_args(func_name, args)
     return repr(redacted)
+
+
+_HA_CONFIRM_CODE_RE = re.compile(r"(确认码\s+)[0-9a-f]{8}(?=（)")
+
+
+def _redact_ha_control_result(result: Any) -> str:
+    """确认码只供当轮模型使用，持久化历史中替换为占位符。"""
+    return _HA_CONFIRM_CODE_RE.sub(
+        r"\1<ha_control confirmation code hidden>", str(result)
+    )
 
 
 def _valid_image_ref(image) -> bool:
@@ -443,6 +476,9 @@ def _history_tool_result(
             func_name,
         )
         return None
+    if func_name == "ha_control":
+        # 兼容修复前已写入历史的原始确认码；旧码通常已过期，不应再 replay。
+        text = _redact_ha_control_result(text)
     if not _result_needs_fence(func_name) or (
         trusted_channel and func_name in _TRUSTED_LOCAL_TOOLS
     ):
@@ -503,7 +539,12 @@ def _sanitize_history(
             msg = {k: v for k, v in msg.items() if k != "tool_calls"}
 
         if role == "assistant" and msg.get("tool_calls"):
-            msg = {**msg, "tool_calls": _sanitize_tool_calls(msg["tool_calls"])}
+            msg = {
+                **msg,
+                "tool_calls": _history_tool_calls(
+                    _sanitize_tool_calls(msg["tool_calls"])
+                ),
+            }
             # 收集紧随其后的连续 tool 响应
             j = i + 1
             responses: dict[str, dict] = {}
@@ -2163,6 +2204,7 @@ class AgentEngine:
         uncertain_skills: set[str] = set()  # 本轮结果不确定、禁止重试的技能
         tts_exec_lock = asyncio.Lock()  # 同一步多个 TTS 调用也必须串行判定
         tts_uncertain_nudged = False
+        uncertain_nudged = False
         last_step_empty = False  # 最后一步是否"既无内容也无工具"（文案纠偏用）
         # 用可变状态而不是闭包默认值：并行工具与 ruff B023 都需要明确绑定，
         # 同时避免 pyright 把带同名默认参数的嵌套函数判成自引用。
@@ -2428,6 +2470,16 @@ class AgentEngine:
                                     ]
                         else:
                             raw_result = await _execute_skill()
+                            if str(raw_result or "").startswith(
+                                "uncertain:"
+                            ) and not self.skills.is_read_only(func_name):
+                                uncertain_skills.add(func_name)
+                                active_schemas = [
+                                    schema
+                                    for schema in active_schemas
+                                    if (schema.get("function") or {}).get("name")
+                                    != func_name
+                                ]
                         if func_name in _SEARCH_TOOLS:
                             if not _search_result_ok(raw_result):
                                 return _done(
@@ -2481,27 +2533,42 @@ class AgentEngine:
                     elif str(result or "").startswith("Error: unknown skill"):
                         unknown_calls += 1
                     tool_call_id = tc.get("id") or None
-                    safe_result = self._safe_text(str(result))
+                    # 敏感域确认码只供当前轮模型继续二次调用；落库前替换，
+                    # 避免短期凭据被长期会话历史保留。
+                    stored_result = (
+                        _redact_ha_control_result(result)
+                        if func_name == "ha_control"
+                        else str(result)
+                    )
+                    model_safe_result = self._safe_text(str(result))
+                    stored_safe_result = self._safe_text(stored_result)
                     # M2（REVIEW-6867995..e079b8d）：存库即存「模型实际看到的
                     # 那一版」。旧实现存原文、围栏只包当轮 messages，下一轮起
                     # 历史重放的 role=tool 消息以未围栏原文进 prompt——检索
                     # 毒化页当轮被拦、下轮用户追问即绕过。trusted 直通的本地
-                    # 运维工具仍存原文（超管可信口径跨轮一致）。
+                    # 运维工具仍存原文（超管可信口径跨轮一致）。唯一例外是
+                    # ha_control 确认码：当轮模型需要原文，持久化历史替换占位符。
                     if _result_needs_fence(func_name) and not (
                         trusted_channel and func_name in _TRUSTED_LOCAL_TOOLS
                     ):
-                        fenced_result = fence_untrusted(
+                        fenced_model_result = fence_untrusted(
                             f"{func_name} 结果",
-                            safe_result,
+                            model_safe_result,
+                            _fence_source_desc(func_name),
+                        )
+                        fenced_stored_result = fence_untrusted(
+                            f"{func_name} 结果",
+                            stored_safe_result,
                             _fence_source_desc(func_name),
                         )
                     else:
-                        fenced_result = safe_result
+                        fenced_model_result = model_safe_result
+                        fenced_stored_result = stored_safe_result
                     try:
                         await self.memory.append_message(
                             session_id,
                             "tool",
-                            fenced_result,
+                            fenced_stored_result,
                             tool_call_id=tool_call_id,
                         )
                     except Exception:
@@ -2514,7 +2581,7 @@ class AgentEngine:
                     # 不在此列以免双重包裹；其余工具是 bot 自身计算/操作产物。
                     # 超级管理员完全可信通道（trusted_channel）下，来自本地/管理操作的
                     # 回显完全可信，免除防御性围栏，避免模型因「不可信数据」拒绝继续执行。
-                    model_result = fenced_result
+                    model_result = fenced_model_result
                     messages.append(
                         {
                             "role": "tool",
@@ -2589,14 +2656,24 @@ class AgentEngine:
                 if over_fail or over_repeat:
                     sig, n = (over_fail or over_repeat)[0]
                     func_name, _, args_text = sig.partition("\x00")
+                    if func_name == _TTS_SKILL_NAME:
+                        args_for_log = "<redacted>"
+                    elif func_name == "ha_control":
+                        try:
+                            args_for_log = log_text(
+                                _tool_args_for_log(func_name, json.loads(args_text)),
+                                120,
+                            )
+                        except Exception:
+                            args_for_log = "<redacted>"
+                    else:
+                        args_for_log = log_text(args_text, 120)
                     logger.warning(
                         "aborting loop: same call %s %s %s times (args=%s)",
                         func_name,
                         "failed" if over_fail else "repeated",
                         n,
-                        "<redacted>"
-                        if func_name == _TTS_SKILL_NAME
-                        else log_text(args_text, 120),
+                        args_for_log,
                     )
                     return await _abort_turn(
                         session_id,
@@ -2618,9 +2695,12 @@ class AgentEngine:
                         "disabling summarize_url/fetch_url for this turn",
                         fetch_fail_streak,
                     )
-                if uncertain_skills and not tts_uncertain_nudged:
+                if _TTS_SKILL_NAME in uncertain_skills and not tts_uncertain_nudged:
                     messages.append({"role": "user", "content": _TTS_UNCERTAIN_NUDGE})
                     tts_uncertain_nudged = True
+                if uncertain_skills - {_TTS_SKILL_NAME} and not uncertain_nudged:
+                    messages.append({"role": "user", "content": _UNCERTAIN_NUDGE})
+                    uncertain_nudged = True
                 continue
 
             content = choice.get("content") or ""
