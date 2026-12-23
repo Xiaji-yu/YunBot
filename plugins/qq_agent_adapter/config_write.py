@@ -35,6 +35,7 @@ from .settings_spec import ENV_SPECS, EnvSpec
 logger = logging.getLogger(__name__)
 
 ENV_FILE_ENV = "AGENT_ENV_FILE"
+ENV_FILE_MISSING_REASON = "env_file_missing"
 # 与各读取点的解析口径对齐：vision/budget 的真值集合都接受 true（group_context
 # 接受一切非 {"0","false","no","off"}），canonical 写 "true"/"false" 两边都认。
 _TRUE_TEXT = "true"
@@ -330,6 +331,23 @@ class WriteResult:
     mode: str  # "replace" | "append"
 
 
+def env_write_block_reason(path: Path | None = None) -> str | None:
+    """env 写面运行期只读原因（``None`` = 可尝试写入）。
+
+    仅判「非符号链接且文件不存在」（NAS WebUI 纯 Compose ``environment``
+    部署没有 ``.env``）。与 ``EnvSpec.live`` 无关——``live`` 只表示生效时机。
+    symlink（含悬空 symlink）返回 ``None``，继续由 ``write_env_key`` 的
+    ``env_file_is_symlink`` fail-closed 拦截；底层 ``write_env_key`` 对缺失
+    文件同样继续 fail-closed 抛 ``EnvWriteError``，绝不自动创建空 ``.env``。
+    """
+    p = env_file_path() if path is None else path
+    if p.is_symlink():
+        return None
+    if not p.exists():
+        return ENV_FILE_MISSING_REASON
+    return None
+
+
 def write_env_key(spec: KeySpec, file_text: str) -> WriteResult:
     """把白名单键写进 ``.env``：备份 → 手术式补丁 → 原子写 → 写后验证 → 还原。
 
@@ -349,7 +367,7 @@ def write_env_key(spec: KeySpec, file_text: str) -> WriteResult:
         # 真实目标不更新而接口还返回 ok——REVIEW M4 复现实锤，fail-closed
         raise ValueValidationError("env_file_is_symlink")
     if not path.exists():
-        raise EnvWriteError("env_file_missing")
+        raise EnvWriteError(ENV_FILE_MISSING_REASON)
     try:
         old_text = read_env_text(path)
     except OSError as e:

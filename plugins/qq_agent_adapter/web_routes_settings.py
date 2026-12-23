@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import secrets
 
+from plugins.qq_agent_adapter.config_write import ENV_FILE_MISSING_REASON
 from plugins.qq_agent_adapter.web_common import (
     Depends,
     HTTPException,
@@ -19,6 +20,24 @@ from plugins.qq_agent_adapter.web_common import (
 
 def mount(app, _auth, ctx) -> None:
     """设置写面：预览 / 写入（两段确认 + TOTP + 审计）。"""
+
+    def _env_readonly_response(reason: str) -> JSONResponse:
+        message = (
+            "未找到 .env 文件，环境变量写面只读：请在 Compose environment 中修改"
+            "后重建容器（config.yaml 与 Provider 写面仍可正常使用）。"
+            if reason == ENV_FILE_MISSING_REASON
+            else reason
+        )
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": reason,
+                "reason": reason,
+                "scope": "env",
+                "read_only": True,
+                "message": message,
+            },
+        )
 
     @app.post(f"{ctx.PREFIX}/api/settings/preview", dependencies=[Depends(_auth)])
     async def _settings_preview(request: Request) -> JSONResponse:
@@ -34,6 +53,10 @@ def mount(app, _auth, ctx) -> None:
         except ctx.cw.ValueValidationError as e:
             code = 409 if str(e).startswith("cluster_disabled:") else 422
             raise HTTPException(status_code=code, detail=str(e)) from e
+        if scope == "env":
+            block = ctx.cw.env_write_block_reason()
+            if block:
+                return _env_readonly_response(block)
         if scope == "yaml":
             import yaml
 
@@ -80,6 +103,12 @@ def mount(app, _auth, ctx) -> None:
             raise HTTPException(status_code=422, detail="invalid json") from e
         key = str(payload.get("key") or "")
         clear = payload.get("clear") is True
+        # 无 .env 只读预检：先于 _stale_revision / 连库护栏 / 签发确认码（2FA
+        # 确认前）与模型探测，第一段与第二段都会先命中这里。yaml 写面不受影响。
+        if not key.startswith("yaml:"):
+            block = ctx.cw.env_write_block_reason()
+            if block:
+                return _env_readonly_response(block)
         # P5 第一道：发确认码之前就挡掉过期版本——管理员不必白跑一趟私聊
         # 取 2FA 码才发现值已被别人改掉。真正的无竞态校验在写锁内（下面）。
         if ctx._stale_revision(key, str(payload.get("base_rev") or "")):
@@ -165,6 +194,12 @@ def mount(app, _auth, ctx) -> None:
                 raise HTTPException(status_code=409, detail=detail)
 
         async with ctx._write_lock:  # 单进程写者串行化
+            # 锁内落盘前复查 env 只读，防并发删文件（TOCTOU）；请求入口的预检
+            # 已在 _consume_confirm 前拦截，此处是写锁内的最后防线。
+            if scope == "env":
+                block = ctx.cw.env_write_block_reason()
+                if block:
+                    return _env_readonly_response(block)
             # P5 乐观锁：**落盘前**再比对一次版本。放在锁内是因为两个管理员
             # 的二次确认可能相隔很久（2FA 取码要私聊往返），值在这期间被
             # 另一个人改掉时，先前的确认依旧有效——只有这里的比对能挡住
@@ -187,6 +222,9 @@ def mount(app, _auth, ctx) -> None:
                 # config_yaml 的定位错误（key_not_found/重复行）
                 raise HTTPException(status_code=409, detail=str(e)) from e
             except ctx.cw.EnvWriteError as e:
+                # env_file_missing 竞态兜底按只读 409 返回而非误导性 500
+                if str(e) == ENV_FILE_MISSING_REASON:
+                    return _env_readonly_response(str(e))
                 raise HTTPException(status_code=500, detail=str(e)) from e
             except OSError as e:
                 raise ctx._write_os_error(e) from e

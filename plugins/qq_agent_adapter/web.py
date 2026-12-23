@@ -554,7 +554,12 @@ def _settings_rev(key: str) -> str:
         else:
             from .config_write import env_file_path, parse_env_value, read_env_text
 
-            raw = parse_env_value(read_env_text(env_file_path()), key)
+            path = env_file_path()
+            if not path.is_symlink() and not path.exists():
+                # 无 .env 部署（NAS WebUI 纯 environment）：已知只读模式，
+                # 安静按 unknown 处理，避免每次轮询给每个 env 键刷 warning
+                return "unknown"
+            raw = parse_env_value(read_env_text(path), key)
             seed = "env:" + key + "=" + ("MISSING" if raw is None else raw)
     except Exception:
         logger.warning("settings rev 计算失败（%s），按未知版本处理", key)

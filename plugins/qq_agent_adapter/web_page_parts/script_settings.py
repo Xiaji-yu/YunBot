@@ -28,16 +28,21 @@ function fmtSetting(it) {
 function settingRow(it, cluster) {
   const isGate = cluster && cluster.gate_key === it.key;
   const locked = cluster && !cluster.enabled && !isGate;
-  // P4：行状态统一成 可写 / 待重启 / 危险 / 已迁移（一个键可以同时「待重启」+「危险」）。
-  // 旧口径的「只读 / SSH」已随 P3 的全量可写取消，危险由 danger 徽标 + 影响说明承担。
-  const eff = it.live ? chip("可写", "chip--ink") : chip("待重启", "chip--hatch");
+  // live 只表达生效时机（即时/重启），可写与否由 writable（含 env 缺失只读）决定。
+  const eff = it.live ? chip("即时生效", "chip--ink") : chip("重启生效", "chip--hatch");
   const danger = it.risk === "danger" ? chip("危险", "chip--alert") : "";
-  const ro = it.legacy ? chip("已迁移", "chip--muted") : "";
+  const itemReadonly = it.writable === false;
+  const ro = it.legacy
+    ? chip("已迁移", "chip--muted")
+    : (itemReadonly ? chip("只读", "chip--muted") : "");
   const legacyHint = it.legacy
     ? '<span class="row__v--muted" style="font-size:11px">已迁移 → Providers（此处等同改 .env）</span>'
     : "";
-  const btn = locked
-    ? '<span class="row__v--muted" style="font-size:11px">簇已关闭</span>'
+  const envRoHint = (!locked && itemReadonly && (!it.scope || it.scope === "env"))
+    ? '<span class="row__v--muted" style="font-size:11px">无 .env 只读（改 Compose environment）</span>'
+    : "";
+  const btn = (locked || itemReadonly)
+    ? '<span class="row__v--muted" style="font-size:11px">' + (locked ? "簇已关闭" : "只读") + '</span>'
     : '<button type="button" class="btn" data-setting-key="' + esc(it.key) + '"><span>编辑</span></button>';
   const hay = (it.key + " " + (it.label || "") + " " + (it.description || "")).toLowerCase();
   // 危险键的影响说明与确认弹窗同源（后端 _write_warning），行内先给一行，避免"点了才知道"
@@ -56,7 +61,19 @@ function settingRow(it, cluster) {
     '<span class="wrow__side">' +
     '<span class="wrow__chips">' + eff + danger + ro + '</span>' +
     '<span class="mono wrow__val">' + esc(fmtSetting(it)) + '</span>' +
-    '<span class="wrow__act">' + legacyHint + btn + '</span></span></div>';
+    '<span class="wrow__act">' + legacyHint + envRoHint + btn + '</span></span></div>';
+}
+function writeFailureText(data) {
+  const d = data || {};
+  const reason = d.reason || d.detail || "";
+  if (reason === "env_file_missing") {
+    return "未找到 .env 文件，环境变量写面只读：请在 Compose environment 中修改后重建容器（config.yaml 与 Provider 写面仍可正常修改）。";
+  }
+  if (reason === "env_file_is_symlink") {
+    return ".env 是符号链接，已拒绝写入（fail-closed），请直接修改链接目标文件。";
+  }
+  if (reason === "read_only") return "该设置项当前只读，不可通过 Web 修改。";
+  return d.detail || JSON.stringify(d);
 }
 // 动态键只进转义后的 data 属性，点击统一委托，避免 inline handler 拼接注入。
 function bindSettingRowActions(id = "clusterPanel") {
@@ -435,6 +452,10 @@ function providerEdit(id) {
 // 凭据，用密码框只写不回显（留空=保持不变）；保存时逐个走 writeSetting
 // （单键 + 两段确认），未改动的非凭据项跳过以减少确认次数。
 function embeddingEdit() {
+  if (lastSettings.env_write && lastSettings.env_write.writable === false) {
+    toast(writeFailureText({ detail: "env_file_missing" }), "err");
+    return;
+  }
   const emb = ((lastSettings.model_config || {}).embedding) || {};
   const body =
     field("模型名", '<input id="emModel" class="mfield__input" value="' + esc(emb.model || "") + '" placeholder="text-embedding-3-small">') +
@@ -772,7 +793,7 @@ async function writeSetting(key, value, rev, opts) {
   const extra = clear ? { clear: true } : {};
   let res = await doPost("api/settings/write", { key: key, value: value, ...extra, ...lock });
   if (res.status !== 200) {
-    toast("失败：" + (res.data.detail || JSON.stringify(res.data)), "err");
+    toast("失败：" + writeFailureText(res.data), "err");
     return false;
   }
   if (res.data.need_confirm) {
@@ -807,12 +828,16 @@ async function writeSetting(key, value, rev, opts) {
     load();
     return true;
   }
-  toast("失败：" + (res.data.detail || JSON.stringify(res.data)), "err");
+  toast("失败：" + writeFailureText(res.data), "err");
   return false;
 }
 function editKey(key) {
   const it = SETTINGS_INDEX.get(key);
   if (!it) { toast("未知设置项：" + key, "err"); return; }
+  if (it.writable === false) {
+    toast(writeFailureText({ detail: (!it.scope || it.scope === "env") ? "env_file_missing" : "read_only" }), "err");
+    return;
+  }
   const body =
     field(it.label || it.key,
       '<div class="mfield__hint"><span class="mono">' + esc(it.key) + "</span> · " +

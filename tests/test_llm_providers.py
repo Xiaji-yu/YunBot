@@ -289,6 +289,129 @@ class TestStore:
             ps.save(cfg, tmp_path / "p.json")
 
 
+def _simple_env_cfg(
+    *,
+    model="m-main",
+    base_url="http://main",
+    api_key="k-main-secret",
+):
+    return SimpleNamespace(
+        model=model,
+        base_url=base_url,
+        api_key=api_key,
+        active=_entry(model),
+        models=(),
+        fallback_model="",
+        fallback_base_url="",
+        fallback_api_key="",
+    )
+
+
+class TestMigrationGate:
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            ("model", ""),
+            ("base_url", ""),
+            ("api_key", ""),
+            ("model", "..."),
+            ("base_url", "https://example.com/v1"),
+            ("api_key", "your-api-key"),
+            ("api_key", "sk-..."),
+        ],
+    )
+    def test_unusable_env_yields_no_providers(self, field, value):
+        cfg = _simple_env_cfg(**{field: value})
+        migrated = ps.migrate_from_env(cfg)
+        assert migrated.providers == []
+        assert migrated.active == "", "空迁移不得伪造 active"
+
+    def test_pool_and_fallback_with_placeholders_are_skipped(self):
+        cfg = _simple_env_cfg()
+        cfg.models = (
+            _entry("pool-placeholder-key", "http://pool", "..."),
+            _entry("pool-ok", "http://pool-ok", "k-pool"),
+        )
+        cfg.fallback_model = "fb-placeholder"
+        cfg.fallback_base_url = "https://example.net/v1"
+        cfg.fallback_api_key = "k-fb"
+        migrated = ps.migrate_from_env(cfg)
+        assert [p.model for p in migrated.providers] == ["m-main", "pool-ok"]
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"model": ""},
+            {"base_url": ""},
+            {"api_key": ""},
+            {"api_key": "..."},
+            {"model": "xxx"},
+        ],
+    )
+    def test_ensure_migrated_does_not_create_file_without_usable_config(
+        self, tmp_path, overrides
+    ):
+        path = tmp_path / "p.json"
+        cfg = _simple_env_cfg(**overrides)
+        result = ps.ensure_migrated(cfg, path)
+        assert result.providers == []
+        assert not path.exists(), "无可用配置不得固化空/残缺 JSON"
+
+    def test_ensure_migrated_writes_0600_and_repeat_start_keeps_file(self, tmp_path):
+        path = tmp_path / "p.json"
+        cfg = _simple_env_cfg()
+        first = ps.ensure_migrated(cfg, path)
+        assert [p.model for p in first.providers] == ["m-main"]
+        assert ps.restore_mode(path) == 0o600
+        before = path.read_bytes()
+        second = ps.ensure_migrated(cfg, path)
+        assert second.active == first.active
+        assert path.read_bytes() == before, "重复启动不得重写已有文件"
+
+    def test_existing_file_authoritative_drift_warns_with_reset_command(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        path = tmp_path / "p.json"
+        old_cfg = _simple_env_cfg(
+            model="old-model",
+            base_url="http://old",
+            api_key="old-secret-value",
+        )
+        ps.save(ps.migrate_from_env(old_cfg), path)
+        before = path.read_bytes()
+        new_cfg = _simple_env_cfg(
+            model="new-model",
+            base_url="http://new",
+            api_key="new-secret-value",
+        )
+        monkeypatch.setenv("LLM_MODEL", new_cfg.model)
+        monkeypatch.setenv("LLM_BASE_URL", new_cfg.base_url)
+        monkeypatch.setenv("LLM_API_KEY", new_cfg.api_key)
+        with caplog.at_level("WARNING", logger="agentcore.llm.providers"):
+            result = ps.ensure_migrated(new_cfg, path)
+        assert [p.model for p in result.providers] == ["old-model"]
+        assert path.read_bytes() == before, "已有 JSON 必须保持权威，不被 env 覆盖"
+        text = caplog.text
+        assert "不一致" in text and "LLM_MODEL" in text
+        assert "scripts/llm_config.py reset" in text
+        assert "备份" in text and "重启" in text
+        assert "new-secret-value" not in text and "old-secret-value" not in text
+
+    def test_env_drift_ignores_unusable_env_candidate(self, tmp_path, monkeypatch):
+        path = tmp_path / "p.json"
+        good = _simple_env_cfg()
+        ps.ensure_migrated(good, path)
+        monkeypatch.setenv("LLM_MODEL", "other-model")
+        monkeypatch.setenv("LLM_BASE_URL", "http://other")
+        monkeypatch.setenv("LLM_API_KEY", "other-key")
+        unusable = _simple_env_cfg(
+            model="other-model",
+            base_url="http://other",
+            api_key="",
+        )
+        assert ps.env_drift(ps.load(path), unusable) == []
+
+
 def test_empty_env_falls_back_to_default_path(monkeypatch):
     """M18（REVIEW-1b16fa7..9c2d3c1，存量同型随本轮一并修）：env 空串回落
     默认路径（与 totp._secret_path / search_providers.providers_path 同修法）。"""
