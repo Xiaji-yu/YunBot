@@ -188,6 +188,13 @@ def migrate_from_env(cfg) -> ProviderConfig:
         key = (model, base_url)
         if not model or key in seen:
             return
+        if not (
+            not _placeholder(model)
+            and not _placeholder(base_url)
+            and not _placeholder(api_key)
+        ):
+            # 首次迁移门槛：model/base_url/api_key 任一不可用时不固化残缺 provider
+            return
         seen.add(key)
         pid = _unique_id(_slug(model), used)
         used.add(pid)
@@ -215,10 +222,10 @@ def migrate_from_env(cfg) -> ProviderConfig:
         )
     if getattr(cfg, "fallback_model", ""):
         add(cfg.fallback_model, cfg.fallback_base_url, cfg.fallback_api_key)
-    if not providers:
-        # 极端兜底：连主模型都为空（测试/坏 env）也别产出空配置
-        add(getattr(cfg, "model", "") or "unknown", getattr(cfg, "base_url", ""), "")
-    return ProviderConfig(active=providers[0].id, providers=providers)
+    return ProviderConfig(
+        active=providers[0].id if providers else "",
+        providers=providers,
+    )
 
 
 def load(path: Path | None = None) -> ProviderConfig:
@@ -330,7 +337,35 @@ _DRIFT_LABELS = {
 def _placeholder(value: str) -> bool:
     """模板占位值（与 scripts/deploy.py check 同口径）。"""
     v = (value or "").strip()
-    return not v or v in {"...", "xxx"} or v.lower().startswith("your")
+    low = v.lower()
+    if (
+        not v
+        or v in {"...", "xxx"}
+        or low.startswith("your")
+        or low == "change_me"
+        or (v.startswith("<") and v.endswith(">"))
+    ):
+        return True
+    if low.startswith("sk-") and set(low[3:]) <= {".", "x"}:
+        return True
+    candidate = v if "://" in v or v.startswith("//") else f"//{v}"
+    try:
+        host = urlsplit(candidate).hostname or ""
+    except ValueError:
+        host = ""
+    host = host.lower()
+    return host in {"example.com", "example.net", "example.org"} or host.endswith(
+        ".example.com"
+    )
+
+
+def provider_usable(provider: Provider) -> bool:
+    """provider 的 model/base_url/api_key 是否均已填写且非占位值。"""
+    return (
+        not _placeholder(provider.model)
+        and not _placeholder(provider.base_url)
+        and not _placeholder(provider.api_key)
+    )
 
 
 def env_drift(file_cfg: ProviderConfig, cfg=None) -> list[str]:
@@ -348,6 +383,8 @@ def env_drift(file_cfg: ProviderConfig, cfg=None) -> list[str]:
     try:
         migrated = migrate_from_env(cfg)
     except Exception:
+        return []
+    if not migrated.providers:
         return []
     want = migrated.providers[0]
     have = file_cfg.by_id(file_cfg.active)
@@ -382,7 +419,9 @@ def ensure_migrated(cfg=None, path: Path | None = None) -> ProviderConfig:
             logger.warning(
                 "env 里的 %s 与 %s 不一致——以文件为准（env 值只在文件缺失时参与"
                 "首次迁移）。改模型/端点/key 请用 web「模型」标签或 /model；"
-                "确实想用 .env 覆盖：备份后删掉该文件再重启",
+                "确实想用 .env 覆盖：先备份，再删掉该文件并重启（可用 "
+                "`uv run python scripts/llm_config.py reset` 先备份再删除，"
+                "重启后才会从 env 重新迁移）",
                 "/".join(_DRIFT_LABELS[f] for f in drifted),
                 p,
             )
@@ -390,6 +429,12 @@ def ensure_migrated(cfg=None, path: Path | None = None) -> ProviderConfig:
     if cfg is None:
         from agentcore.llm.client import _CFG as cfg
     migrated = migrate_from_env(cfg)
+    if not migrated.providers:
+        logger.info(
+            "llm providers 未迁移：env 没有可用的 LLM 配置"
+            "（需同时提供 model/base_url/api_key，占位值视为缺失）"
+        )
+        return migrated
     try:
         save(migrated, p)
         logger.info(

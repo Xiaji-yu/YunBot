@@ -840,23 +840,26 @@ class TestSettingsWrite:
         assert r2.status_code == 409 and "duplicate" in r2.json()["detail"]
         assert envf.read_text(encoding="utf-8") == original  # 未被改动
 
-    def test_missing_env_file_clear_500(self, monkeypatch, tmp_path):
-        """.env 不存在：两段都给可行动的 env_file_missing，而非裸 FileNotFoundError。"""
+    def test_missing_env_file_read_only_409(self, monkeypatch, tmp_path):
+        """.env 不存在：env 写面只读，第一段发确认码前即 409 env_file_missing（不再 500）。"""
         c, envf = self._mount_write(monkeypatch, tmp_path)
         envf.unlink()
         r1 = self._post(c, {"key": "AGENT_VISION", "value": "true"})
-        assert r1.status_code == 200  # 挑战段旧值展示降级为"未设置"
-        assert r1.json()["old"] is None
+        assert r1.status_code == 409
+        assert r1.json()["detail"] == "env_file_missing"
+        assert "need_confirm" not in r1.json()
+        # 伪造第二段同样预检拦截，不进入写盘、不创建 .env
         r2 = self._post(
             c,
             {
                 "key": "AGENT_VISION",
                 "value": "true",
-                "confirm_token": r1.json()["confirm_token"],
-                "confirm_nonce": r1.json()["confirm_nonce"],
+                "confirm_token": "unused",
+                "confirm_nonce": "unused",
             },
         )
-        assert r2.status_code == 500 and r2.json()["detail"] == "env_file_missing"
+        assert r2.status_code == 409 and r2.json()["detail"] == "env_file_missing"
+        assert not envf.exists()
 
     def test_crlf_env_file_bytes_preserved(self, monkeypatch, tmp_path):
         """CRLF .env：只改目标行，全文件其余字节（含 \\r\\n）原样保留。

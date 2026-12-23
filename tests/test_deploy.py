@@ -617,6 +617,61 @@ class TestDocsComposeSingleSource:
         assert missing == [], f"NAS 文档提到但 .env.example 没有的键：{missing}"
 
 
+class TestNasEnvironmentCompose:
+    """绿联 WebUI 示例必须是独立、无隐藏 env 文件依赖的部署路径。"""
+
+    def _compose_example(self):
+        doc = (ROOT / "docs" / "deploy-nas.md").read_text(encoding="utf-8")
+        match = re.search(
+            r"### 纯 environment Compose 示例.*?```yaml\n(.*?)\n```",
+            doc,
+            flags=re.DOTALL,
+        )
+        assert match is not None, "NAS 文档必须提供完整纯 environment Compose 示例"
+        return yaml.safe_load(match.group(1)), doc
+
+    def test_compose_uses_environment_and_persists_state_without_env_file(self):
+        compose, _doc = self._compose_example()
+        bot = compose["services"]["bot"]
+        environment = bot["environment"]
+        volumes = bot["volumes"]
+        state_paths = {
+            "AGENT_LLM_PROVIDERS_FILE": "/app/data/state/llm-providers.json",
+            "AGENT_SEARCH_PROVIDERS_FILE": "/app/data/state/search-providers.json",
+            "AGENT_MCP_CONFIG_FILE": "/app/data/state/mcp-servers.json",
+            "AGENT_2FA_SECRET_FILE": "/app/data/state/2fa-secret.json",
+            "AGENT_NUDGE_CONFIG": "/app/data/state/nudge.json",
+            "AGENT_NUDGE_HOTSPOT_FILE": "/app/data/state/nudge-hotspot.json",
+            "AGENT_REBOOT_NOTICE_FILE": "/app/data/state/reboot-notice.json",
+        }
+
+        assert all(environment.get(key) == value for key, value in state_paths.items())
+        assert environment.get("HOST") == "0.0.0.0"
+        data_mounts = {
+            volume.rsplit(":", 1)[1].removeprefix("/app/data/")
+            for volume in volumes
+            if volume.rsplit(":", 1)[1].startswith("/app/data/")
+        }
+        assert data_mounts == set(deploy.DOCKER_DATA_DIRS)
+        assert "./config.yaml:/app/config.yaml" in volumes
+        assert not any(".env" in volume for volume in volumes)
+        assert "env_file" not in bot
+        assert "${" not in yaml.safe_dump(compose)
+
+    def test_nas_doc_covers_config_lifecycle_and_write_boundaries(self):
+        _compose, doc = self._compose_example()
+        for required in (
+            "touch config.yaml",
+            "--force-recreate bot",
+            "备份",
+            "回滚",
+            "409",
+            "provider CRUD",
+            "config.yaml",
+        ):
+            assert required in doc, f"NAS 文档缺少运维/写面说明：{required}"
+
+
 class TestInstallUsesUvLock:
     """M6（REVIEW-ee39c8e..e55cab5）：部署安装必须走与 CI 同源的 uv.lock 路径。
 

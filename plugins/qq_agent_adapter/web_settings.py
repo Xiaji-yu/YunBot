@@ -71,6 +71,8 @@ def _env_settings_payload(settings_rev: Callable[[str], str]) -> dict:
     groups: dict[str, list[dict]] = {}
     secret_count = 0
     providers_active = _has_providers()
+    env_block = cw.env_write_block_reason()
+    env_writable = env_block is None
     for s in ENV_SPECS:
         if s.secret:
             secret_count += 1
@@ -82,8 +84,11 @@ def _env_settings_payload(settings_rev: Callable[[str], str]) -> dict:
             "label": s.label or s.key,
             "description": s.description,
             "default": "" if s.secret else s.default,
+            # live 只是生效时机；可写与否还取决于 .env 是否存在（只读模式）
             "live": s.live,
-            "writable": s.writable,
+            "writable": s.writable and env_writable,
+            "env_writable": env_writable,
+            "scope": "env",
             "secret": s.secret,
             "risk": s.risk,
             "warning": s.warning,
@@ -110,7 +115,9 @@ def _env_settings_payload(settings_rev: Callable[[str], str]) -> dict:
     return {
         "total": len(ENV_SPECS),
         "secret_count": secret_count,
-        "writable": sum(1 for s in ENV_SPECS if s.writable),
+        "writable": sum(1 for s in ENV_SPECS if s.writable and env_writable),
+        "env_writable": env_writable,
+        "env_reason": env_block,
         "groups": [{"name": name, "items": items} for name, items in groups.items()],
     }
 
@@ -214,6 +221,7 @@ def _yaml_settings_payload(settings_rev: Callable[[str], str]) -> dict:
             {
                 "key": "yaml:" + s.path,
                 "path": s.path,
+                "scope": "yaml",
                 "kind": s.kind,
                 "group": s.group,
                 "label": s.label,
@@ -417,6 +425,15 @@ async def build_settings(settings_rev: Callable[[str], str]) -> dict:
     out: dict[str, Any] = {"generated_at": time.time(), "errors": []}
     # 设置页据此决定是否渲染编辑入口（门禁 = CIDR 已配 + AGENT_WEB_WRITE=1）
     out["write_enabled"] = _write_enabled()
+    # env 写面运行期状态单独下发：无 .env 只读时 write_enabled 仍为 True，
+    # 前端据此只禁 env 项而保留 config.yaml 与 Provider 写面。
+    env_block = cw.env_write_block_reason()
+    out["env_write"] = {
+        "writable": env_block is None,
+        "reason": env_block,
+        "scope": "env",
+        "path": str(cw.env_file_path()),
+    }
 
     def _fail(section: str, exc: Exception) -> None:
         out["errors"].append(f"{section}: {type(exc).__name__}")

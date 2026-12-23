@@ -11,6 +11,8 @@ function renderModelView(d) {
   const gate = d.write_enabled ? "" :
     '<div class="row row__v--muted">受控写入未启用：可查看配置，修改需配置 ' +
     'AGENT_WEB_ALLOW_CIDRS 且 AGENT_WEB_WRITE=1（改后重启生效）。</div>';
+  // Provider CRUD 写 JSON 不依赖 .env，无 .env 时保持可用；Embedding 走 env 写面
+  const envRo = !!(d.env_write && d.env_write.writable === false);
   const mc = d.model_config || {};
   const emb = mc.embedding || {};
   const srch = mc.search || {};
@@ -39,7 +41,10 @@ function renderModelView(d) {
         row("API Key", setChip(emb.key_set)) +
         '<div class="wrow"><span class="wk">修改 embedding 配置' +
           '<span style="color:var(--muted);font-size:11px">改后重启生效</span></span>' +
-          '<button class="btn" onclick="embeddingEdit()"><span>编辑</span></button></div>') +
+          (envRo && d.write_enabled
+            ? '<span class="row__v--muted" style="font-size:11px">无 .env 只读</span>'
+            : '<button class="btn" onclick="embeddingEdit()"><span>编辑</span></button>') +
+          '</div>') +
       "</div></section>" +
     '<section class="sec">' + secHead("M4", "联网搜索", "SEARCH") +
       '<div class="sec__grid">' + panel("搜索源（按顺序 fallback）", (srch.providers || []).length + " 个",
@@ -548,7 +553,13 @@ function renderSettings(d) {
     indexSettings(d);
     const sc = (d.settings || {}).secret_count || 0;
     const tw = (d.settings || {}).total || 0;
+    const envBanner = (d.env_write && d.env_write.writable === false)
+      ? '<div class="row" style="margin-bottom:10px;color:var(--warn)">' +
+        esc("未找到 .env 文件：环境变量写面只读（请在 Compose environment 修改后重建容器）；config.yaml 与 Provider 写面仍可正常使用。") +
+        "</div>"
+      : "";
     html += '<section class="sec">' + secHead("S3", "全部设置", "WRITE") +
+      envBanner +
       '<div class="ctools">' +
         '<input id="settingSearch" class="inp ctools__search" ' +
           'placeholder="搜索键名 / 名称 / 说明…（跨簇）" oninput="filterSettings(this.value)">' +
