@@ -48,6 +48,14 @@ class FakeBot:
             if self.delete_error is not None:
                 raise self.delete_error
             return {"status": "ok"}
+        if api in {
+            "set_group_mute",
+            "set_group_unmute",
+            "set_group_kick",
+            "set_group_ban",
+            "set_group_unban",
+        }:
+            return {"status": "ok"}
         if api == "get_msg":
             if self.get_msg_error is not None:
                 raise self.get_msg_error
@@ -87,6 +95,7 @@ def _isolate_management(monkeypatch, tmp_path):
     monkeypatch.setenv("AGENT_DOC_DIR", str(tmp_path / "docs"))
     monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
     monkeypatch.setattr(am, "_known_group_files", {})
+    monkeypatch.setattr(am, "_pending_group_actions", {})
     monkeypatch.setattr(
         outbound,
         "_self_message_ledger",
@@ -117,6 +126,12 @@ def test_register_management_skills_exposes_only_safe_schema_fields():
     assert set(names) == {
         "qq_recall_own",
         "qq_recall_group_member",
+        "qq_group_mute",
+        "qq_group_unmute",
+        "qq_group_kick",
+        "qq_group_ban",
+        "qq_group_unban",
+        "qq_group_confirm",
         "qq_group_file_list",
         "qq_group_file_get",
         "qq_group_file_download",
@@ -128,6 +143,12 @@ def test_register_management_skills_exposes_only_safe_schema_fields():
     expected_fields = {
         "qq_recall_own": {"message_id"},
         "qq_recall_group_member": {"message_id"},
+        "qq_group_mute": {"target_user_id", "duration_seconds"},
+        "qq_group_unmute": {"target_user_id"},
+        "qq_group_kick": {"target_user_id"},
+        "qq_group_ban": {"target_user_id"},
+        "qq_group_unban": {"target_user_id"},
+        "qq_group_confirm": {"confirmation_code"},
         "qq_group_file_list": {"limit"},
         "qq_group_file_get": {"file_id"},
         "qq_group_file_download": {"file_id"},
@@ -154,6 +175,12 @@ def test_register_management_skills_exposes_only_safe_schema_fields():
     medium_names = {
         "qq_recall_own",
         "qq_recall_group_member",
+        "qq_group_mute",
+        "qq_group_unmute",
+        "qq_group_kick",
+        "qq_group_ban",
+        "qq_group_unban",
+        "qq_group_confirm",
         "qq_group_file_download",
         "qq_zone_send",
         "qq_zone_delete",
@@ -184,6 +211,12 @@ def test_management_group_skill_visibility_matches_declared_min_level(monkeypatc
     write_names = {
         "qq_recall_own",
         "qq_recall_group_member",
+        "qq_group_mute",
+        "qq_group_unmute",
+        "qq_group_kick",
+        "qq_group_ban",
+        "qq_group_unban",
+        "qq_group_confirm",
         "qq_group_file_download",
         "qq_zone_send",
         "qq_zone_delete",
@@ -272,6 +305,12 @@ async def test_regular_group_member_gets_unknown_for_all_management_skills():
     calls = [
         ("qq_recall_own", {"message_id": "101"}),
         ("qq_recall_group_member", {"message_id": "1"}),
+        ("qq_group_mute", {"target_user_id": "701", "duration_seconds": 60}),
+        ("qq_group_unmute", {"target_user_id": "701"}),
+        ("qq_group_kick", {"target_user_id": "701"}),
+        ("qq_group_ban", {"target_user_id": "701"}),
+        ("qq_group_unban", {"target_user_id": "701"}),
+        ("qq_group_confirm", {"confirmation_code": "x"}),
         ("qq_group_file_list", {"limit": 1}),
         ("qq_group_file_get", {"file_id": "f1"}),
         ("qq_group_file_download", {"file_id": "f1"}),
@@ -1140,3 +1179,228 @@ def test_own_message_logging_does_not_leak_message_id(caplog):
         ledger.record("10001", "text", "group:555", "987654321")
         assert ledger.lookup("10001", "group:555", "987654321")
     assert "987654321" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prepare", "api", "extra"),
+    [
+        (am.mute_group_member, "set_group_mute", {"duration_seconds": 60}),
+        (am.unmute_group_member, "set_group_unmute", {}),
+        (am.kick_group_member, "set_group_kick", {}),
+        (am.ban_group_member, "set_group_ban", {}),
+        (am.unban_group_member, "set_group_unban", {}),
+    ],
+)
+async def test_group_actions_require_confirmation_and_execute_once(prepare, api, extra):
+    bot = FakeBot()
+    args = (
+        ("701", extra["duration_seconds"]) if "duration_seconds" in extra else ("701",)
+    )
+    with am.turn_context(_context(bot, user="900")):
+        pending = await prepare(*args)
+        assert pending["status"] == "ok"
+        assert pending["expires_in"] == am.GROUP_ACTION_TTL_SECONDS
+        assert bot.calls == []  # prepare 不产生副作用
+        code = pending["confirmation_code"]
+        result = await am.confirm_group_action(code)
+        assert result["status"] == "ok"
+        assert (await am.confirm_group_action(code))["status"] == "denied"
+    assert bot.calls == [
+        (
+            api,
+            {
+                "user_id": 701,
+                **(
+                    {"duration": extra["duration_seconds"]}
+                    if "duration_seconds" in extra
+                    else {}
+                ),
+            },
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_group_action_target_must_be_explicit_and_unprotected():
+    bot = FakeBot()
+    with am.turn_context(_context(bot, user="900")):
+        for target in ("10001", "900", "*", "７０１", "701a", "", None, 701.5):
+            result = await am.ban_group_member(target)
+            assert result["status"] == "denied", target
+    assert bot.calls == []
+    assert am._pending_group_actions == {}
+
+
+@pytest.mark.asyncio
+async def test_group_action_requires_superuser_and_allowed_group():
+    bot = FakeBot()
+    with am.turn_context(_context(bot, user="700")):
+        assert (await am.ban_group_member("701"))["status"] == "denied"
+    with am.turn_context(_context(bot, user="900", group="999")):
+        assert (await am.ban_group_member("701"))["status"] == "denied"
+    with am.turn_context(_context(bot, user="900", group=None)):
+        assert (await am.ban_group_member("701"))["status"] == "denied"
+    token = am.turn_context_var().set(None)
+    try:
+        assert (await am.ban_group_member("701"))["status"] == "denied"
+    finally:
+        am.turn_context_var().reset(token)
+    assert bot.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duration", [0, -1, True, 1.5, "60", am.MAX_MUTE_SECONDS + 1])
+async def test_group_mute_rejects_invalid_duration(duration):
+    bot = FakeBot()
+    with am.turn_context(_context(bot, user="900")):
+        assert (await am.mute_group_member("701", duration))["status"] == "denied"
+    assert bot.calls == []
+
+
+@pytest.mark.asyncio
+async def test_group_confirmation_is_bound_to_operator_group_and_bot():
+    bot = FakeBot()
+    with am.turn_context(_context(bot, user="900")):
+        code = (await am.kick_group_member("701"))["confirmation_code"]
+    with am.turn_context(_context(bot, user="900", group="666")):
+        assert (await am.confirm_group_action(code))["status"] == "denied"
+    with am.turn_context(_context(bot, user="900")):
+        assert (await am.confirm_group_action(code))["status"] == "denied"
+    assert bot.calls == []
+
+
+@pytest.mark.asyncio
+async def test_group_confirmation_expires_and_survives_prepare_failure(monkeypatch):
+    bot = FakeBot()
+    now = [100.0]
+    monkeypatch.setattr(am.time, "monotonic", lambda: now[0])
+    with am.turn_context(_context(bot, user="900")):
+        code = (await am.kick_group_member("701"))["confirmation_code"]
+        now[0] += am.GROUP_ACTION_TTL_SECONDS
+        assert (await am.confirm_group_action(code))["status"] == "denied"
+        # 操作者失去超管身份后，已签发的确认码也必须在调用 API 前拒绝。
+        monkeypatch.setattr(am.acl, "_get_superusers", lambda: set())
+        assert (await am.kick_group_member("701"))["status"] == "denied"
+        monkeypatch.setattr(am.acl, "_get_superusers", lambda: {"900"})
+        prepared = await am.kick_group_member("701")
+        assert prepared["status"] == "ok", prepared
+        code = prepared["confirmation_code"]
+        monkeypatch.setattr(am.acl, "_get_superusers", lambda: set())
+        assert (await am.confirm_group_action(code))["status"] == "denied"
+    assert bot.calls == []
+
+
+@pytest.mark.asyncio
+async def test_group_action_timeout_is_uncertain_and_never_retried():
+    class SlowBot(FakeBot):
+        async def call_api(self, api, **kwargs):
+            self.calls.append((api, kwargs))
+            await asyncio.sleep(10)
+
+    bot = SlowBot()
+    with am.turn_context(_context(bot, user="900")):
+        code = (await am.kick_group_member("701"))["confirmation_code"]
+        result = await am.confirm_group_action(code)
+        assert result["status"] == "uncertain"
+        assert result["retryable"] is False
+        # 超时后结果不确定，确认码已消费，禁止换码重放同一动作。
+        assert (await am.kick_group_member("701"))["status"] == "ok"
+        assert (await am.confirm_group_action("anything"))["status"] == "denied"
+    assert [name for name, _ in bot.calls] == ["set_group_kick"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        (RuntimeError("response lost"), "uncertain"),
+        (RuntimeError("member not found"), "not_found"),
+        (RuntimeError("no permission"), "denied"),
+        (RuntimeError("unknown action"), "unsupported"),
+    ],
+)
+async def test_group_action_api_failures_are_structured(error, status):
+    class ErrorBot(FakeBot):
+        async def call_api(self, api, **kwargs):
+            self.calls.append((api, kwargs))
+            raise error
+
+    bot = ErrorBot()
+    with am.turn_context(_context(bot, user="900")):
+        code = (await am.unban_group_member("701"))["confirmation_code"]
+        result = await am.confirm_group_action(code)
+        assert result["status"] == status
+        assert len(bot.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_group_action_pending_map_is_bounded():
+    bot = FakeBot()
+    with am.turn_context(_context(bot, user="900")):
+        codes = [
+            (await am.ban_group_member(str(700 + i)))["confirmation_code"]
+            for i in range(1, am._MAX_PENDING_GROUP_ACTIONS + 5)
+        ]
+        assert len(am._pending_group_actions) == am._MAX_PENDING_GROUP_ACTIONS
+        assert (await am.confirm_group_action(codes[0]))["status"] == "denied"
+        assert (await am.confirm_group_action(codes[-1]))["status"] == "ok"
+    assert bot.calls == [
+        ("set_group_ban", {"user_id": 700 + am._MAX_PENDING_GROUP_ACTIONS + 4})
+    ]
+
+
+@pytest.mark.asyncio
+async def test_registered_group_confirmation_round_trip():
+    from agentcore.skills.permissions import PermissionChecker
+    from agentcore.skills.registry import SkillRegistry
+
+    registry = SkillRegistry(
+        PermissionChecker(superusers={"900"}, allowed_groups={"555"})
+    )
+    am.register_management_skills(registry)
+    bot = FakeBot()
+    with am.turn_context(_context(bot, user="900")):
+        raw = await registry.execute(
+            "qq_group_mute",
+            user_id="900",
+            group_id="555",
+            target_user_id="701",
+            duration_seconds=60,
+        )
+        pending = json.loads(raw)
+        assert pending["status"] == "ok"
+        assert bot.calls == []
+        raw = await registry.execute(
+            "qq_group_confirm",
+            user_id="900",
+            group_id="555",
+            confirmation_code=pending["confirmation_code"],
+        )
+        assert json.loads(raw)["status"] == "ok"
+    assert bot.calls == [("set_group_mute", {"user_id": 701, "duration": 60})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response", "status"),
+    [
+        ({"status": "failed"}, "uncertain"),
+        ({"retcode": 100}, "uncertain"),
+        ({"status": "failed", "retcode": 1404}, "unsupported"),
+        ({"status": "failed", "retcode": 1202}, "not_found"),
+        ({"status": "failed", "retcode": 555}, "denied"),
+        (None, "uncertain"),
+    ],
+)
+async def test_group_action_nonzero_retcode_is_not_success(response, status):
+    class ResponseBot(FakeBot):
+        async def call_api(self, api, **kwargs):
+            self.calls.append((api, kwargs))
+            return response
+
+    bot = ResponseBot()
+    with am.turn_context(_context(bot, user="900")):
+        code = (await am.ban_group_member("701"))["confirmation_code"]
+        assert (await am.confirm_group_action(code))["status"] == status
+    assert len(bot.calls) == 1
