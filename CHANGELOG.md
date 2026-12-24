@@ -3,7 +3,7 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
-## [Unreleased]
+## [2.0.4] - 2026-12-24
 
 ### 新增
 
@@ -12,6 +12,14 @@
 ### 变更
 
 - **图片渲染技能对普通群员开放**：新增技能注册元数据 `group_member_allowed`（默认 `False`，fail-closed）；`render_text_image` 与 `render_pivot_image` 显式启用后，`ALLOWED_GROUPS` 白名单群内的普通数字成员可见并可调用。仍受群白名单、low handler 级别与输入/渲染上限约束，保持 `read_only=False` 不参与并行；不开放私聊、非白名单群或 `__cron_multi_group__` 伪群。
+
+### 修复
+
+- **OneBot 鉴权环境变量键名**：统一改为 NoneBot 实际读取的 `ONEBOT_V11_ACCESS_TOKEN` / `ONEBOT_V11_SECRET`；旧键 `ONEBOT_ONEV11_*` 启动期兼容映射并打印 WARNING，新旧键并存时新键优先；同步模板、文档与部署检查，补充真实反向 WebSocket 鉴权回归测试。
+
+### 文档
+
+- **绿联 NAS 首次部署排障**：补充 `config.yaml` 缺失时被 Docker 建成目录、导致 bot 挂载报 `not a directory` 的故障说明、修复命令与 `deploy.py docker` 预检；补充国内网络下可选 GHCR / Docker Hub 加速镜像及 `docker save` / `docker load` 兜底步骤，默认官方镜像地址不变。
 
 ## [2.0.3] - 2026-12-23
 
