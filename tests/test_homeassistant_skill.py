@@ -30,6 +30,7 @@ TOKEN_RE = re.compile(r"确认码 ([0-9a-f]{8})")
 @pytest.fixture(autouse=True)
 def _env(monkeypatch):
     hs._PENDING.clear()
+    hs._REGISTRY_CACHE.clear()
     monkeypatch.setattr(hs, "_warned_bad_base", False)
     monkeypatch.setenv("SUPERUSERS", ADMIN)
     monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
@@ -37,6 +38,7 @@ def _env(monkeypatch):
     monkeypatch.setenv("AGENT_HA_TOKEN", "secret-token")
     yield
     hs._PENDING.clear()
+    hs._REGISTRY_CACHE.clear()
 
 
 def _install(monkeypatch, handler):
@@ -284,6 +286,362 @@ class TestState:
         out = await reg.execute("ha_state", user_id=ADMIN, entity_id="sensor/private")
         assert "形态不合法" in out
         assert calls == []
+
+
+def _fake_registry_ws(
+    monkeypatch,
+    *,
+    areas: list[dict] | None = None,
+    devices: list[dict] | None = None,
+    entities: list[dict] | None = None,
+):
+    calls: list[str] = []
+
+    async def fake_ws(command, message):
+        calls.append(command)
+        if command == "config/area_registry/list":
+            return areas or [], ""
+        if command == "config/device_registry/list":
+            return devices or [], ""
+        if command == "config/entity_registry/list":
+            return entities or [], ""
+        return None, "unknown_command"
+
+    monkeypatch.setattr(hs, "_ws_call", fake_ws)
+    return calls
+
+
+class TestStateDiscovery:
+    @pytest.mark.asyncio
+    async def test_query_finds_target_beyond_old_4000_char_cutoff(self, monkeypatch):
+        states = [
+            _state(
+                f"sensor.aaa_{i:03d}",
+                "y" * 80,
+                friendly_name="x" * 60,
+                unit_of_measurement="u" * 60,
+            )
+            for i in range(80)
+        ]
+        states.extend(
+            [
+                _state(
+                    "sensor.zzz_temperature",
+                    "17.0",
+                    friendly_name="温湿度计温度",
+                    unit_of_measurement="°C",
+                ),
+                _state(
+                    "sensor.zzz_humidity",
+                    "58.1",
+                    friendly_name="温湿度计湿度",
+                    unit_of_measurement="%",
+                ),
+            ]
+        )
+        _install(monkeypatch, lambda req: httpx.Response(200, json=states))
+        _fake_registry_ws(monkeypatch)
+        reg = _registry()
+
+        out = await reg.execute("ha_state", user_id=ADMIN, query="temperature")
+        assert "sensor.zzz_temperature" in out
+        assert "17.0" in out
+        assert "匹配 1 个，本次显示 1 个，剩余 0 个" in out
+
+        out = await reg.execute("ha_state", user_id=ADMIN, query="温湿度")
+        assert "sensor.zzz_temperature" in out
+        assert "17.0" in out
+        assert "sensor.zzz_humidity" in out
+        assert "58.1" in out
+
+    @pytest.mark.asyncio
+    async def test_counts_pagination_and_offset_hint(self, monkeypatch):
+        states = [
+            _state(f"sensor.item_{i:02d}", str(i), friendly_name=f"项目 {i}")
+            for i in range(10)
+        ]
+        _install(monkeypatch, lambda req: httpx.Response(200, json=states))
+        _fake_registry_ws(monkeypatch)
+        reg = _registry()
+
+        out = await reg.execute(
+            "ha_state", user_id=ADMIN, query="item", limit=3, offset=2
+        )
+        assert (
+            "共 10 个实体，当前范围返回 10 个（全部 domain）；"
+            "匹配 10 个，本次显示 3 个，剩余 5 个。" in out
+        )
+        assert "offset=5" in out
+        assert "sensor.item_02" in out
+        assert "sensor.item_04" in out
+        assert "sensor.item_01" not in out
+        assert "sensor.item_05" not in out
+
+        out = await reg.execute(
+            "ha_state", user_id=ADMIN, query="item", limit=3, offset=8
+        )
+        assert "匹配 10 个，本次显示 2 个，剩余 0 个。" in out
+
+        out = await reg.execute(
+            "ha_state", user_id=ADMIN, query="item", limit=3, offset=20
+        )
+        assert "本次显示 0 个" in out
+        assert "超出匹配数量" in out
+
+    @pytest.mark.asyncio
+    async def test_char_truncation_keeps_whole_lines_and_hints_next_offset(
+        self, monkeypatch
+    ):
+        states = [
+            _state(
+                f"sensor.bulk_{i:02d}",
+                "s" * 80,
+                friendly_name="n" * 60,
+                unit_of_measurement="u" * 60,
+            )
+            for i in range(30)
+        ]
+        _install(monkeypatch, lambda req: httpx.Response(200, json=states))
+        _fake_registry_ws(monkeypatch)
+        reg = _registry()
+
+        out = await reg.execute("ha_state", user_id=ADMIN, query="bulk")
+        body = out.split("\n", 1)[1].rsplit("\n----- Home Assistant 状态结束", 1)[0]
+        shown_match = re.search(r"本次显示 (\d+) 个，剩余 (\d+) 个", body)
+        assert shown_match
+        shown, remaining = int(shown_match.group(1)), int(shown_match.group(2))
+        assert 0 < shown < 20
+        assert remaining == 30 - shown
+        assert f"offset={shown}" in body
+
+        expected = {hs._format_state(st) for st in states}
+        entity_lines = [
+            line for line in body.splitlines() if line.startswith("sensor.bulk_")
+        ]
+        assert len(entity_lines) == shown
+        assert all(line in expected for line in entity_lines)
+
+    @pytest.mark.asyncio
+    async def test_no_filters_returns_domain_summary(self, monkeypatch):
+        states = [
+            _state(f"sensor.s{i}", str(i), friendly_name=f"传感器 {i}")
+            for i in range(5)
+        ] + [_state(f"light.l{i}", "on", friendly_name=f"灯 {i}") for i in range(2)]
+        _install(monkeypatch, lambda req: httpx.Response(200, json=states))
+        _fake_registry_ws(monkeypatch)
+        reg = _registry()
+
+        out = await reg.execute("ha_state", user_id=ADMIN)
+        assert "共 7 个实体，涉及 2 个 domain" in out
+        assert "仅返回摘要" in out
+        assert "sensor：5 个" in out
+        assert "light：2 个" in out
+        assert "sensor.s0" in out
+        assert "sensor.s4" not in out
+
+    @pytest.mark.asyncio
+    async def test_device_and_area_filters_use_registries_and_cache(self, monkeypatch):
+        states = [
+            _state("sensor.wsd_temp", "17.0", friendly_name="温度"),
+            _state("sensor.wsd_hum", "58.1", friendly_name="湿度"),
+            _state("light.kitchen", "on", friendly_name="厨房灯"),
+        ]
+        _install(monkeypatch, lambda req: httpx.Response(200, json=states))
+        calls = _fake_registry_ws(
+            monkeypatch,
+            areas=[{"area_id": "a1", "name": "客厅"}],
+            devices=[{"id": "d1", "name": "温湿度计", "area_id": "a1"}],
+            entities=[
+                {"entity_id": "sensor.wsd_temp", "device_id": "d1"},
+                {"entity_id": "sensor.wsd_hum", "device_id": "d1"},
+                {"entity_id": "light.kitchen", "device_id": "d2"},
+            ],
+        )
+        reg = _registry()
+
+        out = await reg.execute("ha_state", user_id=ADMIN, query="温湿度计")
+        assert "sensor.wsd_temp" in out
+        assert "sensor.wsd_hum" in out
+        assert "light.kitchen" not in out
+        assert "设备=温湿度计" in out
+        assert "区域=客厅" in out
+        assert calls == [
+            "config/area_registry/list",
+            "config/device_registry/list",
+            "config/entity_registry/list",
+        ]
+
+        out = await reg.execute("ha_state", user_id=ADMIN, query="温度", area="客厅")
+        assert "sensor.wsd_temp" in out
+        assert "17.0" in out
+        assert "sensor.wsd_hum" not in out
+        assert "light.kitchen" not in out
+        assert len(calls) == 3, "注册表读取应命中缓存"
+
+    @pytest.mark.asyncio
+    async def test_device_class_filter(self, monkeypatch):
+        states = [
+            _state("sensor.t", "20", device_class="temperature"),
+            _state("sensor.h", "50", device_class="humidity"),
+            _state("sensor.p", "100"),
+        ]
+        _install(monkeypatch, lambda req: httpx.Response(200, json=states))
+        _fake_registry_ws(monkeypatch)
+        reg = _registry()
+
+        out = await reg.execute(
+            "ha_state", user_id=ADMIN, domain="sensor", device_class="temperature"
+        )
+        assert "sensor.t" in out
+        assert "sensor.h" not in out
+        assert "sensor.p" not in out
+        assert "device_class=temperature" in out
+
+    @pytest.mark.asyncio
+    async def test_registry_failure_falls_back_and_area_reports_unavailable(
+        self, monkeypatch
+    ):
+        states = [
+            _state("sensor.late", "17", friendly_name="target temperature"),
+            _state("sensor.other", "1", friendly_name="other"),
+        ]
+        _install(monkeypatch, lambda req: httpx.Response(200, json=states))
+
+        async def failing_ws(command, message):
+            return None, "Home Assistant 拒绝命令（unauthorized）"
+
+        monkeypatch.setattr(hs, "_ws_call", failing_ws)
+        reg = _registry()
+
+        out = await reg.execute("ha_state", user_id=ADMIN, query="target")
+        assert "sensor.late" in out
+        assert "17" in out
+        assert "注册表不可用" in out
+
+        out = await reg.execute("ha_state", user_id=ADMIN, area="客厅")
+        assert "无法按区域过滤" in out
+
+    @pytest.mark.asyncio
+    async def test_separator_and_typo_tolerant_query(self, monkeypatch):
+        states = [
+            _state(
+                "sensor.bedroom_temperature",
+                "21.5",
+                friendly_name="卧室温度",
+                unit_of_measurement="°C",
+            ),
+            _state("light.kitchen", "on", friendly_name="厨房灯"),
+        ]
+        _install(monkeypatch, lambda req: httpx.Response(200, json=states))
+        _fake_registry_ws(monkeypatch)
+        reg = _registry()
+
+        out = await reg.execute("ha_state", user_id=ADMIN, query="bedroomtemp")
+        assert "sensor.bedroom_temperature" in out
+        assert "light.kitchen" not in out
+
+        out = await reg.execute("ha_state", user_id=ADMIN, query="bedroom temperature")
+        assert "sensor.bedroom_temperature" in out
+
+        out = await reg.execute("ha_state", user_id=ADMIN, query="temperture")
+        assert "sensor.bedroom_temperature" in out
+        assert "light.kitchen" not in out
+
+    @pytest.mark.asyncio
+    async def test_alias_match_and_hidden_entity_penalty(self, monkeypatch):
+        states = [
+            _state("sensor.a", "20", friendly_name="温度A"),
+            _state("sensor.b", "21", friendly_name="主卧温度"),
+        ]
+        _install(monkeypatch, lambda req: httpx.Response(200, json=states))
+        _fake_registry_ws(
+            monkeypatch,
+            areas=[{"area_id": "a1", "name": "主卧"}],
+            entities=[
+                {
+                    "entity_id": "sensor.a",
+                    "area_id": "a1",
+                    "aliases": ["主卧温度"],
+                },
+                {"entity_id": "sensor.b", "hidden_by": "user"},
+            ],
+        )
+        reg = _registry()
+        out = await reg.execute("ha_state", user_id=ADMIN, query="主卧温度")
+        assert "sensor.a" in out
+        assert "sensor.b" in out
+        assert "已隐藏" in out
+        assert out.index("sensor.a") < out.index("sensor.b")
+
+    @pytest.mark.asyncio
+    async def test_area_fuzzy_resolution_and_unknown_area_lists_available(
+        self, monkeypatch
+    ):
+        states = [
+            _state("sensor.hum", "55", friendly_name="湿度"),
+            _state("light.kitchen", "on", friendly_name="厨房灯"),
+        ]
+        _install(monkeypatch, lambda req: httpx.Response(200, json=states))
+        _fake_registry_ws(
+            monkeypatch,
+            areas=[{"area_id": "a1", "name": "主卧室"}],
+            entities=[{"entity_id": "sensor.hum", "area_id": "a1"}],
+        )
+        reg = _registry()
+
+        out = await reg.execute("ha_state", user_id=ADMIN, area="主卧是")
+        assert "sensor.hum" in out
+        assert "light.kitchen" not in out
+        assert "近似匹配到「主卧室」" in out
+
+        out = await reg.execute("ha_state", user_id=ADMIN, area="车库")
+        assert "匹配 0 个" in out
+        assert "可用区域：主卧室" in out
+
+    @pytest.mark.asyncio
+    async def test_no_match_gives_suggestions_and_available_domains(self, monkeypatch):
+        states = [
+            _state(
+                "sensor.livingroom_temperature",
+                "21",
+                friendly_name="客厅温度",
+            ),
+            _state("light.kitchen", "on", friendly_name="厨房灯"),
+        ]
+        _install(monkeypatch, lambda req: httpx.Response(200, json=states))
+        _fake_registry_ws(monkeypatch)
+        reg = _registry()
+
+        out = await reg.execute("ha_state", user_id=ADMIN, query="tempar")
+        assert "匹配 0 个" in out
+        assert "可能是你想找" in out
+        assert "sensor.livingroom_temperature" in out
+        assert "可用 domain：light、sensor" in out
+
+    @pytest.mark.asyncio
+    async def test_capabilities_query_filters_and_reports_counts(self, monkeypatch):
+        states = [
+            _state(f"light.light_{i:03d}", "on", friendly_name=f"灯 {i}")
+            for i in range(50)
+        ]
+        states.append(_state("light.target", "on", friendly_name="独特设备"))
+        _install(
+            monkeypatch,
+            lambda req: httpx.Response(
+                200,
+                json=states
+                if req.url.path == "/api/states"
+                else [{"service": "turn_on", "fields": {}}],
+            ),
+        )
+        _fake_registry_ws(monkeypatch)
+        reg = _registry()
+
+        out = await reg.execute("ha_capabilities", user_id=ADMIN, query="独特")
+        assert "light.target" in out
+        assert "light.light_000" not in out
+        assert "匹配 1 个实体，本次显示 1 个，剩余 0 个" in out
+        assert "YunBot 可执行" in out
 
 
 class TestControl:
