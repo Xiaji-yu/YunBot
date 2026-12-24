@@ -550,6 +550,19 @@ class TestDockerBootstrap:
         assert deploy.cmd_docker() == 1
         assert "预检失败" in capsys.readouterr().out
 
+    def test_config_yaml_directory_fails_with_recovery_hint(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        """Docker 把缺失的 config.yaml 建成目录后，必须明确报错并给修复命令。"""
+        calls = self._patch(monkeypatch, tmp_path)
+        cfg = tmp_path / "config.yaml"
+        cfg.mkdir()
+        assert deploy.cmd_docker() == 1
+        out = capsys.readouterr().out
+        assert "config.yaml 是目录" in out
+        assert "rmdir" in out and "touch" in out and "chmod 600" in out
+        assert calls == []
+
     def test_missing_docker_fails(self, monkeypatch, tmp_path, capsys):
         self._patch(monkeypatch, tmp_path, have_docker=False)
         assert deploy.cmd_docker() == 1
@@ -670,6 +683,40 @@ class TestNasEnvironmentCompose:
             "config.yaml",
         ):
             assert required in doc, f"NAS 文档缺少运维/写面说明：{required}"
+
+    def test_nas_doc_covers_domestic_image_pull_mitigation(self):
+        """国内网络拉取卡住时必须给出耗时说明、可选镜像与回退路径。"""
+        _compose, doc = self._compose_example()
+        for required in (
+            "404.4s",
+            "耗时",
+            "HTTP 404",
+            "registry-mirrors",
+            "m.daocloud.io/docker.io/pgvector/pgvector:pg16",
+            "ghcr.nju.edu.cn/xiaji-yu/yunbot:latest",
+            "docker save",
+            "docker load",
+        ):
+            assert required in doc, f"NAS 文档缺少国内镜像拉取说明：{required}"
+
+    def test_nas_doc_covers_config_yaml_directory_conflict(self):
+        """首次部署缺失 config.yaml 会被 Docker 建成目录：必须给出识别与修复步骤。"""
+        _compose, doc = self._compose_example()
+        pitfalls = (ROOT / "docs" / "PITFALLS.md").read_text(encoding="utf-8")
+        for required in (
+            "not a directory",
+            "Project launch failed",
+            "ls -ld /volume2/docker/yunbot/config.yaml",
+            "rmdir /volume2/docker/yunbot/config.yaml",
+            "touch /volume2/docker/yunbot/config.yaml",
+            "chmod 600 /volume2/docker/yunbot/config.yaml",
+            "首次部署",
+        ):
+            assert required in doc, f"NAS 文档缺少 config.yaml 目录故障说明：{required}"
+        for required in ("not a directory", "rmdir", "touch", "chmod 600"):
+            assert required in pitfalls, (
+                f"PITFALLS 缺少 config.yaml 目录故障修复：{required}"
+            )
 
 
 class TestInstallUsesUvLock:

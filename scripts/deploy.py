@@ -547,6 +547,14 @@ def cmd_docker(up: bool = False) -> int:
         return 1
 
     env = read_env_file(ENV_FILE)
+    cfg = ENV_FILE.parent / "config.yaml"
+    if cfg.is_dir():
+        _fail(f"{cfg} 是目录，不是普通文件（compose 单文件挂载要求它是文件）")
+        _hint(
+            f"停止项目/容器后删除空目录并重建普通文件：rmdir {cfg} && touch {cfg}"
+            f" && chmod 600 {cfg}（非空目录先移走内容）"
+        )
+        return 1
     data_root = _docker_data_root(env)
     created: list[str] = []
     failed = data_root
@@ -566,7 +574,6 @@ def cmd_docker(up: bool = False) -> int:
     # 否则 docker 把单文件挂载当目录创建、bot 起不来；且 config_yaml 对不存在的
     # 文件写入会报 config_file_missing。建带说明注释的空文件（safe_load 空配置
     # 与「未配置」行为一致）。.env 由上面的 env 生成步骤保证存在。
-    cfg = ENV_FILE.parent / "config.yaml"
     if not cfg.exists():
         try:
             cfg.write_text(

@@ -77,7 +77,7 @@
 | 文字卡片、表格渲染失败，没有任何报错 | 把空卷挂到了整个 `/app/data`，镜像自带的字体目录被遮住 | 只挂 `data/` 下的运行期子目录，不要挂 `data/` 本身 |
 | 容器重建或升级后，web 里配的 provider、2FA、主动联系目标都不见了 | 这些状态文件默认在容器内的 `data/` 根下，不在挂载范围内 | 按 `.env.example` 的「data/ 根单文件状态重定向」注释块，把相关文件迁到 `data/state/` |
 | 绿联 Docker UI 提示「无效的配置文件」 | 其解析器不支持带默认值的变量、长格式的依赖声明等写法 | 使用 [deploy-nas.md](deploy-nas.md) §4 的最小可用配置 |
-| bot 起不来 | `config.yaml` 以单文件方式挂载，但宿主机上没有这个文件，Docker 把它建成了目录 | 用 `deploy.py docker` 预建该文件后再启动 |
+| bot 启动失败，日志报 `not a directory: Are you trying to mount a directory onto a file`、项目显示 `Project launch failed`，但 `db` 正常 | `config.yaml` 以单文件方式挂载，但首次部署时宿主机上没有这个文件，Docker 把它建成了目录 | 停项目后执行 `ls -ld /volume2/docker/yunbot/config.yaml` 确认是 `d`，再 `rmdir /volume2/docker/yunbot/config.yaml && touch /volume2/docker/yunbot/config.yaml && chmod 600 /volume2/docker/yunbot/config.yaml`（非空目录先移走内容），或删目录后上传仓库自带的 `config.yaml`；重新部署。也可用 `deploy.py docker` 预建并检测该文件，详见 [deploy-nas.md](deploy-nas.md) §1 |
 | 调大停机刷新超时后，停机时反而丢消息 | 刷新超时大于容器/systemd 的停止宽限期，进程被强制终止 | 调大 `AGENT_SHUTDOWN_FLUSH_TIMEOUT` 时同步调大 `stop_grace_period`（systemd 为 `TimeoutStopSec`） |
 
 出处：[operations.md「挂载边界」「容器部署的三条运维注意」](operations.md)、[deploy-nas.md](deploy-nas.md)。
