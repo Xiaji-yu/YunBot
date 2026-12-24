@@ -530,6 +530,24 @@ class TestSeedRuntimeDir:
         assert "personas 播种失败" in caplog.text
 
 
+class TestBuiltinAssistantTemplate:
+    """出厂默认人格不应把模型拉回标准客服；正文仍需保留 skill 工作流入口。"""
+
+    def test_assistant_template_is_conversational(self):
+        from agentcore.personas import manager as mgr
+
+        text = (mgr.TEMPLATES_DIR / "assistant.md").read_text(encoding="utf-8")
+        meta, body = mgr._split_frontmatter(text)
+        assert meta is not None
+        assert meta["name"] == "assistant"
+        assert meta["default"] is True
+        for stale in ["通用 AI 助手", "有问必答", "条理清晰"]:
+            assert stale not in text, f"出厂默认人格仍带客服味：{stale}"
+        assert "聊得来的" in body
+        assert "客服腔" in body
+        assert "skill" in body
+
+
 class TestStartupWiring:
     """2026-11-17 事故回归：装配处曾用裸 ``PersonaManager()``（不播种）。
 
