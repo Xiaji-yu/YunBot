@@ -166,7 +166,6 @@ def _validate_llm_model(raw: str) -> str:
 # 纯自由文本/路径/CSV 不在这里。布尔项由 kind="bool" 自动渲染开/关。
 OPTIONS: dict[str, tuple[str, ...]] = {
     "LLM_TEMPERATURE": ("0", "0.3", "0.5", "0.7", "1.0"),
-    "LLM_MAX_TOKENS": ("512", "1024", "2048", "4096"),
     "SEARCH_PROVIDER": (
         "bocha",
         "tavily",
@@ -294,8 +293,9 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         "int",
         "模型与推理",
         "输出上限",
+        "留空 = OpenAI 兼容请求不发送 max_tokens（交给模型/服务端），"
+        "Anthropic Messages 使用协议保底 8192；推理模型建议显式设 4096 或更高。",
         "",
-        "1024",
         min_value=0,
         cluster="llm",
     ),

@@ -8,8 +8,30 @@ from agentcore.llm import protocols as proto
 from agentcore.llm.providers import Provider
 
 
-def _p(protocol="openai", base="http://api", model="m"):
-    return Provider("p", "P", protocol, base, model, "sk-x", temperature=0.2)
+def _p(protocol="openai", base="http://api", model="m", max_tokens=None):
+    return Provider(
+        "p",
+        "P",
+        protocol,
+        base,
+        model,
+        "sk-x",
+        temperature=0.2,
+        max_tokens=max_tokens,
+    )
+
+
+class TestResolveMaxTokens:
+    def test_priority_and_source(self):
+        p = _p(max_tokens=300)
+        assert proto.resolve_max_tokens(p, 128, 2048) == (128, "call")
+        assert proto.resolve_max_tokens(p, None, 2048) == (300, "provider")
+        assert proto.resolve_max_tokens(_p(), None, 2048) == (2048, "env")
+        assert proto.resolve_max_tokens(_p(), None, None, protocol_default=8192) == (
+            8192,
+            "protocol_default",
+        )
+        assert proto.resolve_max_tokens(_p(), None, None) == (None, "model_default")
 
 
 class TestOpenAI:
@@ -26,6 +48,28 @@ class TestOpenAI:
         assert headers["Authorization"] == "Bearer sk-x"
         assert body["max_tokens"] == 128 and body["temperature"] == 0.2
         assert body["tools"] and body["tool_choice"] == "auto"
+
+    def test_build_omits_max_tokens_when_unset(self):
+        _u, _h, body = proto.get_protocol("openai").build(
+            _p(),
+            [{"role": "user", "content": "hi"}],
+            None,
+            None,
+            default_temperature=0.7,
+            default_max_tokens=None,
+        )
+        assert "max_tokens" not in body
+
+    def test_build_provider_max_tokens_beats_env_default(self):
+        _u, _h, body = proto.get_protocol("openai").build(
+            _p(max_tokens=300),
+            [{"role": "user", "content": "hi"}],
+            None,
+            None,
+            default_temperature=0.7,
+            default_max_tokens=2048,
+        )
+        assert body["max_tokens"] == 300
 
     def test_parse_is_identity(self):
         data = {"choices": [{"message": {"content": "ok"}}]}
@@ -47,6 +91,18 @@ class TestAnthropicBuild:
         assert headers["anthropic-version"] == proto.ANTHROPIC_VERSION
         assert "Authorization" not in headers
         assert body["max_tokens"] == 64
+
+    def test_default_max_tokens_when_unset_is_not_1024(self):
+        _u, _h, body = proto.get_protocol("anthropic").build(
+            _p("anthropic"),
+            [{"role": "user", "content": "hi"}],
+            None,
+            None,
+            default_temperature=0.7,
+            default_max_tokens=None,
+        )
+        assert proto.ANTHROPIC_DEFAULT_MAX_TOKENS == 8192
+        assert body["max_tokens"] == 8192
 
     def test_v1_base_does_not_double(self):
         url, _h, _b = proto.get_protocol("anthropic").build(

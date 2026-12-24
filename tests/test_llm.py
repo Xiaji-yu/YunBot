@@ -49,21 +49,23 @@ class TestLLMConfigFallback:
         cfg = lc._LLMCfg()
         assert cfg.temperature == 0.7
 
-    def test_empty_max_tokens_falls_back_to_default(self, monkeypatch):
+    def test_empty_max_tokens_is_none(self, monkeypatch):
         import agentcore.llm.client as lc
 
+        monkeypatch.delenv("LLM_MAX_TOKENS", raising=False)
+        assert lc._LLMCfg().max_tokens is None
         monkeypatch.setenv("LLM_MAX_TOKENS", "")
-        cfg = lc._LLMCfg()
-        assert cfg.max_tokens == 1024
+        assert lc._LLMCfg().max_tokens is None
 
     def test_dirty_values_fall_back(self, monkeypatch):
         import agentcore.llm.client as lc
 
         monkeypatch.setenv("LLM_TEMPERATURE", "hot")
-        monkeypatch.setenv("LLM_MAX_TOKENS", "lots")
-        cfg = lc._LLMCfg()
-        assert cfg.temperature == 0.7
-        assert cfg.max_tokens == 1024
+        for raw in ("lots", "0", "-5"):
+            monkeypatch.setenv("LLM_MAX_TOKENS", raw)
+            cfg = lc._LLMCfg()
+            assert cfg.temperature == 0.7
+            assert cfg.max_tokens is None
 
     def test_bad_pool_entry_log_never_contains_api_key(self, caplog):
         import agentcore.llm.client as lc
@@ -152,6 +154,44 @@ def _client(monkeypatch, *, fallback: bool, events: list, now=None):
 
 
 _MSG = [{"role": "user", "content": "hi"}]
+
+
+class TestMaxTokensPayload:
+    """issue #137：未配置 LLM_MAX_TOKENS 时不再硬塞 1024，且带上生效预算元数据。"""
+
+    def test_payload_omits_max_tokens_when_unset(self, monkeypatch):
+        client, lc = _client(monkeypatch, fallback=False, events=[])
+        lc._CFG.max_tokens = None
+        payload = client._payload(lc._CFG, _MSG)
+        assert "max_tokens" not in payload
+
+    def test_payload_priority_env_and_call_override(self, monkeypatch):
+        client, lc = _client(monkeypatch, fallback=False, events=[])
+        lc._CFG.max_tokens = 2048
+        assert client._payload(lc._CFG, _MSG)["max_tokens"] == 2048
+        assert client._payload(lc._CFG, _MSG, max_tokens=4096)["max_tokens"] == 4096
+
+    @pytest.mark.asyncio
+    async def test_chat_env_path_reports_budget_meta(self, monkeypatch):
+        client, lc = _client(monkeypatch, fallback=False, events=[])
+        seen: list = []
+
+        async def fake_post(self, cfg, payload):
+            seen.append(payload)
+            return {"choices": [{"message": {"content": "ok"}}]}
+
+        monkeypatch.setattr(lc.LLMClient, "_post", fake_post)
+        lc._CFG.max_tokens = None
+        data = await client.chat(_MSG)
+        assert "max_tokens" not in seen[0]
+        assert data["_meta"] == {
+            "max_tokens": None,
+            "max_tokens_source": "model_default",
+        }
+        lc._CFG.max_tokens = 2048
+        data = await client.chat(_MSG)
+        assert seen[1]["max_tokens"] == 2048
+        assert data["_meta"] == {"max_tokens": 2048, "max_tokens_source": "env"}
 
 
 @pytest.fixture(autouse=True)
@@ -1044,6 +1084,73 @@ class TestProviderRouting:
         )
         with pytest.raises(RuntimeError, match="均已停用"):
             await client.chat(_MSG)
+
+    @pytest.mark.asyncio
+    async def test_openai_omits_max_tokens_when_unset(self, monkeypatch):
+        import agentcore.llm.client as lc
+
+        client = self._client_with(monkeypatch, self._providers(), "o")
+        monkeypatch.setattr(lc._CFG, "max_tokens", None)
+        seen = []
+
+        async def fake(self, url, headers, payload, client=None):
+            seen.append(payload)
+            return {"choices": [{"message": {"content": "ok"}}]}
+
+        monkeypatch.setattr(client.__class__, "_post_raw", fake)
+        data = await client.chat(_MSG)
+        assert "max_tokens" not in seen[0]
+        assert data["_meta"] == {
+            "max_tokens": None,
+            "max_tokens_source": "model_default",
+        }
+
+    @pytest.mark.asyncio
+    async def test_provider_max_tokens_overrides_env(self, monkeypatch):
+        import agentcore.llm.client as lc
+        from agentcore.llm.providers import Provider
+
+        providers = [
+            Provider("o", "OpenAI", "openai", "http://o", "m-o", "k-o", max_tokens=1234)
+        ]
+        client = self._client_with(monkeypatch, providers, "o")
+        monkeypatch.setattr(lc._CFG, "max_tokens", 999)
+        seen = []
+
+        async def fake(self, url, headers, payload, client=None):
+            seen.append(payload)
+            return {"choices": [{"message": {"content": "ok"}}]}
+
+        monkeypatch.setattr(client.__class__, "_post_raw", fake)
+        data = await client.chat(_MSG)
+        assert seen[0]["max_tokens"] == 1234
+        assert data["_meta"] == {"max_tokens": 1234, "max_tokens_source": "provider"}
+        await client.chat(_MSG, max_tokens=2048)
+        assert seen[1]["max_tokens"] == 2048
+
+    @pytest.mark.asyncio
+    async def test_anthropic_unset_uses_protocol_default(self, monkeypatch):
+        import agentcore.llm.client as lc
+
+        client = self._client_with(monkeypatch, self._providers(), "a")
+        monkeypatch.setattr(lc._CFG, "max_tokens", None)
+        seen = []
+
+        async def fake(self, url, headers, payload, client=None):
+            seen.append(payload)
+            return {
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            }
+
+        monkeypatch.setattr(client.__class__, "_post_raw", fake)
+        data = await client.chat(_MSG)
+        assert seen[0]["max_tokens"] == 8192
+        assert data["_meta"] == {
+            "max_tokens": 8192,
+            "max_tokens_source": "protocol_default",
+        }
 
     def test_status_lists_providers_without_keys(self, monkeypatch):
         client = self._client_with(monkeypatch, self._providers(), "o")
