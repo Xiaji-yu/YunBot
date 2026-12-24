@@ -21,6 +21,7 @@
 | `AGENT_SSH_HOSTS` + `AGENT_SSH_KEY_<名>` 或 `AGENT_SSH_PASSWORD_<名>` | **必配**（启用 `ssh_run`） | 空 = 整个功能关闭 | 内网主机清单与凭据（密码不进 argv/日志） |
 | `AGENT_SSH_KNOWN_HOSTS` | 选配 | 默认路径 | 不得落在 fs 可写工作区内 |
 | `AGENT_HA_BASE_URL` + `AGENT_HA_TOKEN` | **必配**（启用 `ha_*`） | 空 = 整个功能关闭 | HA 地址 / 长期令牌；令牌不进 Web 写面 |
+| `AGENT_HA_PLATFORM_PRIORITY` | 选配 | 空（按平台名字典序） | 跨集成重复实体去重优先级（如 `xiaomi_home,xiaomi_miot`），保存即生效 |
 | `AGENT_HELP_IMAGE` | 选配 | `1` | `/help` 图片菜单（缺 Pillow/字体自动退回文本） |
 | `AGENT_SKILLS_DIR` | 选配 | `data/skills` | prompt 型（`*.yaml`）与自定义代码型（`*.py`）技能共用目录 |
 | `AGENT_PROJECT_DIR` | 选配 | 自动识别源码树 | `repo_tree` / `repo_read` 的项目根；识别不到时这两项不注册 |
@@ -206,6 +207,7 @@ AGENT_SSH_KEY_MYSERVER=/home/you/.ssh/id_ed25519   # 私钥路径（推荐）
 # .env（两项都配才启用；缺任一 = 整个功能关闭，fail-closed）
 AGENT_HA_BASE_URL=https://ha.example.com   # 最终地址；不跟随重定向
 AGENT_HA_TOKEN=eyJhbGciOi...               # HA「长期访问令牌」
+AGENT_HA_PLATFORM_PRIORITY=xiaomi_home,xiaomi_miot  # 可选：跨集成重复实体优先级
 ```
 
 - **权限**：`ha_state` / `ha_capabilities` / `ha_history` / `ha_logbook` / `ha_statistics` / `ha_control` 均为 `superuser`（schema 过滤 + handler 复查）；`ha_control` 另需 `AGENT_PERMISSION_LEVEL` ≥ `medium`（`low` 档不注册）。superuser 私聊可用；在群里仍只限 `ALLOWED_GROUPS` 白名单群
@@ -215,6 +217,7 @@ AGENT_HA_TOKEN=eyJhbGciOi...               # HA「长期访问令牌」
 - **动作按 domain + action + 字段枚举**：覆盖灯/开关/风扇/温控/窗帘/门锁/场景/媒体播放器等常见域，参数按动作白名单校验类型、范围和枚举；`ha_control` 接受 `data` 对象（旧 `value` 亮度参数兼容），未知字段拒绝。没有任意 service、template、fire_event 或 set_state 调用面
 - **敏感域两段确认**：`lock` / `cover` / `alarm_control_panel` / `climate` / `scene` 首次调用只返回确认码（120s 有效，与完整参数绑定），带同一确认码且参数完全一致地二次调用才执行；一次确认只消费一次。确认码不进入日志与持久化会话历史（仅当前轮模型上下文可用），确认码签发/消费/拒绝均留审计
 - **控制结果不确定性**：`ha_control` 的 POST 超时、连接错误、5xx、2xx 非 JSON 或空 2xx 响应返回 `uncertain:`；引擎对非只读技能在本轮停用该工具并禁止重试，避免重复开锁/触发场景。4xx 等可确认失败仍按普通错误返回
+- **跨集成重复实体去重**：`ha_state` 列表/关键词查询与 `ha_capabilities` 读取实体/设备/区域注册表，按物理设备身份 + 能力合并不同集成平台（如 `xiaomi_home` 与 `xiaomi_miot`）的重叠实体。物理设备优先用规范化 MAC 等稳定标识（设备 `connections`/`identifiers` 或状态属性 `mac`）；双方都没有稳定标识时才使用严格的 `(manufacturer/model, area, device name)` 匹配，仍不能确认或 MAC 不同则不合并。`sensor` 按 `(domain, device_class, unit_of_measurement)` 分能力，其他 domain 按 domain + `original_name`/功能名匹配；某平台独有实体保留。`AGENT_HA_PLATFORM_PRIORITY` 指定首选平台，首选缺失或状态为 `unavailable`/`unknown` 时回退下一套；两套均有效且数值不同时保留首选并标注来源与另一平台值（如 `〔来源=xiaomi_home；xiaomi_miot=17.2°C，数值不同〕`）。注册表权限不足或 WebSocket 不可用时不做去重并明确提示；精确 `entity_id` 查询与 `ha_control` 不去重，两个平台的实体仍可直接查询/控制
 - **结果过围栏**：设备上报的状态、friendly_name、属性、历史与日志属于设备侧可控文本，技能内用 `safety.fence_untrusted` 包裹后再返回；`ha_state` / `ha_capabilities` 按完整行边界截断（不切断单条记录），单次输出上限 4000 字符
 
 ## 数据透视表渲染（render_pivot_image）

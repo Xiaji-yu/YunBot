@@ -2561,6 +2561,19 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         writable=False,
         cluster="advanced",
     ),
+    EnvSpec(
+        "AGENT_HA_PLATFORM_PRIORITY",
+        "str",
+        "其他",
+        "HA 跨平台去重优先级",
+        "Home Assistant 跨集成重复实体去重优先级（逗号分隔 platform，如 "
+        "xiaomi_home,xiaomi_miot）；留空按平台名字典序确定性选择；"
+        "首选平台缺失或实体不可用时回退下一套；保存即生效",
+        "",
+        live=True,
+        writable=False,
+        cluster="advanced",
+    ),
 )
 
 # ---------------------------------------------------------------------------
