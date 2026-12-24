@@ -209,13 +209,13 @@ AGENT_HA_TOKEN=eyJhbGciOi...               # HA「长期访问令牌」
 ```
 
 - **权限**：`ha_state` / `ha_capabilities` / `ha_history` / `ha_logbook` / `ha_statistics` / `ha_control` 均为 `superuser`（schema 过滤 + handler 复查）；`ha_control` 另需 `AGENT_PERMISSION_LEVEL` ≥ `medium`（`low` 档不注册）。superuser 私聊可用；在群里仍只限 `ALLOWED_GROUPS` 白名单群
-- **连接参数只来自 `.env`**：LLM 无法指定地址（没有 SSRF/内网漫游面）；token 不进日志、不入返回值、不走 Web 写面。`AGENT_HA_BASE_URL` 必须是 `http/https` 且不带凭据/查询串，非法配置记 WARNING 并整体禁用；技能不跟随重定向（3xx 直接报错，请把地址配成最终地址）
+- **连接参数只来自 `.env`**：LLM 无法指定地址（没有 SSRF/内网漫游面）；token 不进日志、不入返回值、不走 Web 写面。`AGENT_HA_BASE_URL` 必须是 `http/https` 且不带凭据/查询串，非法配置记 WARNING 并整体禁用；技能不跟随重定向（3xx 直接报错，请把地址配成最终地址），REST 与 WebSocket 均不读取系统代理环境变量，避免凭据经过代理
 - **实体范围**：不再设置实体登记表，合法 `entity_id`（`domain.object_id`）均可查询；`ha_control` 仍只允许 domain/action 与参数字段白名单中的操作
-- **查询工具**：`ha_state` 当前状态（可用 `domain` 过滤，并返回实体总数/截断提示）；`ha_capabilities` 全部实体与其 domain 支持的服务（可执行动作摘要在最前面，只为实际出现且受支持的 domain 请求 service）；`ha_history` 详细状态历史；`ha_logbook` 事件/自动化日志；`ha_statistics` 长期统计。历史/日志单实体、默认 24h、上限 31 天；统计单实体、默认 24h、上限 366 天，支持 hourly/daily/monthly。时间参数必须带时区 ISO8601，拒绝未来/倒置/超窗请求。历史与事件记录走 HA REST API，统计通过本地 HA 的 WebSocket `recorder/get_statistics_metadata` 解析 statistic_id，再用 `recorder/statistics_during_period` 获取；Recorder 未记录的实体没有历史，统计按实体类型提供的 measurement 返回
+- **查询工具**：`ha_state` 当前状态（精确 `entity_id` 单查；否则支持 `domain` / `query` / `device_class` / `area` 过滤与 `limit` / `offset` 分页，`query` 不区分大小写匹配 `entity_id`、`friendly_name`、设备名、区域名与实体注册表别名，支持按分隔符分词、省略分隔符粘连（如 `bedroomtemp`）和拼写容错；`area` 先精确/包含匹配，再按近似名称匹配并提示可用区域。先过滤再格式化，按精确/前缀/包含/分词/近似相关性排序，隐藏实体降权并标注；结果行附带设备、区域与隐藏标记。不传任何筛选/分页参数时只返回各 domain 数量与示例摘要，避免倒出上百条状态。返回信息包含范围总数、当前范围数、匹配数、本次显示数与剩余数，按完整行截断并提示下一步 `query` 或 `offset`；无匹配时给出近似候选与可用 domain）；`ha_capabilities` 实体能力与各 domain 支持的服务（支持同样的筛选/分页参数，可执行动作摘要始终在最前面，只为实际出现且受支持的 domain 请求 service）；`ha_history` 详细状态历史；`ha_logbook` 事件/自动化日志；`ha_statistics` 长期统计。设备名/区域/别名匹配通过 HA WebSocket `config/area_registry/list`、`config/device_registry/list`、`config/entity_registry/list` 读取并缓存 5 分钟，权限不足或 WebSocket 不可用时回退为仅按 `entity_id` / `friendly_name` 匹配（`area` 过滤会明确报不可用）。历史/日志单实体、默认 24h、上限 31 天；统计单实体、默认 24h、上限 366 天，支持 hourly/daily/monthly。时间参数必须带时区 ISO8601，拒绝未来/倒置/超窗请求。历史与事件记录走 HA REST API，统计通过本地 HA 的 WebSocket `recorder/get_statistics_metadata` 解析 statistic_id，再用 `recorder/statistics_during_period` 获取；Recorder 未记录的实体没有历史，统计按实体类型提供的 measurement 返回
 - **动作按 domain + action + 字段枚举**：覆盖灯/开关/风扇/温控/窗帘/门锁/场景/媒体播放器等常见域，参数按动作白名单校验类型、范围和枚举；`ha_control` 接受 `data` 对象（旧 `value` 亮度参数兼容），未知字段拒绝。没有任意 service、template、fire_event 或 set_state 调用面
 - **敏感域两段确认**：`lock` / `cover` / `alarm_control_panel` / `climate` / `scene` 首次调用只返回确认码（120s 有效，与完整参数绑定），带同一确认码且参数完全一致地二次调用才执行；一次确认只消费一次。确认码不进入日志与持久化会话历史（仅当前轮模型上下文可用），确认码签发/消费/拒绝均留审计
 - **控制结果不确定性**：`ha_control` 的 POST 超时、连接错误、5xx、2xx 非 JSON 或空 2xx 响应返回 `uncertain:`；引擎对非只读技能在本轮停用该工具并禁止重试，避免重复开锁/触发场景。4xx 等可确认失败仍按普通错误返回
-- **结果过围栏**：设备上报的状态、friendly_name、属性、历史与日志属于设备侧可控文本，技能内用 `safety.fence_untrusted` 包裹后再返回，单次输出 4000 字符截断
+- **结果过围栏**：设备上报的状态、friendly_name、属性、历史与日志属于设备侧可控文本，技能内用 `safety.fence_untrusted` 包裹后再返回；`ha_state` / `ha_capabilities` 按完整行边界截断（不切断单条记录），单次输出上限 4000 字符
 
 ## 数据透视表渲染（render_pivot_image）
 

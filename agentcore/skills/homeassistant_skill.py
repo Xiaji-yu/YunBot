@@ -27,6 +27,7 @@ import secrets
 import time
 import urllib.parse as up
 from datetime import UTC, datetime, timedelta
+from difflib import SequenceMatcher
 
 import httpx
 from websockets.asyncio.client import connect
@@ -42,6 +43,8 @@ logger = logging.getLogger(__name__)
 _ALLOWED_SCHEMES = {"http", "https"}
 _ENTITY_RE = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
 _DOMAIN_RE = re.compile(r"^[a-z0-9_]+$")
+_SEP_RE = re.compile(r"[\s._\-/:]+")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 # 设备控制动作表：domain → 允许的 action（service 名与 action 同名）
 _ACTIONS_BY_DOMAIN: dict[str, frozenset[str]] = {
@@ -140,10 +143,23 @@ _SENSITIVE_DOMAINS = frozenset(
 _TIMEOUT = 10.0
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 _MAX_OUTPUT_CHARS = 4000
+_DEFAULT_LIMIT = 20
+_MAX_LIMIT = 100
+_MAX_OFFSET = 1_000_000
+_QUERY_MAX_LEN = 100
+_AREA_MAX_LEN = 80
+_DEVICE_CLASS_MAX_LEN = 64
 _CONFIRM_TTL = 120
 _HISTORY_MAX_DAYS = 31
 _LOGBOOK_MAX_DAYS = 31
 _STATISTICS_MAX_DAYS = 366
+_REGISTRY_TTL = 300.0
+_REGISTRY_FAILURE_TTL = 30.0
+_REGISTRY_WS_TIMEOUT = 2.0
+
+# base_url → (fetched_monotonic, entity_id → {entity_name, device_name, area_name})
+# None 表示最近一次读取失败（权限不足/WS 不可用），按短 TTL 缓存避免重复等待。
+_REGISTRY_CACHE: dict[str, tuple[float, dict[str, dict[str, str]] | None]] = {}
 
 _STATE_ATTRS = (
     "friendly_name",
@@ -222,7 +238,8 @@ def _configured() -> bool:
 
 
 def _make_client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False)
+    # 与 WebSocket 的 proxy=None 一致：不读取系统代理，避免凭据经过代理。
+    return httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False, trust_env=False)
 
 
 async def _request(
@@ -372,6 +389,503 @@ def _format_state(state: dict) -> str:
     return line[:300]
 
 
+def _line_text(value: object, limit: int = 80) -> str:
+    return str(value or "").replace("\r", " ").replace("\n", " ")[:limit]
+
+
+def _state_attrs(state: dict) -> dict:
+    attrs = state.get("attributes")
+    return attrs if isinstance(attrs, dict) else {}
+
+
+def _validate_text(raw: object, name: str, max_len: int) -> tuple[str, str]:
+    if raw is None:
+        return "", ""
+    if not isinstance(raw, str):
+        return "", f"参数错误：{name} 必须是字符串"
+    text = raw.strip()
+    if len(text) > max_len:
+        return "", f"参数错误：{name} 过长（最多 {max_len} 字符）"
+    return text, ""
+
+
+def _parse_int_param(
+    raw: object,
+    name: str,
+    *,
+    minimum: int,
+    maximum: int,
+    default: int,
+) -> tuple[int | None, str]:
+    if raw is None or raw == "":
+        return default, ""
+    if isinstance(raw, bool):
+        return None, f"参数错误：{name} 必须是整数"
+    if isinstance(raw, float) and not raw.is_integer():
+        return None, f"参数错误：{name} 必须是整数"
+    try:
+        value = int(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None, f"参数错误：{name} 必须是整数"
+    if not minimum <= value <= maximum:
+        return None, f"参数错误：{name} 需在 {minimum}~{maximum} 之间"
+    return value, ""
+
+
+async def _registry_command(command: str) -> object | None:
+    try:
+        result, err = await asyncio.wait_for(
+            _ws_call(command, {}), timeout=_REGISTRY_WS_TIMEOUT
+        )
+    except TimeoutError:
+        return None
+    if err:
+        return None
+    return result
+
+
+async def _fetch_registries() -> dict[str, dict[str, str]] | None:
+    """读取 HA 区域/设备/实体注册表，构建 entity_id → 名称信息映射。"""
+    areas_raw = await _registry_command("config/area_registry/list")
+    if not isinstance(areas_raw, list):
+        return None
+    devices_raw = await _registry_command("config/device_registry/list")
+    if not isinstance(devices_raw, list):
+        return None
+    entities_raw = await _registry_command("config/entity_registry/list")
+    if not isinstance(entities_raw, list):
+        return None
+
+    areas: dict[str, str] = {}
+    for item in areas_raw:
+        if not isinstance(item, dict) or not item.get("area_id"):
+            continue
+        areas[str(item["area_id"])] = _line_text(item.get("name"), 80)
+
+    devices: dict[str, dict[str, str]] = {}
+    for item in devices_raw:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        devices[str(item["id"])] = {
+            "name": _line_text(item.get("name_by_user") or item.get("name"), 80),
+            "area_name": areas.get(str(item.get("area_id") or ""), ""),
+        }
+
+    entities: dict[str, dict[str, str]] = {}
+    for item in entities_raw:
+        if not isinstance(item, dict):
+            continue
+        eid = str(item.get("entity_id") or "").strip().lower()
+        if not eid:
+            continue
+        device = devices.get(str(item.get("device_id") or ""), {})
+        area_name = areas.get(str(item.get("area_id") or ""), "") or device.get(
+            "area_name", ""
+        )
+        raw_aliases = item.get("aliases")
+        aliases = (
+            " ".join(str(alias) for alias in raw_aliases if isinstance(alias, str))
+            if isinstance(raw_aliases, list)
+            else ""
+        )
+        entities[eid] = {
+            "entity_name": _line_text(
+                item.get("name") or item.get("original_name"), 80
+            ),
+            "device_name": device.get("name", ""),
+            "area_name": area_name,
+            "aliases": _line_text(aliases, 160),
+            "hidden": "1" if item.get("hidden_by") is not None else "",
+        }
+    return entities
+
+
+async def _load_registries() -> dict[str, dict[str, str]] | None:
+    base = _base_url()
+    if not base or not _token():
+        return None
+    now = time.monotonic()
+    cached = _REGISTRY_CACHE.get(base)
+    if cached is not None:
+        fetched_at, data = cached
+        ttl = _REGISTRY_TTL if data is not None else _REGISTRY_FAILURE_TTL
+        if now - fetched_at < ttl:
+            return data
+    try:
+        data = await _fetch_registries()
+    except TimeoutError:
+        data = None
+    _REGISTRY_CACHE[base] = (time.monotonic(), data)
+    return data
+
+
+def _norm_text(value: object) -> str:
+    return " ".join(part for part in _SEP_RE.split(str(value or "").casefold()) if part)
+
+
+def _compact_text(value: object) -> str:
+    return _SEP_RE.sub("", str(value or "").casefold())
+
+
+def _query_tokens(query: str) -> list[str]:
+    return [part for part in _SEP_RE.split(query.casefold()) if part]
+
+
+def _search_fields(
+    state: dict, registries: dict[str, dict[str, str]]
+) -> tuple[str, str, str, str, str, str]:
+    eid = str(state.get("entity_id") or "").lower()
+    attrs = _state_attrs(state)
+    friendly = _line_text(attrs.get("friendly_name"), 80)
+    entry = registries.get(eid)
+    if not isinstance(entry, dict):
+        entry = {}
+    return (
+        eid,
+        friendly,
+        _line_text(entry.get("entity_name"), 80),
+        _line_text(entry.get("device_name"), 80),
+        _line_text(entry.get("area_name"), 80),
+        _line_text(entry.get("aliases"), 160),
+    )
+
+
+def _query_score(
+    state: dict,
+    registries: dict[str, dict[str, str]],
+    query_low: str,
+    tokens: list[str],
+) -> int | None:
+    fields = _search_fields(state, registries)
+    eid_low = fields[0].casefold()
+    names = [name.casefold() for name in fields[1:] if name]
+    query_norm = _norm_text(query_low)
+    query_compact = _compact_text(query_low)
+    eid_norm = _norm_text(eid_low)
+    eid_compact = _compact_text(eid_low)
+    name_norms = [(_norm_text(name), _compact_text(name)) for name in names]
+
+    def same(norm: str, compact: str) -> bool:
+        return norm == query_norm or (bool(query_compact) and compact == query_compact)
+
+    def prefix(norm: str, compact: str) -> bool:
+        return norm.startswith(query_norm) or (
+            bool(query_compact) and compact.startswith(query_compact)
+        )
+
+    def contains(norm: str, compact: str) -> bool:
+        return query_norm in norm or (bool(query_compact) and query_compact in compact)
+
+    if eid_low == query_low or same(eid_norm, eid_compact):
+        return 0
+    if any(
+        name == query_low or same(norm, compact)
+        for name, (norm, compact) in zip(names, name_norms, strict=True)
+    ):
+        return 1
+    if eid_low.startswith(query_low) or prefix(eid_norm, eid_compact):
+        return 2
+    if any(
+        name.startswith(query_low) or prefix(norm, compact)
+        for name, (norm, compact) in zip(names, name_norms, strict=True)
+    ):
+        return 3
+    if query_low in eid_low or contains(eid_norm, eid_compact):
+        return 4
+    if any(
+        query_low in name or contains(norm, compact)
+        for name, (norm, compact) in zip(names, name_norms, strict=True)
+    ):
+        return 5
+    haystack = " ".join([eid_norm, *(norm for norm, _ in name_norms)])
+    compact_haystack = _compact_text(" ".join([eid_low, *names]))
+    if tokens and (
+        all(token in haystack for token in tokens)
+        or all(
+            _compact_text(token) in compact_haystack
+            for token in tokens
+            if _compact_text(token)
+        )
+    ):
+        return 6
+    return None
+
+
+def _fuzzy_match_score(
+    state: dict,
+    registries: dict[str, dict[str, str]],
+    query: str,
+) -> int | None:
+    """直接匹配为空时的拼写容错：按分词与去分隔符形式做近似匹配。"""
+    query_tokens = _query_tokens(query)
+    if not query_tokens:
+        return None
+    fields = _search_fields(state, registries)
+    candidates: list[str] = []
+    for field in fields:
+        candidates.extend(_query_tokens(field))
+        compact = _compact_text(field)
+        if compact and (not candidates or compact not in candidates):
+            candidates.append(compact)
+    if not candidates:
+        return None
+    distinct = list(dict.fromkeys(query_tokens))
+    covered = 0
+    best_overall = 0.0
+    for token in distinct:
+        is_cjk = bool(_CJK_RE.search(token))
+        if len(token) < (2 if is_cjk else 4):
+            return None
+        threshold = 0.65 if is_cjk else 0.78
+        token_compact = _compact_text(token)
+        best = 0.0
+        for candidate in candidates:
+            ratio = SequenceMatcher(None, token, candidate).ratio()
+            if token_compact and token_compact != token:
+                ratio = max(
+                    ratio,
+                    SequenceMatcher(None, token_compact, candidate).ratio(),
+                )
+            if ratio > best:
+                best = ratio
+            if best >= 0.98:
+                break
+        if best >= threshold:
+            covered += 1
+            best_overall = max(best_overall, best)
+    if covered == 0:
+        return None
+    if len(distinct) > 1 and covered * 2 < len(distinct):
+        return None
+    return 20 + int((1.0 - best_overall) * 10)
+
+
+def _filter_states(
+    states: list[dict],
+    registries: dict[str, dict[str, str]],
+    *,
+    query: str,
+    device_class: str,
+    area_names: set[str] | None = None,
+) -> list[dict]:
+    dc_low = device_class.casefold()
+    base: list[dict] = []
+    for state in states:
+        if dc_low:
+            dc = _state_attrs(state).get("device_class")
+            if str(dc or "").casefold() != dc_low:
+                continue
+        if area_names is not None:
+            eid = str(state.get("entity_id") or "").lower()
+            entry = registries.get(eid)
+            area_name = str(entry.get("area_name") or "") if entry else ""
+            if area_name.casefold() not in area_names:
+                continue
+        base.append(state)
+    query_low = query.strip().casefold()
+    if not query_low:
+        return base
+    tokens = _query_tokens(query)
+    direct = [
+        state
+        for state in base
+        if _query_score(state, registries, query_low, tokens) is not None
+    ]
+    if direct:
+        return direct
+    return [
+        state
+        for state in base
+        if _fuzzy_match_score(state, registries, query) is not None
+    ]
+
+
+def _sort_states(
+    states: list[dict],
+    registries: dict[str, dict[str, str]],
+    query: str,
+) -> list[dict]:
+    if not query.strip():
+        return sorted(states, key=lambda st: str(st.get("entity_id") or ""))
+    query_low = query.casefold()
+    tokens = _query_tokens(query)
+
+    def key(state: dict) -> tuple[int, str]:
+        score = _query_score(state, registries, query_low, tokens)
+        if score is None:
+            score = _fuzzy_match_score(state, registries, query)
+        if score is None:
+            score = 99
+        eid = str(state.get("entity_id") or "")
+        entry = registries.get(eid.lower())
+        if entry and entry.get("hidden"):
+            score += 20
+        return (score, eid)
+
+    return sorted(states, key=key)
+
+
+def _available_areas(registries: dict[str, dict[str, str]]) -> dict[str, str]:
+    areas: dict[str, str] = {}
+    for entry in registries.values():
+        name = _line_text(entry.get("area_name"), 80)
+        if name:
+            areas.setdefault(name.casefold(), name)
+    return areas
+
+
+def _resolve_area_names(
+    query: str, registries: dict[str, dict[str, str]]
+) -> tuple[set[str], str, list[str]]:
+    areas = _available_areas(registries)
+    names = sorted(areas.values(), key=str.casefold)
+    if not names:
+        return set(), "", []
+    q_low = query.strip().casefold()
+    exact = [name for name in names if name.casefold() == q_low]
+    if exact:
+        return {name.casefold() for name in exact}, "", names
+    substring = [
+        name
+        for name in names
+        if q_low and (q_low in name.casefold() or name.casefold() in q_low)
+    ]
+    if substring:
+        return {name.casefold() for name in substring}, "", names
+    scored = sorted(
+        (
+            (SequenceMatcher(None, q_low, name.casefold()).ratio(), name)
+            for name in names
+        ),
+        key=lambda item: (-item[0], item[1].casefold()),
+    )
+    best_ratio, best_name = scored[0]
+    threshold = 0.6 if _CJK_RE.search(q_low) else 0.75
+    if q_low and best_ratio >= threshold:
+        note = f"区域「{_line_text(query, 40)}」按近似匹配到「{best_name}」"
+        return {best_name.casefold()}, note, names
+    return set(), "", names
+
+
+def _query_suggestions(
+    states: list[dict],
+    registries: dict[str, dict[str, str]],
+    query: str,
+    limit: int = 3,
+) -> list[str]:
+    query_low = query.strip().casefold()
+    if not query_low:
+        return []
+    query_compact = _compact_text(query_low)
+    scored: list[tuple[float, str, str]] = []
+    for state in states:
+        fields = _search_fields(state, registries)
+        eid = fields[0]
+        best = 0.0
+        for field in fields:
+            if not field:
+                continue
+            field_low = field.casefold()
+            if query_low in field_low or field_low in query_low:
+                best = max(best, 0.9)
+            best = max(best, SequenceMatcher(None, query_low, field_low).ratio())
+            for candidate in _query_tokens(field_low):
+                best = max(best, SequenceMatcher(None, query_low, candidate).ratio())
+            field_compact = _compact_text(field_low)
+            if query_compact and field_compact:
+                best = max(
+                    best,
+                    SequenceMatcher(None, query_compact, field_compact).ratio(),
+                )
+        if best >= 0.45:
+            scored.append((best, eid, fields[1]))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [
+        eid + (f"（{friendly}）" if friendly else "")
+        for _, eid, friendly in scored[:limit]
+    ]
+
+
+def _area_not_found_text(query: str, available: list[str]) -> str:
+    label = _line_text(query, 40)
+    if available:
+        shown = "、".join(available[:20])
+        suffix = f" 等 {len(available)} 个" if len(available) > 20 else ""
+        return f"没有匹配区域「{label}」的实体；可用区域：{shown}{suffix}。可改用 domain/query。"
+    return (
+        f"没有匹配区域「{label}」的实体"
+        "（当前实体未归属任何区域，或注册表中没有区域）；可改用 domain/query。"
+    )
+
+
+def _format_state_entry(state: dict, registries: dict[str, dict[str, str]]) -> str:
+    line = _format_state(state)
+    eid = str(state.get("entity_id") or "").lower()
+    entry = registries.get(eid)
+    if not isinstance(entry, dict):
+        return line
+    extras: list[str] = []
+    device = _line_text(entry.get("device_name"), 40)
+    area = _line_text(entry.get("area_name"), 40)
+    if device:
+        extras.append(f"设备={device}")
+    if area:
+        extras.append(f"区域={area}")
+    if entry.get("hidden"):
+        extras.append("已隐藏")
+    if extras:
+        line += "〔" + "，".join(extras) + "〕"
+    return line[:360]
+
+
+def _filter_desc(domain: str, query: str, device_class: str, area: str) -> str:
+    parts: list[str] = []
+    if domain:
+        parts.append(f"domain={domain}")
+    if query:
+        parts.append(f"query={_line_text(query, 60)}")
+    if device_class:
+        parts.append(f"device_class={device_class}")
+    if area:
+        parts.append(f"area={_line_text(area, 40)}")
+    return "，".join(parts)
+
+
+def _state_summary(states: list[dict], total: int) -> str:
+    groups: dict[str, list[dict]] = {}
+    for state in states:
+        dom = str(state.get("entity_id") or "").split(".", 1)[0]
+        groups.setdefault(dom, []).append(state)
+    domains = sorted(groups)
+    lines: list[str] = []
+    for dom in domains:
+        items = sorted(groups[dom], key=lambda st: str(st.get("entity_id") or ""))
+        examples: list[str] = []
+        for state in items[:3]:
+            eid = _line_text(state.get("entity_id") or "?", 60)
+            name = _line_text(_state_attrs(state).get("friendly_name"), 30)
+            examples.append(f"{eid}（{name}）" if name else eid)
+        lines.append(f"{dom}：{len(items)} 个，示例：{'、'.join(examples)}")
+    header = (
+        f"共 {total} 个实体，涉及 {len(domains)} 个 domain"
+        "（未指定筛选条件，仅返回摘要；用 query / domain / limit+offset 查看明细）："
+    )
+    kept = list(lines)
+    while True:
+        omitted = len(domains) - len(kept)
+        footer = (
+            f"\n…摘要过长，已截断；还有 {omitted} 个 domain 未显示，请用 domain 或 query 缩小范围。"
+            if omitted
+            else ""
+        )
+        body = header + ("\n" + "\n".join(kept) if kept else "") + footer
+        if len(body) <= _MAX_OUTPUT_CHARS:
+            return body
+        if not kept:
+            return body[: _MAX_OUTPUT_CHARS - 24] + "\n…（内容过长，已截断）"
+        kept.pop()
+
+
 def _denied_text(user_id: str) -> str | None:
     if not is_superuser(user_id):
         return "无权限：仅管理员可使用智能家居技能。"
@@ -445,17 +959,64 @@ def _time_bounds(
     return start, end, ""
 
 
-async def ha_state(entity_id: str = "", domain: str = "", user_id: str = "") -> str:
-    """查询实体当前状态；可用 domain 过滤，不传则列出全部实体。"""
+async def ha_state(
+    entity_id: str = "",
+    domain: str = "",
+    query: str = "",
+    device_class: str = "",
+    area: str = "",
+    limit: int | None = None,
+    offset: int = 0,
+    user_id: str = "",
+) -> str:
+    """查询实体当前状态；精确 entity_id、条件过滤分页，或无筛选时返回摘要。"""
     denied = _denied_text(user_id)
     if denied:
         return denied
 
     eid = (entity_id or "").strip().lower()
     dom = (domain or "").strip().lower()
+    q, err = _validate_text(query, "query", _QUERY_MAX_LEN)
+    if err:
+        return err
+    dc, err = _validate_text(device_class, "device_class", _DEVICE_CLASS_MAX_LEN)
+    if err:
+        return err
+    if dc:
+        dc = dc.lower()
+        if not _DOMAIN_RE.match(dc):
+            return "参数错误：device_class 形态不合法（形如 temperature）"
+    area_q, err = _validate_text(area, "area", _AREA_MAX_LEN)
+    if err:
+        return err
+    limit_val, err = _parse_int_param(
+        limit,
+        "limit",
+        minimum=1,
+        maximum=_MAX_LIMIT,
+        default=_DEFAULT_LIMIT,
+    )
+    if err:
+        return err
+    offset_val, err = _parse_int_param(
+        offset,
+        "offset",
+        minimum=0,
+        maximum=_MAX_OFFSET,
+        default=0,
+    )
+    if err:
+        return err
+    assert limit_val is not None and offset_val is not None
+
     if eid and dom:
         return "参数错误：entity_id 与 domain 只能二选一"
     if eid:
+        if q or dc or area_q or limit is not None or offset_val:
+            return (
+                "参数错误：entity_id 精确查询时不要再传 "
+                "query/device_class/area/limit/offset"
+            )
         err = _validate_entity_id(eid)
         if err:
             return err
@@ -465,46 +1026,192 @@ async def ha_state(entity_id: str = "", domain: str = "", user_id: str = "") -> 
         if not isinstance(data, dict):
             return "Home Assistant 返回了意外的数据"
         body = _format_state(data)
-    else:
-        if dom:
-            err = _validate_domain(dom)
-            if err:
-                return err
-        _, data, err = await _request("GET", "/api/states")
+        if len(body) > _MAX_OUTPUT_CHARS:
+            body = body[: _MAX_OUTPUT_CHARS - 32] + "\n…（状态过长，已截断）"
+        return fence_untrusted("Home Assistant 状态", body, "智能家居设备上报")
+
+    if dom:
+        err = _validate_domain(dom)
         if err:
             return err
-        if not isinstance(data, list):
-            return "Home Assistant 返回了意外的数据"
-        states = [st for st in data if isinstance(st, dict)]
-        if dom:
-            states = [
-                st
-                for st in states
-                if str(st.get("entity_id") or "").split(".", 1)[0] == dom
-            ]
-        rows = [_format_state(st) for st in states]
-        if not rows:
-            return (
-                f"Home Assistant 没有 domain 为「{dom}」的实体状态"
-                if dom
-                else "Home Assistant 当前没有实体状态"
-            )
-        scope = f"domain={dom}" if dom else "全部 domain"
-        body = (
-            f"共 {len(data)} 个实体，当前范围返回 {len(rows)} 个（{scope}）：\n"
-            + "\n".join(sorted(rows))
+    _, data, err = await _request("GET", "/api/states")
+    if err:
+        return err
+    if not isinstance(data, list):
+        return "Home Assistant 返回了意外的数据"
+    states = [st for st in data if isinstance(st, dict)]
+    if not states:
+        return (
+            f"Home Assistant 没有 domain 为「{dom}」的实体状态"
+            if dom
+            else "Home Assistant 当前没有实体状态"
         )
+    total = len(states)
+    if dom:
+        scope_states = [
+            st
+            for st in states
+            if str(st.get("entity_id") or "").split(".", 1)[0] == dom
+        ]
+        if not scope_states:
+            return f"Home Assistant 没有 domain 为「{dom}」的实体状态"
+    else:
+        scope_states = states
 
+    has_filter = bool(dom or q or dc or area_q or limit is not None or offset_val)
+    if not has_filter:
+        body = _state_summary(states, total)
+        return fence_untrusted("Home Assistant 状态", body, "智能家居设备上报")
+
+    scope_count = len(scope_states)
+    scope = f"domain={dom}" if dom else "全部 domain"
+    filters_desc = _filter_desc(dom, q, dc, area_q)
+    show_filters = bool(q or dc or area_q)
+
+    registries: dict[str, dict[str, str]] | None = None
+    registry_unavailable = False
+    area_names: set[str] | None = None
+    area_note = ""
+    if q or area_q:
+        registries = await _load_registries()
+        registry_unavailable = registries is None
+        if area_q and registries is None:
+            return (
+                "无法按区域过滤：读取 Home Assistant 区域/设备注册表失败"
+                "（令牌可能权限不足，或 WebSocket 不可用）；可改用 domain/query。"
+            )
+    registry_map = registries or {}
+    if area_q:
+        area_names, area_note, available_areas = _resolve_area_names(
+            area_q, registry_map
+        )
+        if not area_names:
+            body = (
+                f"共 {total} 个实体，当前范围返回 {scope_count} 个（{scope}）；"
+                "匹配 0 个，本次显示 0 个，剩余 0 个。"
+                f"\n筛选：{filters_desc}"
+                f"\n{_area_not_found_text(area_q, available_areas)}"
+            )
+            return fence_untrusted("Home Assistant 状态", body, "智能家居设备上报")
+    matched = _filter_states(
+        scope_states,
+        registry_map,
+        query=q,
+        device_class=dc,
+        area_names=area_names,
+    )
+    ordered = _sort_states(matched, registry_map, q)
+    matched_count = len(ordered)
+
+    def header_for(shown: int, remaining: int) -> str:
+        header = (
+            f"共 {total} 个实体，当前范围返回 {scope_count} 个（{scope}）；"
+            f"匹配 {matched_count} 个，本次显示 {shown} 个，剩余 {remaining} 个。"
+        )
+        if show_filters:
+            header += f"\n筛选：{filters_desc}"
+        if area_note:
+            header += f"\n（{area_note}）"
+        if registry_unavailable:
+            header += "\n（设备/区域注册表不可用，仅匹配 entity_id/friendly_name）"
+        return header
+
+    if not ordered:
+        body = header_for(0, 0)
+        body += "\n没有匹配的实体；可调整或去掉 query/device_class/area 条件。"
+        if q:
+            suggestions = _query_suggestions(scope_states, registry_map, q)
+            if suggestions:
+                body += "\n可能是你想找：" + "、".join(suggestions)
+            domains = sorted(
+                {str(st.get("entity_id") or "").split(".", 1)[0] for st in scope_states}
+            )
+            if domains:
+                shown_domains = "、".join(domains[:15])
+                suffix = f" 等 {len(domains)} 个" if len(domains) > 15 else ""
+                body += f"\n可用 domain：{shown_domains}{suffix}"
+        if len(body) > _MAX_OUTPUT_CHARS:
+            body = body[: _MAX_OUTPUT_CHARS - 24] + "\n…（内容过长，已截断）"
+        return fence_untrusted("Home Assistant 状态", body, "智能家居设备上报")
+
+    page = ordered[offset_val : offset_val + limit_val]
+    shown_rows = [_format_state_entry(st, registry_map) for st in page]
+    while True:
+        shown = len(shown_rows)
+        remaining = max(0, matched_count - (offset_val + shown))
+        header = header_for(shown, remaining)
+        if offset_val >= matched_count:
+            footer = (
+                f"\n（offset={offset_val} 超出匹配数量 {matched_count}，"
+                "请从 offset=0 开始。）"
+            )
+        elif remaining > 0:
+            footer = (
+                f"\n…还有 {remaining} 个未显示；可用 query/device_class/area 缩小范围，"
+                f"或 offset={offset_val + shown} 继续查看。"
+            )
+        else:
+            footer = ""
+        body = header + ("\n" + "\n".join(shown_rows) if shown_rows else "") + footer
+        if len(body) <= _MAX_OUTPUT_CHARS or not shown_rows:
+            break
+        shown_rows.pop()
     if len(body) > _MAX_OUTPUT_CHARS:
-        body = body[: _MAX_OUTPUT_CHARS - 32] + "\n…（状态过长，已截断）"
+        body = body[: _MAX_OUTPUT_CHARS - 24] + "\n…（内容过长，已截断）"
     return fence_untrusted("Home Assistant 状态", body, "智能家居设备上报")
 
 
-async def ha_capabilities(user_id: str = "") -> str:
-    """列出全部实体的能力属性，以及各 domain 的 service/字段（只读发现面）。"""
+async def ha_capabilities(
+    query: str = "",
+    domain: str = "",
+    device_class: str = "",
+    area: str = "",
+    limit: int | None = None,
+    offset: int = 0,
+    user_id: str = "",
+) -> str:
+    """列出实体的能力属性与各 domain 的 service/字段（支持筛选分页）。"""
     denied = _denied_text(user_id)
     if denied:
         return denied
+
+    dom = (domain or "").strip().lower()
+    q, err = _validate_text(query, "query", _QUERY_MAX_LEN)
+    if err:
+        return err
+    dc, err = _validate_text(device_class, "device_class", _DEVICE_CLASS_MAX_LEN)
+    if err:
+        return err
+    if dc:
+        dc = dc.lower()
+        if not _DOMAIN_RE.match(dc):
+            return "参数错误：device_class 形态不合法（形如 temperature）"
+    area_q, err = _validate_text(area, "area", _AREA_MAX_LEN)
+    if err:
+        return err
+    limit_val, err = _parse_int_param(
+        limit,
+        "limit",
+        minimum=1,
+        maximum=_MAX_LIMIT,
+        default=_DEFAULT_LIMIT,
+    )
+    if err:
+        return err
+    offset_val, err = _parse_int_param(
+        offset,
+        "offset",
+        minimum=0,
+        maximum=_MAX_OFFSET,
+        default=0,
+    )
+    if err:
+        return err
+    assert limit_val is not None and offset_val is not None
+    if dom:
+        err = _validate_domain(dom)
+        if err:
+            return err
 
     _, data, err = await _request("GET", "/api/states")
     if err:
@@ -514,31 +1221,100 @@ async def ha_capabilities(user_id: str = "") -> str:
     states = [st for st in data if isinstance(st, dict)]
     if not states:
         return "Home Assistant 当前没有实体状态"
+    total = len(states)
+    all_domains = sorted(
+        {str(st.get("entity_id") or "").split(".", 1)[0] for st in states}
+    )
+    if dom:
+        scope_states = [
+            st
+            for st in states
+            if str(st.get("entity_id") or "").split(".", 1)[0] == dom
+        ]
+        if not scope_states:
+            return (
+                f"发现 {total} 个实体，涉及 {len(all_domains)} 个 domain。\n"
+                f"Home Assistant 没有 domain 为「{dom}」的实体状态"
+            )
+    else:
+        scope_states = states
 
-    domains = sorted({str(st.get("entity_id") or "").split(".", 1)[0] for st in states})
-    supported = [domain for domain in domains if domain in _ACTIONS_BY_DOMAIN]
+    show_filters = bool(q or dc or area_q)
+    filters_desc = _filter_desc(dom, q, dc, area_q)
+    first_line = f"发现 {total} 个实体，涉及 {len(all_domains)} 个 domain。"
 
-    # 可执行动作摘要在最前面，避免实体明细把安全边界截断掉。
-    summary: list[str] = [f"发现 {len(states)} 个实体，涉及 {len(domains)} 个 domain。"]
-    for domain in domains:
-        allowed = _ACTIONS_BY_DOMAIN.get(domain, frozenset())
-        summary.append(
-            f"{domain} YunBot 可执行："
+    registries: dict[str, dict[str, str]] | None = None
+    registry_unavailable = False
+    area_names: set[str] | None = None
+    area_note = ""
+    if q or area_q:
+        registries = await _load_registries()
+        registry_unavailable = registries is None
+        if area_q and registries is None:
+            return (
+                "无法按区域过滤：读取 Home Assistant 区域/设备注册表失败"
+                "（令牌可能权限不足，或 WebSocket 不可用）；可改用 domain/query。"
+            )
+    registry_map = registries or {}
+    if area_q:
+        area_names, area_note, available_areas = _resolve_area_names(
+            area_q, registry_map
+        )
+        if not area_names:
+            body = (
+                f"{first_line}\n筛选：{filters_desc}；"
+                "匹配 0 个，本次显示 0 个，剩余 0 个。"
+                f"\n{_area_not_found_text(area_q, available_areas)}"
+            )
+            return fence_untrusted("Home Assistant 设备能力", body, "智能家居设备上报")
+    matched = _filter_states(
+        scope_states,
+        registry_map,
+        query=q,
+        device_class=dc,
+        area_names=area_names,
+    )
+    ordered = _sort_states(matched, registry_map, q)
+    matched_count = len(ordered)
+
+    if not ordered:
+        body = first_line
+        body += (
+            f"\n筛选：{filters_desc}；匹配 0 个，本次显示 0 个，剩余 0 个。"
+            if show_filters
+            else f"\n匹配 0 个，本次显示 0 个，剩余 0 个（{_filter_desc(dom, '', '', '')}）。"
+        )
+        if area_note:
+            body += f"\n（{area_note}）"
+        if registry_unavailable:
+            body += "\n（设备/区域注册表不可用，仅匹配 entity_id/friendly_name）"
+        body += "\n没有匹配的实体；可调整或去掉 query/device_class/area 条件。"
+        if q:
+            suggestions = _query_suggestions(scope_states, registry_map, q)
+            if suggestions:
+                body += "\n可能是你想找：" + "、".join(suggestions)
+        if len(body) > _MAX_OUTPUT_CHARS:
+            body = body[: _MAX_OUTPUT_CHARS - 24] + "\n…（内容过长，已截断）"
+        return fence_untrusted("Home Assistant 设备能力", body, "智能家居设备上报")
+
+    matched_domains = sorted(
+        {str(st.get("entity_id") or "").split(".", 1)[0] for st in ordered}
+    )
+    supported = [d for d in matched_domains if d in _ACTIONS_BY_DOMAIN]
+    action_lines: list[str] = []
+    for domain_name in matched_domains:
+        allowed = _ACTIONS_BY_DOMAIN.get(domain_name, frozenset())
+        action_lines.append(
+            f"{domain_name} YunBot 可执行："
             + ("、".join(sorted(allowed)) if allowed else "无（仅查询）")
         )
-    summary_body = "\n".join(summary)
-    truncated = len(summary_body) > _MAX_OUTPUT_CHARS - 128
-    if truncated:
-        summary_body = (
-            summary_body[: _MAX_OUTPUT_CHARS - 160] + "\n…（domain 摘要过长，已截断）"
-        )
 
-    detail: list[str] = []
+    service_lines: list[str] = []
     # 只为实际出现且受支持的 domain 请求 service，避免 N 个实体 => N 次请求。
-    for domain in supported:
-        _, svcs, err = await _request("GET", f"/api/services/{domain}")
+    for domain_name in supported:
+        _, svcs, err = await _request("GET", f"/api/services/{domain_name}")
         if err:
-            detail.append(f"{domain} service 发现失败：{err}")
+            service_lines.append(f"{domain_name} service 发现失败：{err}")
             continue
         if not isinstance(svcs, list):
             continue
@@ -547,13 +1323,13 @@ async def ha_capabilities(user_id: str = "") -> str:
             for s in svcs
             if isinstance(s, dict) and s.get("service")
         )
-        detail.append(f"{domain} HA service：{'、'.join(names) or '无'}")
+        service_lines.append(f"{domain_name} HA service：{'、'.join(names) or '无'}")
 
-    for st in sorted(states, key=lambda x: str(x.get("entity_id"))):
-        attrs = st.get("attributes")
-        if not isinstance(attrs, dict):
-            attrs = {}
-        cap = []
+    page = ordered[offset_val : offset_val + limit_val]
+    entity_lines: list[str] = []
+    for st in page:
+        attrs = _state_attrs(st)
+        cap: list[str] = []
         for key in _CAPABILITY_ATTRS:
             if key == "friendly_name" or key not in attrs:
                 continue
@@ -561,16 +1337,62 @@ async def ha_capabilities(user_id: str = "") -> str:
             if isinstance(value, dict | list):
                 value = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
             cap.append(f"{key}={str(value).replace(chr(10), ' ')[:120]}")
-        detail.append(_format_state(st) + ("；" + "，".join(cap) if cap else ""))
+        line = _format_state_entry(st, registry_map) + (
+            "；" + "，".join(cap) if cap else ""
+        )
+        entity_lines.append(line[:600])
 
-    body = summary_body
-    for line in detail:
-        if len(body) + 1 + len(line) > _MAX_OUTPUT_CHARS - 64:
-            truncated = True
+    shown_rows = list(entity_lines)
+    while True:
+        shown = len(shown_rows)
+        remaining = max(0, matched_count - (offset_val + shown))
+        count_line = (
+            f"匹配 {matched_count} 个实体，本次显示 {shown} 个，剩余 {remaining} 个"
+        )
+        if show_filters:
+            count_line += f"（筛选：{filters_desc}）"
+        elif dom:
+            count_line += f"（domain={dom}）"
+        count_line += "。"
+        fixed_lines = [first_line, count_line]
+        if area_note:
+            fixed_lines.append(f"（{area_note}）")
+        if registry_unavailable:
+            fixed_lines.append(
+                "（设备/区域注册表不可用，仅匹配 entity_id/friendly_name）"
+            )
+        fixed_lines.extend(action_lines)
+        fixed_lines.extend(service_lines)
+        if offset_val >= matched_count:
+            footer = (
+                f"\n…（offset={offset_val} 超出匹配数量 {matched_count}，"
+                "请从 offset=0 开始）"
+            )
+        elif remaining > 0:
+            footer = (
+                f"\n…（能力清单已截断；可执行动作摘要已保留；匹配 {matched_count} 个，"
+                f"已显示 {shown} 个，剩余 {remaining} 个；可用 query/domain 缩小范围，"
+                f"或 offset={offset_val + shown} 继续查看）"
+            )
+        else:
+            footer = ""
+        parts = list(fixed_lines)
+        if shown_rows:
+            parts.append("\n".join(shown_rows))
+        body = "\n".join(parts) + footer
+        if len(body) <= _MAX_OUTPUT_CHARS:
             break
-        body += "\n" + line
-    if truncated:
-        body += "\n…（能力清单过长，已截断；可执行动作摘要已保留）"
+        if shown_rows:
+            shown_rows.pop()
+            continue
+        if service_lines:
+            service_lines.pop()
+            continue
+        if len(action_lines) > 1:
+            action_lines.pop()
+            continue
+        body = body[: _MAX_OUTPUT_CHARS - 24] + "\n…（内容过长，已截断）"
+        break
     return fence_untrusted("Home Assistant 设备能力", body, "智能家居设备上报")
 
 
@@ -989,13 +1811,22 @@ def _action_description() -> str:
 
 _STATE_DESCRIPTION = (
     "查询 Home Assistant 实体状态（仅管理员）。"
-    "不给 entity_id 时返回全部实体的当前状态，可用 domain 过滤；"
-    "给了 entity_id 则只查那一个。历史曲线用 ha_history，设备能力用 ha_capabilities。"
+    "给了 entity_id 则只查那一个；否则可按 domain、query（不区分大小写匹配 "
+    "entity_id/friendly_name/设备名/区域名/别名，支持分词与拼写容错）、"
+    "device_class、area（支持区域名近似匹配）、limit/offset 过滤分页，"
+    "结果附带设备/区域/隐藏标记；隐藏实体排后。"
+    "无任何筛选参数时只返回各 domain 数量与示例摘要，"
+    "避免倒出上百条状态；查明细请传 query 或筛选/分页参数。"
+    "无匹配时会给候选实体与可用 domain。"
+    "历史曲线用 ha_history，设备能力用 ha_capabilities。"
 )
 
 _CAPABILITIES_DESCRIPTION = (
-    "列出 Home Assistant 全部实体的能力属性，以及各 domain 的 "
+    "列出 Home Assistant 实体的能力属性，以及各 domain 的 "
     "HA service 与 YunBot 实际可执行动作（仅管理员，只读）。"
+    "支持 domain、query（分词/拼写容错/别名匹配）、device_class、"
+    "area（区域近似匹配）过滤与 limit/offset 分页；"
+    "可执行动作摘要始终在最前面。"
 )
 
 _HISTORY_DESCRIPTION = (
@@ -1039,29 +1870,115 @@ def register_homeassistant_skills(registry: SkillRegistry) -> list[str]:
             "properties": {
                 "entity_id": {
                     "type": "string",
-                    "description": "要查询的实体，如 light.living_room；省略则列出实体",
+                    "description": "要查询的实体，如 light.living_room；省略则筛选或返回摘要",
                 },
                 "domain": {
                     "type": "string",
                     "description": "按 domain 过滤，如 light；与 entity_id 二选一",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "不区分大小写匹配 entity_id / friendly_name / 设备名 / 区域名 / 别名，支持分词与拼写容错",
+                },
+                "device_class": {
+                    "type": "string",
+                    "description": "按 state 的 device_class 过滤，如 temperature",
+                },
+                "area": {
+                    "type": "string",
+                    "description": "按 HA 区域名过滤，支持近似匹配（需 WebSocket 注册表权限）",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": _MAX_LIMIT,
+                    "description": "本次最多显示的实体数，默认 20",
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "分页偏移，默认 0",
                 },
             },
         },
         permission="superuser",
     )
     async def ha_state_skill(
-        entity_id: str = "", domain: str = "", user_id: str = ""
+        entity_id: str = "",
+        domain: str = "",
+        query: str = "",
+        device_class: str = "",
+        area: str = "",
+        limit: int | None = None,
+        offset: int = 0,
+        user_id: str = "",
     ) -> str:
-        return await ha_state(entity_id=entity_id, domain=domain, user_id=user_id)
+        return await ha_state(
+            entity_id=entity_id,
+            domain=domain,
+            query=query,
+            device_class=device_class,
+            area=area,
+            limit=limit,
+            offset=offset,
+            user_id=user_id,
+        )
 
     @registry.register(
         "ha_capabilities",
         _CAPABILITIES_DESCRIPTION,
-        {"type": "object", "properties": {}},
+        {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "不区分大小写匹配 entity_id / friendly_name / 设备名 / 区域名 / 别名，支持分词与拼写容错",
+                },
+                "domain": {
+                    "type": "string",
+                    "description": "按 domain 过滤，如 light",
+                },
+                "device_class": {
+                    "type": "string",
+                    "description": "按 state 的 device_class 过滤，如 temperature",
+                },
+                "area": {
+                    "type": "string",
+                    "description": "按 HA 区域名过滤，支持近似匹配（需 WebSocket 注册表权限）",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": _MAX_LIMIT,
+                    "description": "本次最多显示的实体数，默认 20",
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "分页偏移，默认 0",
+                },
+            },
+        },
         permission="superuser",
     )
-    async def ha_capabilities_skill(user_id: str = "") -> str:
-        return await ha_capabilities(user_id=user_id)
+    async def ha_capabilities_skill(
+        query: str = "",
+        domain: str = "",
+        device_class: str = "",
+        area: str = "",
+        limit: int | None = None,
+        offset: int = 0,
+        user_id: str = "",
+    ) -> str:
+        return await ha_capabilities(
+            query=query,
+            domain=domain,
+            device_class=device_class,
+            area=area,
+            limit=limit,
+            offset=offset,
+            user_id=user_id,
+        )
 
     @registry.register(
         "ha_history",
