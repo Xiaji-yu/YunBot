@@ -13,7 +13,11 @@ import httpx
 from agentcore.boolenv import env_flag
 from agentcore.budget import record_chat_usage, record_embedding_usage
 from agentcore.llm import providers as provider_store
-from agentcore.llm.protocols import apply_prompt_cache, get_protocol
+from agentcore.llm.protocols import (
+    apply_prompt_cache,
+    get_protocol,
+    resolve_max_tokens,
+)
 from agentcore.logging_setup import log_text
 
 logger = logging.getLogger(__name__)
@@ -44,6 +48,31 @@ def _env_nonneg_float(name: str, default: float) -> float:
         logger.warning("%s=%r 为负，回退 %.0f", name, raw, default)
         return default
     return value
+
+
+def _env_optional_positive_int(name: str) -> int | None:
+    """读一个可选正整数 env：未设置/空串返回 None；脏值/非正值告警后返回 None。"""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("%s=%r 不是整数，按未配置处理", name, raw)
+        return None
+    if value <= 0:
+        logger.warning("%s=%r 不是正整数，按未配置处理", name, raw)
+        return None
+    return value
+
+
+def _resolve_env_max_tokens(cfg: Any, max_tokens: int | None) -> tuple[int | None, str]:
+    """env 线路的 max_tokens 解析：显式调用 > LLM_MAX_TOKENS > 省略。"""
+    if max_tokens:
+        return int(max_tokens), "call"
+    if cfg.max_tokens:
+        return int(cfg.max_tokens), "env"
+    return None, "model_default"
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -205,18 +234,15 @@ class _LLMCfg:
         self.embedding_model = (os.getenv("LLM_EMBEDDING_MODEL") or "").strip() or (
             self.model
         )
-        # 空值/脏值回落默认而不是抛：本类是模块级单例（见文件末尾 _CFG），
-        # 裸 int()/float() 遇到 "LLM_MAX_TOKENS="（.env 里留空是常见形态）
-        # 会让 import 即 ValueError → bot 根本起不来（评审 M6，与 embedding/
-        # pipeline 预算解析的 try/except 兜底同一模式）
+        # 空值/脏值按未配置处理而不是抛：本类是模块级单例（见文件末尾 _CFG）。
+        # 未配置 LLM_MAX_TOKENS 时不再回退旧默认 1024——推理模型仅思维链就会
+        # 耗尽该预算，返回空正文并触发重试风暴（issue #137）。OpenAI 兼容线路
+        # 此时请求体省略 max_tokens；Anthropic 由协议层给较高保底值。
         try:
             self.temperature = float(os.getenv("LLM_TEMPERATURE", "0.7"))
         except ValueError:
             self.temperature = 0.7
-        try:
-            self.max_tokens = int(os.getenv("LLM_MAX_TOKENS", "1024"))
-        except ValueError:
-            self.max_tokens = 1024
+        self.max_tokens = _env_optional_positive_int("LLM_MAX_TOKENS")
         self.fallback_base_url = os.getenv("LLM_FALLBACK_BASE_URL", "").rstrip("/")
         self.fallback_api_key = os.getenv("LLM_FALLBACK_API_KEY", "")
         self.fallback_model = os.getenv("LLM_FALLBACK_MODEL", "")
@@ -410,7 +436,18 @@ class LLMClient:
                         default_temperature=_CFG.temperature,
                         default_max_tokens=_CFG.max_tokens,
                     )
+                    effective, source = resolve_max_tokens(
+                        provider,
+                        max_tokens,
+                        _CFG.max_tokens,
+                        protocol_default=proto.protocol_default_max_tokens,
+                    )
                     data = proto.parse(await self._post_raw(url, headers, body))
+                    if isinstance(data, dict):
+                        data["_meta"] = {
+                            "max_tokens": effective,
+                            "max_tokens_source": source,
+                        }
                     break
                 except Exception as e:
                     last_err = e
@@ -578,8 +615,10 @@ class LLMClient:
             "model": cfg.model,
             "messages": messages,
             "temperature": cfg.temperature,
-            "max_tokens": int(max_tokens) if max_tokens else cfg.max_tokens,
         }
+        effective, _ = _resolve_env_max_tokens(cfg, max_tokens)
+        if effective is not None:
+            payload["max_tokens"] = effective
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
@@ -738,6 +777,12 @@ class LLMClient:
                     )
                     await asyncio.sleep(_RETRY_BACKOFF_SECONDS)
             if data is not None:
+                if isinstance(data, dict):
+                    effective, source = _resolve_env_max_tokens(cfg, max_tokens)
+                    data["_meta"] = {
+                        "max_tokens": effective,
+                        "max_tokens_source": source,
+                    }
                 self._last_served = ModelEntry(cfg.model, cfg.base_url)
                 if idx > 0:
                     self._using_fallback = True

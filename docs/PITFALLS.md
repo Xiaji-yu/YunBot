@@ -32,8 +32,9 @@
 | 想换备用模型，改了 `.env` 没用 | provider 文件一旦存在就是权威值，`.env` 的 `LLM_*` 只在首次迁移时用 | 在 web「模型」标签里调整候选顺序：链首是主模型，其后依次是备用 |
 | 主模型被停用后，推送或恢复通知里的模型名不对 | 通知里的两个名字曾取自不同来源（同上事故） | 已修。仍不对时，以 `model_status()` / web「模型」页显示为准 |
 | TTS 报 `TTS provider 拒绝请求：HTTP 404`，随后 `TTS_SEND_FAILED` | 未单独配置 TTS 时，TTS 复用当前聊天 Provider 的地址和密钥；该服务商不提供语音接口（2026-12-11 事故，当时已 `/tts off`） | **成对**配置 `AGENT_TTS_BASE_URL` 与 `AGENT_TTS_API_KEY`，不要只改其中一个；恢复步骤见出处 |
+| 推理模型回复经常是空内容，日志反复出现 `LLM empty output ... finish_reason=length` | 旧版未配置 `LLM_MAX_TOKENS` 时默认 1024，推理模型把预算耗在 reasoning 上（issue #137，已修） | 已修：未配置时 OpenAI 兼容线路省略 `max_tokens`、Anthropic 默认 8192；空正文截断会自适应提高重试预算并记录生效值与 reasoning token。仍出现时显式调大 `LLM_MAX_TOKENS` 或给 provider 设 `max_tokens` |
 
-出处：[BACKLOG §6.24](../BACKLOG.md)、[configuration.md](configuration.md)（`LLM_FALLBACK_MODEL` 说明）、[BACKLOG §6.26](../BACKLOG.md)。
+出处：[BACKLOG §6.24](../BACKLOG.md)、[configuration.md](configuration.md)（`LLM_FALLBACK_MODEL` 说明）、[BACKLOG §6.26](../BACKLOG.md)、[issue #137](https://github.com/Xiaji-yu/YunBot/issues/137)。
 
 ## 对话、记忆与人格
 

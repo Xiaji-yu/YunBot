@@ -322,6 +322,86 @@ class TestEmptyOutputDiagnostics:
         assert reply == "补上了"
         msg = "\n".join(r.message for r in caplog.records)
         assert "finish_reason=length" in msg and "LLM_MAX_TOKENS" in msg
+        assert "max_tokens=omitted (source=unspecified)" in msg
+        assert "source=adaptive" in msg
+        assert llm.calls[0]["max_tokens"] is None
+        assert llm.calls[1]["max_tokens"] == 4096
+
+    @pytest.mark.asyncio
+    async def test_truncated_empty_logs_effective_budget_and_reasoning(self, caplog):
+        import logging as _logging
+
+        llm = FakeLLM(
+            [
+                {
+                    "choices": [
+                        {"message": {"content": ""}, "finish_reason": "length"}
+                    ],
+                    "usage": {"completion_tokens_details": {"reasoning_tokens": 2048}},
+                    "_meta": {"max_tokens": 2048, "max_tokens_source": "env"},
+                },
+                {"choices": [{"message": {"content": "ok"}}]},
+            ]
+        )
+        engine = AgentEngine(llm, SkillRegistry(), InMemoryMemoryStore())
+        with caplog.at_level(_logging.WARNING, logger="agentcore.loop.engine"):
+            assert await engine.run({"user_id": "1"}, "hi") == "ok"
+        msg = "\n".join(r.message for r in caplog.records)
+        assert "max_tokens=2048 (source=env)" in msg
+        assert "reasoning_tokens=2048" in msg
+        assert "下次重试提升 max_tokens 至 4096" in msg
+        assert llm.calls[1]["max_tokens"] == 4096
+
+    @pytest.mark.asyncio
+    async def test_repeated_length_empty_boosts_then_gives_up(self, caplog):
+        import logging as _logging
+
+        llm = FakeLLM(
+            [
+                {
+                    "choices": [
+                        {"message": {"content": ""}, "finish_reason": "length"}
+                    ],
+                    "usage": {"reasoning_tokens": 777},
+                }
+                for _ in range(3)
+            ]
+        )
+        engine = AgentEngine(llm, SkillRegistry(), InMemoryMemoryStore())
+        with caplog.at_level(_logging.WARNING, logger="agentcore.loop.engine"):
+            reply = await engine.run({"user_id": "1"}, "hi")
+        assert "空内容" in reply
+        assert [c["max_tokens"] for c in llm.calls] == [None, 4096, 8192]
+        msg = "\n".join(r.message for r in caplog.records)
+        assert "reasoning_tokens=777" in msg
+        assert "max_tokens=8192 (source=adaptive)" in msg
+
+    @pytest.mark.asyncio
+    async def test_high_budget_caps_at_adaptive_limit(self, caplog):
+        import logging as _logging
+
+        llm = FakeLLM(
+            [
+                {
+                    "choices": [
+                        {"message": {"content": ""}, "finish_reason": "length"}
+                    ],
+                    "_meta": {"max_tokens": 20000, "max_tokens_source": "env"},
+                },
+                {
+                    "choices": [
+                        {"message": {"content": ""}, "finish_reason": "length"}
+                    ],
+                },
+                {"choices": [{"message": {"content": "ok"}}]},
+            ]
+        )
+        engine = AgentEngine(llm, SkillRegistry(), InMemoryMemoryStore())
+        with caplog.at_level(_logging.WARNING, logger="agentcore.loop.engine"):
+            assert await engine.run({"user_id": "1"}, "hi") == "ok"
+        assert [c["max_tokens"] for c in llm.calls] == [None, 32768, 32768]
+        msg = "\n".join(r.message for r in caplog.records)
+        assert "已达自适应上限 32768" in msg
 
     @pytest.mark.asyncio
     async def test_repeated_empty_output_logs_error(self, caplog):
@@ -333,6 +413,7 @@ class TestEmptyOutputDiagnostics:
             reply = await engine.run({"user_id": "1"}, "hi")
         assert "空内容" in reply
         assert any(r.levelname == "ERROR" for r in caplog.records)
+        assert [c["max_tokens"] for c in llm.calls] == [None, None, None]
 
 
 # ------------------------------------------------ CGNAT / Tailscale 段

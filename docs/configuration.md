@@ -42,7 +42,7 @@ LLM_BASE_URL=https://api.stepfun.com/v1
 LLM_API_KEY=你的key
 LLM_MODEL=step-1-flash   # 代码内置默认；部署模板值见 .env.example（当前 step-3.7-flash）
 LLM_TEMPERATURE=0.7
-LLM_MAX_TOKENS=1024
+LLM_MAX_TOKENS=
 
 # 多 provider 配置文件（独立 JSON，0600；支持 openai / anthropic 两种协议）
 # 留空 = data/llm-providers.json；首次启动从下面的旧键自动迁移
@@ -85,6 +85,15 @@ AGENT_WEB_SESSION_TTL_MIN=720
   （否则任何人加一个 `X-Forwarded-For: <别人的 IP>` 就能把 2FA 失败锁定桶打到别人头上）
 - 链上出现**非法 IP**（解析不出）时 fail-closed 回落 peer；整链全可信时取最左跳
 - 登录失败桶键空间有上限（超限按最久未失败淘汰），伪造 XFF 也无法把内存撑爆
+
+**`LLM_MAX_TOKENS`（全局输出预算，可选）**：留空/未设置时，OpenAI 兼容请求体
+**不发送** `max_tokens`（交由模型/服务端决定）；Anthropic Messages 必填，使用协议
+保底值 8192。优先级：单次调用显式值 > provider 的 `max_tokens` >
+`LLM_MAX_TOKENS` > 协议默认/省略。旧版未配置时默认 1024，推理模型会把预算耗在
+reasoning 上并返回空 content（issue #137）；推理模型建议显式设置 4096 或更高，
+或在 web「模型」页给对应 provider 配 `max_tokens`。tool-loop 遇到空正文且
+`finish_reason=length` 时会把下一次重试预算自适应提高（至少 4096、上限 32768），
+并在日志记录本次生效的 `max_tokens`/来源及 reasoning token 数。
 
 **多 provider**：聊天模型配置在 `data/llm-providers.json`（见
 [features-interaction.md](features-interaction.md#运行期切换模型多-provider)），
