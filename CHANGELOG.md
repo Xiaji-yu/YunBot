@@ -3,6 +3,17 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
+## [2.0.5] - 2026-12-24
+
+### 新增
+
+- **缓存命中统计与用量展示开关**：用量账本新增缓存读/写/总输入 token 与已上报请求计数；`/usage` 在供应商上报缓存字段时显示命中率，未上报时不显示，预算与成本口径不变。Web 设置新增两个默认开启、保存即生效的开关：`AGENT_USAGE_SHOW_ROUTES` 隐藏 `/usage` 的“今日按路由”章节，`AGENT_USAGE_SHOW_CRON` 隐藏 `/status` 的定时任务摘要行。
+- **群成员管理工具**：新增 `qq_group_mute`（1–30 天）、`qq_group_unmute`、`qq_group_kick`、`qq_group_ban`、`qq_group_unban` 与两段式确认 `qq_group_confirm`；确认码 180 秒有效、一次性使用，绑定 bot/群/操作者/动作/目标。仅 SUPERUSERS 在 `ALLOWED_GROUPS` 群内且 medium 及以上可用，禁止操作 bot 自身或超级管理员；单次调用、8 秒超时，无法确认的结果返回 `uncertain` 不重试；结构化审计仅保存动作、状态与标识符，不保存昵称或正文。
+
+### 修复
+
+- **管理 QQ 命令权限回归默认级别**：`/2fa`、`/export`、`/openclaw`、`/skill`、`/skill install`、`/skill uninstall` 的 QQ 命令门禁由 `high` 调整为 `medium`，在默认 `AGENT_PERMISSION_LEVEL=medium` 下恢复可用；继续保留 superuser、群白名单与私聊限制，不改变 Agent 工具权限。
+
 ## [2.0.4] - 2026-12-24
 
 ### 新增
