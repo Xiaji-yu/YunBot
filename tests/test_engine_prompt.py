@@ -37,6 +37,7 @@ class TestPromptCacheablePrefix:
         "严格工作流：",
         "时间背景：",
         "以上工作流只规定做什么",
+        "说话方式（不改变人格设定",
         "当前在群聊中：",
         "被提及的群成员",
     ]
@@ -106,6 +107,57 @@ class TestPromptCacheablePrefix:
         assert at < prompt.find("[历史摘要]")
         assert at < prompt.find(tz.today_anchor()[:12])
         assert at < prompt.find("用户长期记忆")
+
+
+class TestHumanChatStyle:
+    """全局「说话方式」约束：让回复像真人发消息，同时不越过人格设定。"""
+
+    @staticmethod
+    def _prompt(context: dict, persona_text: str = "") -> str:
+        engine = AgentEngine(FakeLLM([]), SkillRegistry(), InMemoryMemoryStore())
+        return engine._build_system_prompt(context, persona_text=persona_text)
+
+    @pytest.mark.parametrize(
+        ("context", "scene_block"),
+        [
+            ({"user_id": "111", "group_id": "222"}, "当前在群聊中："),
+            ({"user_id": "111"}, "当前在私聊中："),
+        ],
+    )
+    def test_style_block_in_static_prefix_before_scene_block(
+        self, context, scene_block
+    ):
+        from agentcore import tz
+
+        prompt = self._prompt(context, persona_text="你是一个毒舌人格。")
+        for needle in [
+            "说话方式（不改变人格设定",
+            "以人格设定为准",
+            "像真人在发消息",
+            "好的，我来帮你",
+            "希望这能帮到你",
+            "客服收尾",
+            "不确定就直说",
+            "只是内部参考",
+            "根据记忆",
+            "二选一就选一个",
+            "别两边打圆场",
+            "不是……而是……",
+            "别急着给方案",
+            "同一个起手词",
+        ]:
+            assert needle in prompt, f"缺少说话方式约束 {needle!r}"
+
+        style_at = prompt.find("说话方式（不改变人格设定")
+        assert style_at > prompt.find("以上工作流只规定做什么")
+        assert style_at < prompt.find(scene_block)
+        assert style_at < prompt.find(tz.today_anchor()[:12])
+
+    def test_style_block_also_present_without_persona(self):
+        prompt = self._prompt({"user_id": "111"})
+        assert "说话方式（不改变人格设定" in prompt
+        assert "像真人在发消息" in prompt
+        assert "你是一个有帮助的 AI 助手" in prompt
 
 
 class TestMessageSequence:
