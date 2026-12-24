@@ -51,8 +51,7 @@ EXPECTED_COMMANDS = {
     "词云",
 }
 
-HIGH_COMMANDS = {
-    "2fa",
+MEDIUM_WRITE_COMMANDS = {
     "export",
     "skill",
     "skillinstall",
@@ -124,12 +123,20 @@ def test_all_commands_registered_with_levels(registered):
 
 
 def test_sensitive_and_read_only_classification(registered):
-    for name in HIGH_COMMANDS:
-        assert registered[name].min_level == "high", name
+    assert not any(spec.min_level == "high" for spec in registered.values())
     for name in LOW_READ_ONLY:
         assert registered[name].min_level == "low", name
         assert registered[name].read_only is True, name
-    for name in ("reboot", "update", "reset", "tts", "model", "config", "cron"):
+    for name in MEDIUM_WRITE_COMMANDS | {
+        "reboot",
+        "update",
+        "reset",
+        "tts",
+        "model",
+        "config",
+        "cron",
+        "2fa",
+    }:
         if name in registered:
             assert registered[name].min_level == "medium", name
             assert registered[name].read_only is False, name
@@ -217,7 +224,13 @@ def test_superuser_level_comes_from_env(registered, monkeypatch):
 
 @pytest.mark.parametrize(
     ("level", "name"),
-    [("low", "reboot"), ("low", "2fa"), ("low", "cron"), ("medium", "2fa")],
+    [
+        ("low", "reboot"),
+        ("low", "2fa"),
+        ("low", "cron"),
+        ("low", "export"),
+        ("low", "openclaw"),
+    ],
 )
 def test_superuser_below_required_level_is_rejected(
     registered, monkeypatch, level, name
@@ -226,13 +239,28 @@ def test_superuser_below_required_level_is_rejected(
     assert not command_levels.command_allowed(_event("10000", None), registered[name])
 
 
+def test_superuser_medium_can_get_2fa_in_private(registered, monkeypatch):
+    """2FA 只给 superuser 私聊用，不应被 high 门槛误挡（默认权限是 medium）。"""
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
+    assert registered["2fa"].min_level == command_levels.MEDIUM
+    assert command_levels.command_allowed(_event("10000", None), registered["2fa"])
+
+
+def test_former_high_commands_allowed_at_medium(registered, monkeypatch):
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
+    for name in MEDIUM_WRITE_COMMANDS - {"skill"}:
+        assert command_levels.command_allowed(_event("10000", None), registered[name])
+        assert command_levels.command_allowed(_event("10000", "456"), registered[name])
+    assert command_levels.command_allowed(_event("10000", None), registered["skill"])
+    assert not command_levels.command_allowed(
+        _event("10000", "456"), registered["skill"]
+    )
+
+
 def test_group_write_commands_follow_real_level(registered, monkeypatch):
     monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
-    assert command_levels.command_allowed(_event("10000", "456"), registered["cron"])
-    for name in ("export", "openclaw"):
-        assert not command_levels.command_allowed(
-            _event("10000", "456"), registered[name]
-        )
+    for name in ("export", "cron", "openclaw"):
+        assert command_levels.command_allowed(_event("10000", "456"), registered[name])
     monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
     for name in ("export", "cron", "openclaw"):
         assert command_levels.command_allowed(_event("10000", "456"), registered[name])
@@ -248,8 +276,8 @@ def test_group_cron_at_medium_keeps_identity_and_group_gates(registered, monkeyp
     )
 
 
-def test_private_only_commands_stay_private_at_high(registered, monkeypatch):
-    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+def test_private_only_commands_stay_private_at_medium(registered, monkeypatch):
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
     for name in ("2fa", "skill"):
         assert not command_levels.command_allowed(
             _event("10000", "456"), registered[name]
@@ -257,8 +285,8 @@ def test_private_only_commands_stay_private_at_high(registered, monkeypatch):
         assert command_levels.command_allowed(_event("10000", None), registered[name])
 
 
-def test_group_high_write_keeps_identity_and_group_gates(registered, monkeypatch):
-    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+def test_group_write_keeps_identity_and_group_gates(registered, monkeypatch):
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
     assert not command_levels.command_allowed(
         _event("20002", "456"), registered["export"]
     )

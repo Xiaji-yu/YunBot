@@ -23,7 +23,7 @@ from agentcore.scheduler.cron_admin import (
 
 from .acl import deny, is_superuser_id
 from .admin_common import _not_self_message
-from .command_levels import HIGH, MEDIUM, on_command
+from .command_levels import MEDIUM, on_command
 
 cron_cmd = on_command(
     "cron",
@@ -51,7 +51,7 @@ openclaw_cmd = on_command(
     priority=5,
     block=True,
     rule=_not_self_message,
-    min_level=HIGH,
+    min_level=MEDIUM,
     read_only=False,
 )
 

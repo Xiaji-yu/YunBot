@@ -391,13 +391,18 @@ class AnthropicProtocol(Protocol):
         message: dict[str, Any] = {"role": "assistant", "content": text}
         if tool_calls:
             message["tool_calls"] = tool_calls
+        normalized_usage = {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": prompt + completion,
+        }
+        # 缓存字段必须穿过归一化层，否则 budget 只能看到无缓存的旧口径。
+        for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+            if key in usage:
+                normalized_usage[key] = usage[key]
         return {
             "choices": [{"message": message, "finish_reason": finish}],
-            "usage": {
-                "prompt_tokens": prompt,
-                "completion_tokens": completion,
-                "total_tokens": prompt + completion,
-            },
+            "usage": normalized_usage,
         }
 
 

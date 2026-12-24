@@ -8,12 +8,13 @@ import os
 from nonebot.adapters.onebot.v11 import MessageEvent
 
 from agentcore import totp
+from agentcore.boolenv import env_bool
 from agentcore.workspace.utils import is_superuser
 
 from . import _get_driver, help_menu
 from .acl import deny, is_allowed
 from .admin_common import _not_self_message, logger
-from .command_levels import HIGH, LOW, MEDIUM, on_command
+from .command_levels import LOW, MEDIUM, on_command
 
 reset = on_command(
     "reset",
@@ -59,7 +60,7 @@ twofa_cmd = on_command(
     priority=5,
     block=True,
     rule=_not_self_message,
-    min_level=HIGH,
+    min_level=MEDIUM,
     read_only=False,
     private_only=True,
 )
@@ -197,7 +198,7 @@ def _build_status_lines() -> list[str]:
         except Exception:
             lines.append("默认人格：（读取失败）")
     scheduler = getattr(driver, "_agent_scheduler", None)
-    if scheduler is not None:
+    if env_bool("AGENT_USAGE_SHOW_CRON", True) and scheduler is not None:
         try:
             job_ids = [str(j.get("id")) for j in scheduler.jobs()]
         except Exception:
