@@ -217,7 +217,7 @@ AGENT_GROUP_ARCHIVE_BUFFER_MAX=50000     # 内存缓冲行数上限（超了丢�
 成功但不全成功为 `partial`，没有成功但有结果不确定为 `uncertain`，其余为 `failed`。一次性任务遇到
 `ok/uncertain/partial` 都会停用；`partial` 任务禁止手动整轮重跑，避免已成功目标重复收到内容。
 崩溃重启后 `sending` 按 `uncertain`、`pending` 按 `not_attempted` 处理，不自动续投。内置
-`render_text_image`、`send_markdown_file`、`send_workspace_file` 已支持 `delivery_targets`：图片只渲染
+`render_text_image`、`render_pivot_image`、`send_markdown_file`、`send_workspace_file` 已支持 `delivery_targets`：图片只渲染
 一次、文件只读取一次，再逐目标发送并汇总 `IMAGE_OK/PARTIAL/UNCERTAIN/FAILED` 或
 `FILE_OK/PARTIAL/UNCERTAIN/FAILED`。registry 仍拒绝只声明单数
 `delivery_user_id/delivery_group_id` 的未知 handler，避免产物偷偷只发第一个目标。

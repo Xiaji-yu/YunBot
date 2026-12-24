@@ -42,17 +42,21 @@ docker network ls                 # 记录现有 bridge，别撞名
 
 ### 准备宿主机文件和目录
 
+> **首次部署必查：`config.yaml` 必须是普通文件，不是目录。** 在绿联「文件管理」中请使用
+> 上传仓库自带的 `config.yaml` 或「新建文件」，不要点成「新建文件夹」。
+
 在 Compose 项目目录（例如 `/volume2/docker/yunbot`）中预先创建配置文件和持久化目录。
-`config.yaml` 必须是文件而不是目录；单文件挂载的源不存在时，Docker 可能将其创建为目录，
-导致 bot 无法启动。
-容器运行期需要持久化的 15 个运行期子目录都应预先准备好。没有 SSH 用户时，可在绿联「文件管理」
-中进入项目目录，直接新建一个名为 `config.yaml` 的空白普通文件（不要新建同名文件夹）。
+单文件挂载的源不存在时，Docker 会把它自动建成**目录**，随后 bot 启动报 `not a directory`
+（见下文「config.yaml 被 Docker 建成目录」）。容器运行期需要持久化的 15 个运行期子目录
+都应预先准备好。没有 SSH 用户时，可在绿联「文件管理」中进入项目目录，直接新建一个名为
+`config.yaml` 的空白普通文件（不要新建同名文件夹）。
 
 ```sh
 cd /volume2/docker/yunbot
 mkdir -p data/logs data/archive data/backups data/budget data/workspace data/cron data/personas data/cache data/sessions data/privacy data/skills data/kb_samples data/state data/mirror data/ssh
 touch config.yaml
 chmod 600 config.yaml
+ls -ld config.yaml    # 应显示 -rw-------（普通文件），不能是 d 开头的目录
 ```
 
 ### 纯 environment Compose 示例
@@ -65,6 +69,7 @@ chmod 600 config.yaml
 ```yaml
 services:
   db:
+    # 国内网络拉取卡住时可将下方 image 换成可选加速地址（见下文「国内网络镜像拉取卡住」）
     image: pgvector/pgvector:pg16
     restart: unless-stopped
     environment:
@@ -75,6 +80,7 @@ services:
       - pgdata:/var/lib/postgresql/data
 
   bot:
+    # 国内网络拉取卡住时可将下方 image 换成可选加速地址（见下文「国内网络镜像拉取卡住」）
     image: ghcr.io/xiaji-yu/yunbot:latest
     restart: unless-stopped
     depends_on:
@@ -88,7 +94,7 @@ services:
       LLM_MODEL: REPLACE_WITH_MODEL_NAME
       SUPERUSERS: "替换为管理员QQ号"
       ALLOWED_GROUPS: "替换为允许响应的群号"
-      ONEBOT_ONEV11_ACCESS_TOKEN: REPLACE_WITH_RANDOM_TOKEN
+      ONEBOT_V11_ACCESS_TOKEN: REPLACE_WITH_RANDOM_TOKEN
       AGENT_WEB_TOKEN: REPLACE_WITH_LONG_RANDOM_WEB_TOKEN
       AGENT_WEB_WRITE: "1"
       AGENT_WEB_ALLOW_CIDRS: "替换为允许管理Web的局域网CIDR"
@@ -102,6 +108,7 @@ services:
     ports:
       - "8080:8080"
     volumes:
+      # 宿主 config.yaml 必须是普通文件；缺失时 Docker 会建目录，导致 not a directory
       - ./config.yaml:/app/config.yaml
       - ./data/logs:/app/data/logs
       - ./data/archive:/app/data/archive
@@ -136,6 +143,69 @@ provider、MCP、2FA、nudge 配置/热点和重启通知标记从容器可写�
 如果 `data/state/llm-providers.json` 已存在且需要重新从环境变量迁移，可在容器内运行
 `python scripts/llm_config.py reset`（会先备份再重置）；也可先将该文件备份到安全位置并删除，
 然后重建 bot 容器。不要只重启容器来应用环境变量变更。
+
+### config.yaml 被 Docker 建成目录（bot 启动失败）
+
+首次部署时如果宿主项目目录里还没有 `config.yaml`，Docker 会把单文件 bind mount 的源路径
+自动创建成**目录**。此时 `db` 往往仍能正常启动，但 `bot` 启动失败，项目状态显示
+`Project launch failed 'yunbot'`，容器日志里有：
+
+```text
+Error response from daemon: failed to create task for container:
+...
+error mounting "/volume2/docker/yunbot/config.yaml" to rootfs at "/app/config.yaml":
+mount src=/volume2/docker/yunbot/config.yaml, dst=/app/config.yaml ...
+not a directory: Are you trying to mount a directory onto a file (or vice-versa)?
+Check if the specified host path exists and is the expected type
+```
+
+失败后 Docker 会把 `config.yaml` 目录留在宿主上，后续重试会持续失败，直到删掉该目录并
+重建为普通文件。停止项目后在 NAS 上执行（非空目录先移走其中内容再 `rmdir`）：
+
+```sh
+ls -ld /volume2/docker/yunbot/config.yaml    # 之前是 d（目录）
+rmdir /volume2/docker/yunbot/config.yaml     # 仅在空目录时；非空先移走内容
+touch /volume2/docker/yunbot/config.yaml
+chmod 600 /volume2/docker/yunbot/config.yaml
+```
+
+或在绿联「文件管理」中删除 `config.yaml` 目录，重新上传仓库自带的 `config.yaml`（更推荐），
+确认权限为 `600` 后在项目页重新部署。`python scripts/deploy.py docker` 也会检测这种目录并
+停下提示修复命令，不会静默继续。
+
+### 国内网络镜像拉取卡住（可选加速地址）
+
+首次部署若日志停在：
+
+```text
+Image ghcr.io/xiaji-yu/yunbot:latest [ ] Pulling 404.4s
+Image pgvector/pgvector:pg16 [ ] Pulling 404.4s
+```
+
+这里的 `404.4s` 是已等待的耗时（约 404 秒），不是 HTTP 404；通常是直连 GHCR / Docker Hub 慢或卡住，两个镜像同时下载还会争抢带宽。只替换 Compose 里的两个 `image:` 行即可验证，其余 `environment:`、挂载和数据库配置都不动：
+
+```yaml
+services:
+  db:
+    image: m.daocloud.io/docker.io/pgvector/pgvector:pg16
+
+  bot:
+    image: ghcr.nju.edu.cn/xiaji-yu/yunbot:latest
+```
+
+- 上述第三方加速地址是**可选方案**，不改变默认示例。本次检查时两者均可返回 manifest，且 `ghcr.nju.edu.cn` 的 digest 与 `ghcr.io` 一致；但第三方源可用性和信任边界会变化，使用前自行确认。
+- 第三方源不可用时，回退默认官方地址 `pgvector/pgvector:pg16` 与 `ghcr.io/xiaji-yu/yunbot:latest`。
+- Docker daemon 的 `registry-mirrors` 只影响 Docker Hub 镜像（如 `pgvector/pgvector`），**不会加速 GHCR**；配置了它，bot 镜像仍可能卡在 `ghcr.io`。
+- 另一个兜底：在有代理的电脑上先拉取官方镜像再导出，上传 NAS 后导入（绿联「导入镜像」或 `docker load -i`），Compose 继续使用官方地址：
+
+  ```sh
+  # 有代理的电脑
+  docker pull ghcr.io/xiaji-yu/yunbot:latest
+  docker pull pgvector/pgvector:pg16
+  docker save -o yunbot-images.tar ghcr.io/xiaji-yu/yunbot:latest pgvector/pgvector:pg16
+  # 上传 yunbot-images.tar 到 NAS 后
+  docker load -i yunbot-images.tar
+  ```
 
 ### 无 env 文件模式下的 Web 写入边界
 
@@ -245,8 +315,8 @@ python3 scripts/deploy.py docker          # 或 --up 直接起服务
 SUPERUSERS=你的QQ号
 ALLOWED_GROUPS=群号,另一个群号        # 空集 = 所有群都不响应（fail-closed）
 # LLM_BASE_URL / LLM_API_KEY / LLM_MODEL # 三件套，按实际供应商，各占一行
-ONEBOT_ONEV11_ACCESS_TOKEN=长随机串    # 协议端反向 WS 握手用
-ONEBOT_ONEV11_SECRET=长随机串
+ONEBOT_V11_ACCESS_TOKEN=长随机串    # 协议端反向 WS 握手用
+ONEBOT_V11_SECRET=长随机串
 NAPCAT_HTTP_URL=http://192.168.1.200:3000   # 协议端 HTTP 地址（用 NapCat 才需要）
 ```
 
@@ -384,7 +454,7 @@ ws://192.168.1.200:8080/onebot/v11/ws
 ```
 
 1. 协议端 WebUI（NapCat 默认 `http://<NAS IP>:6099`）→ 反向 WebSocket 客户端 →
-   **新增**：URL 填上面的地址，token 填 `.env` 里 `ONEBOT_ONEV11_ACCESS_TOKEN` 的值；
+   **新增**：URL 填上面的地址，token 填 `.env` 里 `ONEBOT_V11_ACCESS_TOKEN` 的值；
    无 `.env` 部署则填第 1 节 Compose `environment` 里的同名键值。
 2. **先停掉旧 bot**（`sudo docker stop <旧容器>`）：两个 bot 同时连同一协议端会都收到
    全部消息（双回复）。

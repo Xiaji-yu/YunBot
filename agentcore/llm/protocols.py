@@ -24,6 +24,10 @@ from agentcore.boolenv import env_bool
 logger = logging.getLogger(__name__)
 
 ANTHROPIC_VERSION = "2023-06-01"
+# Anthropic Messages API 的 ``max_tokens`` 是必填字段。调用方/ provider / env
+# 都没给时用这个保底值——绝不能退回旧版 1024：推理模型仅思维链就会把它耗尽，
+# 导致空正文（issue #137）。
+ANTHROPIC_DEFAULT_MAX_TOKENS = 8192
 
 # prompt cache：静态前缀命中后按折扣计价（Anthropic 读 0.1×，OpenAI 自动按前缀）。
 # 默认关——这是**计费语义**开关而非纯优化：部分自建/网关端点会拒绝未知字段
@@ -48,8 +52,33 @@ def apply_prompt_cache(body: dict) -> None:
         body.setdefault("prompt_cache_key", PROMPT_CACHE_KEY)
 
 
+def resolve_max_tokens(
+    provider,
+    max_tokens: int | None,
+    default_max_tokens: int | None,
+    *,
+    protocol_default: int | None = None,
+) -> tuple[int | None, str]:
+    """按优先级解析本次请求的 ``max_tokens``：返回 ``(值, 来源)``。
+
+    优先级：单次调用显式值 > provider.max_tokens > env 全局值 >
+    协议默认值 > 省略（由上游模型自行决定）。显式值传 0/None 视为未指定。
+    """
+    if max_tokens:
+        return int(max_tokens), "call"
+    if provider.max_tokens:
+        return int(provider.max_tokens), "provider"
+    if default_max_tokens:
+        return int(default_max_tokens), "env"
+    if protocol_default:
+        return int(protocol_default), "protocol_default"
+    return None, "model_default"
+
+
 class Protocol:
     name = ""
+    # 协议自身是否要求必填 max_tokens 的保底值（None = 可不传）
+    protocol_default_max_tokens: int | None = None
 
     def build(
         self,
@@ -59,7 +88,7 @@ class Protocol:
         max_tokens: int | None,
         *,
         default_temperature: float,
-        default_max_tokens: int,
+        default_max_tokens: int | None,
     ) -> tuple[str, dict, dict]:
         raise NotImplementedError
 
@@ -67,7 +96,7 @@ class Protocol:
         raise NotImplementedError
 
     def probe_body(
-        self, provider, *, default_max_tokens: int
+        self, provider, *, default_max_tokens: int | None
     ) -> tuple[str, dict, dict]:
         return self.build(
             provider,
@@ -100,8 +129,12 @@ class OpenAIProtocol(Protocol):
                 if provider.temperature is not None
                 else default_temperature
             ),
-            "max_tokens": int(max_tokens or provider.max_tokens or default_max_tokens),
         }
+        # OpenAI 兼容协议允许省略 max_tokens：未显式配置时不发送，避免把
+        # 推理模型的思维链预算卡死在旧默认 1024（issue #137）。
+        effective, _ = resolve_max_tokens(provider, max_tokens, default_max_tokens)
+        if effective is not None:
+            body["max_tokens"] = effective
         if tools:
             body["tools"] = tools
             body["tool_choice"] = "auto"
@@ -268,6 +301,7 @@ def _anthropic_tools(tools: list[dict] | None) -> list[dict] | None:
 
 class AnthropicProtocol(Protocol):
     name = "anthropic"
+    protocol_default_max_tokens = ANTHROPIC_DEFAULT_MAX_TOKENS
 
     def build(
         self,
@@ -282,9 +316,16 @@ class AnthropicProtocol(Protocol):
         base = provider.base_url.rstrip("/")
         url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
         system, msgs = _anthropic_messages(messages)
+        effective, _ = resolve_max_tokens(
+            provider,
+            max_tokens,
+            default_max_tokens,
+            protocol_default=ANTHROPIC_DEFAULT_MAX_TOKENS,
+        )
         body: dict[str, Any] = {
             "model": provider.model,
-            "max_tokens": int(max_tokens or provider.max_tokens or default_max_tokens),
+            # Messages API 必填；resolve_max_tokens 已用协议默认值兜底
+            "max_tokens": effective,
             "messages": msgs,
             "temperature": (
                 provider.temperature

@@ -1,7 +1,7 @@
 # YunBot
 
 ![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue)
-![Version](https://img.shields.io/badge/version-2.0.2-blue)
+![Version](https://img.shields.io/badge/version-2.0.4-blue)
 ![Status](https://img.shields.io/badge/status-stable-green)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -177,6 +177,8 @@ docker compose up -d db bot         # 首次会构建镜像（构建期即跑 im
 
 > **大陆 VPS 构建必须加那些参数**：`--network host` 是因为 docker 默认 DNS（8.8.8.8）在大陆被污染，`deb.debian.org` 会解析到 `198.18.x.x` 假 IP，apt 直接失败；`APT_MIRROR` 是因为官方 apt 源慢（实测 ffmpeg 依赖 20+ 分钟）；`PIP_INDEX_URL` 是因为 PyPI 官方源拉不动（腾讯云实测 uv 的 20MB wheel 下载 0 进度直至超时；腾讯云机器可换更快的内网源 `http://mirrors.tencentyun.com/pypi/simple`，http 形态自动设 `PIP_TRUSTED_HOST`——pip 25 对 http 源要求显式信任），它覆盖 builder 的 `pip install uv`（走 index）与两处 `uv sync`（构建层内改写 lock 副本的 wheel URL 指向镜像 + `--frozen`，版本与 hash 仍按 lock 强制）。海外 VPS 用裸 `docker build -t yunbot:local .` 即可。
 
+> **国内网络拉取卡住**：日志中的 `Image ... Pulling 404.4s` 是已耗时约 404 秒，**不是 HTTP 404**。部署绿联 NAS 或拉取已发布镜像时，可按需把 `pgvector/pgvector:pg16`、`ghcr.io/<owner>/yunbot:latest` 临时换成可选加速镜像（如 `m.daocloud.io/docker.io/pgvector/pgvector:pg16`、`ghcr.nju.edu.cn/<owner>/yunbot:latest`，可用性以实际网络为准）。Docker Hub 的 `registry-mirrors` 只影响 Docker Hub 镜像，不会加速 GHCR；第三方源不可用时回退官方地址，或本机 `docker save` 后到 NAS `docker load`。详见 [docs/deploy-nas.md](docs/deploy-nas.md) 的「国内网络镜像拉取卡住」。
+
 镜像刻意做进四件容易被忽略的能力（缺任何一件都是**静默降级**，不报错只是功能消失）：
 ffmpeg（点歌 / TTS silk 转码）、PG 16 版 `pg_dump`（备份完整保真；Debian 自带的是 15，与服务端 16 不匹配会被拒）、
 `tzdata` + `TZ=Asia/Shanghai`（默认 UTC 会让时效锚点差一天）、中文字体
@@ -233,8 +235,8 @@ B 步的 `os.execve` 只带启动时抓的出生环境快照，不会重读文�
 |---|---|
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | 对话与判定的模型端点（OpenAI 兼容，不绑死供应商）；多 provider 配置（`data/llm-providers.json`，OpenAI / Anthropic 双协议，web 可配 key 但只写不回显）+ `/model` 运行期切主。**这三键只在首次启动当种子**：`data/llm-providers.json` 生成后以它为准，改 `.env` 不再生效（启动会告警；换模型走 web「模型」标签或 `/model`，要用 `.env` 覆盖则备份并删掉那个文件后重启） |
 | `DATABASE_URL` | PostgreSQL + pgvector；留空 = 内存模式（重启清零，仅适合试跑） |
-| `SUPERUSERS` / `ALLOWED_GROUPS` | `SUPERUSERS` 是管理权限身份；`ALLOWED_GROUPS` 是群白名单。superuser 私聊可用且不受群白名单限制，群内只允许白名单群；普通群成员在白名单群内可进入 agent，但仅可用 public low 只读技能与 low 只读 QQ 命令。普通用户私聊、非白名单群仍不可用，黑名单静默。**留空 = 无**（fail-closed：管理面/群聊不可用），详见[工具与权限](docs/features-skills.md) |
-| `ONEBOT_ONEV11_ACCESS_TOKEN` | 协议端启用鉴权时必填 |
+| `SUPERUSERS` / `ALLOWED_GROUPS` | `SUPERUSERS` 是管理权限身份；`ALLOWED_GROUPS` 是群白名单。superuser 私聊可用且不受群白名单限制，群内只允许白名单群；普通群成员在白名单群内可进入 agent，默认仅可用 public low 只读技能与 low 只读 QQ 命令（显式允许普通群员的 `render_text_image`、`render_pivot_image` 除外）。普通用户私聊、非白名单群仍不可用，黑名单静默。**留空 = 无**（fail-closed：管理面/群聊不可用），详见[工具与权限](docs/features-skills.md) |
+| `ONEBOT_V11_ACCESS_TOKEN` | 协议端启用鉴权时必填 |
 
 ### 选配
 

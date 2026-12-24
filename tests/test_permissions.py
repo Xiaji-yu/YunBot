@@ -78,6 +78,32 @@ async def test_guest_public_prompt_is_read_only_and_group_visible(monkeypatch):
     }
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_mode", ["none", "raise"])
+async def test_write_skill_unknown_result_is_not_replayed(failure_mode):
+    """M2：None/异常都是副作用结果不确定，必须进入引擎的 uncertain 熔断。"""
+    reg = SkillRegistry(PermissionChecker(superusers={"111"}))
+    calls = []
+
+    async def handler():
+        calls.append(1)
+        if failure_mode == "raise":
+            raise RuntimeError("synthetic failure")
+        return None
+
+    reg.register(
+        "synthetic_write",
+        "合成写工具",
+        {"type": "object", "properties": {}},
+        permission="superuser",
+    )(handler)
+
+    result = await reg.execute("synthetic_write", user_id="111")
+
+    assert result.startswith("uncertain:")
+    assert len(calls) == 1
+
+
 def test_config_yaml_has_no_permissions_section():
     """P0 回归锁：config.yaml 不再提供 skills.permissions 段。
 

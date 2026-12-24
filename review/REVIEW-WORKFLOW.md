@@ -230,6 +230,7 @@ FAIL 不得归档。该脚本机械检查：索引覆盖与链接、产物位置
 | [REVIEW-c24a808..410762e.md](REVIEW-c24a808..410762e.md) | c24a808..410762e | 无 H；M×11 + L×9；runner 门禁/停机预算/健康门禁需修改 |
 | [REVIEW-410762e..workdir.md](REVIEW-410762e..workdir.md) | 410762e..workdir（未提交） | H1（畸形 probe 放行破坏性迁移）+ M×6 + L×4；阻断合入 |
 | [REVIEW-full-2.0.0.md](REVIEW-full-2.0.0.md) | v1.9.6..272c802（2.0.0 全量） | H2（repo_read 秘密目录、fetch_url rebinding）+ M×15 + L×11；阻断发布 |
+| [REVIEW-272c802..25cf3de.md](REVIEW-272c802..25cf3de.md) | 272c802..25cf3de（2.0.1 增量） | 无 H；M×3（回滚账本/副作用重放/测试门禁）+ L×1；排除崩溃文件后 5916 passed，但完整套件非零退出，阻断归档 |
 
 ### 9.1 修复记录索引
 
@@ -238,6 +239,7 @@ FAIL 不得归档。该脚本机械检查：索引覆盖与链接、产物位置
 | 修复记录 | 对应评审 | 结论/状态 |
 |---|---|---|
 | [FIX-full-2.0.0.md](FIX-full-2.0.0.md) | [REVIEW-full-2.0.0.md](REVIEW-full-2.0.0.md) | H2/M15/L11 共 28 项全部处置；PG 198 passed（显式 scratch 容器隔离）；2.0.1 最终全量 5728 passed / 86.36%；真实 CI 状态见 GitHub |
+| [FIX-272c802..25cf3de.md](FIX-272c802..25cf3de.md) | [REVIEW-272c802..25cf3de.md](REVIEW-272c802..25cf3de.md) | M1–M3/L1 已处置；完整 pytest 5935 passed / 124 skipped / 1 xfailed；eval 20 PASS / 1 XFAIL |
 | [FIX-410762e..workdir.md](FIX-410762e..workdir.md) | [REVIEW-410762e..workdir.md](REVIEW-410762e..workdir.md) | H1 + M1–M6 + L1–L4 已处置；定向 257 passed / PG 186 passed / 全量 5344 passed |
 | [FIX-workdir-20261215.md](FIX-workdir-20261215.md) | [REVIEW-workdir-20261215.md](REVIEW-workdir-20261215.md) | M1–M4 + L1–L8 全部处置；图表变异 7/7；CI 未跑 |
 | [FIX-web-mobile-full-settings.md](FIX-web-mobile-full-settings.md) | 用户指派功能变更 | 已交付；移动端 + 213 env/36 yaml 可写 + 护栏；真机手工验收未做 |

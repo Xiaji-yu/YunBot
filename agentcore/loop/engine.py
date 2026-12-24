@@ -78,6 +78,46 @@ _FINAL_ANSWER_NUDGE = (
 # 主动联系（generate_proactive）的输出预算下限：推理型模型会把 max_tokens 整个
 # 耗在思维链上，正文长度上限不能直接当输出预算用（实测见该方法内注释）。
 _PROACTIVE_MIN_OUTPUT_TOKENS = 512
+# tool-loop 空正文且 finish_reason=length 时的自适应重试预算：至少提到 4096，
+# 后续翻倍，硬上限 32768；到顶后不再提升，仍受 max_empty_turns 次数上限约束。
+_EMPTY_RETRY_MIN_MAX_TOKENS = 4096
+_EMPTY_RETRY_MAX_MAX_TOKENS = 32768
+
+
+def _reasoning_tokens(response: Any) -> int | None:
+    """从 usage 提取推理 token 数（兼容两类上游字段），没有则返回 None。"""
+    if not isinstance(response, dict):
+        return None
+    usage = response.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    details = usage.get("completion_tokens_details")
+    raw = details.get("reasoning_tokens") if isinstance(details, dict) else None
+    if raw is None:
+        raw = usage.get("reasoning_tokens")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    return int(raw)
+
+
+def _empty_output_budget(
+    response: Any, retry_max_tokens: int | None
+) -> tuple[Any, str]:
+    """返回本次响应的实际 max_tokens（未知为 None）及带来源的日志描述。"""
+    meta = response.get("_meta") if isinstance(response, dict) else None
+    if isinstance(meta, dict) and "max_tokens" in meta:
+        effective = meta.get("max_tokens")
+        source = str(meta.get("max_tokens_source") or "unspecified")
+    elif retry_max_tokens is not None:
+        effective = retry_max_tokens
+        source = "adaptive"
+    else:
+        effective = None
+        source = "unspecified"
+    shown = effective if effective is not None else "omitted"
+    return effective, f"max_tokens={shown} (source={source})"
+
+
 # skill done 的错误态判定（REVIEW-6745556..d730827 M-线2）：只认 registry/engine
 # 生成的**固定模板**——这些是真正的调用层错误，且内容是结构性信息（技能名/参数名），
 # 落日志无隐私面。handler 正常返回的 "Error: …" 文案（calc 等技能约定错误、
@@ -2191,6 +2231,8 @@ class AgentEngine:
         """
         empty_turns = 0
         max_empty_turns = 2
+        # 空正文截断后的自适应输出预算；None = 沿用配置/协议默认
+        retry_max_tokens: int | None = None
         denied_skills: set[str] = (
             set()
         )  # 本轮 tool-loop 已确认无权限的技能（每次 run 重建，非跨会话）
@@ -2274,8 +2316,13 @@ class AgentEngine:
                     "budget: hard gate reservation denied at step %s, aborting", step
                 )
                 return await _abort_turn(session_id, reason)
+            chat_kwargs: dict[str, Any] = {"tools": active_schemas}
+            # 只在自适应提升后显式传 max_tokens：首次调用保持不传，兼容只接受
+            # (messages, tools) 的历史 fake/包装实现。
+            if retry_max_tokens is not None:
+                chat_kwargs["max_tokens"] = retry_max_tokens
             try:
-                response = await self.llm.chat(messages, tools=active_schemas)
+                response = await self.llm.chat(messages, **chat_kwargs)
             except Exception:
                 logger.exception(
                     "LLM call failed at step %s (%s)",
@@ -2751,24 +2798,60 @@ class AgentEngine:
             empty_turns += 1
             # 注意：finish_reason 在 choice 上，不在 message 里
             finish = choices[0].get("finish_reason")
+            effective, budget_desc = _empty_output_budget(response, retry_max_tokens)
+            reasoning = _reasoning_tokens(response)
+            reasoning_desc = (
+                f", reasoning_tokens={reasoning}" if reasoning is not None else ""
+            )
             if empty_turns > max_empty_turns:
                 logger.error(
-                    "LLM kept returning empty output (finish_reason=%s, steps=%s); giving up",
+                    "LLM kept returning empty output (%s, finish_reason=%s, steps=%s%s); giving up",
+                    budget_desc,
                     finish,
                     step,
+                    reasoning_desc,
                 )
                 return await _abort_turn(
                     session_id, "（LLM 返回空内容，请换个方式提问）"
                 )
-            logger.warning(
-                "LLM empty output at step %s (finish_reason=%s), retrying (%s/%s)%s",
-                step,
-                finish,
-                empty_turns,
-                max_empty_turns,
+            boost_desc = ""
+            if finish == "length":
+                base = retry_max_tokens if retry_max_tokens is not None else 0
+                if (
+                    retry_max_tokens is None
+                    and isinstance(effective, (int, float))
+                    and not isinstance(effective, bool)
+                    and effective > 0
+                ):
+                    base = int(effective)
+                next_budget = min(
+                    max(_EMPTY_RETRY_MIN_MAX_TOKENS, base * 2),
+                    _EMPTY_RETRY_MAX_MAX_TOKENS,
+                )
+                if next_budget > base:
+                    retry_max_tokens = next_budget
+                    boost_desc = (
+                        f"；下次重试提升 max_tokens 至 {next_budget} (source=adaptive)"
+                    )
+                else:
+                    boost_desc = (
+                        f"；max_tokens 已达自适应上限 {_EMPTY_RETRY_MAX_MAX_TOKENS}"
+                        f"（当前 {base}），不再提升"
+                    )
+            length_hint = (
                 "；输出被 max_tokens 截断，建议调大 LLM_MAX_TOKENS"
                 if finish == "length"
-                else "",
+                else ""
+            )
+            logger.warning(
+                "LLM empty output at step %s (finish_reason=%s, %s%s), retrying (%s/%s)%s",
+                step,
+                finish,
+                budget_desc,
+                reasoning_desc,
+                empty_turns,
+                max_empty_turns,
+                f"{boost_desc}{length_hint}",
             )
             messages.append(
                 {

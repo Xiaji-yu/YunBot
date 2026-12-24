@@ -6,6 +6,7 @@
 import logging
 import os
 import stat
+import sys
 from pathlib import Path
 
 import agentcore.logging_setup as mod
@@ -235,12 +236,7 @@ class TestLoguruBridge:
     def test_bridge_failure_does_not_raise(self, monkeypatch, caplog):
         """桥接失败只告警——它是增益，不能影响 bot 启动。"""
 
-        def _boom():
-            raise RuntimeError("no loguru")
-
-        monkeypatch.setattr(
-            "builtins.__import__", lambda *a, **k: (_ for _ in ()).throw(_boom())
-        )
+        monkeypatch.setitem(sys.modules, "loguru", None)
         with caplog.at_level(logging.WARNING, logger="agentcore.logging_setup"):
             assert mod.bridge_loguru(logging.NullHandler()) is False
         assert "loguru 日志桥接失败" in caplog.text
