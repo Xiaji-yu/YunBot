@@ -19,7 +19,7 @@
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | OpenAI 兼容端点与模型（不绑死供应商） |
 | `DATABASE_URL` | PostgreSQL + pgvector；留空 = 内存模式（重启清零，仅适合试跑） |
 | `SUPERUSERS` / `ALLOWED_GROUPS` | 管理员与允许响应的群；**留空 = 无**（fail-closed：管理面/群聊不可用） |
-| `ONEBOT_ONEV11_ACCESS_TOKEN` | 协议端启用鉴权时必填 |
+| `ONEBOT_V11_ACCESS_TOKEN` | 协议端启用鉴权时必填 |
 
 ### 选配项去向
 
@@ -157,8 +157,16 @@ NoneBot 作为 WS 服务端监听，协议端主动连过来。
   DRIVER=nonebot.drivers.fastapi
   HOST=0.0.0.0
   PORT=8080
-  ONEBOT_ONEV11_ACCESS_TOKEN=123456
+  ONEBOT_V11_ACCESS_TOKEN=123456
   ```
+
+NoneBot 锁定版本实际读取的键名是 `ONEBOT_V11_ACCESS_TOKEN` / `ONEBOT_V11_SECRET`
+（适配器字段别名为 `onebot_v11_access_token` / `onebot_v11_secret`）。旧模板中的
+`ONEBOT_ONEV11_ACCESS_TOKEN` / `ONEBOT_ONEV11_SECRET` 不会被 NoneBot 读取；`bot.py`
+仅在启动时兼容映射旧键到新键并打印 WARNING，避免已有部署静默变成无鉴权。若新旧键
+同时存在，**新键优先**；请把 `.env` 或 Compose 中的旧键改名为新键后重建/重启，并
+从配置里删除旧键。`ONEBOT_V11_SECRET` 只在协议端启用 HTTP 回调签名校验时需要，同样
+必须与协议端保持一致。
 
 ## 数据库｜**必配**（生产；留空 = 内存降级）
 

@@ -88,7 +88,7 @@ services:
       LLM_MODEL: REPLACE_WITH_MODEL_NAME
       SUPERUSERS: "替换为管理员QQ号"
       ALLOWED_GROUPS: "替换为允许响应的群号"
-      ONEBOT_ONEV11_ACCESS_TOKEN: REPLACE_WITH_RANDOM_TOKEN
+      ONEBOT_V11_ACCESS_TOKEN: REPLACE_WITH_RANDOM_TOKEN
       AGENT_WEB_TOKEN: REPLACE_WITH_LONG_RANDOM_WEB_TOKEN
       AGENT_WEB_WRITE: "1"
       AGENT_WEB_ALLOW_CIDRS: "替换为允许管理Web的局域网CIDR"
@@ -245,8 +245,8 @@ python3 scripts/deploy.py docker          # 或 --up 直接起服务
 SUPERUSERS=你的QQ号
 ALLOWED_GROUPS=群号,另一个群号        # 空集 = 所有群都不响应（fail-closed）
 # LLM_BASE_URL / LLM_API_KEY / LLM_MODEL # 三件套，按实际供应商，各占一行
-ONEBOT_ONEV11_ACCESS_TOKEN=长随机串    # 协议端反向 WS 握手用
-ONEBOT_ONEV11_SECRET=长随机串
+ONEBOT_V11_ACCESS_TOKEN=长随机串    # 协议端反向 WS 握手用
+ONEBOT_V11_SECRET=长随机串
 NAPCAT_HTTP_URL=http://192.168.1.200:3000   # 协议端 HTTP 地址（用 NapCat 才需要）
 ```
 
@@ -384,7 +384,7 @@ ws://192.168.1.200:8080/onebot/v11/ws
 ```
 
 1. 协议端 WebUI（NapCat 默认 `http://<NAS IP>:6099`）→ 反向 WebSocket 客户端 →
-   **新增**：URL 填上面的地址，token 填 `.env` 里 `ONEBOT_ONEV11_ACCESS_TOKEN` 的值；
+   **新增**：URL 填上面的地址，token 填 `.env` 里 `ONEBOT_V11_ACCESS_TOKEN` 的值；
    无 `.env` 部署则填第 1 节 Compose `environment` 里的同名键值。
 2. **先停掉旧 bot**（`sudo docker stop <旧容器>`）：两个 bot 同时连同一协议端会都收到
    全部消息（双回复）。
