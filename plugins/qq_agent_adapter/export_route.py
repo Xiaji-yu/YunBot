@@ -21,7 +21,7 @@ from agentcore.skills.file_sender import (
 
 from . import _get_driver
 from .acl import deny, is_allowed, is_superuser_id
-from .command_levels import HIGH, on_command
+from .command_levels import MEDIUM, on_command
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +40,7 @@ export_cmd = on_command(
     priority=5,
     block=True,
     rule=_not_self_message,
-    min_level=HIGH,
+    min_level=MEDIUM,
     read_only=False,
 )
 

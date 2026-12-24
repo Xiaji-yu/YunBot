@@ -42,7 +42,7 @@
   技能均不可用。
   非白名单群仍不响应，不存在普通用户白名单。
   superuser 群内按 `AGENT_PERMISSION_LEVEL` 的真实级别放行，high 档可使用
-  high 写/执行技能与命令，low 档纯只读；
+  high 专属写/执行技能，QQ 写命令从 medium 档起可用，low 档纯只读；
   详见[工具与权限](features-skills.md)「入口、群白名单与三道门禁」
   （防抖合并/图片记忆等特性在群里同样受此限制，见「消息防抖」一节）
 - **用户黑名单**：在 `.env` 中设置 `BLOCKED_USERS=123456,234567`（逗号分隔 QQ 号），
@@ -56,9 +56,10 @@
   命令、写命令与私聊命令一律拒绝（黑名单静默）。
   superuser 私聊按 `AGENT_PERMISSION_LEVEL`，群内必须命中 `ALLOWED_GROUPS`；
   `ALLOWED_GROUPS` 是群白名单，不是用户白名单。
-  superuser 群内按 `AGENT_PERMISSION_LEVEL` 的真实级别放行；high 档可使用
-  high 写/执行命令，low 为纯只读。`/2fa` 与 `/skill` 因涉及滚动码泄露与
-  任意技能安装，仍明确限定 superuser 私聊。
+  superuser 群内按 `AGENT_PERMISSION_LEVEL` 的真实级别放行；QQ 写/执行命令
+  统一为 medium 档，low 为纯只读。Agent 工具的 high 专属能力（如 `run_shell`）
+  不随 QQ 命令级别变化。`/2fa` 与 `/skill` 因涉及滚动码泄露与任意技能安装，
+  仍明确限定 superuser 私聊。
 - **管理指令**：`/help`（发「帮助」/ `/aihelp` 同效，返回图片版指令菜单）、`/reset`、`/status`、
   `/skills`、`/kb`、`/usage`、`/push`、`/growth`、`/model`、`/reboot`、`/export`，以及 skill 管理命令
   `/skill catalog|install|list|uninstall|info`

@@ -440,6 +440,31 @@ class TestStatusLines:
         assert "test-model-x" in joined
         assert "2 个" in joined
 
+    @pytest.mark.parametrize("shown", [True, False])
+    def test_cron_summary_toggle(self, monkeypatch, shown):
+        """默认显示定时任务行；Web 关闭后 /status 不再展示。"""
+        import importlib as _il
+
+        admin = _il.import_module("plugins.qq_agent_adapter.admin")
+
+        class FakeScheduler:
+            def jobs(self):
+                return [{"id": "j1"}]
+
+        class FakeDriver:
+            _agent_memory = None
+            _agent_engine = None
+            _agent_persona_manager = None
+            _agent_scheduler = FakeScheduler()
+
+        monkeypatch.setattr(
+            _admin_domain("general"), "_get_driver", lambda: FakeDriver()
+        )
+        monkeypatch.setenv("AGENT_USAGE_SHOW_CRON", "1" if shown else "0")
+        assert ("定时任务：" in "\n".join(admin._build_status_lines())) is shown
+        monkeypatch.setenv("AGENT_USAGE_SHOW_CRON", "0" if shown else "1")
+        assert ("定时任务：" in "\n".join(admin._build_status_lines())) is not shown
+
     def test_model_line_falls_back_to_env(self, monkeypatch):
         """客户端取不到时回落 env——不因为取不到就把模型行弄丢。"""
         import importlib as _il
