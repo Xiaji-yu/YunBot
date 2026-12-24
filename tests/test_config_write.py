@@ -34,6 +34,20 @@ class TestValidateValue:
         _, v, ft = cw.validate_value("AGENT_BUDGET_DAILY_TOKENS", "0")
         assert v == 0 and ft == "0"
 
+    def test_llm_max_tokens_empty_allowed_and_min_is_one(self):
+        spec = cw.WRITABLE["LLM_MAX_TOKENS"]
+        assert cw.can_clear(spec) is True
+        _, normalized, file_text = cw.validate_value("LLM_MAX_TOKENS", "")
+        assert normalized == "" and file_text == ""
+        _, cleared, cleared_text = cw.validate_value(
+            "LLM_MAX_TOKENS", "", allow_empty=True
+        )
+        assert cleared == "" and cleared_text == ""
+        with pytest.raises(cw.ValueValidationError, match="int_below_min"):
+            cw.validate_value("LLM_MAX_TOKENS", "0")
+        _, normalized, file_text = cw.validate_value("LLM_MAX_TOKENS", "4096")
+        assert normalized == 4096 and file_text == "4096"
+
     def test_csv_limits(self):
         _, items, ft = cw.validate_value("AGENT_WAKE_WORDS", " 云崽 , 小助手 ")
         assert items == ["云崽", "小助手"] and ft == "云崽,小助手"
@@ -198,6 +212,22 @@ class TestApplyAndMask:
         """LLM_MODEL 的条目语法错误要原样到管理员，而不是裸 ValueError。"""
         with pytest.raises(cw.ValueValidationError, match="bad_model_spec"):
             cw.validate_value("LLM_MODEL", "m@ftp://x")
+
+    def test_llm_max_tokens_empty_write_persists_blank_value(
+        self, tmp_path, monkeypatch
+    ):
+        envf = tmp_path / ".env"
+        envf.write_text("LLM_MAX_TOKENS=2048\n", encoding="utf-8")
+        monkeypatch.setenv("AGENT_ENV_FILE", str(envf))
+        monkeypatch.setenv("AGENT_WEB_BACKUP_DIR", str(tmp_path / "bk"))
+        monkeypatch.setenv("LLM_MAX_TOKENS", "2048")
+        spec, normalized, file_text = cw.validate_value("LLM_MAX_TOKENS", "")
+        result = cw.write_env_key(spec, file_text)
+        assert result.old == "2048" and result.new == ""
+        assert envf.read_text(encoding="utf-8") == "LLM_MAX_TOKENS=\n"
+        assert cw.verify_env(envf, "LLM_MAX_TOKENS", "")
+        cw.apply_runtime(spec, normalized, file_text)
+        assert os.environ["LLM_MAX_TOKENS"] == ""
 
     def test_secret_specs_are_writable_but_masked(self):
         from plugins.qq_agent_adapter.settings_spec import ENV_SPECS

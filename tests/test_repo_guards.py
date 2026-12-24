@@ -785,6 +785,10 @@ class TestDocumentationDriftGuards:
             f"危险键（{danger_count} 个，`settings_spec._DANGER` 集中映射表）"
             in interaction
         )
+        for rel in ("README.md", "docs/configuration.md", "docs/operations.md"):
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            assert f"{len(ENV_SPECS)} 个键" in text, f"{rel} 的 .env 键数已漂移"
+            assert f"{len(YAML_SPECS)} 个标量" in text, f"{rel} 的 YAML 计数已漂移"
 
     def test_docker_runtime_dir_count_matches_manifest(self):
         from scripts.deploy import DOCKER_DATA_DIRS

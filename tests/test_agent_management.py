@@ -9,8 +9,10 @@ import asyncio
 import inspect
 import json
 import logging
+import re
 
 import pytest
+from nonebot.adapters.onebot.v11 import ActionFailed
 
 from agentcore.docs import fetch
 from plugins.qq_agent_adapter import agent_management as am
@@ -30,6 +32,10 @@ class FakeBot:
         zone_error: Exception | None = None,
         file_list_error: Exception | None = None,
         root_files: dict | None = None,
+        private_error: Exception | None = None,
+        group_action_error: Exception | None = None,
+        group_action_response: object = None,
+        group_action_delay: float = 0.0,
     ) -> None:
         self.self_id = self_id
         self.messages = messages or {}
@@ -40,21 +46,27 @@ class FakeBot:
         self.zone_error = zone_error
         self.file_list_error = file_list_error
         self.root_files = root_files or {"files": [], "folders": []}
+        self.private_error = private_error
+        self.group_action_error = group_action_error
+        self.group_action_response = group_action_response
+        self.group_action_delay = group_action_delay
         self.calls: list[tuple[str, dict]] = []
 
     async def call_api(self, api: str, **kwargs):
         self.calls.append((api, kwargs))
+        if api == "send_private_msg":
+            if self.private_error is not None:
+                raise self.private_error
+            return None
+        if api in {"set_group_ban", "set_group_kick"}:
+            if self.group_action_delay:
+                await asyncio.sleep(self.group_action_delay)
+            if self.group_action_error is not None:
+                raise self.group_action_error
+            return self.group_action_response
         if api == "delete_msg":
             if self.delete_error is not None:
                 raise self.delete_error
-            return {"status": "ok"}
-        if api in {
-            "set_group_mute",
-            "set_group_unmute",
-            "set_group_kick",
-            "set_group_ban",
-            "set_group_unban",
-        }:
             return {"status": "ok"}
         if api == "get_msg":
             if self.get_msg_error is not None:
@@ -90,6 +102,7 @@ class FakeBot:
 def _isolate_management(monkeypatch, tmp_path):
     # 不依赖开发者机器上的 ALLOWED_GROUPS / SUPERUSERS / 工作区配置。
     monkeypatch.setattr(am.acl, "ALLOWED_GROUPS", {"555", "666"})
+    monkeypatch.setattr(am.acl, "BLOCKED_USERS", set())
     monkeypatch.setattr(am.acl, "_get_superusers", lambda: {"900"})
     monkeypatch.setenv("WORKSPACE_DIR", str(tmp_path / "workspace"))
     monkeypatch.setenv("AGENT_DOC_DIR", str(tmp_path / "docs"))
@@ -116,6 +129,69 @@ def _context(bot: FakeBot, *, user: str = "700", group: str | None = "555"):
         bot=bot,
         privilege="medium",
     )
+
+
+class FakeMessageEvent:
+    def __init__(
+        self,
+        text: str,
+        *,
+        user: str = "900",
+        group: str | None = "555",
+        self_id: str = "10001",
+    ) -> None:
+        self.self_id = self_id
+        self.group_id = group
+        self._text = text
+        self._user = user
+
+    def get_user_id(self) -> str:
+        return self._user
+
+    def get_message(self) -> str:
+        return self._text
+
+
+def _admin_confirm_event(
+    bot: FakeBot,
+    code: str,
+    *,
+    user: str = "900",
+    group: str | None = "555",
+    self_id: str | None = None,
+) -> FakeMessageEvent:
+    return FakeMessageEvent(
+        f"确认群管理 {code}",
+        user=user,
+        group=group,
+        self_id=bot.self_id if self_id is None else self_id,
+    )
+
+
+def _private_confirmation_codes(bot: FakeBot) -> list[str]:
+    codes = []
+    for api, kwargs in bot.calls:
+        if api != "send_private_msg":
+            continue
+        match = re.search(r"确认群管理\s+([0-9A-F]{8})", str(kwargs.get("message", "")))
+        if match:
+            codes.append(match.group(1))
+    return codes
+
+
+def _private_confirmation_code(bot: FakeBot) -> str:
+    codes = _private_confirmation_codes(bot)
+    if not codes:
+        raise AssertionError(f"no private confirmation code sent: {bot.calls!r}")
+    return codes[-1]
+
+
+def _group_action_calls(bot: FakeBot) -> list[tuple[str, dict]]:
+    return [
+        (api, kwargs)
+        for api, kwargs in bot.calls
+        if api in {"set_group_ban", "set_group_kick"}
+    ]
 
 
 def test_register_management_skills_exposes_only_safe_schema_fields():
@@ -1183,42 +1259,111 @@ def test_own_message_logging_does_not_leak_message_id(caplog):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("prepare", "api", "extra"),
+    ("prepare", "args", "api", "expected_params"),
     [
-        (am.mute_group_member, "set_group_mute", {"duration_seconds": 60}),
-        (am.unmute_group_member, "set_group_unmute", {}),
-        (am.kick_group_member, "set_group_kick", {}),
-        (am.ban_group_member, "set_group_ban", {}),
-        (am.unban_group_member, "set_group_unban", {}),
+        (
+            am.mute_group_member,
+            ("701", 60),
+            "set_group_ban",
+            {"group_id": 555, "user_id": 701, "duration": 60},
+        ),
+        (
+            am.unmute_group_member,
+            ("701",),
+            "set_group_ban",
+            {"group_id": 555, "user_id": 701, "duration": 0},
+        ),
+        (
+            am.kick_group_member,
+            ("701",),
+            "set_group_kick",
+            {"group_id": 555, "user_id": 701},
+        ),
+        (
+            am.ban_group_member,
+            ("701",),
+            "set_group_ban",
+            {
+                "group_id": 555,
+                "user_id": 701,
+                "duration": am.MAX_MUTE_SECONDS,
+            },
+        ),
+        (
+            am.unban_group_member,
+            ("701",),
+            "set_group_ban",
+            {"group_id": 555, "user_id": 701, "duration": 0},
+        ),
     ],
 )
-async def test_group_actions_require_confirmation_and_execute_once(prepare, api, extra):
+async def test_group_actions_require_admin_message_confirmation(
+    prepare, args, api, expected_params
+):
     bot = FakeBot()
-    args = (
-        ("701", extra["duration_seconds"]) if "duration_seconds" in extra else ("701",)
-    )
     with am.turn_context(_context(bot, user="900")):
         pending = await prepare(*args)
         assert pending["status"] == "ok"
         assert pending["expires_in"] == am.GROUP_ACTION_TTL_SECONDS
-        assert bot.calls == []  # prepare 不产生副作用
-        code = pending["confirmation_code"]
-        result = await am.confirm_group_action(code)
+        assert pending["confirmation_channel"] == "private"
+        assert _group_action_calls(bot) == []  # prepare 不产生群管理副作用
+        assert [name for name, _ in bot.calls] == ["send_private_msg"]
+        assert bot.calls[0][1]["user_id"] == 900
+        code = _private_confirmation_code(bot)
+        assert code not in json.dumps(pending, ensure_ascii=False)
+        assert pending["confirmation_code_masked"] == f"{code[:2]}****"
+        assert code not in am._pending_group_actions
+        assert am._code_hash(code) in am._pending_group_actions
+
+        # 模型工具不能自证执行；确认码不因模型尝试而失效。
+        denied = await am.confirm_group_action(code)
+        assert denied["status"] == "denied"
+        assert denied["reason"] == "manual_admin_confirmation_required"
+        assert _group_action_calls(bot) == []
+        assert am._code_hash(code) in am._pending_group_actions
+
+        event = _admin_confirm_event(bot, code)
+        assert am._group_confirm_rule(event) is True
+        result = await am.handle_group_confirm_event(event, bot=bot)
         assert result["status"] == "ok"
-        assert (await am.confirm_group_action(code))["status"] == "denied"
-    assert bot.calls == [
-        (
-            api,
-            {
-                "user_id": 701,
-                **(
-                    {"duration": extra["duration_seconds"]}
-                    if "duration_seconds" in extra
-                    else {}
-                ),
-            },
-        )
-    ]
+        assert result["group_id"] == "555"
+        assert result["target"] == "701"
+        assert am._pending_group_actions == {}
+
+        # 同一确认码不可重放。
+        replay = await am.handle_group_confirm_event(event, bot=bot)
+        assert replay["status"] == "denied"
+    assert _group_action_calls(bot) == [(api, expected_params)]
+    assert {name for name, _ in bot.calls} == {"send_private_msg", api}
+
+
+@pytest.mark.asyncio
+async def test_group_confirmation_code_never_enters_tool_result_or_logs(caplog):
+    bot = FakeBot()
+    with caplog.at_level(logging.DEBUG):
+        with am.turn_context(_context(bot, user="900")):
+            pending = await am.kick_group_member("701")
+            code = _private_confirmation_code(bot)
+            assert code not in json.dumps(pending, ensure_ascii=False)
+            assert code not in repr(am._pending_group_actions)
+            await am.confirm_group_action(code)
+            result = await am.handle_group_confirm_event(
+                _admin_confirm_event(bot, code), bot=bot
+            )
+            assert result["status"] == "ok"
+    assert code not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["0900", "010001", "0"])
+async def test_group_action_rejects_leading_zero_targets(target):
+    bot = FakeBot()
+    with am.turn_context(_context(bot, user="900")):
+        result = await am.ban_group_member(target)
+        assert result["status"] == "denied"
+        assert result["reason"] == "invalid_user_id"
+    assert bot.calls == []
+    assert am._pending_group_actions == {}
 
 
 @pytest.mark.asyncio
@@ -1259,94 +1404,223 @@ async def test_group_mute_rejects_invalid_duration(duration):
 
 
 @pytest.mark.asyncio
-async def test_group_confirmation_is_bound_to_operator_group_and_bot():
+async def test_group_confirmation_requires_bound_admin_message(monkeypatch):
     bot = FakeBot()
     with am.turn_context(_context(bot, user="900")):
-        code = (await am.kick_group_member("701"))["confirmation_code"]
-    with am.turn_context(_context(bot, user="900", group="666")):
-        assert (await am.confirm_group_action(code))["status"] == "denied"
-    with am.turn_context(_context(bot, user="900")):
-        assert (await am.confirm_group_action(code))["status"] == "denied"
-    assert bot.calls == []
+        pending = await am.kick_group_member("701")
+        assert pending["status"] == "ok"
+        code = _private_confirmation_code(bot)
+
+    # 普通群成员即使知道确认码，rule 与 handler 都拒绝且不消费正确管理员码。
+    member = _admin_confirm_event(bot, code, user="700", group="555")
+    assert am._group_confirm_rule(member) is False
+    assert (await am.handle_group_confirm_event(member, bot=bot))["status"] == "denied"
+
+    # 白名单内其他群、非白名单群、换 bot 均拒绝执行。
+    cross_group = _admin_confirm_event(bot, code, user="900", group="666")
+    assert am._group_confirm_rule(cross_group) is True
+    assert (await am.handle_group_confirm_event(cross_group, bot=bot))[
+        "reason"
+    ] == "confirmation_context_mismatch"
+    outside = _admin_confirm_event(bot, code, user="900", group="999")
+    assert am._group_confirm_rule(outside) is False
+    assert (await am.handle_group_confirm_event(outside, bot=bot))["status"] == "denied"
+    other_bot = _admin_confirm_event(bot, code, self_id="10002")
+    assert (await am.handle_group_confirm_event(other_bot, bot=bot))[
+        "reason"
+    ] == "confirmation_context_mismatch"
+
+    # 另一名管理员也不能兑换不属于自己的确认码。
+    monkeypatch.setattr(am.acl, "_get_superusers", lambda: {"900", "901"})
+    other_admin = _admin_confirm_event(bot, code, user="901", group="555")
+    assert am._group_confirm_rule(other_admin) is True
+    assert (await am.handle_group_confirm_event(other_admin, bot=bot))[
+        "reason"
+    ] == "confirmation_context_mismatch"
+    monkeypatch.setattr(am.acl, "_get_superusers", lambda: {"900"})
+    assert _group_action_calls(bot) == []
+
+    # 正确管理员本人同群回复才执行；一次后重放拒绝。
+    good = _admin_confirm_event(bot, code)
+    assert am._group_confirm_rule(good) is True
+    result = await am.handle_group_confirm_event(good, bot=bot)
+    assert result["status"] == "ok"
+    assert (await am.handle_group_confirm_event(good, bot=bot))["status"] == "denied"
+    assert _group_action_calls(bot) == [
+        ("set_group_kick", {"group_id": 555, "user_id": 701})
+    ]
 
 
 @pytest.mark.asyncio
-async def test_group_confirmation_expires_and_survives_prepare_failure(monkeypatch):
+async def test_group_confirmation_expires_and_rechecks_operator(monkeypatch):
     bot = FakeBot()
     now = [100.0]
     monkeypatch.setattr(am.time, "monotonic", lambda: now[0])
     with am.turn_context(_context(bot, user="900")):
-        code = (await am.kick_group_member("701"))["confirmation_code"]
+        pending = await am.kick_group_member("701")
+        assert pending["status"] == "ok"
+        code = _private_confirmation_code(bot)
         now[0] += am.GROUP_ACTION_TTL_SECONDS
-        assert (await am.confirm_group_action(code))["status"] == "denied"
-        # 操作者失去超管身份后，已签发的确认码也必须在调用 API 前拒绝。
+        expired_event = _admin_confirm_event(bot, code)
+        result = await am.handle_group_confirm_event(expired_event, bot=bot)
+        assert result["status"] == "denied"
+        assert result["reason"] == "confirmation_expired"
+        assert am._pending_group_actions == {}
+
+        # 操作者失去超管身份：不能再准备，也不能兑换已签发确认码。
+        prepared = await am.kick_group_member("701")
+        assert prepared["status"] == "ok"
+        live_code = _private_confirmation_code(bot)
         monkeypatch.setattr(am.acl, "_get_superusers", lambda: set())
         assert (await am.kick_group_member("701"))["status"] == "denied"
-        monkeypatch.setattr(am.acl, "_get_superusers", lambda: {"900"})
-        prepared = await am.kick_group_member("701")
-        assert prepared["status"] == "ok", prepared
-        code = prepared["confirmation_code"]
-        monkeypatch.setattr(am.acl, "_get_superusers", lambda: set())
-        assert (await am.confirm_group_action(code))["status"] == "denied"
-    assert bot.calls == []
+        live_event = _admin_confirm_event(bot, live_code)
+        assert am._group_confirm_rule(live_event) is False
+        assert (await am.handle_group_confirm_event(live_event, bot=bot))[
+            "status"
+        ] == "denied"
+    assert _group_action_calls(bot) == []
 
 
 @pytest.mark.asyncio
-async def test_group_action_timeout_is_uncertain_and_never_retried():
-    class SlowBot(FakeBot):
-        async def call_api(self, api, **kwargs):
-            self.calls.append((api, kwargs))
-            await asyncio.sleep(10)
-
-    bot = SlowBot()
+async def test_group_action_timeout_is_uncertain_and_never_retried(monkeypatch):
+    monkeypatch.setattr(am, "_GROUP_ACTION_TIMEOUT_SECONDS", 0.01)
+    bot = FakeBot(group_action_delay=1.0)
     with am.turn_context(_context(bot, user="900")):
-        code = (await am.kick_group_member("701"))["confirmation_code"]
-        result = await am.confirm_group_action(code)
+        prepared = await am.kick_group_member("701")
+        assert prepared["status"] == "ok"
+        code = _private_confirmation_code(bot)
+        event = _admin_confirm_event(bot, code)
+        result = await am.handle_group_confirm_event(event, bot=bot)
         assert result["status"] == "uncertain"
         assert result["retryable"] is False
-        # 超时后结果不确定，确认码已消费，禁止换码重放同一动作。
+        # 超时后结果不确定，确认码已消费，禁止重放；重新准备不会自动执行动作。
+        assert (await am.handle_group_confirm_event(event, bot=bot))[
+            "status"
+        ] == "denied"
         assert (await am.kick_group_member("701"))["status"] == "ok"
-        assert (await am.confirm_group_action("anything"))["status"] == "denied"
-    assert [name for name, _ in bot.calls] == ["set_group_kick"]
+    assert len(_group_action_calls(bot)) == 1
+    assert _group_action_calls(bot)[0][0] == "set_group_kick"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response", "expected_status"),
+    [
+        (None, "ok"),
+        ({}, "ok"),
+        ({"message_id": 123}, "ok"),
+        ([], "ok"),
+    ],
+)
+async def test_group_action_success_uses_real_nonebot_data_contract(
+    response, expected_status
+):
+    """真实 OneBot v11 call_api 成功返回 data（可为 None/空/对象），无 status 包装。"""
+    bot = FakeBot(group_action_response=response)
+    with am.turn_context(_context(bot, user="900")):
+        pending = await am.ban_group_member("701")
+        assert pending["status"] == "ok"
+        code = _private_confirmation_code(bot)
+        result = await am.handle_group_confirm_event(
+            _admin_confirm_event(bot, code), bot=bot
+        )
+        assert result["status"] == expected_status
+    assert _group_action_calls(bot) == [
+        (
+            "set_group_ban",
+            {
+                "group_id": 555,
+                "user_id": 701,
+                "duration": am.MAX_MUTE_SECONDS,
+            },
+        )
+    ]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("error", "status"),
     [
+        (ActionFailed(status="failed", retcode=1202), "not_found"),
+        (ActionFailed(status="failed", retcode=555), "denied"),
+        (ActionFailed(status="failed", retcode=1404), "unsupported"),
+        (
+            ActionFailed(status="failed", retcode=1200, wording="群成员不存在"),
+            "not_found",
+        ),
+        (
+            ActionFailed(status="failed", retcode=1200, wording="no permission"),
+            "denied",
+        ),
+        (
+            ActionFailed(status="failed", retcode=1200, wording="unknown action"),
+            "unsupported",
+        ),
+        (
+            ActionFailed(status="failed", retcode=1200, wording="response lost"),
+            "uncertain",
+        ),
+        (TimeoutError("response timed out"), "uncertain"),
         (RuntimeError("response lost"), "uncertain"),
-        (RuntimeError("member not found"), "not_found"),
-        (RuntimeError("no permission"), "denied"),
-        (RuntimeError("unknown action"), "unsupported"),
     ],
 )
-async def test_group_action_api_failures_are_structured(error, status):
-    class ErrorBot(FakeBot):
-        async def call_api(self, api, **kwargs):
-            self.calls.append((api, kwargs))
-            raise error
-
-    bot = ErrorBot()
+async def test_group_action_action_failed_contract_is_structured(error, status):
+    bot = FakeBot(group_action_error=error)
     with am.turn_context(_context(bot, user="900")):
-        code = (await am.unban_group_member("701"))["confirmation_code"]
-        result = await am.confirm_group_action(code)
+        pending = await am.unban_group_member("701")
+        assert pending["status"] == "ok"
+        code = _private_confirmation_code(bot)
+        result = await am.handle_group_confirm_event(
+            _admin_confirm_event(bot, code), bot=bot
+        )
         assert result["status"] == status
-        assert len(bot.calls) == 1
+    assert _group_action_calls(bot) == [
+        (
+            "set_group_ban",
+            {"group_id": 555, "user_id": 701, "duration": 0},
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_group_confirmation_private_delivery_failure_discards_pending():
+    bot = FakeBot(private_error=RuntimeError("private blocked"))
+    with am.turn_context(_context(bot, user="900")):
+        result = await am.ban_group_member("701")
+        assert result["status"] == "denied"
+        assert result["reason"] == "confirmation_delivery_failed"
+        assert am._pending_group_actions == {}
+    assert _group_action_calls(bot) == []
 
 
 @pytest.mark.asyncio
 async def test_group_action_pending_map_is_bounded():
     bot = FakeBot()
     with am.turn_context(_context(bot, user="900")):
-        codes = [
-            (await am.ban_group_member(str(700 + i)))["confirmation_code"]
-            for i in range(1, am._MAX_PENDING_GROUP_ACTIONS + 5)
-        ]
+        for i in range(1, am._MAX_PENDING_GROUP_ACTIONS + 5):
+            pending = await am.ban_group_member(str(700 + i))
+            assert pending["status"] == "ok"
+        codes = _private_confirmation_codes(bot)
+        assert len(codes) == am._MAX_PENDING_GROUP_ACTIONS + 4
         assert len(am._pending_group_actions) == am._MAX_PENDING_GROUP_ACTIONS
-        assert (await am.confirm_group_action(codes[0]))["status"] == "denied"
-        assert (await am.confirm_group_action(codes[-1]))["status"] == "ok"
-    assert bot.calls == [
-        ("set_group_ban", {"user_id": 700 + am._MAX_PENDING_GROUP_ACTIONS + 4})
+        assert (
+            await am.handle_group_confirm_event(
+                _admin_confirm_event(bot, codes[0]), bot=bot
+            )
+        )["status"] == "denied"
+        result = await am.handle_group_confirm_event(
+            _admin_confirm_event(bot, codes[-1]), bot=bot
+        )
+        assert result["status"] == "ok"
+    assert _group_action_calls(bot) == [
+        (
+            "set_group_ban",
+            {
+                "group_id": 555,
+                "user_id": 700 + am._MAX_PENDING_GROUP_ACTIONS + 4,
+                "duration": am.MAX_MUTE_SECONDS,
+            },
+        )
     ]
 
 
@@ -1370,37 +1644,51 @@ async def test_registered_group_confirmation_round_trip():
         )
         pending = json.loads(raw)
         assert pending["status"] == "ok"
-        assert bot.calls == []
-        raw = await registry.execute(
+        assert _group_action_calls(bot) == []
+        code = _private_confirmation_code(bot)
+        assert code not in raw
+
+        denied_raw = await registry.execute(
             "qq_group_confirm",
             user_id="900",
             group_id="555",
-            confirmation_code=pending["confirmation_code"],
+            confirmation_code=code,
         )
-        assert json.loads(raw)["status"] == "ok"
-    assert bot.calls == [("set_group_mute", {"user_id": 701, "duration": 60})]
+        denied = json.loads(denied_raw)
+        assert denied["status"] == "denied"
+        assert denied["reason"] == "manual_admin_confirmation_required"
+        assert _group_action_calls(bot) == []
+
+        result = await am.handle_group_confirm_event(
+            _admin_confirm_event(bot, code), bot=bot
+        )
+        assert result["status"] == "ok"
+    assert _group_action_calls(bot) == [
+        ("set_group_ban", {"group_id": 555, "user_id": 701, "duration": 60})
+    ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("response", "status"),
-    [
-        ({"status": "failed"}, "uncertain"),
-        ({"retcode": 100}, "uncertain"),
-        ({"status": "failed", "retcode": 1404}, "unsupported"),
-        ({"status": "failed", "retcode": 1202}, "not_found"),
-        ({"status": "failed", "retcode": 555}, "denied"),
-        (None, "uncertain"),
-    ],
-)
-async def test_group_action_nonzero_retcode_is_not_success(response, status):
-    class ResponseBot(FakeBot):
-        async def call_api(self, api, **kwargs):
-            self.calls.append((api, kwargs))
-            return response
+async def test_registered_management_uncertain_result_has_engine_prefix():
+    from agentcore.skills.permissions import PermissionChecker
+    from agentcore.skills.registry import SkillRegistry
 
-    bot = ResponseBot()
+    registry = SkillRegistry(
+        PermissionChecker(superusers={"900"}, allowed_groups={"555"})
+    )
+    am.register_management_skills(registry)
+    bot = FakeBot(private_error=TimeoutError("private response lost"))
     with am.turn_context(_context(bot, user="900")):
-        code = (await am.ban_group_member("701"))["confirmation_code"]
-        assert (await am.confirm_group_action(code))["status"] == status
-    assert len(bot.calls) == 1
+        raw = await registry.execute(
+            "qq_group_ban",
+            user_id="900",
+            group_id="555",
+            target_user_id="701",
+        )
+    assert raw.startswith("uncertain: ")
+    payload = json.loads(raw[len("uncertain: ") :])
+    assert payload["status"] == "uncertain"
+    assert payload["reason"] == "confirmation_delivery_unconfirmed"
+    assert payload["retryable"] is False
+    assert am._pending_group_actions == {}
+    assert _group_action_calls(bot) == []

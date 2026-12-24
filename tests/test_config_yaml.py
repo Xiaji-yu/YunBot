@@ -96,6 +96,12 @@ class TestValidate:
         with pytest.raises(ValueError, match="forbidden"):
             cy.validate_value("rag.digest_cron", bad)
 
+    def test_max_iterations_spec_default_is_20(self):
+        spec = cy.YAML_WRITABLE["agent.max_iterations"]
+        assert spec.default == "20"
+        _, normalized, _text = cy.validate_value("agent.max_iterations", spec.default)
+        assert normalized == 20
+
     def test_non_schema_path_rejected(self):
         # 不在 YAML_SPECS 里的路径仍拒写（push.jobs 是列表，不是可写标量）
         with pytest.raises(ValueError, match="yaml_key_not_writable"):

@@ -231,6 +231,7 @@ FAIL 不得归档。该脚本机械检查：索引覆盖与链接、产物位置
 | [REVIEW-410762e..workdir.md](REVIEW-410762e..workdir.md) | 410762e..workdir（未提交） | H1（畸形 probe 放行破坏性迁移）+ M×6 + L×4；阻断合入 |
 | [REVIEW-full-2.0.0.md](REVIEW-full-2.0.0.md) | v1.9.6..272c802（2.0.0 全量） | H2（repo_read 秘密目录、fetch_url rebinding）+ M×15 + L×11；阻断发布 |
 | [REVIEW-272c802..25cf3de.md](REVIEW-272c802..25cf3de.md) | 272c802..25cf3de（2.0.1 增量） | 无 H；M×3（回滚账本/副作用重放/测试门禁）+ L×1；排除崩溃文件后 5916 passed，但完整套件非零退出，阻断归档 |
+| [REVIEW-25cf3de..dae2db8.md](REVIEW-25cf3de..dae2db8.md) | 25cf3de..dae2db8（2.0.2–2.0.5 增量） | H3（OneBot 空新键鉴权/前导零保护目标/Pivot 分组键误合并）+ M×18 + L×13；阻断发布 |
 
 ### 9.1 修复记录索引
 

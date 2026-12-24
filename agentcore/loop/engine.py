@@ -269,6 +269,20 @@ _UNCERTAIN_NUDGE = (
     "有副作用工具的结果不确定，本轮已禁止再次调用该工具；"
     "不要声称操作已成功，也不要重试，先用文字说明情况。"
 )
+# 副作用结果三态中「未知/部分成功」不能重试：图片与文件技能用模块前缀返回，
+# 与 registry 的 uncertain: 前缀等价，必须统一进入 uncertain_skills 熔断。
+_UNCERTAIN_RESULT_PREFIXES = (
+    "uncertain:",
+    "IMAGE_UNCERTAIN:",
+    "IMAGE_PARTIAL:",
+    "FILE_UNCERTAIN:",
+    "FILE_PARTIAL:",
+)
+_IMAGE_RENDER_SKILLS = frozenset({"render_text_image", "render_pivot_image"})
+
+
+def _is_uncertain_result(result: Any) -> bool:
+    return str(result or "").startswith(_UNCERTAIN_RESULT_PREFIXES)
 
 
 def _result_needs_fence(func_name: str) -> bool:
@@ -363,14 +377,41 @@ def _redact_token_args(
     return value
 
 
+def _redact_image_render_args(args: Any) -> Any:
+    """图片渲染入参只保留规模摘要，不落 title/rows/cells/content 原文。"""
+    if not isinstance(args, dict):
+        return {"type": "image_render", "args": "<redacted>"}
+    summary: dict[str, Any] = {
+        "type": "image_render",
+        "fields": len(args),
+    }
+    rows = args.get("rows")
+    if isinstance(rows, list):
+        widths = [len(row) for row in rows if isinstance(row, list)]
+        summary["rows"] = f"{len(rows)} rows x {max(widths, default=0)} cols"
+    for key in ("columns", "row_fields", "values", "delivery_targets"):
+        value = args.get(key)
+        if isinstance(value, (list, tuple)):
+            summary[key] = f"{len(value)} items"
+        elif isinstance(value, dict):
+            summary[key] = f"{len(value)} items"
+    for key in ("title", "text", "content", "caption"):
+        value = args.get(key)
+        if isinstance(value, str):
+            summary[key] = f"<{len(value)} chars>"
+    return summary
+
+
 def _redact_mcp_args(func_name: str, args: Any) -> Any:
-    """MCP 长正文/编码值、TTS 正文与确认 token 不进历史与日志。"""
+    """MCP 长正文/编码值、TTS 正文、图片渲染原文与确认 token 不进历史与日志。"""
     if func_name == _TTS_SKILL_NAME:
         # TTS 的入参整体都是敏感正文。不能只替换 text 键：模型可能改名、
         # 嵌套或直接给数组/字符串，那些形状也必须零原文进入历史与日志。
         raw = _canonical_args_text(args)
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
         return {"text": f"<tts text {len(raw)} chars sha256={digest}>"}
+    if func_name in _IMAGE_RENDER_SKILLS:
+        return _redact_image_render_args(args)
     if func_name == "ha_control":
         return _redact_token_args(args)
     if not func_name.startswith(_MCP_SKILL_PREFIX):
@@ -407,13 +448,23 @@ def _history_tool_calls(tool_calls: list[dict]) -> list[dict]:
             not name.startswith(_MCP_SKILL_PREFIX)
             and name != _TTS_SKILL_NAME
             and name != "ha_control"
+            and name not in _IMAGE_RENDER_SKILLS
         ):
             out.append(tc)
             continue
         try:
             args = json.loads(func.get("arguments") or "{}")
         except Exception:
-            if name in {_TTS_SKILL_NAME, "mcp_config_save", "ha_control"}:
+            if name in _IMAGE_RENDER_SKILLS:
+                func["arguments"] = json.dumps(
+                    {
+                        "type": "image_render",
+                        "args": f"<{name} arguments unparseable "
+                        f"{len(str(func.get('arguments') or ''))} chars>",
+                    },
+                    ensure_ascii=False,
+                )
+            elif name in {_TTS_SKILL_NAME, "mcp_config_save", "ha_control"}:
                 raw = str(func.get("arguments") or "")
                 # 确认码只有 32 位空间；可枚举摘要与原文一样危险，不能落历史。
                 digest = (
@@ -2284,6 +2335,12 @@ class AgentEngine:
             if not suppressed:
                 await self._abort(session_id, "（强制联网未完成，本轮不投递。）")
                 return ""
+            if unattended:
+                # 无人值守通道不投递预算/步数等系统文案（入口预算闸与
+                # require_search 已有同样语义）；只闭合历史并返回空串。
+                logger.warning("unattended turn abort text suppressed")
+                await self._abort(session_id, "（无人值守轮次中止，本轮不投递。）")
+                return ""
             return await self._abort(session_id, text)
 
         # 技能 schema 在整轮内不变（权限状态启动期加载、技能集固定），
@@ -2330,6 +2387,10 @@ class AgentEngine:
             if (
                 remaining_steps <= _STEP_BUDGET_WARN_REMAINING
                 and not step_budget_nudged
+                # 低上限第 0 步不注入（否则只剩一次工具机会时被劝退）；
+                # 强制联网尚未成功时不诱导写操作（require_search 写闸会拦截）。
+                and self.max_iterations > _STEP_BUDGET_WARN_REMAINING
+                and (not require_search or search_state["succeeded"])
             ):
                 messages.append(
                     {
@@ -2452,6 +2513,9 @@ class AgentEngine:
                             # TTS 返回值是固定状态；只记状态，不记任何正文。
                             status = text.split(":", 1)[0] if ":" in text else "unknown"
                             outcome = f"status={status[:40]}"
+                        elif _is_uncertain_result(text):
+                            # 结果未知/部分成功：只记状态，不把载荷落日志。
+                            outcome = "uncertain"
                         elif _REGISTRY_ERROR_RE.match(text):
                             # 调用层错误（固定模板，见 _REGISTRY_ERROR_RE 注）：
                             # 折叠空白避免多行结果把日志拆行
@@ -2546,7 +2610,7 @@ class AgentEngine:
                                         "本轮不再重试。"
                                     )
                                 raw_result = await _execute_skill()
-                                if str(raw_result or "").startswith("uncertain:"):
+                                if _is_uncertain_result(raw_result):
                                     uncertain_skills.add(func_name)
                                     active_schemas = [
                                         schema
@@ -2556,8 +2620,8 @@ class AgentEngine:
                                     ]
                         else:
                             raw_result = await _execute_skill()
-                            if str(raw_result or "").startswith(
-                                "uncertain:"
+                            if _is_uncertain_result(
+                                raw_result
                             ) and not self.skills.is_read_only(func_name):
                                 uncertain_skills.add(func_name)
                                 active_schemas = [
@@ -2912,14 +2976,17 @@ class AgentEngine:
                 "returning empty output for unattended delivery"
             )
             return await _abort_turn(session_id, "（强制联网未完成，工具循环已结束。）")
+        final_block_reason = ""
         blocked, reason = get_budget().chat_blocked()
         if blocked:
+            final_block_reason = reason
             logger.info(
                 "budget: hard gate reached before final answer call (%s)", reason
             )
         else:
             ok, reason, reservation = _reserve_chat_budget()
             if not ok:
+                final_block_reason = reason
                 logger.info(
                     "budget: hard gate reservation denied before final answer (%s)",
                     reason,
@@ -2929,7 +2996,10 @@ class AgentEngine:
                 final_content = ""
                 try:
                     messages.append({"role": "user", "content": _FINAL_ANSWER_NUDGE})
-                    final = await self.llm.chat(messages, tools=None)
+                    final_kwargs: dict[str, Any] = {"tools": None}
+                    if retry_max_tokens is not None:
+                        final_kwargs["max_tokens"] = retry_max_tokens
+                    final = await self.llm.chat(messages, **final_kwargs)
                     choices = final.get("choices") or []
                     if choices:
                         choice = choices[0].get("message") or {}
@@ -2947,10 +3017,11 @@ class AgentEngine:
                 finally:
                     _release_chat_budget(reservation)
                 if final_content:
-                    final_content += f"\n\n{step_limit_notice}"
+                    if not unattended:
+                        final_content += f"\n\n{step_limit_notice}"
                     logger.warning(
                         "tool loop exhausted at max_iterations=%s; "
-                        "final answer returned with user-visible notice",
+                        "final answer returned",
                         self.max_iterations,
                     )
                 logger.info(
@@ -2972,6 +3043,8 @@ class AgentEngine:
                             logger.exception("growth trigger failed")
                     return final_content
 
+        if final_block_reason:
+            return await _abort_turn(session_id, final_block_reason)
         if last_step_empty:
             # 最后一步是空响应：步数耗尽同样要发可见提示，不能只记日志。
             return await _abort_turn(

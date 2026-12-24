@@ -135,6 +135,8 @@ _EMPTY_ALLOWED = frozenset(
         "AGENT_GROUP_STATS_ALLOWED_GROUPS",
         "AGENT_GROUP_EXTRA_SKILLS",
         "AGENT_SCHEDULER_TZ",
+        # int 键但没有哨兵值以外的空语义：留空 = 未配置（不发送 max_tokens）
+        "LLM_MAX_TOKENS",
     }
 )
 
@@ -153,7 +155,7 @@ _WEB_TOKEN_MIN_LEN = 16
 def can_clear(spec: KeySpec) -> bool:
     """是否提供「清除此值」（写空字符串）。只给值本身可空且不会自锁的键。"""
     return (
-        spec.kind in {"str", "csv"}
+        (spec.kind in {"str", "csv"} or spec.key in _EMPTY_ALLOWED)
         and (spec.secret or spec.default == "" or spec.key in _EMPTY_ALLOWED)
         and spec.key not in _NO_CLEAR
     )
@@ -239,10 +241,10 @@ def validate_value(
     if not s:
         if key in _REQUIRE_NON_EMPTY:
             raise ValueValidationError(_REQUIRE_NON_EMPTY[key])
-        if spec.kind not in {"str", "csv"}:
+        if spec.kind not in {"str", "csv"} and key not in _EMPTY_ALLOWED:
             # bool/int/float 没有「空」这个取值：写空串只会让读取端回落默认，
-            # 却在 .env 里留下一行看起来像配置的空值，直接拒（AGENT_WEB_WRITE
-            # 这类 default="" 的开关尤其不能被"清空"）。
+            # 却在 .env 里留下一行看起来像配置的空值，直接拒；但 LLM_MAX_TOKENS
+            # 明确以留空表示「不发送 max_tokens」，属于约定语义。
             raise ValueValidationError("empty_value")
         if allow_empty:
             if not can_clear(spec):

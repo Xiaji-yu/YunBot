@@ -100,7 +100,7 @@ YAML_SPECS: tuple[YamlSpec, ...] = (
         "Agent",
         "思考步数（工具循环上限）",
         "单轮最多思考/调用工具几轮；到顶会用已有信息强制回答",
-        "8",
+        "20",
         min_value=1,
         max_value=50,
         cluster="llm",

@@ -9,7 +9,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import threading
 import time
 
 import pytest
@@ -17,6 +19,7 @@ import pytest
 from agentcore.render.text_card import TextCardResult
 from agentcore.skills.permissions import PermissionChecker
 from agentcore.skills.registry import SkillRegistry
+from plugins.qq_agent_adapter import image_delivery as delivery
 from plugins.qq_agent_adapter import text_image as ti
 from plugins.qq_agent_adapter.outbound import OutboundThrottle
 
@@ -273,10 +276,106 @@ async def test_m16_long_title_is_truncated_not_o_n_squared(monkeypatch):
 async def test_l14_render_has_concurrency_gate():
     """L14：渲染走专用信号量（不是裸 to_thread）——多会话同时渲染时排队受控，
     且 wait_for 的 10s 计时含排队时间，池满载不会无限堆积。"""
-    import asyncio
-
+    assert ti._RENDER_SEMAPHORE is delivery.RENDER_SEMAPHORE
     assert isinstance(ti._RENDER_SEMAPHORE, asyncio.Semaphore)
     assert ti._RENDER_SEMAPHORE._value <= 2
+
+
+@pytest.mark.asyncio
+async def test_render_with_gate_timeout_includes_queue_wait():
+    """M8：总超时覆盖排队时间，不能等拿到槽位后才重新计时。"""
+    gate = asyncio.Semaphore(1)
+    await gate.acquire()
+    called: list[bool] = []
+    started = asyncio.get_running_loop().time()
+    try:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(
+                delivery.render_with_gate(
+                    lambda: called.append(True),
+                    timeout_s=0.05,
+                    semaphore=gate,
+                ),
+                timeout=1.0,
+            )
+    finally:
+        gate.release()
+    elapsed = asyncio.get_running_loop().time() - started
+    assert called == [], "排队超时不得进入渲染"
+    assert elapsed < 0.5, f"排队超时耗时异常：{elapsed:.3f}s"
+    assert gate._value == 1
+
+
+@pytest.mark.asyncio
+async def test_render_with_gate_timeout_holds_slot_until_worker_finishes():
+    """M8：线程无法被取消；超时后槽位保持到工作线程真正结束才释放。"""
+    gate = asyncio.Semaphore(1)
+    worker_started = threading.Event()
+    worker_release = threading.Event()
+    worker_done = threading.Event()
+
+    def blocked_render():
+        worker_started.set()
+        worker_release.wait(timeout=5.0)
+        worker_done.set()
+        return "rendered"
+
+    try:
+        with pytest.raises(TimeoutError):
+            await delivery.render_with_gate(
+                blocked_render, timeout_s=0.05, semaphore=gate
+            )
+        assert await asyncio.to_thread(worker_started.wait, 1.0)
+        assert gate._value == 0, "工作线程尚未结束，超时不得释放闸门槽位"
+        assert not worker_done.is_set()
+
+        worker_release.set()
+        await asyncio.wait_for(gate.acquire(), timeout=1.0)
+        assert worker_done.is_set()
+        gate.release()
+    finally:
+        worker_release.set()
+        await asyncio.to_thread(worker_done.wait, 1.0)
+
+
+@pytest.mark.asyncio
+async def test_render_with_gate_cancel_holds_slot_until_worker_finishes():
+    """M8：取消同样不得提前释放仍在后台运行的渲染槽位。"""
+    gate = asyncio.Semaphore(1)
+    worker_started = threading.Event()
+    worker_release = threading.Event()
+    worker_done = threading.Event()
+
+    def blocked_render():
+        worker_started.set()
+        worker_release.wait(timeout=5.0)
+        worker_done.set()
+        return "rendered"
+
+    task = asyncio.create_task(
+        delivery.render_with_gate(blocked_render, timeout_s=5.0, semaphore=gate)
+    )
+    try:
+        assert await asyncio.to_thread(worker_started.wait, 1.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert gate._value == 0, "取消后工作线程尚未结束，不得释放闸门槽位"
+        assert not worker_done.is_set()
+
+        worker_release.set()
+        await asyncio.wait_for(gate.acquire(), timeout=1.0)
+        assert worker_done.is_set()
+        gate.release()
+    finally:
+        worker_release.set()
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        await asyncio.to_thread(worker_done.wait, 1.0)
 
 
 @pytest.mark.asyncio
@@ -370,6 +469,7 @@ async def test_multi_target_partial_does_not_retry_success(monkeypatch):
     assert result.startswith(ti.IMAGE_SEND_PARTIAL_PREFIX), result
     assert len(bot.calls) == 2
     assert "private:123=sent" in result and "group:456=failed" in result
+    assert "多目标正文" not in result and "返回文本内容" not in result
 
 
 @pytest.mark.asyncio
@@ -403,3 +503,40 @@ async def test_multi_target_uncertain_never_retries(monkeypatch):
     )
     assert result.startswith(ti.IMAGE_SEND_UNCERTAIN_PREFIX), result
     assert len(bot.calls) == 2
+    assert "多目标正文" not in result and "返回文本内容" not in result
+
+
+@pytest.mark.asyncio
+async def test_multi_target_all_definite_failures_include_fallback_text(monkeypatch):
+    from plugins.qq_agent_adapter import outbound
+
+    class AllFailBot(FakeBot):
+        async def send_private_msg(self, user_id=0, message=None):
+            self.calls.append(("private", user_id, message))
+            raise ValueError("private send failed")
+
+        async def send_group_msg(self, group_id=0, message=None):
+            self.calls.append(("group", group_id, message))
+            raise ValueError("group send failed")
+
+    bot = AllFailBot()
+    monkeypatch.setattr(
+        ti, "render_text_card_png", lambda *a, **k: TextCardResult(b"\x89PNG-fake")
+    )
+    monkeypatch.setattr(ti, "_first_bot", lambda: bot)
+    monkeypatch.setattr(outbound, "default_throttle", _throttle)
+    registry = SkillRegistry(
+        PermissionChecker(superusers={"123", "cron:j1"}, allowed_groups={"456"})
+    )
+    ti.register_text_image_skill(registry)
+    result = await registry.execute(
+        "render_text_image",
+        user_id="cron:j1",
+        delivery_targets=["private:123", "group:456"],
+        content="全部失败正文",
+    )
+    assert result.startswith(ti.IMAGE_SEND_FAILED_PREFIX), result
+    assert len(bot.calls) == 2
+    assert "private:123=failed" in result and "group:456=failed" in result
+    assert "返回文本内容" in result
+    assert "全部失败正文" in result

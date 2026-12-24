@@ -40,14 +40,18 @@ _LEGACY_ONEBOT_ENV = {
 for _old_key, _new_key in _LEGACY_ONEBOT_ENV.items():
     if _old_key not in os.environ:
         continue
-    if _new_key in os.environ:
+    _old_value = os.environ.get(_old_key, "")
+    _new_value = os.environ.get(_new_key, "")
+    if _new_value.strip():
         logging.getLogger(__name__).warning(
             "环境变量 %s 已废弃（NoneBot 不读取）；已采用 %s，请删除旧键",
             _old_key,
             _new_key,
         )
-    else:
-        os.environ[_new_key] = os.environ[_old_key]
+    elif _old_value.strip():
+        # 模板/Web 可能留下空的 ONEBOT_V11_* 键；存在不代表已配置，
+        # 否则会吞掉旧键并让适配器读到空 token，反向 WS 鉴权被静默关闭。
+        os.environ[_new_key] = _old_value
         logging.getLogger(__name__).warning(
             "环境变量 %s 已废弃（NoneBot 不读取），已兼容映射为 %s；请改用新键",
             _old_key,

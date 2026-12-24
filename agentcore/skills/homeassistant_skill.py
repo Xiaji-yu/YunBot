@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -157,10 +158,33 @@ _STATISTICS_MAX_DAYS = 366
 _REGISTRY_TTL = 300.0
 _REGISTRY_FAILURE_TTL = 30.0
 _REGISTRY_WS_TIMEOUT = 2.0
+_REGISTRY_STABLE_PLACEHOLDERS = frozenset(
+    {
+        "unknown",
+        "unknownserial",
+        "none",
+        "null",
+        "nil",
+        "na",
+        "unavailable",
+        "unset",
+        "undefined",
+        "invalid",
+        "default",
+        "placeholder",
+        "notavailable",
+        "noserial",
+        "empty",
+    }
+)
+_FUZZY_MAX_CANDIDATES = 96
+_SUGGESTION_MAX_CANDIDATES = 128
 
-# base_url → (fetched_monotonic, entity_id → {entity_name, device_name, area_name})
+# (base_url + token/permission context fingerprint) →
+# (fetched_monotonic, entity_id → {entity_name, device_name, area_name})
 # None 表示最近一次读取失败（权限不足/WS 不可用），按短 TTL 缓存避免重复等待。
 _REGISTRY_CACHE: dict[str, tuple[float, dict[str, dict[str, str]] | None]] = {}
+_REGISTRY_INFLIGHT: dict[str, asyncio.Task[dict[str, dict[str, str]] | None]] = {}
 
 _STATE_ATTRS = (
     "friendly_name",
@@ -440,6 +464,10 @@ def _normalize_mac(value: object) -> str:
     return re.sub(r"[^0-9a-f]", "", raw)
 
 
+def _usable_stable_norm(norm: str) -> bool:
+    return bool(norm and norm not in _REGISTRY_STABLE_PLACEHOLDERS and norm.strip("0"))
+
+
 def _stable_keys_from_pairs(raw: object) -> set[str]:
     keys: set[str] = set()
     if not isinstance(raw, list):
@@ -457,8 +485,9 @@ def _stable_keys_from_pairs(raw: object) -> set[str]:
             continue
         if any(token in kind for token in ("serial", "imei", "uuid")) or kind == "sn":
             norm = re.sub(r"[^0-9a-z]+", "", value.casefold())
-            if norm:
-                keys.add(f"stable:{kind}:{norm}")
+            if not _usable_stable_norm(norm):
+                continue
+            keys.add(f"stable:{kind}:{norm}")
     return keys
 
 
@@ -528,15 +557,24 @@ async def _registry_command(command: str) -> object | None:
 
 
 async def _fetch_registries() -> dict[str, dict[str, str]] | None:
-    """读取 HA 区域/设备/实体注册表，构建 entity_id → 名称信息映射。"""
-    areas_raw = await _registry_command("config/area_registry/list")
-    if not isinstance(areas_raw, list):
+    """并行读取 HA 区域/设备/实体注册表，共用总 deadline。"""
+    commands = (
+        "config/area_registry/list",
+        "config/device_registry/list",
+        "config/entity_registry/list",
+    )
+    try:
+        async with asyncio.timeout(_REGISTRY_WS_TIMEOUT):
+            areas_raw, devices_raw, entities_raw = await asyncio.gather(
+                *(_registry_command(command) for command in commands)
+            )
+    except TimeoutError:
         return None
-    devices_raw = await _registry_command("config/device_registry/list")
-    if not isinstance(devices_raw, list):
-        return None
-    entities_raw = await _registry_command("config/entity_registry/list")
-    if not isinstance(entities_raw, list):
+    if not (
+        isinstance(areas_raw, list)
+        and isinstance(devices_raw, list)
+        and isinstance(entities_raw, list)
+    ):
         return None
 
     areas: dict[str, str] = {}
@@ -610,23 +648,46 @@ async def _fetch_registries() -> dict[str, dict[str, str]] | None:
     return entities
 
 
+def _registry_cache_key(base: str, token: str) -> str:
+    token_fp = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+    level = (os.getenv("AGENT_PERMISSION_LEVEL") or "").strip().casefold()
+    return f"{base}|token={token_fp}|level={level}"
+
+
+async def _fetch_and_cache_registries(
+    key: str,
+) -> dict[str, dict[str, str]] | None:
+    try:
+        try:
+            data = await _fetch_registries()
+        except TimeoutError:
+            data = None
+        _REGISTRY_CACHE[key] = (time.monotonic(), data)
+        return data
+    finally:
+        current = asyncio.current_task()
+        if _REGISTRY_INFLIGHT.get(key) is current:
+            _REGISTRY_INFLIGHT.pop(key, None)
+
+
 async def _load_registries() -> dict[str, dict[str, str]] | None:
     base = _base_url()
-    if not base or not _token():
+    token = _token()
+    if not base or not token:
         return None
+    key = _registry_cache_key(base, token)
     now = time.monotonic()
-    cached = _REGISTRY_CACHE.get(base)
+    cached = _REGISTRY_CACHE.get(key)
     if cached is not None:
         fetched_at, data = cached
         ttl = _REGISTRY_TTL if data is not None else _REGISTRY_FAILURE_TTL
         if now - fetched_at < ttl:
             return data
-    try:
-        data = await _fetch_registries()
-    except TimeoutError:
-        data = None
-    _REGISTRY_CACHE[base] = (time.monotonic(), data)
-    return data
+    task = _REGISTRY_INFLIGHT.get(key)
+    if task is None or task.done():
+        task = asyncio.create_task(_fetch_and_cache_registries(key))
+        _REGISTRY_INFLIGHT[key] = task
+    return await asyncio.shield(task)
 
 
 def _norm_text(value: object) -> str:
@@ -639,6 +700,81 @@ def _compact_text(value: object) -> str:
 
 def _query_tokens(query: str) -> list[str]:
     return [part for part in _SEP_RE.split(query.casefold()) if part]
+
+
+def _char_counts(text: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for ch in text:
+        counts[ch] = counts.get(ch, 0) + 1
+    return counts
+
+
+def _fuzzy_upper_ratio(
+    a_counts: dict[str, int],
+    a_len: int,
+    b: str,
+    b_counts: dict[str, int] | None = None,
+) -> float:
+    """字符多重集交集上界（不超过真实 SequenceMatcher.ratio）。"""
+    b_len = len(b)
+    if not a_len or not b_len:
+        return 0.0
+    denom = a_len + b_len
+    if b_counts is None:
+        b_counts = _char_counts(b)
+    matches = 0
+    if len(a_counts) <= len(b_counts):
+        for ch, count in a_counts.items():
+            other = b_counts.get(ch)
+            if other:
+                matches += count if count < other else other
+    else:
+        for ch, count in b_counts.items():
+            other = a_counts.get(ch)
+            if other:
+                matches += count if count < other else other
+    return 2.0 * matches / denom
+
+
+def _fuzzy_ratio_if_plausible(
+    a: str,
+    a_counts: dict[str, int],
+    b: str,
+    b_counts: dict[str, int],
+    threshold: float,
+) -> float:
+    la, lb = len(a), len(b)
+    if not la or not lb:
+        return 0.0
+    if 2.0 * min(la, lb) / (la + lb) < threshold:
+        return 0.0
+    if _fuzzy_upper_ratio(a_counts, la, b, b_counts) < threshold:
+        return 0.0
+    return SequenceMatcher(None, a, b).ratio()
+
+
+def _scope_states(
+    states: list[dict],
+    registries: dict[str, dict[str, str]],
+    *,
+    device_class: str = "",
+    area_names: set[str] | None = None,
+) -> list[dict]:
+    dc_low = device_class.strip().casefold()
+    base: list[dict] = []
+    for state in states:
+        if dc_low:
+            dc = _state_attrs(state).get("device_class")
+            if str(dc or "").casefold() != dc_low:
+                continue
+        if area_names is not None:
+            eid = str(state.get("entity_id") or "").lower()
+            entry = registries.get(eid)
+            area_name = str(entry.get("area_name") or "") if entry else ""
+            if area_name.casefold() not in area_names:
+                continue
+        base.append(state)
+    return base
 
 
 def _search_fields(
@@ -660,17 +796,29 @@ def _search_fields(
     )
 
 
-def _query_score(
+def _prepare_query_score(query_low: str) -> tuple[str, str] | None:
+    query_norm = _norm_text(query_low)
+    query_compact = _compact_text(query_low)
+    if not query_norm and not query_compact:
+        return None
+    return query_norm, query_compact
+
+
+def _query_score_prepared(
     state: dict,
     registries: dict[str, dict[str, str]],
     query_low: str,
     tokens: list[str],
+    query_norm: str,
+    query_compact: str,
 ) -> int | None:
+    if not query_norm and not query_compact:
+        return None
     fields = _search_fields(state, registries)
+    if len(tokens) == 1 and len(tokens[0]) > sum(len(f) for f in fields):
+        return None
     eid_low = fields[0].casefold()
     names = [name.casefold() for name in fields[1:] if name]
-    query_norm = _norm_text(query_low)
-    query_compact = _compact_text(query_low)
     eid_norm = _norm_text(eid_low)
     eid_compact = _compact_text(eid_low)
     name_norms = [(_norm_text(name), _compact_text(name)) for name in names]
@@ -721,40 +869,137 @@ def _query_score(
     return None
 
 
-def _fuzzy_match_score(
+def _query_score(
     state: dict,
     registries: dict[str, dict[str, str]],
-    query: str,
+    query_low: str,
+    tokens: list[str],
 ) -> int | None:
-    """直接匹配为空时的拼写容错：按分词与去分隔符形式做近似匹配。"""
+    prepared = _prepare_query_score(query_low)
+    if prepared is None:
+        return None
+    return _query_score_prepared(
+        state, registries, query_low, tokens, prepared[0], prepared[1]
+    )
+
+
+def _prepare_fuzzy_query(
+    query: str,
+) -> list[tuple[str, float, dict[str, int], str, dict[str, int] | None]] | None:
     query_tokens = _query_tokens(query)
-    if not query_tokens:
+    if not query_tokens or not _norm_text(query):
         return None
-    fields = _search_fields(state, registries)
-    candidates: list[str] = []
-    for field in fields:
-        candidates.extend(_query_tokens(field))
-        compact = _compact_text(field)
-        if compact and (not candidates or compact not in candidates):
-            candidates.append(compact)
-    if not candidates:
-        return None
-    distinct = list(dict.fromkeys(query_tokens))
-    covered = 0
-    best_overall = 0.0
-    for token in distinct:
+    prepared: list[tuple[str, float, dict[str, int], str, dict[str, int] | None]] = []
+    for token in dict.fromkeys(query_tokens):
         is_cjk = bool(_CJK_RE.search(token))
         if len(token) < (2 if is_cjk else 4):
             return None
         threshold = 0.65 if is_cjk else 0.78
         token_compact = _compact_text(token)
+        token_counts = _char_counts(token)
+        compact_counts = (
+            _char_counts(token_compact)
+            if token_compact and token_compact != token
+            else None
+        )
+        prepared.append((token, threshold, token_counts, token_compact, compact_counts))
+    return prepared
+
+
+def _fuzzy_match_score_prepared(
+    state: dict,
+    registries: dict[str, dict[str, str]],
+    prepared: list[tuple[str, float, dict[str, int], str, dict[str, int] | None]],
+) -> int | None:
+    fields = _search_fields(state, registries)
+    max_field_len = max((len(field) for field in fields), default=0)
+    if max_field_len <= 0:
+        return None
+    possible = False
+    for token, threshold, _, token_compact, compact_counts in prepared:
+        if (
+            token
+            and 2.0 * min(len(token), max_field_len) / (len(token) + max_field_len)
+            >= threshold
+        ) or (
+            compact_counts is not None
+            and 2.0
+            * min(len(token_compact), max_field_len)
+            / (len(token_compact) + max_field_len)
+            >= threshold
+        ):
+            possible = True
+            break
+    if not possible:
+        return None
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for field in fields:
+        for part in _query_tokens(field):
+            if part and part not in seen:
+                seen.add(part)
+                candidates.append(part)
+        compact = _compact_text(field)
+        if compact and compact not in seen:
+            seen.add(compact)
+            candidates.append(compact)
+        if len(candidates) >= _FUZZY_MAX_CANDIDATES:
+            break
+    candidates = candidates[:_FUZZY_MAX_CANDIDATES]
+    if not candidates:
+        return None
+    candidate_counts: dict[str, dict[str, int]] = {}
+    covered = 0
+    best_overall = 0.0
+    for token, threshold, token_counts, token_compact, compact_counts in prepared:
+        if (
+            token
+            and 2.0 * min(len(token), max_field_len) / (len(token) + max_field_len)
+            < threshold
+            and (
+                compact_counts is None
+                or 2.0
+                * min(len(token_compact), max_field_len)
+                / (len(token_compact) + max_field_len)
+                < threshold
+            )
+        ):
+            continue
         best = 0.0
         for candidate in candidates:
-            ratio = SequenceMatcher(None, token, candidate).ratio()
-            if token_compact and token_compact != token:
+            cand_len = len(candidate)
+            len_ok = (
+                bool(token)
+                and cand_len > 0
+                and 2.0 * min(len(token), cand_len) / (len(token) + cand_len)
+                >= threshold
+            )
+            if not len_ok and compact_counts is not None:
+                len_ok = (
+                    2.0
+                    * min(len(token_compact), cand_len)
+                    / (len(token_compact) + cand_len)
+                    >= threshold
+                )
+            if not len_ok:
+                continue
+            cand_counts = candidate_counts.get(candidate)
+            if cand_counts is None:
+                cand_counts = _char_counts(candidate)
+                candidate_counts[candidate] = cand_counts
+            ratio = _fuzzy_ratio_if_plausible(
+                token, token_counts, candidate, cand_counts, threshold
+            )
+            if compact_counts is not None:
                 ratio = max(
                     ratio,
-                    SequenceMatcher(None, token_compact, candidate).ratio(),
+                    _fuzzy_ratio_if_plausible(
+                        token_compact,
+                        compact_counts,
+                        candidate,
+                        cand_counts,
+                        threshold,
+                    ),
                 )
             if ratio > best:
                 best = ratio
@@ -765,9 +1010,21 @@ def _fuzzy_match_score(
             best_overall = max(best_overall, best)
     if covered == 0:
         return None
-    if len(distinct) > 1 and covered * 2 < len(distinct):
+    if len(prepared) > 1 and covered * 2 < len(prepared):
         return None
     return 20 + int((1.0 - best_overall) * 10)
+
+
+def _fuzzy_match_score(
+    state: dict,
+    registries: dict[str, dict[str, str]],
+    query: str,
+) -> int | None:
+    """直接匹配为空时的拼写容错：按分词与去分隔符形式做近似匹配。"""
+    prepared = _prepare_fuzzy_query(query)
+    if prepared is None:
+        return None
+    return _fuzzy_match_score_prepared(state, registries, prepared)
 
 
 def _filter_states(
@@ -778,35 +1035,41 @@ def _filter_states(
     device_class: str,
     area_names: set[str] | None = None,
 ) -> list[dict]:
-    dc_low = device_class.casefold()
-    base: list[dict] = []
-    for state in states:
-        if dc_low:
-            dc = _state_attrs(state).get("device_class")
-            if str(dc or "").casefold() != dc_low:
-                continue
-        if area_names is not None:
-            eid = str(state.get("entity_id") or "").lower()
-            entry = registries.get(eid)
-            area_name = str(entry.get("area_name") or "") if entry else ""
-            if area_name.casefold() not in area_names:
-                continue
-        base.append(state)
+    base = _scope_states(
+        states,
+        registries,
+        device_class=device_class,
+        area_names=area_names,
+    )
     query_low = query.strip().casefold()
     if not query_low:
         return base
     tokens = _query_tokens(query)
-    direct = [
-        state
-        for state in base
-        if _query_score(state, registries, query_low, tokens) is not None
-    ]
+    prepared_score = _prepare_query_score(query_low)
+    direct: list[dict] = []
+    if prepared_score is not None:
+        direct = [
+            state
+            for state in base
+            if _query_score_prepared(
+                state,
+                registries,
+                query_low,
+                tokens,
+                prepared_score[0],
+                prepared_score[1],
+            )
+            is not None
+        ]
     if direct:
         return direct
+    prepared_fuzzy = _prepare_fuzzy_query(query)
+    if prepared_fuzzy is None:
+        return []
     return [
         state
         for state in base
-        if _fuzzy_match_score(state, registries, query) is not None
+        if _fuzzy_match_score_prepared(state, registries, prepared_fuzzy) is not None
     ]
 
 
@@ -819,11 +1082,24 @@ def _sort_states(
         return sorted(states, key=lambda st: str(st.get("entity_id") or ""))
     query_low = query.casefold()
     tokens = _query_tokens(query)
+    prepared_score = _prepare_query_score(query_low)
+    prepared_fuzzy = _prepare_fuzzy_query(query)
 
     def key(state: dict) -> tuple[int, str]:
-        score = _query_score(state, registries, query_low, tokens)
-        if score is None:
-            score = _fuzzy_match_score(state, registries, query)
+        score = (
+            _query_score_prepared(
+                state,
+                registries,
+                query_low,
+                tokens,
+                prepared_score[0],
+                prepared_score[1],
+            )
+            if prepared_score is not None
+            else None
+        )
+        if score is None and prepared_fuzzy is not None:
+            score = _fuzzy_match_score_prepared(state, registries, prepared_fuzzy)
         if score is None:
             score = 99
         eid = str(state.get("entity_id") or "")
@@ -882,15 +1158,67 @@ def _query_suggestions(
     registries: dict[str, dict[str, str]],
     query: str,
     limit: int = 3,
+    *,
+    device_class: str = "",
+    area_names: set[str] | None = None,
 ) -> list[str]:
     query_low = query.strip().casefold()
     if not query_low:
         return []
+    query_norm = _norm_text(query_low)
     query_compact = _compact_text(query_low)
-    scored: list[tuple[float, str, str]] = []
-    for state in states:
+    if not query_norm and not query_compact:
+        return []
+    scoped = _scope_states(
+        states,
+        registries,
+        device_class=device_class,
+        area_names=area_names,
+    )
+    query_len = len(query_low)
+    query_counts = _char_counts(query_low)
+    compact_len = len(query_compact)
+    compact_counts = _char_counts(query_compact) if query_compact else {}
+
+    def bounded_upper(counts: dict[str, int], text_len: int, text: str) -> float:
+        if not text_len or not text:
+            return 0.0
+        other_len = len(text)
+        if 2.0 * min(text_len, other_len) / (text_len + other_len) < 0.45:
+            return 0.0
+        return _fuzzy_upper_ratio(counts, text_len, text)
+
+    candidates: list[tuple[float, str, str, tuple[str, ...]]] = []
+    for state in scoped:
         fields = _search_fields(state, registries)
         eid = fields[0]
+        best_upper = 0.0
+        for field in fields:
+            if not field:
+                continue
+            field_low = field.casefold()
+            if query_low in field_low or field_low in query_low:
+                best_upper = 1.0
+                break
+            best_upper = max(
+                best_upper, bounded_upper(query_counts, query_len, field_low)
+            )
+            for part in _query_tokens(field_low):
+                best_upper = max(
+                    best_upper, bounded_upper(query_counts, query_len, part)
+                )
+            if query_compact:
+                field_compact = _compact_text(field_low)
+                if field_compact:
+                    best_upper = max(
+                        best_upper,
+                        bounded_upper(compact_counts, compact_len, field_compact),
+                    )
+        if best_upper >= 0.45:
+            candidates.append((best_upper, eid, fields[1], fields))
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    scored: list[tuple[float, str, str]] = []
+    for _, eid, friendly, fields in candidates[:_SUGGESTION_MAX_CANDIDATES]:
         best = 0.0
         for field in fields:
             if not field:
@@ -908,7 +1236,7 @@ def _query_suggestions(
                     SequenceMatcher(None, query_compact, field_compact).ratio(),
                 )
         if best >= 0.45:
-            scored.append((best, eid, fields[1]))
+            scored.append((best, eid, friendly))
     scored.sort(key=lambda item: (-item[0], item[1]))
     return [
         eid + (f"（{friendly}）" if friendly else "")
@@ -935,7 +1263,15 @@ def _capability_key(state: dict, entry: dict[str, str]) -> tuple[str, ...]:
     if domain == "sensor":
         dc = _line_text(attrs.get("device_class"), 50).strip().casefold()
         unit = _line_text(attrs.get("unit_of_measurement"), 30).strip().casefold()
-        return ("sensor", dc, unit)
+        name = (
+            str(entry.get("original_name") or "").strip()
+            or str(entry.get("entity_name") or "").strip()
+            or _line_text(attrs.get("friendly_name"), 80).strip()
+        )
+        norm_name = _norm_text(name)
+        if not norm_name:
+            return ("sensor", dc, unit, f"__eid__:{eid}")
+        return ("sensor", dc, unit, norm_name)
     name = (
         str(entry.get("original_name") or "").strip()
         or str(entry.get("entity_name") or "").strip()
@@ -957,6 +1293,7 @@ def _dedup_states(
 
     n = len(states)
     parent = list(range(n))
+    root_macs: list[set[str]] = [set() for _ in range(n)]
 
     def find(index: int) -> int:
         while parent[index] != index:
@@ -964,38 +1301,50 @@ def _dedup_states(
             index = parent[index]
         return index
 
-    def union(left: int, right: int) -> None:
+    def union(left: int, right: int) -> bool:
         root_l, root_r = find(left), find(right)
-        if root_l != root_r:
-            parent[root_r] = root_l
+        if root_l == root_r:
+            return True
+        macs_l, macs_r = root_macs[root_l], root_macs[root_r]
+        if macs_l and macs_r and not (macs_l & macs_r):
+            return False
+        parent[root_r] = root_l
+        root_macs[root_l] = macs_l | macs_r
+        return True
 
     meta: list[tuple[str, tuple[str, ...]]] = []
-    key_owner: dict[str, int] = {}
-    fallback_owner: dict[str, int] = {}
+    key_owners: dict[str, list[int]] = {}
+    fallback_owners: dict[str, list[int]] = {}
     for index, state in enumerate(states):
         eid = str(state.get("entity_id") or "").lower()
         raw_entry = registries.get(eid)
         entry = raw_entry if isinstance(raw_entry, dict) else {}
-        keys = set(str(entry.get("stable_keys") or "").split())
+        raw_keys = set(str(entry.get("stable_keys") or "").split())
+        keys: set[str] = set()
+        for key in raw_keys:
+            if key.startswith("stable:"):
+                parts = key.split(":", 2)
+                if len(parts) < 3 or not _usable_stable_norm(parts[2]):
+                    continue
+            keys.add(key)
         state_mac = _state_mac_key(state)
         if state_mac:
             keys.add(state_mac)
+        root_macs[index] = {key for key in keys if key.startswith("mac:")}
         platform = str(entry.get("platform") or "")
         fallback = str(entry.get("fallback_key") or "")
         meta.append((platform, _capability_key(state, entry)))
         if keys:
             for key in keys:
-                owner = key_owner.get(key)
-                if owner is None:
-                    key_owner[key] = index
-                else:
+                owners = key_owners.setdefault(key, [])
+                for owner in owners:
                     union(index, owner)
+                owners.append(index)
         elif fallback:
-            owner = fallback_owner.get(fallback)
-            if owner is None:
-                fallback_owner[fallback] = index
-            else:
+            owners = fallback_owners.setdefault(fallback, [])
+            for owner in owners:
                 union(index, owner)
+            owners.append(index)
 
     groups: dict[tuple[int, tuple[str, ...]], list[int]] = {}
     for index in range(n):
@@ -1113,6 +1462,9 @@ def _format_state_entry(
     state: dict,
     registries: dict[str, dict[str, str]],
     dedup: dict | None = None,
+    *,
+    detail: str = "",
+    max_len: int = 520,
 ) -> str:
     line = _format_state(state)
     eid = str(state.get("entity_id") or "").lower()
@@ -1129,10 +1481,24 @@ def _format_state_entry(
             extras.append("已隐藏")
         if extras:
             line += "〔" + "，".join(extras) + "〕"
+    body = line + detail
     suffix = _dedup_suffix(dedup)
+    marker = "…（已省略）"
     if suffix:
-        line += suffix
-    return line[:520]
+        full = body + suffix
+        if len(full) <= max_len:
+            return full
+        room = max_len - len(suffix)
+        if room >= len(marker) + 8:
+            return body[: room - len(marker)] + marker + suffix
+        tail_budget = max_len - len(marker)
+        if tail_budget > 0:
+            return marker + suffix[-tail_budget:]
+        return marker[:max_len]
+    if len(body) <= max_len:
+        return body
+    keep = max(0, max_len - len(marker))
+    return body[:keep] + marker
 
 
 def _filter_desc(domain: str, query: str, device_class: str, area: str) -> str:
@@ -1263,7 +1629,7 @@ async def ha_state(
     device_class: str = "",
     area: str = "",
     limit: int | None = None,
-    offset: int = 0,
+    offset: int | None = None,
     user_id: str = "",
 ) -> str:
     """查询实体当前状态；精确 entity_id、条件过滤分页，或无筛选时返回摘要。"""
@@ -1309,7 +1675,7 @@ async def ha_state(
     if eid and dom:
         return "参数错误：entity_id 与 domain 只能二选一"
     if eid:
-        if q or dc or area_q or limit is not None or offset_val:
+        if q or dc or area_q or limit is not None or offset is not None:
             return (
                 "参数错误：entity_id 精确查询时不要再传 "
                 "query/device_class/area/limit/offset"
@@ -1355,7 +1721,9 @@ async def ha_state(
     else:
         scope_states = states
 
-    has_filter = bool(dom or q or dc or area_q or limit is not None or offset_val)
+    has_filter = bool(
+        dom or q or dc or area_q or limit is not None or offset is not None
+    )
     if not has_filter:
         body = _state_summary(states, total)
         return fence_untrusted("Home Assistant 状态", body, "智能家居设备上报")
@@ -1421,7 +1789,13 @@ async def ha_state(
         body = header_for(0, 0)
         body += "\n没有匹配的实体；可调整或去掉 query/device_class/area 条件。"
         if q:
-            suggestions = _query_suggestions(scope_states, registry_map, q)
+            suggestions = _query_suggestions(
+                scope_states,
+                registry_map,
+                q,
+                device_class=dc,
+                area_names=area_names,
+            )
             if suggestions:
                 body += "\n可能是你想找：" + "、".join(suggestions)
             domains = sorted(
@@ -1475,7 +1849,7 @@ async def ha_capabilities(
     device_class: str = "",
     area: str = "",
     limit: int | None = None,
-    offset: int = 0,
+    offset: int | None = None,
     user_id: str = "",
 ) -> str:
     """列出实体的能力属性与各 domain 的 service/字段（支持筛选分页）。"""
@@ -1599,7 +1973,13 @@ async def ha_capabilities(
             )
         body += "\n没有匹配的实体；可调整或去掉 query/device_class/area 条件。"
         if q:
-            suggestions = _query_suggestions(scope_states, registry_map, q)
+            suggestions = _query_suggestions(
+                scope_states,
+                registry_map,
+                q,
+                device_class=dc,
+                area_names=area_names,
+            )
             if suggestions:
                 body += "\n可能是你想找：" + "、".join(suggestions)
         if len(body) > _MAX_OUTPUT_CHARS:
@@ -1646,16 +2026,19 @@ async def ha_capabilities(
             if isinstance(value, dict | list):
                 value = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
             cap.append(f"{key}={str(value).replace(chr(10), ' ')[:120]}")
-        line = _format_state_entry(
-            st,
-            registry_map,
-            dedup_info.get(str(st.get("entity_id") or "").lower()),
-        ) + ("；" + "，".join(cap) if cap else "")
-        entity_lines.append(line[:700])
+        detail = "；" + "，".join(cap) if cap else ""
+        entity_lines.append(
+            _format_state_entry(
+                st,
+                registry_map,
+                dedup_info.get(str(st.get("entity_id") or "").lower()),
+                detail=detail,
+                max_len=700,
+            )
+        )
 
-    shown_rows = list(entity_lines)
-    while True:
-        shown = len(shown_rows)
+    def _render_body(shown_count: int, action_count: int, service_count: int) -> str:
+        shown = shown_count
         remaining = max(0, matched_count - (offset_val + shown))
         count_line = (
             f"匹配 {matched_count} 个实体，本次显示 {shown} 个，剩余 {remaining} 个"
@@ -1676,38 +2059,76 @@ async def ha_capabilities(
         dedup_line = _dedup_note(dedup_stats)
         if dedup_line:
             fixed_lines.append(dedup_line)
-        fixed_lines.extend(action_lines)
-        fixed_lines.extend(service_lines)
+        if action_count < len(action_lines):
+            omitted_actions = len(action_lines) - action_count
+            fixed_lines.extend(action_lines[:action_count])
+            fixed_lines.append(
+                f"…（其余 {omitted_actions} 个 domain 的可执行动作摘要已省略）"
+            )
+        else:
+            fixed_lines.extend(action_lines)
+        if service_count < len(service_lines):
+            omitted_services = len(service_lines) - service_count
+            fixed_lines.extend(service_lines[:service_count])
+            fixed_lines.append(
+                f"…（其余 {omitted_services} 个 domain 的 service 清单已省略）"
+            )
+        else:
+            fixed_lines.extend(service_lines)
         if offset_val >= matched_count:
             footer = (
                 f"\n…（offset={offset_val} 超出匹配数量 {matched_count}，"
                 "请从 offset=0 开始）"
             )
         elif remaining > 0:
+            actions_note = (
+                "可执行动作摘要已保留；"
+                if action_count >= len(action_lines)
+                else "可执行动作摘要已优先保留；"
+            )
+            page_note = (
+                f"本页其余 {len(page) - shown} 个实体已省略；"
+                if shown < len(page)
+                else ""
+            )
             footer = (
-                f"\n…（能力清单已截断；可执行动作摘要已保留；匹配 {matched_count} 个，"
-                f"已显示 {shown} 个，剩余 {remaining} 个；可用 query/domain 缩小范围，"
-                f"或 offset={offset_val + shown} 继续查看）"
+                f"\n…（能力清单已截断；{page_note}{actions_note}"
+                f"匹配 {matched_count} 个，已显示 {shown} 个，剩余 {remaining} 个；"
+                f"可用 query/domain 缩小范围，或 offset={offset_val + shown} 继续查看）"
             )
         else:
             footer = ""
         parts = list(fixed_lines)
-        if shown_rows:
-            parts.append("\n".join(shown_rows))
-        body = "\n".join(parts) + footer
-        if len(body) <= _MAX_OUTPUT_CHARS:
+        if shown > 0:
+            parts.append("\n".join(entity_lines[:shown]))
+        return "\n".join(parts) + footer
+
+    max_chars = _MAX_OUTPUT_CHARS
+    min_entities = 1 if (page and offset_val < matched_count) else 0
+    action_count = len(action_lines)
+    while (
+        action_count > 0
+        and len(_render_body(min_entities, action_count, 0)) > max_chars
+    ):
+        action_count -= 1
+    shown_count = 0
+    for candidate_count in range(len(entity_lines), -1, -1):
+        if len(_render_body(candidate_count, action_count, 0)) <= max_chars:
+            shown_count = candidate_count
             break
-        if shown_rows:
-            shown_rows.pop()
-            continue
-        if service_lines:
-            service_lines.pop()
-            continue
-        if len(action_lines) > 1:
-            action_lines.pop()
-            continue
-        body = body[: _MAX_OUTPUT_CHARS - 24] + "\n…（内容过长，已截断）"
-        break
+    if shown_count < min_entities:
+        shown_count = min_entities
+    service_count = 0
+    for candidate_count in range(len(service_lines), -1, -1):
+        if len(_render_body(shown_count, action_count, candidate_count)) <= max_chars:
+            service_count = candidate_count
+            break
+    body = _render_body(shown_count, action_count, service_count)
+    if len(body) > max_chars:
+        lines = body.splitlines()
+        while lines and len("\n".join(lines)) > max_chars - 24:
+            lines.pop()
+        body = "\n".join(lines) + "\n…（内容过长，已截断）"
     return fence_untrusted("Home Assistant 设备能力", body, "智能家居设备上报")
 
 
@@ -2216,6 +2637,7 @@ def register_homeassistant_skills(registry: SkillRegistry) -> list[str]:
                 "offset": {
                     "type": "integer",
                     "minimum": 0,
+                    "maximum": _MAX_OFFSET,
                     "description": "分页偏移，默认 0",
                 },
             },
@@ -2229,7 +2651,7 @@ def register_homeassistant_skills(registry: SkillRegistry) -> list[str]:
         device_class: str = "",
         area: str = "",
         limit: int | None = None,
-        offset: int = 0,
+        offset: int | None = None,
         user_id: str = "",
     ) -> str:
         return await ha_state(
@@ -2274,6 +2696,7 @@ def register_homeassistant_skills(registry: SkillRegistry) -> list[str]:
                 "offset": {
                     "type": "integer",
                     "minimum": 0,
+                    "maximum": _MAX_OFFSET,
                     "description": "分页偏移，默认 0",
                 },
             },
@@ -2286,7 +2709,7 @@ def register_homeassistant_skills(registry: SkillRegistry) -> list[str]:
         device_class: str = "",
         area: str = "",
         limit: int | None = None,
-        offset: int = 0,
+        offset: int | None = None,
         user_id: str = "",
     ) -> str:
         return await ha_capabilities(

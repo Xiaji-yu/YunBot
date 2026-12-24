@@ -201,6 +201,115 @@ async def test_tool_loop_redacts_tts_before_memory_and_llm(caplog):
     assert secret not in caplog.text
 
 
+@pytest.mark.parametrize("name", ["render_pivot_image", "render_text_image"])
+def test_image_render_args_redacted_from_history_and_logs(name):
+    secret_title = "机密标题-张三"
+    secret_cell = "13800000000-秘密内容"
+    args = {
+        "title": secret_title,
+        "rows": [["张三", "13800000000", "秘密内容"]],
+        "columns": ["姓名", "电话", "内容"],
+        "row_fields": ["姓名"],
+        "values": ["电话"],
+        "delivery_targets": ["private:123"],
+    }
+    calls = _history_tool_calls(
+        [
+            {
+                "id": "render_1",
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)},
+            }
+        ]
+    )
+    serialized = json.dumps(calls, ensure_ascii=False)
+    assert secret_title not in serialized
+    assert secret_cell not in serialized
+    assert "13800000000" not in serialized
+    assert "1 rows x 3 cols" in serialized
+    assert "image_render" in serialized
+
+    logged = _tool_args_for_log(name, args)
+    assert secret_title not in logged and secret_cell not in logged
+    assert "13800000000" not in logged
+    assert "1 rows x 3 cols" in logged
+
+    malformed = _history_tool_calls(
+        [
+            {
+                "id": "render_2",
+                "type": "function",
+                "function": {"name": name, "arguments": secret_cell},
+            }
+        ]
+    )
+    assert secret_cell not in json.dumps(malformed, ensure_ascii=False)
+    assert "arguments unparseable" in json.dumps(malformed, ensure_ascii=False)
+
+
+@pytest.mark.asyncio
+async def test_tool_loop_redacts_image_render_before_memory_and_llm(caplog):
+    registry = SkillRegistry()
+
+    @registry.register(
+        "render_pivot_image",
+        "pivot image",
+        {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "rows": {"type": "array"},
+            },
+        },
+    )
+    async def render(title: str = "", rows: list | None = None):
+        return "IMAGE_OK: 已发送"
+
+    secret_title = "机密标题-李四"
+    secret_phone = "13800000000"
+    secret_text = "秘密正文"
+    args = {
+        "title": secret_title,
+        "rows": [["李四", secret_phone, secret_text]],
+    }
+    llm = FakeLLM(
+        [
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "render_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "render_pivot_image",
+                                        "arguments": json.dumps(args),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+            {"choices": [{"message": {"content": "done"}}]},
+        ]
+    )
+    memory = InMemoryMemoryStore()
+    engine = AgentEngine(llm, registry, memory)
+    with caplog.at_level(logging.INFO, logger="agentcore.loop.engine"):
+        assert await engine.run({"user_id": "u1"}, "画表") == "done"
+    session = await memory.resolve_session("u1", None)
+    history = await memory.get_history(session)
+    serialized = json.dumps(history, ensure_ascii=False)
+    for secret in (secret_title, secret_phone, secret_text):
+        assert secret not in serialized
+        assert secret not in json.dumps(llm.calls[1]["messages"], ensure_ascii=False)
+        assert secret not in caplog.text
+    assert "1 rows x 3 cols" in caplog.text
+
+
 def test_mcp_config_save_token_redacted_from_history_and_logs():
     secret = "".join(("MCP", "-TOKEN-", "VALUE"))
     args = {

@@ -296,7 +296,7 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         "留空 = OpenAI 兼容请求不发送 max_tokens（交给模型/服务端），"
         "Anthropic Messages 使用协议保底 8192；推理模型建议显式设 4096 或更高。",
         "",
-        min_value=0,
+        min_value=1,
         cluster="llm",
     ),
     EnvSpec(
