@@ -5,6 +5,14 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **数据透视表图片 skill**：新增 public `render_pivot_image`，输入原始表格与透视配置（`row_fields` 1–2 个、可选 `column_field`、1–3 个 `sum/avg/count/min/max` 指标），输出透视表 + 可选折线/柱状/饼图 PNG（固定 900px 宽、高 ≤4000px、PNG ≤5MB、渲染 10s 超时）；与 `render_text_image` 共享渲染并发闸门和投递纪律（多目标只渲染一次、`IMAGE_UNCERTAIN` 不重发、撤销目标跳过并记回执）；渲染失败/无字体/发送确定失败降级文本表格；输入校验与聚合在 `agentcore/pivot.py`，纯绘制在 `agentcore/render/`，不读文件、不联网、不执行公式/HTML/JS。
+
+### 变更
+
+- **图片渲染技能对普通群员开放**：新增技能注册元数据 `group_member_allowed`（默认 `False`，fail-closed）；`render_text_image` 与 `render_pivot_image` 显式启用后，`ALLOWED_GROUPS` 白名单群内的普通数字成员可见并可调用。仍受群白名单、low handler 级别与输入/渲染上限约束，保持 `read_only=False` 不参与并行；不开放私聊、非白名单群或 `__cron_multi_group__` 伪群。
+
 ## [2.0.3] - 2026-12-23
 
 ### 修复
@@ -30,7 +38,7 @@
 - **embedding 上游间歇 400 与事实漏记**：非鉴权/非配置的 4xx 不再一律归因「请检查 EMBEDDING_MODEL / EMBEDDING_BASE_URL」——401/403 提示 `EMBEDDING_API_KEY`、404 保留模型名/地址指引并立即失败，其余 4xx（如上游对合法请求间歇返回 `400 / code 20015`）在批量路径按既有退避预算有界重试、交互路径（召回/事实抽取）仍快速失败，失败日志只记各条输入长度、不记正文。embedding 失败或返回条数不符时，已抽取的事实不再静默丢弃：先以「无向量」落库（`facts.embedding IS NULL`，向量召回排除），下次触发事实抽取前补嵌向量（`_backfill_pending_facts`；存储新增 `list_pending_facts` / `set_fact_embedding`，内存与 PG 双实现）。实测来源：2026-12-14 与 2026-12-22 两次合法短句被上游间歇性 400 拒绝（328 轮对话中 2 次），旧行为会丢掉该轮事实并误报配置错误。
 - **QQ 空间图片发送**：`qq_zone_send` 增加可选 `images`，只接受工作区 `media/` 直属图片文件的相对路径（最多 3 张、单张 20 MiB），拒绝 URL、绝对路径、路径穿越、符号链接与非图片；读成 `base64://` 交给 SnowLuma 自动上传（兼容两端独立容器），默认仍仅自己可见，写操作不重试。
 - **Home Assistant 控制安全边界**：`ha_control` 对 POST 超时、连接错误、5xx、2xx 非 JSON 与空 2xx 响应标记为结果不确定，引擎对非只读技能本轮禁重试；确认码不再进入日志或持久化会话历史（仅当前轮模型上下文可用），确认码签发/消费/拒绝留审计。`ha_capabilities` 改为先输出可执行动作摘要、仅为实际出现的可控 domain 请求 service；`ha_state` 支持 domain 过滤并返回实体总数/截断提示。
-- **超管群聊权限放开**：superuser 在 `ALLOWED_GROUPS` 白名单群内，agent 技能、handler 可见级别与 QQ 命令统一按 `AGENT_PERMISSION_LEVEL` 的真实级别放行；`high` 档可在群内使用 high 写/执行技能（如 `run_shell`、`run_command`），`low` 档仍纯只读。群白名单与身份门禁不变；普通群成员仍严格限制为 public low 只读，不能借全局 high 获得写/执行能力。群聊仍不是 trusted 提示通道；`/2fa`（滚动码）与 `/skill`（任意技能安装）继续限定 superuser 私聊。
+- **超管群聊权限放开**：superuser 在 `ALLOWED_GROUPS` 白名单群内，agent 技能、handler 可见级别与 QQ 命令统一按 `AGENT_PERMISSION_LEVEL` 的真实级别放行；`high` 档可在群内使用 high 写/执行技能（如 `run_shell`、`run_command`），`low` 档仍纯只读。群白名单与身份门禁不变；普通群成员默认仍限制为 public low 只读（仅显式 `group_member_allowed=True` 的工具例外），不能借全局 high 获得写/执行能力。群聊仍不是 trusted 提示通道；`/2fa`（滚动码）与 `/skill`（任意技能安装）继续限定 superuser 私聊。
 - **cron 管理降为 medium**：`/cron` 命令与 `cron_job_add/update/cancel` 技能改为要求 `medium` 而非 `high`，superuser 在默认 medium 档即可在私聊或白名单群管理定时任务；`cron_job_list` 保持 low 只读，`/openclaw` 仍为 high。
 - **多目标 cron 工具面回归**：恢复非 trusted 的群/私混合目标 cron 对 public low 只读技能（`search_web`、`search_multi`、`render_text_image` 等）的可见性，避免请求被过滤成空工具列表后模型输出 DSML 伪调用、强制联网任务被抑制投递；写/执行、medium/high 与 private 技能仍严格隐藏。
 

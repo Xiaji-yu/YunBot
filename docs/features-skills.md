@@ -9,8 +9,8 @@
 | 配置项 | 标注 | 默认 | 说明 |
 |---|---|---|---|
 | `SUPERUSERS` | **必配**（管理权限） | 空 = 无管理员 | 管理权限身份；私聊可用，群聊需另命中 `ALLOWED_GROUPS` |
-| `ALLOWED_GROUPS` | **必配**（群聊） | 空 = 所有群不响应 | 现有群白名单；普通数字群成员命中后仅获得 public low 只读 agent/命令能力，不是用户白名单 |
-| `AGENT_PERMISSION_LEVEL` | 选配 | `medium` | `low` / `medium` / `high` 能力上限；superuser 私聊与白名单群内按真实级别放行，low 档纯只读；普通群成员始终 low 只读 |
+| `ALLOWED_GROUPS` | **必配**（群聊） | 空 = 所有群不响应 | 现有群白名单；普通数字群成员命中后默认仅获得 public low 只读 agent/命令能力（显式允许群员的 `render_text_image`、`render_pivot_image` 除外），不是用户白名单 |
+| `AGENT_PERMISSION_LEVEL` | 选配 | `medium` | `low` / `medium` / `high` 能力上限；superuser 私聊与白名单群内按真实级别放行，low 档纯只读；普通群成员按 low 收窄（显式允许的群员工具仍可用） |
 | `AGENT_GROUP_EXTRA_SKILLS` | 选配 | 空 | 只加开已注册的 **public 且 read_only** 技能；非只读或未知项忽略并告警 |
 | `WORKSPACE_DIR` | 选配 | `data/workspace` | `fs_*` / `run_command` 根目录 |
 | `AGENT_KILL_CONFIRM_TTL` / `AGENT_BUILD_TIMEOUT` | 选配 | `120` / `300` | 两段确认 TTL / 构建脚本超时 |
@@ -51,7 +51,8 @@
 | 实用 | `get_weather` | public | 天气查询（wttr.in），可带未来几天预报 |
 | 文档 | `doc_list` / `doc_read` | public | 列出/读取本会话 7 天内上传的 PDF/文本。私聊仅 superuser；群聊每群每天 10 次解析；正文过不可信围栏，长文档本地压缩后交给模型，可按页码读原文（见 [features-messaging.md](features-messaging.md)「文档读取」） |
 | 文件 | `send_markdown_file` / `send_workspace_file` | public / **superuser** | `content` = 把文本存成文件发出去；`path` = 把工作区里的文件**原样**发出去（服务端直读，不经模型、无 6000 字截断；`send_workspace_file` 是它的 superuser 别名）。群聊自动上传群文件；上传失败如实告知，**不会改成私发** |
-| 图片 | `render_text_image` | public | 把文字/歌词/长文渲染成项目风格长图（纸色底、墨线面板）直接发到当前会话；支持 Markdown 标题（转为卡片内小节标题）、粗体/斜体/粗斜体、删除线、高亮、行内代码、链接、wiki 链接（`[[笔记|别名]]`）、`#标签`、无序/有序/任务列表、引用、代码围栏、Obsidian callout 与分隔线；标准 Markdown 表格（以及模型漏写 `|---|` 分隔行时自动补全的管道表格）与连续空格分隔的纯文本表格自动按固定列宽对齐，并使用浅灰表头、无外框、左对齐的卡片内嵌样式；两列键值表行数较多且宽度允许时，自动按两行一组压成四列以缩短长图，其余文字保持正文换行；Obsidian YAML frontmatter 与 `%%注释%%` 不渲染，`![[图片]]` 仅显示文件名占位、不读取本地文件，HTML 不执行；6000 字软上限（超出截断并在图内标注）、12000 字硬上限（拒绝并提示摘要/分段）、标题 100 字软截断、画布高 ≤4000px、渲染 10s 超时 + 并发闸门 2；无中文字体或渲染失败降级为文本 |
+| 图片 | `render_text_image` | public | 把文字/歌词/长文渲染成项目风格长图（纸色底、墨线面板）直接发到当前会话；支持 Markdown 标题（转为卡片内小节标题）、粗体/斜体/粗斜体、删除线、高亮、行内代码、链接、wiki 链接（`[[笔记|别名]]`）、`#标签`、无序/有序/任务列表、引用、代码围栏、Obsidian callout 与分隔线；标准 Markdown 表格（以及模型漏写 `|---|` 分隔行时自动补全的管道表格）与连续空格分隔的纯文本表格自动按固定列宽对齐，并使用浅灰表头、无外框、左对齐的卡片内嵌样式；两列键值表行数较多且宽度允许时，自动按两行一组压成四列以缩短长图，其余文字保持正文换行；Obsidian YAML frontmatter 与 `%%注释%%` 不渲染，`![[图片]]` 仅显示文件名占位、不读取本地文件，HTML 不执行；6000 字软上限（超出截断并在图内标注）、12000 字硬上限（拒绝并提示摘要/分段）、标题 100 字软截断、画布高 ≤4000px、渲染 10s 超时 + 并发闸门 2；无中文字体或渲染失败降级为文本；白名单群内普通群员可用（不标 read_only，仍串行） |
+| 图片 | `render_pivot_image` | public | 对原始表格数据做分组聚合/透视，输出透视表 + 可选折线/柱状/饼图 PNG（固定 900px 宽、高 ≤4000px、PNG ≤5MB、渲染 10s 超时，与文字卡片共享并发闸门 2）；支持 1–2 个 `row_fields`、可选 1 个 `column_field`、1–3 个 `sum/avg/count/min/max` 指标；输入限制与聚合语义（含交叉表缺失显示 `—`、折线断线）见「数据透视表」说明；只绘制受控图形，不读文件、不联网、不执行公式/HTML/JS/Mermaid；渲染失败/无字体降级文本表格，多目标只渲染一次且 `IMAGE_UNCERTAIN` 不重发；白名单群内普通群员可用（不标 read_only，仍串行） |
 | 音乐 | `play_music` | **restricted** | 群内语音放歌（需 `AGENT_MUSIC_API_URL` + `NAPCAT_HTTP_URL` + pysilk/ffmpeg；**群白名单硬闸**在 handler 内，未开放群调用即拒）。见 [features-interaction.md](features-interaction.md) 的「点歌 / 放歌」一节 |
 | 语音 | `text_to_speech` | **restricted** | 把纯文本合成为 QQ 语音并发送（OpenAI 兼容 provider + pysilk/ffmpeg；默认关闭；群独立白名单、私聊仅管理员、cron 拒绝；正文不进历史/日志，uncertain 不重发）。见 [features-interaction.md](features-interaction.md) 的「TTS 文字转语音」一节 |
 | 阶段 | `reminder_add` / `reminder_list` / `reminder_cancel` | **superuser** | 定时提醒（AC-cron-superuser-only 收窄：仅超管，私聊/群聊均可用，群友自助提醒下线；见 [features-community.md](features-community.md) 的「定时提醒」一节） |
@@ -216,17 +217,51 @@ AGENT_HA_TOKEN=eyJhbGciOi...               # HA「长期访问令牌」
 - **控制结果不确定性**：`ha_control` 的 POST 超时、连接错误、5xx、2xx 非 JSON 或空 2xx 响应返回 `uncertain:`；引擎对非只读技能在本轮停用该工具并禁止重试，避免重复开锁/触发场景。4xx 等可确认失败仍按普通错误返回
 - **结果过围栏**：设备上报的状态、friendly_name、属性、历史与日志属于设备侧可控文本，技能内用 `safety.fence_untrusted` 包裹后再返回，单次输出 4000 字符截断
 
+## 数据透视表渲染（render_pivot_image）
+
+`render_pivot_image` 接收**原始表格数据**和透视配置，在服务端完成分组聚合后输出一张
+透视表 PNG，并可附带折线图 / 柱状图 / 饼图。它是独立 public 技能，与
+`render_text_image` 分工：纯文字/长文卡片用后者；表格汇总、分组透视和图表用前者。
+
+- **输入**：`columns` 1–12 个不重复列名（每个 ≤40 字）；`rows` 1–200 行，每行长度等于列数，
+  单元格只能是字符串/数字/`null`（字符串 ≤60 字，单元格总字数和 ≤12000）；`title` 可选
+  （超 100 字截断并标注）；`row_fields` 1–2 个维度；`column_field` 可选 1 个交叉列（不能与
+  `row_fields` 重复，列分组最多 6 个）；`values` 1–3 个指标，每项为
+  `{field, agg, label?}`，`agg` 限 `sum/avg/count/min/max`；存在交叉列时只能有 1 个指标；
+  `chart_type` 可选 `line/bar/pie`，省略则只渲染透视表。
+- **聚合语义**：空白/`null` 维度统一显示为 `（空）`；分组保持输入中首次出现的顺序；已有分组
+  没有有效数值时 `sum=0`、`count=0`、`avg/min/max=None`；交叉表中不存在的组合聚合结果为
+  `None`（表格显示 `—`，折线断线，柱状图不画柱）；参与数值聚合的非空值必须是有限数字
+  （拒绝布尔值、非数字字符串、NaN/Inf、绝对值 >1e15）；行分组最多 30 个，图表系列最多 6 条，
+  饼图最多 8 个扇区且要求单指标、无交叉列、无缺失值、无负数和非全零。
+- **绘制**：纯 Pillow 黑白灰报告，固定 900px 宽、高 ≤4000px、PNG ≤5MB、渲染超时 10s，
+  与文字卡片共享并发闸门（每进程 2 个）；折线缺失值断线、柱状缺失不画柱、饼图跳过零值；
+  仅支持上述图表，不含堆叠/横向柱图、环形图、面积图、散点图、多图拼版、公式或排序。
+- **安全与降级**：不读取本地文件、不联网、不执行用户公式、不渲染 HTML/JS/Mermaid；单元格
+  仅作为纯文本绘制。无字体、渲染失败、超时、图片过大、无可用 bot 或发送确定失败时，降级为
+  可直接发送的 Markdown 文本表格（最多 2000 字并标注截断）；多目标任务只渲染一次、逐目标
+  发送，目标撤销跳过并记回执，发送结果未知（`IMAGE_UNCERTAIN`）绝不重发。日志只记规模和结果，
+  不记录原始单元格内容。
+- **权限**：`permission=public`、`min_level=low`，并通过注册元数据 `group_member_allowed=True`
+  显式允许 `ALLOWED_GROUPS` 白名单群内的普通数字成员看到和调用（`render_text_image` 同样启用）；
+  只影响真实白名单群，不开放私聊、非白名单群或 `__cron_multi_group__` 伪群；仍保持
+  `read_only=False`，不会与其他工具并行执行。
+
 ## 入口、群白名单与三道门禁
 
 - **agent 管理权限面向 `SUPERUSERS`**，不存在普通用户白名单。superuser 私聊可直接
   使用 agent，不受 `ALLOWED_GROUPS` 限制；superuser 在群里也**只**在现有
   `ALLOWED_GROUPS` 白名单群内可用 agent。白名单为空时所有群（包括
   superuser 所在的群）都不响应。
-- **普通群成员在 `ALLOWED_GROUPS` 群内可进入 agent**，但仅获得 `permission=public`、
-  `read_only=true` 且 `min_level=low` 的技能（如网页搜索、基本信息查询）。写技能、
-  `run_shell`、`run_command`、管理技能及 medium/high 技能均不可见、不可执行；
-  handler 内的实际级别固定为 low，不读取全局 medium/high。普通用户私聊不可用，
-  非白名单群不可用；`ALLOWED_GROUPS` 是群白名单，不是用户白名单。
+- **普通群成员在 `ALLOWED_GROUPS` 群内可进入 agent**，默认仅获得 `permission=public`、
+  `read_only=true` 且 `min_level=low` 的技能（如网页搜索、基本信息查询）。唯一显式窄例外是
+  代码注册时声明 `group_member_allowed=True` 的 public low 工具（当前为
+  `render_text_image`、`render_pivot_image`）：仅真实白名单群内可见，不开放私聊或 cron
+  伪身份，仍按 low handler 级别执行且保持 `read_only=False` 不并行。写技能、`run_shell`、
+  `run_command`、管理技能及
+  medium/high 技能均不可见、不可执行；handler 内的实际级别固定为 low，不读取全局
+  medium/high。普通用户私聊不可用，非白名单群不可用；`ALLOWED_GROUPS` 是群白名单，不是
+  用户白名单。
 - **QQ 命令管理权限面向 `SUPERUSERS`**：普通数字群成员在 `ALLOWED_GROUPS` 群内
   仅可用 `min_level=low` 且 `read_only=true` 的命令（如 `/help`、`/status`）；
   medium/high 命令、写命令与私聊命令一律拒绝（黑名单静默）。superuser 私聊与

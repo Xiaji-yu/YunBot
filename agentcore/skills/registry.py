@@ -47,6 +47,7 @@ class Skill:
         sessions: str = "all",
         min_level: str = "low",
         low_readonly: bool = False,
+        group_member_allowed: bool = False,
     ):
         if min_level not in LEVELS:
             raise ValueError(f"未知级别：{min_level!r}（合法：{sorted(LEVELS)})")
@@ -68,6 +69,9 @@ class Skill:
         # low 档只读子集声明：仅当 handler 在 low 档强制只读时才可 opt-in。
         # 不改变 read_only，因此 medium/high 仍按普通写技能执行且不可并行。
         self.low_readonly = low_readonly
+        # 显式允许白名单群内的普通数字成员使用（保持 read_only 语义不变，
+        # 仅用于代码注册的 public low 工具；默认 False，fail-closed）。
+        self.group_member_allowed = group_member_allowed
         # 最低权限级别：schema 披露与 execute 使用同一门禁。
         self.min_level = min_level
 
@@ -101,6 +105,7 @@ class SkillRegistry:
         sessions: str | None = None,
         min_level: str = "low",
         low_readonly: bool = False,
+        group_member_allowed: bool = False,
     ):
         if min_level not in LEVELS:
             raise ValueError(f"未知级别：{min_level!r}（合法：{sorted(LEVELS)})")
@@ -125,6 +130,7 @@ class SkillRegistry:
                 effective_sessions,
                 min_level,
                 low_readonly=low_readonly,
+                group_member_allowed=group_member_allowed,
             )
             return handler
 
@@ -378,6 +384,7 @@ class SkillRegistry:
                 low_readonly=skill.low_readonly,
                 sessions=skill.sessions,
                 group_extra=group_extra,
+                group_member_allowed=skill.group_member_allowed,
             )
         # 未注入 checker 的底层注册表也必须使用同一 AccessPolicy：普通成员
         # 只在白名单群获得 public low 只读面，非白名单群/私聊仍拒绝。
@@ -392,6 +399,7 @@ class SkillRegistry:
             low_readonly=skill.low_readonly,
             sessions=skill.sessions,
             group_extra=group_extra,
+            group_member_allowed=skill.group_member_allowed,
         )
 
     def install(self, manifest: Any, handler: Handler | None = None) -> None:

@@ -4,11 +4,9 @@
 （``agentcore/render/text_card.py``，不依赖平台），发送需要 NoneBot/OneBot。
 ``agentcore/skills/file_sender.py`` 是历史豁免，不再新增第二处。
 
-发送纪律与 ``file_sender`` 一致：
-
-- ``IMAGE_OK:`` 成功 / ``IMAGE_UNCERTAIN:`` 结果未知（超时/断连）**绝不重发**
-- 无字体、渲染失败、图片过大 → 文本降级，内容不丢
-- 发送走 ``outbound._send_image``，与文本/表格图共用同一进程级节流
+发送纪律与共享投递层一致（见 ``image_delivery.py``）：``IMAGE_OK:`` 成功 /
+``IMAGE_UNCERTAIN:`` 结果未知（超时/断连）绝不重发；无字体、渲染失败、图片
+过大降级文本；发送走同一进程级节流。
 
 门禁在 ``agentcore/render/text_card.py``：6000 字软上限（截断并标注）、
 12000 字硬上限（入口拒绝）、画布高 ≤4000px；渲染放线程并加 10s 超时。
@@ -20,40 +18,32 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from nonebot import get_driver
-
 from agentcore.render.text_card import (
     MAX_TEXT_CHARS_HARD,
     render_text_card_png,
 )
-from agentcore.skills.delivery_receipts import delivery_allowed, record_delivery
-from agentcore.skills.file_sender import (
-    _safe_group_id,
-    _safe_user_id,
-    is_uncertain_send_error,
-    split_delivery_target,
-)
 from agentcore.skills.registry import SkillRegistry
 
-from .outbound import MODE_TEXT_IMAGE, OutboundThrottle, _send_image
+from . import image_delivery as _delivery
+from .image_delivery import deliver_image, first_bot, parse_delivery_targets
+from .outbound import MODE_TEXT_IMAGE, OutboundThrottle
+
+# 保留旧模块级符号（测试与调用方 monkeypatch/导入均依赖这些名字）。
+IMAGE_SEND_OK_PREFIX = _delivery.IMAGE_SEND_OK_PREFIX
+IMAGE_SEND_UNCERTAIN_PREFIX = _delivery.IMAGE_SEND_UNCERTAIN_PREFIX
+IMAGE_SEND_PARTIAL_PREFIX = _delivery.IMAGE_SEND_PARTIAL_PREFIX
+IMAGE_SEND_FAILED_PREFIX = _delivery.IMAGE_SEND_FAILED_PREFIX
+MAX_PNG_BYTES = _delivery.MAX_PNG_BYTES
+_RENDER_SEMAPHORE = _delivery.RENDER_SEMAPHORE
+_summarize_image_results = _delivery.summarize_image_results
 
 logger = logging.getLogger(__name__)
 
-IMAGE_SEND_OK_PREFIX = "IMAGE_OK:"
-IMAGE_SEND_UNCERTAIN_PREFIX = "IMAGE_UNCERTAIN:"
-IMAGE_SEND_PARTIAL_PREFIX = "IMAGE_PARTIAL:"
-IMAGE_SEND_FAILED_PREFIX = "IMAGE_FAILED:"
-
 RENDER_TIMEOUT_S = 10
-MAX_PNG_BYTES = 5 * 1024 * 1024
 # M16：title 与 content 并列门禁。_fit 逐字符收缩是 O(n²)——12000 字 title
 # 实测 27s 单核，6000 字已 6.9s（逼近 10s 超时）；而线程无法被 wait_for 取消，
 # 超时后僵尸线程继续满核跑完。public 技能 + 群聊一句话即可稳定触发 CPU 放大。
 MAX_TITLE_CHARS = 100
-# L14：渲染并发闸门。to_thread 默认池 min(32, cpu+4)，无专用信号量时多会话
-# 同时渲染会把池占满；且 wait_for 计时含线程池排队——池满载时任务可能未开跑
-# 就「渲染超时」，之后仍会执行完（白渲染一张永不被发送的图）。
-_RENDER_SEMAPHORE = asyncio.Semaphore(2)
 
 _REASON_TEXT = {
     "empty": "内容为空",
@@ -68,29 +58,6 @@ def _text_fallback(reason: str, text: str) -> str:
     preview = text[:2000]
     suffix = "\n... (内容过长，已截断)" if len(text) > 2000 else ""
     return f"[图片渲染失败：{reason}，返回文本内容]\n{preview}{suffix}"
-
-
-def _summarize_image_results(results: list[tuple[str, str, str]]) -> str:
-    states = [state for _target, state, _error in results]
-    sent = states.count("sent")
-    uncertain = states.count("uncertain")
-    details = "；".join(
-        f"{target}={state}" + (f"({error[:120]})" if error else "")
-        for target, state, error in results
-    )
-    if sent == len(results):
-        return f"{IMAGE_SEND_OK_PREFIX} 图片已发送到 {sent} 个目标（{details}）"
-    if sent:
-        return (
-            f"{IMAGE_SEND_PARTIAL_PREFIX} {sent}/{len(results)} 个目标确认成功"
-            f"（{details}）"
-        )
-    if uncertain:
-        return (
-            f"{IMAGE_SEND_UNCERTAIN_PREFIX} 0/{len(results)} 个目标确认成功，"
-            f"结果不确定不重发（{details}）"
-        )
-    return f"{IMAGE_SEND_FAILED_PREFIX} 0/{len(results)} 个目标发送成功（{details}）"
 
 
 async def send_text_image(
@@ -114,16 +81,9 @@ async def send_text_image(
             "请先摘要，或分 2–3 段发送。"
         )
 
-    parsed_targets: list[tuple[str, str, str]] = []
-    if targets is not None:
-        if not isinstance(targets, list) or not targets:
-            return "Error: targets 必须是非空数组"
-        for target in targets:
-            try:
-                kind, ident = split_delivery_target(target)
-            except ValueError as e:
-                return f"Error: {e}"
-            parsed_targets.append((target, kind, ident))
+    parsed_targets, target_error = parse_delivery_targets(targets)
+    if target_error:
+        return target_error
 
     # M16：title 限长（软截断 + note 告知）。超长 title 直通渲染会以 O(n²)
     # 击穿 10s 超时并留下满核僵尸线程。
@@ -167,99 +127,33 @@ async def send_text_image(
     if bot is None:
         return _text_fallback("没有已连接的 bot", text)
 
-    if targets is not None:
-        results: list[tuple[str, str, str]] = []
-        for target, kind, ident in parsed_targets:
-            # H8/M2：逐目标真实回执；撤目标时不再发送这张已经渲染好的图。
-            if not delivery_allowed(target):
-                results.append((target, "blocked", "target_revoked"))
-                record_delivery(target, "blocked", "target_revoked")
-                continue
-            try:
-                await _send_image(
-                    bot,
-                    kind,
-                    _safe_group_id(ident) if kind == "group" else _safe_user_id(ident),
-                    png,
-                    throttle,
-                    mode=MODE_TEXT_IMAGE,
-                )
-            except Exception as e:
-                if is_uncertain_send_error(e):
-                    logger.error(
-                        "文字卡片多目标投递结果未确认（不重发）：target=%s err=%s",
-                        target,
-                        e,
-                        exc_info=True,
-                    )
-                    results.append((target, "uncertain", str(e)))
-                else:
-                    logger.warning(
-                        "文字卡片多目标投递失败：target=%s err=%s",
-                        target,
-                        e,
-                        exc_info=True,
-                    )
-                    results.append((target, "failed", str(e)))
-            else:
-                results.append((target, "sent", ""))
-            record_delivery(
-                target,
-                results[-1][1],
-                "delivery_uncertain" if results[-1][1] == "uncertain" else "",
-            )
-        note = "（内容过长，已截断）" if result.truncated else ""
-        note = f"{note}{title_note}" if title_note else note
-        return _summarize_image_results(results) + note
-
-    try:
-        if group_id:
-            await _send_image(
-                bot,
-                "group",
-                _safe_group_id(group_id),
-                png,
-                throttle,
-                mode=MODE_TEXT_IMAGE,
-            )
-        else:
-            await _send_image(
-                bot,
-                "private",
-                _safe_user_id(user_id),
-                png,
-                throttle,
-                mode=MODE_TEXT_IMAGE,
-            )
-    except Exception as e:
-        if is_uncertain_send_error(e):
-            logger.error(
-                "文字卡片发送结果未确认（可能已发送，不再重发）：%s", e, exc_info=True
-            )
-            return f"{IMAGE_SEND_UNCERTAIN_PREFIX} 图片发送结果未确认：{e}"
-        logger.warning("文字卡片发送失败：%s", e, exc_info=True)
-        return f"图片发送失败：{e}\n{_text_fallback('发送失败', text)}"
-
     note = "（内容过长，已截断）" if result.truncated else ""
     note = f"{note}{title_note}" if title_note else note
-    logger.info(
-        "文字卡片已发送：chat=%s chars=%d png=%d bytes truncated=%s",
-        f"group:{group_id}" if group_id else f"private:{user_id}",
-        result.chars,
-        len(png),
-        result.truncated,
+    sent = await deliver_image(
+        bot,
+        png,
+        user_id=user_id,
+        group_id=group_id,
+        parsed_targets=parsed_targets,
+        throttle=throttle,
+        mode=MODE_TEXT_IMAGE,
+        label="文字卡片",
+        note=note,
+        fallback_text=_text_fallback("发送失败", text),
     )
-    return f"{IMAGE_SEND_OK_PREFIX} 图片已发送（{len(png)} bytes）{note}"
+    if parsed_targets is None and sent.startswith(IMAGE_SEND_OK_PREFIX):
+        logger.info(
+            "文字卡片已发送：chat=%s chars=%d png=%d bytes truncated=%s",
+            f"group:{group_id}" if group_id else f"private:{user_id}",
+            result.chars,
+            len(png),
+            result.truncated,
+        )
+    return sent
 
 
 def _first_bot():
-    try:
-        driver = get_driver()
-    except Exception:
-        return None
-    if not driver.bots:
-        return None
-    return next(iter(driver.bots.values()))
+    return first_bot()
 
 
 def register_text_image_skill(registry: SkillRegistry) -> None:
@@ -269,6 +163,8 @@ def register_text_image_skill(registry: SkillRegistry) -> None:
         "render_text_image",
         "当用户要求把文字、歌词、长文、文章、清单、数据对比渲染成图片/长图/卡片，"
         "或说「渲染成图片发我」「做成图」时，必须调用此 skill。"
+        "只做文字/长文/表格卡片，不绘制折线图、柱状图、饼图或数据透视表；"
+        "结构化数据汇总、分组透视和图表请用 render_pivot_image。"
         "数据对比请优先用标准 Markdown 表格：表头后必须另起一行 | --- | --- | 分隔行，"
         "例如 | 项目 | 数值 |\\n| --- | --- |\\n| 攻击 | 100 |；渲染器会自动按列对齐。"
         "也兼容用连续空格分隔的纯文本表格。"
@@ -290,6 +186,7 @@ def register_text_image_skill(registry: SkillRegistry) -> None:
             "required": ["content"],
         },
         permission="public",
+        group_member_allowed=True,
     )
     async def render_text_image_skill(
         content: str = "",
