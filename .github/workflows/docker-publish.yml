@@ -7,8 +7,7 @@ name: Docker Publish
 #
 # 与 docker-arm64.yml 的分工：那个是「构建测试」（构建物变化时触发、不推送、
 # 额外验 pg_dump 能加载 libpq）；本文件是「构建发布」（合并进 main 触发、推送
-# GHCR）。两者共用 type=gha 层缓存（同 repo 同 scope），测试构建过的层发布时
-# 直接复用。
+# GHCR）。两者使用独立的 type=gha 缓存 scope，避免并发写入同一 scope。
 #
 # 触发方式（二选一）：
 #   ① 合并进 main 后自动构建发布（push 触发）
@@ -82,7 +81,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.image.outputs.tags }}
-          # 构建缓存：与 docker-arm64.yml 共用（同 repo 的 gha scope），二次
-          # 构建未变的层直接命中
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # 构建缓存：使用发布专用 scope，避免与测试/原生 ARM 构建并发写同一
+          # 默认 scope；跨运行复用发布 job 自己已构建的未变层
+          cache-from: type=gha,scope=yunbot-publish
+          cache-to: type=gha,mode=max,scope=yunbot-publish

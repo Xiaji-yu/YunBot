@@ -146,6 +146,20 @@ class TestFlatLoading:
             "subset_tool", user_id="10001", args={"x": 1}
         ) == ("ran:subset_tool")
 
+    def test_custom_group_member_allowed_is_propagated(self, tmp_path, registry):
+        skills = tmp_path / "skills"
+        skills.mkdir()
+        source = _skill_source("group_tool", "群员工具").replace(
+            'permission="public",',
+            'permission="public", group_member_allowed=True,',
+        )
+        _write_module(skills, "group_tool.py", source)
+
+        loaded, skipped = load_local_skills(skills, registry)
+
+        assert loaded == ["group_tool.py"] and skipped == []
+        assert registry.skills["group_tool"].group_member_allowed is True
+
     def test_no_recursion(self, tmp_path, registry):
         skills = tmp_path / "skills"
         (skills / "sub").mkdir(parents=True)

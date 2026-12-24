@@ -19,7 +19,7 @@
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | OpenAI 兼容端点与模型（不绑死供应商） |
 | `DATABASE_URL` | PostgreSQL + pgvector；留空 = 内存模式（重启清零，仅适合试跑） |
 | `SUPERUSERS` / `ALLOWED_GROUPS` | 管理员与允许响应的群；**留空 = 无**（fail-closed：管理面/群聊不可用） |
-| `ONEBOT_ONEV11_ACCESS_TOKEN` | 协议端启用鉴权时必填 |
+| `ONEBOT_V11_ACCESS_TOKEN` | 协议端启用鉴权时必填 |
 
 ### 选配项去向
 
@@ -42,7 +42,7 @@ LLM_BASE_URL=https://api.stepfun.com/v1
 LLM_API_KEY=你的key
 LLM_MODEL=step-1-flash   # 代码内置默认；部署模板值见 .env.example（当前 step-3.7-flash）
 LLM_TEMPERATURE=0.7
-LLM_MAX_TOKENS=1024
+LLM_MAX_TOKENS=
 
 # 多 provider 配置文件（独立 JSON，0600；支持 openai / anthropic 两种协议）
 # 留空 = data/llm-providers.json；首次启动从下面的旧键自动迁移
@@ -85,6 +85,15 @@ AGENT_WEB_SESSION_TTL_MIN=720
   （否则任何人加一个 `X-Forwarded-For: <别人的 IP>` 就能把 2FA 失败锁定桶打到别人头上）
 - 链上出现**非法 IP**（解析不出）时 fail-closed 回落 peer；整链全可信时取最左跳
 - 登录失败桶键空间有上限（超限按最久未失败淘汰），伪造 XFF 也无法把内存撑爆
+
+**`LLM_MAX_TOKENS`（全局输出预算，可选）**：留空/未设置时，OpenAI 兼容请求体
+**不发送** `max_tokens`（交由模型/服务端决定）；Anthropic Messages 必填，使用协议
+保底值 8192。优先级：单次调用显式值 > provider 的 `max_tokens` >
+`LLM_MAX_TOKENS` > 协议默认/省略。旧版未配置时默认 1024，推理模型会把预算耗在
+reasoning 上并返回空 content（issue #137）；推理模型建议显式设置 4096 或更高，
+或在 web「模型」页给对应 provider 配 `max_tokens`。tool-loop 遇到空正文且
+`finish_reason=length` 时会把下一次重试预算自适应提高（至少 4096、上限 32768），
+并在日志记录本次生效的 `max_tokens`/来源及 reasoning token 数。
 
 **多 provider**：聊天模型配置在 `data/llm-providers.json`（见
 [features-interaction.md](features-interaction.md#运行期切换模型多-provider)），
@@ -148,8 +157,16 @@ NoneBot 作为 WS 服务端监听，协议端主动连过来。
   DRIVER=nonebot.drivers.fastapi
   HOST=0.0.0.0
   PORT=8080
-  ONEBOT_ONEV11_ACCESS_TOKEN=123456
+  ONEBOT_V11_ACCESS_TOKEN=123456
   ```
+
+NoneBot 锁定版本实际读取的键名是 `ONEBOT_V11_ACCESS_TOKEN` / `ONEBOT_V11_SECRET`
+（适配器字段别名为 `onebot_v11_access_token` / `onebot_v11_secret`）。旧模板中的
+`ONEBOT_ONEV11_ACCESS_TOKEN` / `ONEBOT_ONEV11_SECRET` 不会被 NoneBot 读取；`bot.py`
+仅在启动时兼容映射旧键到新键并打印 WARNING，避免已有部署静默变成无鉴权。若新旧键
+同时存在，**新键优先**；请把 `.env` 或 Compose 中的旧键改名为新键后重建/重启，并
+从配置里删除旧键。`ONEBOT_V11_SECRET` 只在协议端启用 HTTP 回调签名校验时需要，同样
+必须与协议端保持一致。
 
 ## 数据库｜**必配**（生产；留空 = 内存降级）
 

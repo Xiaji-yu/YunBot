@@ -1,5 +1,7 @@
 services:
   db:
+    # 国内拉取卡住时可换可选加速镜像或本机导入（默认仍用官方地址）；
+    # 说明与回退方式见 docs/deploy-nas.md「国内网络镜像拉取卡住」。
     image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
     # PG 并行查询的共享内存：docker 默认 shm 只有 64MB，复杂查询/并行 scan 会
     # "No space left on device"（不是磁盘满，是 /dev/shm 满）。256mb 是廉价保险
@@ -44,6 +46,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+    # 默认本地构建；拉 GHCR 可用 AGENT_BOT_IMAGE 指定，国内网络可选加速地址与
+    # 回退方式见 docs/deploy-nas.md「国内网络镜像拉取卡住」。
     image: ${AGENT_BOT_IMAGE:-yunbot:local}
     # tini 信号转发：NoneBot 的优雅停机（scheduler → debounce flush → store.aclose，
     # 顺序固定不可反）挂在 SIGTERM 上。没有 init 时 `docker stop` 直接杀进程，

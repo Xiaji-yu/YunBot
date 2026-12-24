@@ -9,7 +9,9 @@ from agentcore.loop.engine import (
     AgentEngine,
     _fence_source_desc,
     _history_tool_calls,
+    _history_tool_result,
     _result_needs_fence,
+    _sanitize_history,
     _tool_args_for_log,
 )
 from agentcore.memory.store import InMemoryMemoryStore
@@ -56,6 +58,18 @@ def _config_save_tool_call(arguments: str, call_id: str = "call_cfg") -> dict:
 
 def _config_save_response(call: dict) -> dict:
     return {"choices": [{"message": {"content": "", "tool_calls": [call]}}]}
+
+
+def _ha_control_tool_call(arguments: str, call_id: str = "call_ha") -> dict:
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": "ha_control", "arguments": arguments},
+    }
+
+
+def _ha_control_response(*calls: dict) -> dict:
+    return {"choices": [{"message": {"content": "", "tool_calls": list(calls)}}]}
 
 
 def _tts_response(*calls: dict) -> dict:
@@ -118,6 +132,30 @@ def test_tts_redacts_the_whole_argument_shape(args):
     assert secret not in _tool_args_for_log("text_to_speech", args)
 
 
+def test_ha_control_confirmation_code_is_redacted_from_history_and_logs():
+    confirmation = "cafe1234"
+    args = {"token": confirmation, "entity_id": "light.kitchen", "action": "turn_on"}
+    calls = _history_tool_calls([_ha_control_tool_call(json.dumps(args))])
+    serialized = json.dumps(calls)
+    assert confirmation not in serialized
+    assert "<token hidden>" in serialized
+    assert "light.kitchen" in serialized
+    assert "turn_on" in serialized
+    logged = _tool_args_for_log("ha_control", args)
+    assert confirmation not in logged
+    assert "light.kitchen" in logged
+    assert "turn_on" in logged
+
+
+def test_ha_control_malformed_arguments_are_also_redacted():
+    confirmation = "cafe1234"
+    calls = _history_tool_calls([_ha_control_tool_call(confirmation)])
+    serialized = json.dumps(calls)
+    assert confirmation not in serialized
+    assert "sha256=" not in serialized
+    assert "ha_control arguments unparseable" in serialized
+
+
 @pytest.mark.asyncio
 async def test_tool_loop_redacts_tts_before_memory_and_llm(caplog):
     registry = SkillRegistry()
@@ -172,9 +210,17 @@ def test_mcp_config_save_token_redacted_from_history_and_logs():
     }
     for shape in (args, [args], secret):
         calls = _history_tool_calls([_config_save_tool_call(json.dumps(shape))])
-        assert secret not in json.dumps(calls, ensure_ascii=False)
-        assert "<mcp arguments hidden>" in json.dumps(calls)
-        assert secret not in _tool_args_for_log("mcp_config_save", shape)
+        serialized = json.dumps(calls, ensure_ascii=False)
+        assert secret not in serialized
+        if shape is secret:
+            assert "<mcp arguments hidden>" in serialized
+        else:
+            assert "blog" in serialized
+            assert "<mcp token hidden>" in serialized
+        logged = _tool_args_for_log("mcp_config_save", shape)
+        assert secret not in logged
+        if shape is not secret:
+            assert "blog" in logged
 
 
 def test_mcp_config_save_malformed_arguments_are_redacted():
@@ -364,6 +410,64 @@ async def test_uncertain_tts_blocks_second_call_in_same_step():
 
 
 @pytest.mark.asyncio
+async def test_uncertain_non_read_only_skill_is_never_reexecuted():
+    registry = SkillRegistry(PermissionChecker(superusers={"u1"}))
+    calls = 0
+
+    @registry.register(
+        "ha_control",
+        "控制设备",
+        {
+            "type": "object",
+            "properties": {
+                "entity_id": {"type": "string"},
+                "action": {"type": "string"},
+            },
+            "required": ["entity_id", "action"],
+        },
+    )
+    async def ha_control(entity_id: str, action: str) -> str:
+        nonlocal calls
+        calls += 1
+        return "uncertain: 设备控制结果不确定。"
+
+    llm = FakeLLM(
+        [
+            _ha_control_response(
+                _ha_control_tool_call(
+                    json.dumps({"entity_id": "lock.front", "action": "unlock"}),
+                    "call_1",
+                ),
+                _ha_control_tool_call(
+                    json.dumps({"entity_id": "lock.front", "action": "unlock"}),
+                    "call_2",
+                ),
+            ),
+            _ha_control_response(
+                _ha_control_tool_call(
+                    json.dumps({"entity_id": "lock.front", "action": "unlock"}),
+                    "call_3",
+                )
+            ),
+            _ha_control_response(
+                _ha_control_tool_call(
+                    json.dumps({"entity_id": "lock.front", "action": "unlock"}),
+                    "call_4",
+                )
+            ),
+            {"choices": [{"message": {"content": "done"}}]},
+        ]
+    )
+    engine = AgentEngine(llm, registry, InMemoryMemoryStore())
+    assert await engine.run({"user_id": "u1"}, "unlock") == "done"
+    assert calls == 1
+    assert all(
+        "ha_control" not in {s["function"]["name"] for s in call["tools"]}
+        for call in llm.calls[1:]
+    )
+
+
+@pytest.mark.asyncio
 async def test_repeated_tts_arguments_never_reach_logs(caplog):
     registry = SkillRegistry()
 
@@ -390,6 +494,127 @@ async def test_repeated_tts_arguments_never_reach_logs(caplog):
     with caplog.at_level(logging.WARNING, logger="agentcore.loop.engine"):
         await engine.run({"user_id": "u1"}, "speak")
     assert secret not in caplog.text
+
+
+def test_legacy_ha_confirmation_code_is_redacted_on_history_replay():
+    code = "ef" * 4
+    text = f"确认：将执行 unlock。\n确认码 {code}（120 秒内有效）。"
+    replay = _history_tool_result("ha_control", text, trusted_channel=False)
+    assert replay is not None
+    assert code not in replay
+    assert "ha_control confirmation code hidden" in replay
+
+    assistant = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            _ha_control_tool_call(
+                json.dumps(
+                    {"token": code, "entity_id": "lock.front", "action": "unlock"}
+                )
+            )
+        ],
+    }
+    tool = {"role": "tool", "tool_call_id": "call_ha", "content": text}
+    sanitized = _sanitize_history([assistant, tool], trusted_channel=False)
+    serialized = json.dumps(sanitized, ensure_ascii=False)
+    assert code not in serialized
+    assert "<token hidden>" in serialized
+    assert "ha_control confirmation code hidden" in serialized
+    assert "lock.front" in serialized
+
+
+@pytest.mark.asyncio
+async def test_ha_confirmation_code_is_redacted_from_persisted_history():
+    registry = SkillRegistry(PermissionChecker(superusers={"u1"}))
+    code = "ab" * 4
+
+    @registry.register(
+        "ha_control",
+        "控制设备",
+        {
+            "type": "object",
+            "properties": {
+                "entity_id": {"type": "string"},
+                "action": {"type": "string"},
+                "token": {"type": "string"},
+            },
+            "required": ["entity_id", "action"],
+        },
+    )
+    async def ha_control(entity_id: str, action: str, token: str = "") -> str:
+        if token:
+            return "ok: 已执行。"
+        return f"确认：将执行 {action}。\n确认码 {code}（120 秒内有效）。"
+
+    first = _ha_control_tool_call(
+        json.dumps({"entity_id": "lock.front", "action": "unlock"}), "call_1"
+    )
+    second = _ha_control_tool_call(
+        json.dumps({"entity_id": "lock.front", "action": "unlock", "token": code}),
+        "call_2",
+    )
+    llm = FakeLLM(
+        [
+            _ha_control_response(first),
+            _ha_control_response(second),
+            {"choices": [{"message": {"content": "done"}}]},
+        ]
+    )
+    memory = InMemoryMemoryStore()
+    engine = AgentEngine(llm, registry, memory)
+    assert await engine.run({"user_id": "u1"}, "unlock") == "done"
+
+    # 当前轮模型需要原始确认码完成二次调用；持久化历史不得保留该凭据。
+    assert code in json.dumps(llm.calls[1]["messages"])
+    session = await memory.resolve_session("u1", None)
+    history = await memory.get_history(session)
+    assert code not in json.dumps(history)
+    assert "ha_control confirmation code hidden" in json.dumps(history)
+
+
+@pytest.mark.asyncio
+async def test_repeated_ha_control_arguments_never_reach_logs(caplog):
+    registry = SkillRegistry(PermissionChecker(superusers={"u1"}))
+    code = "cd" * 4
+
+    @registry.register(
+        "ha_control",
+        "控制设备",
+        {
+            "type": "object",
+            "properties": {
+                "entity_id": {"type": "string"},
+                "action": {"type": "string"},
+                "token": {"type": "string"},
+            },
+            "required": ["entity_id", "action"],
+        },
+    )
+    async def ha_control(entity_id: str, action: str, token: str = "") -> str:
+        return "ok"
+
+    llm = FakeLLM(
+        [
+            _ha_control_response(
+                _ha_control_tool_call(
+                    json.dumps(
+                        {
+                            "entity_id": "lock.front",
+                            "action": "unlock",
+                            "token": code,
+                        }
+                    ),
+                    f"call_{i}",
+                )
+            )
+            for i in range(4)
+        ]
+    )
+    engine = AgentEngine(llm, registry, InMemoryMemoryStore())
+    with caplog.at_level(logging.WARNING, logger="agentcore.loop.engine"):
+        await engine.run({"user_id": "u1"}, "unlock")
+    assert code not in caplog.text
 
 
 @pytest.mark.asyncio

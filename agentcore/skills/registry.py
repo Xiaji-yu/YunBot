@@ -47,6 +47,7 @@ class Skill:
         sessions: str = "all",
         min_level: str = "low",
         low_readonly: bool = False,
+        group_member_allowed: bool = False,
     ):
         if min_level not in LEVELS:
             raise ValueError(f"未知级别：{min_level!r}（合法：{sorted(LEVELS)})")
@@ -68,6 +69,9 @@ class Skill:
         # low 档只读子集声明：仅当 handler 在 low 档强制只读时才可 opt-in。
         # 不改变 read_only，因此 medium/high 仍按普通写技能执行且不可并行。
         self.low_readonly = low_readonly
+        # 显式允许白名单群内的普通数字成员使用（保持 read_only 语义不变，
+        # 仅用于代码注册的 public low 工具；默认 False，fail-closed）。
+        self.group_member_allowed = group_member_allowed
         # 最低权限级别：schema 披露与 execute 使用同一门禁。
         self.min_level = min_level
 
@@ -101,6 +105,7 @@ class SkillRegistry:
         sessions: str | None = None,
         min_level: str = "low",
         low_readonly: bool = False,
+        group_member_allowed: bool = False,
     ):
         if min_level not in LEVELS:
             raise ValueError(f"未知级别：{min_level!r}（合法：{sorted(LEVELS)})")
@@ -125,6 +130,7 @@ class SkillRegistry:
                 effective_sessions,
                 min_level,
                 low_readonly=low_readonly,
+                group_member_allowed=group_member_allowed,
             )
             return handler
 
@@ -293,9 +299,16 @@ class SkillRegistry:
                     self._handler_level_override(user_id, group_id, perm_user_id)
                 ),
             ):
-                return await skill.handler(**params)
+                result = await skill.handler(**params)
+                # 写/执行工具的 None 可能是“已执行但不返回内容”，不能当成
+                # 空字符串成功结果，否则模型会在后续步骤原样重放副作用。
+                if result is None and not skill.read_only:
+                    return f"uncertain: {name} 结果不确定，本轮不再重试。"
+                return result if result is not None else ""
         except Exception:
             logger.exception("skill execution failed: %s", name)
+            if not skill.read_only:
+                return f"uncertain: {name} 执行结果不确定，本轮不再重试。"
             return "Error: skill 执行失败，请稍后再试。"
 
     def is_allowed(
@@ -371,6 +384,7 @@ class SkillRegistry:
                 low_readonly=skill.low_readonly,
                 sessions=skill.sessions,
                 group_extra=group_extra,
+                group_member_allowed=skill.group_member_allowed,
             )
         # 未注入 checker 的底层注册表也必须使用同一 AccessPolicy：普通成员
         # 只在白名单群获得 public low 只读面，非白名单群/私聊仍拒绝。
@@ -385,6 +399,7 @@ class SkillRegistry:
             low_readonly=skill.low_readonly,
             sessions=skill.sessions,
             group_extra=group_extra,
+            group_member_allowed=skill.group_member_allowed,
         )
 
     def install(self, manifest: Any, handler: Handler | None = None) -> None:

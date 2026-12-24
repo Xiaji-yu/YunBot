@@ -1,14 +1,13 @@
-"""Home Assistant 智能家居（仅管理员）：受控的完整只读查询 + 白名单设备控制。
+"""Home Assistant 智能家居（仅管理员）：受控的完整只读查询 + 设备控制。
 
 安全边界（与 ssh_run / npm_update 同一信任模型）：
 - 连接参数只来自 .env：``AGENT_HA_BASE_URL`` / ``AGENT_HA_TOKEN``——LLM 无法
   指定地址（无 SSRF 面），token 不进日志/返回值；不跟随重定向。
-- 可访问实体只来自 ``AGENT_HA_ENTITIES`` 登记表：读与写都只认登记过的
-  entity_id，LLM 不能拼出越界目标。
+- 实体不做逐项登记：合法 ``entity_id`` 均可查询；控制仍按 domain/action
+  与参数字段枚举，没有任意 service、template、fire_event 或 set_state 调用面。
 - 只读面覆盖当前状态、设备能力、详细历史、事件记录与长期统计；历史/统计
   限制时间窗、单实体与输出大小，结果仍是设备侧可控文本，进 prompt 前过围栏。
-- 动作按 domain 枚举、参数按 action 枚举；没有任意 service、template、
-  fire_event 或 set_state 调用面。数值/枚举参数逐项校验。
+- 数值/枚举参数逐项校验。
 - 敏感域（lock / cover / alarm_control_panel / climate / scene）走两段确认：
   首次调用只返回确认码（TTL 120s），同参数 + 正确确认码二次调用才真正执行。
 - 权限：``permission="superuser"``（schema 过滤）+ handler ``is_superuser``
@@ -42,6 +41,7 @@ logger = logging.getLogger(__name__)
 
 _ALLOWED_SCHEMES = {"http", "https"}
 _ENTITY_RE = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
+_DOMAIN_RE = re.compile(r"^[a-z0-9_]+$")
 
 # 设备控制动作表：domain → 允许的 action（service 名与 action 同名）
 _ACTIONS_BY_DOMAIN: dict[str, frozenset[str]] = {
@@ -217,22 +217,8 @@ def _token() -> str:
     return (os.getenv("AGENT_HA_TOKEN") or "").strip()
 
 
-def load_entities() -> set[str]:
-    """解析 ``AGENT_HA_ENTITIES``（逗号分隔的 entity_id）；非法条目告警后跳过。"""
-    entities: set[str] = set()
-    for part in (os.getenv("AGENT_HA_ENTITIES") or "").split(","):
-        eid = part.strip().lower()
-        if not eid:
-            continue
-        if not _ENTITY_RE.match(eid):
-            logger.warning("AGENT_HA_ENTITIES: 忽略非法条目 %r", part.strip())
-            continue
-        entities.add(eid)
-    return entities
-
-
 def _configured() -> bool:
-    return bool(_base_url() and _token() and load_entities())
+    return bool(_base_url() and _token())
 
 
 def _make_client() -> httpx.AsyncClient:
@@ -318,38 +304,50 @@ async def _ws_call(command: str, message: dict) -> tuple[object | None, str]:
     if not base or not token or not url:
         return None, "未配置 AGENT_HA_BASE_URL / AGENT_HA_TOKEN，智能家居技能已关闭。"
     try:
-        async with connect(
-            url,
-            open_timeout=_TIMEOUT,
-            close_timeout=1,
-            max_size=_MAX_RESPONSE_BYTES,
-            proxy=None,
-        ) as ws:
-            first = json.loads(await asyncio.wait_for(ws.recv(), _TIMEOUT))
-            if not isinstance(first, dict) or first.get("type") != "auth_required":
-                return None, "Home Assistant WebSocket 握手失败"
-            await ws.send(json.dumps({"type": "auth", "access_token": token}))
-            while True:
-                msg = json.loads(await asyncio.wait_for(ws.recv(), _TIMEOUT))
-                if not isinstance(msg, dict):
-                    continue
-                if msg.get("type") == "auth_invalid":
-                    return None, "认证失败（AGENT_HA_TOKEN 无效或权限不足）"
-                if msg.get("type") == "auth_ok":
-                    break
-            await ws.send(json.dumps({"id": 1, "type": command, **message}))
-            while True:
-                msg = json.loads(await asyncio.wait_for(ws.recv(), _TIMEOUT))
-                if not isinstance(msg, dict) or msg.get("id") != 1:
-                    continue
-                if msg.get("type") != "result":
-                    continue
-                if not msg.get("success"):
-                    err = msg.get("error")
-                    code = err.get("code") if isinstance(err, dict) else None
-                    return None, f"Home Assistant 拒绝命令（{code or 'unknown_error'}）"
-                return msg.get("result"), ""
+        command_sent = False
+        async with asyncio.timeout(_TIMEOUT):
+            async with connect(
+                url,
+                open_timeout=_TIMEOUT,
+                close_timeout=1,
+                max_size=_MAX_RESPONSE_BYTES,
+                proxy=None,
+            ) as ws:
+                first = json.loads(await asyncio.wait_for(ws.recv(), _TIMEOUT))
+                if not isinstance(first, dict) or first.get("type") != "auth_required":
+                    return None, "Home Assistant WebSocket 握手失败"
+                await ws.send(json.dumps({"type": "auth", "access_token": token}))
+                while True:
+                    msg = json.loads(await asyncio.wait_for(ws.recv(), _TIMEOUT))
+                    if not isinstance(msg, dict):
+                        continue
+                    if msg.get("type") == "auth_invalid":
+                        return None, "认证失败（AGENT_HA_TOKEN 无效或权限不足）"
+                    if msg.get("type") == "auth_ok":
+                        break
+                command_sent = True
+                await ws.send(json.dumps({"id": 1, "type": command, **message}))
+                while True:
+                    msg = json.loads(await asyncio.wait_for(ws.recv(), _TIMEOUT))
+                    if not isinstance(msg, dict) or msg.get("id") != 1:
+                        continue
+                    if msg.get("type") != "result":
+                        continue
+                    if not msg.get("success"):
+                        err = msg.get("error")
+                        code = err.get("code") if isinstance(err, dict) else None
+                        return (
+                            None,
+                            f"Home Assistant 拒绝命令（{code or 'unknown_error'}）",
+                        )
+                    return msg.get("result"), ""
     except TimeoutError:
+        if command_sent:
+            # 命令可能已被 HA 执行，不能返回普通失败让引擎重放。
+            return (
+                None,
+                f"uncertain: 请求 Home Assistant WebSocket 超时（{_TIMEOUT:.0f}s），结果不确定，请勿重复执行。",
+            )
         return None, f"请求 Home Assistant WebSocket 超时（{_TIMEOUT:.0f}s）"
     except Exception:
         # 不泄漏底层异常：其中可能带 URL/token。
@@ -380,18 +378,26 @@ def _denied_text(user_id: str) -> str | None:
     return None
 
 
-def _require_entities(entities: set[str]) -> str | None:
-    if not entities:
-        return "未配置 AGENT_HA_ENTITIES（或为空），智能家居技能已关闭。"
-    return None
-
-
-def _require_registered(eid: str, entities: set[str]) -> str | None:
+def _validate_entity_id(eid: str) -> str | None:
     if not _ENTITY_RE.match(eid):
         return "参数错误：entity_id 形态不合法（形如 light.living_room）"
-    if eid not in entities:
-        return f"拒绝：{eid} 不在 AGENT_HA_ENTITIES 登记表内"
     return None
+
+
+def _validate_domain(domain: str) -> str | None:
+    if not _DOMAIN_RE.match(domain):
+        return "参数错误：domain 形态不合法（形如 light）"
+    return None
+
+
+def _control_error_is_uncertain(status: int, err: str) -> bool:
+    """控制请求可能已送达但无法确认时，禁止引擎自动重试。"""
+    if status >= 500:
+        return True
+    if 200 <= status < 300 and err:
+        return True
+    # status=0 同时用于「未配置」与传输失败；前者没有发送请求，后者不确定。
+    return status == 0 and bool(err) and not err.startswith("未配置")
 
 
 def _parse_time(raw: str, label: str) -> tuple[datetime | None, str]:
@@ -439,19 +445,18 @@ def _time_bounds(
     return start, end, ""
 
 
-async def ha_state(entity_id: str = "", user_id: str = "") -> str:
-    """查询登记实体的当前状态；不传 entity_id 时列出全部登记实体。"""
+async def ha_state(entity_id: str = "", domain: str = "", user_id: str = "") -> str:
+    """查询实体当前状态；可用 domain 过滤，不传则列出全部实体。"""
     denied = _denied_text(user_id)
     if denied:
         return denied
-    entities = load_entities()
-    err = _require_entities(entities)
-    if err:
-        return err
 
     eid = (entity_id or "").strip().lower()
+    dom = (domain or "").strip().lower()
+    if eid and dom:
+        return "参数错误：entity_id 与 domain 只能二选一"
     if eid:
-        err = _require_registered(eid, entities)
+        err = _validate_entity_id(eid)
         if err:
             return err
         _, data, err = await _request("GET", f"/api/states/{eid}")
@@ -461,47 +466,89 @@ async def ha_state(entity_id: str = "", user_id: str = "") -> str:
             return "Home Assistant 返回了意外的数据"
         body = _format_state(data)
     else:
+        if dom:
+            err = _validate_domain(dom)
+            if err:
+                return err
         _, data, err = await _request("GET", "/api/states")
         if err:
             return err
         if not isinstance(data, list):
             return "Home Assistant 返回了意外的数据"
-        rows = [
-            _format_state(st)
-            for st in data
-            if isinstance(st, dict) and st.get("entity_id") in entities
-        ]
+        states = [st for st in data if isinstance(st, dict)]
+        if dom:
+            states = [
+                st
+                for st in states
+                if str(st.get("entity_id") or "").split(".", 1)[0] == dom
+            ]
+        rows = [_format_state(st) for st in states]
         if not rows:
-            return "登记表内的实体当前都没有状态（检查 entity_id 是否拼写正确）"
-        body = "\n".join(sorted(rows))
+            return (
+                f"Home Assistant 没有 domain 为「{dom}」的实体状态"
+                if dom
+                else "Home Assistant 当前没有实体状态"
+            )
+        scope = f"domain={dom}" if dom else "全部 domain"
+        body = (
+            f"共 {len(data)} 个实体，当前范围返回 {len(rows)} 个（{scope}）：\n"
+            + "\n".join(sorted(rows))
+        )
 
     if len(body) > _MAX_OUTPUT_CHARS:
-        body = body[:_MAX_OUTPUT_CHARS] + "\n…（状态过长，已截断）"
+        body = body[: _MAX_OUTPUT_CHARS - 32] + "\n…（状态过长，已截断）"
     return fence_untrusted("Home Assistant 状态", body, "智能家居设备上报")
 
 
 async def ha_capabilities(user_id: str = "") -> str:
-    """列出登记实体的能力属性，以及各 domain 的 service/字段（只读发现面）。"""
+    """列出全部实体的能力属性，以及各 domain 的 service/字段（只读发现面）。"""
     denied = _denied_text(user_id)
     if denied:
         return denied
-    entities = load_entities()
-    err = _require_entities(entities)
-    if err:
-        return err
 
     _, data, err = await _request("GET", "/api/states")
     if err:
         return err
     if not isinstance(data, list):
         return "Home Assistant 返回了意外的数据"
-    states = [
-        st for st in data if isinstance(st, dict) and st.get("entity_id") in entities
-    ]
+    states = [st for st in data if isinstance(st, dict)]
     if not states:
-        return "登记表内的实体当前都没有状态（检查 entity_id 是否拼写正确）"
+        return "Home Assistant 当前没有实体状态"
 
-    lines: list[str] = []
+    domains = sorted({str(st.get("entity_id") or "").split(".", 1)[0] for st in states})
+    supported = [domain for domain in domains if domain in _ACTIONS_BY_DOMAIN]
+
+    # 可执行动作摘要在最前面，避免实体明细把安全边界截断掉。
+    summary: list[str] = [f"发现 {len(states)} 个实体，涉及 {len(domains)} 个 domain。"]
+    for domain in domains:
+        allowed = _ACTIONS_BY_DOMAIN.get(domain, frozenset())
+        summary.append(
+            f"{domain} YunBot 可执行："
+            + ("、".join(sorted(allowed)) if allowed else "无（仅查询）")
+        )
+    summary_body = "\n".join(summary)
+    truncated = len(summary_body) > _MAX_OUTPUT_CHARS - 128
+    if truncated:
+        summary_body = (
+            summary_body[: _MAX_OUTPUT_CHARS - 160] + "\n…（domain 摘要过长，已截断）"
+        )
+
+    detail: list[str] = []
+    # 只为实际出现且受支持的 domain 请求 service，避免 N 个实体 => N 次请求。
+    for domain in supported:
+        _, svcs, err = await _request("GET", f"/api/services/{domain}")
+        if err:
+            detail.append(f"{domain} service 发现失败：{err}")
+            continue
+        if not isinstance(svcs, list):
+            continue
+        names = sorted(
+            str(s.get("service") or "")
+            for s in svcs
+            if isinstance(s, dict) and s.get("service")
+        )
+        detail.append(f"{domain} HA service：{'、'.join(names) or '无'}")
+
     for st in sorted(states, key=lambda x: str(x.get("entity_id"))):
         attrs = st.get("attributes")
         if not isinstance(attrs, dict):
@@ -514,28 +561,16 @@ async def ha_capabilities(user_id: str = "") -> str:
             if isinstance(value, dict | list):
                 value = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
             cap.append(f"{key}={str(value).replace(chr(10), ' ')[:120]}")
-        lines.append(_format_state(st) + ("；" + "，".join(cap) if cap else ""))
+        detail.append(_format_state(st) + ("；" + "，".join(cap) if cap else ""))
 
-    domains = sorted({str(st.get("entity_id")).split(".", 1)[0] for st in states})
-    for domain in domains:
-        _, svcs, err = await _request("GET", f"/api/services/{domain}")
-        if err:
-            lines.append(f"{domain} service 发现失败：{err}")
-            continue
-        if not isinstance(svcs, list):
-            continue
-        names = sorted(
-            str(s.get("service") or "")
-            for s in svcs
-            if isinstance(s, dict) and s.get("service")
-        )
-        lines.append(f"{domain} HA service：{'、'.join(names) or '无'}")
-        allowed = _ACTIONS_BY_DOMAIN.get(domain, frozenset())
-        lines.append(f"{domain} YunBot 可执行：{'、'.join(sorted(allowed)) or '无'}")
-
-    body = "\n".join(lines)
-    if len(body) > _MAX_OUTPUT_CHARS:
-        body = body[:_MAX_OUTPUT_CHARS] + "\n…（能力清单过长，已截断）"
+    body = summary_body
+    for line in detail:
+        if len(body) + 1 + len(line) > _MAX_OUTPUT_CHARS - 64:
+            truncated = True
+            break
+        body += "\n" + line
+    if truncated:
+        body += "\n…（能力清单过长，已截断；可执行动作摘要已保留）"
     return fence_untrusted("Home Assistant 设备能力", body, "智能家居设备上报")
 
 
@@ -545,16 +580,12 @@ async def ha_history(
     end_time: str = "",
     user_id: str = "",
 ) -> str:
-    """查询单个登记实体的详细状态历史（默认最近 24 小时，最多 31 天）。"""
+    """查询单个实体的详细状态历史（默认最近 24 小时，最多 31 天）。"""
     denied = _denied_text(user_id)
     if denied:
         return denied
-    entities = load_entities()
-    err = _require_entities(entities)
-    if err:
-        return err
     eid = (entity_id or "").strip().lower()
-    err = _require_registered(eid, entities)
+    err = _validate_entity_id(eid)
     if err:
         return err
     start, end, err = _time_bounds(start_time, end_time, _HISTORY_MAX_DAYS)
@@ -603,16 +634,12 @@ async def ha_logbook(
     end_time: str = "",
     user_id: str = "",
 ) -> str:
-    """查询单个登记实体的事件记录（默认最近 24 小时，最多 31 天）。"""
+    """查询单个实体的事件记录（默认最近 24 小时，最多 31 天）。"""
     denied = _denied_text(user_id)
     if denied:
         return denied
-    entities = load_entities()
-    err = _require_entities(entities)
-    if err:
-        return err
     eid = (entity_id or "").strip().lower()
-    err = _require_registered(eid, entities)
+    err = _validate_entity_id(eid)
     if err:
         return err
     start, end, err = _time_bounds(start_time, end_time, _LOGBOOK_MAX_DAYS)
@@ -653,16 +680,12 @@ async def ha_statistics(
     interval: str = "hourly",
     user_id: str = "",
 ) -> str:
-    """查询单个登记实体的长期统计（默认最近 24 小时，最多 366 天）。"""
+    """查询单个实体的长期统计（默认最近 24 小时，最多 366 天）。"""
     denied = _denied_text(user_id)
     if denied:
         return denied
-    entities = load_entities()
-    err = _require_entities(entities)
-    if err:
-        return err
     eid = (entity_id or "").strip().lower()
-    err = _require_registered(eid, entities)
+    err = _validate_entity_id(eid)
     if err:
         return err
     interval = (interval or "hourly").strip().lower()
@@ -820,34 +843,49 @@ async def ha_control(
     token: str = "",
     user_id: str = "",
 ) -> str:
-    """对登记实体执行枚举动作；敏感域需 token 二次确认。"""
+    """对实体执行枚举动作；敏感域需 token 二次确认。"""
     denied = _denied_text(user_id)
     if denied:
+        logger.warning("ha_control denied: user=%r reason=superuser", user_id)
         return denied
     if not at_least("medium"):
+        logger.warning("ha_control denied: user=%r reason=permission_level", user_id)
         return (
             "当前权限级别不允许设备控制（需要 AGENT_PERMISSION_LEVEL=medium 或 high）。"
         )
 
-    entities = load_entities()
-    err = _require_entities(entities)
-    if err:
-        return err
-
     eid = (entity_id or "").strip().lower()
     act = (action or "").strip().lower()
-    err = _require_registered(eid, entities)
+    err = _validate_entity_id(eid)
     if err:
+        logger.warning("ha_control rejected: user=%r reason=entity_id", user_id)
         return err
     domain = eid.split(".", 1)[0]
     allowed = _ACTIONS_BY_DOMAIN.get(domain)
     if not allowed:
+        logger.warning(
+            "ha_control rejected: user=%r domain=%r reason=unsupported_domain",
+            user_id,
+            domain,
+        )
         return f"拒绝：不支持控制 domain「{domain}」"
     if act not in allowed:
+        logger.warning(
+            "ha_control rejected: user=%r domain=%r action=%r reason=unsupported_action",
+            user_id,
+            domain,
+            act,
+        )
         return f"拒绝：{domain} 不支持动作「{act}」；可选：{'、'.join(sorted(allowed))}"
 
     body_data, err = _payload(domain, act, value, data)
     if err:
+        logger.warning(
+            "ha_control rejected: user=%r domain=%r action=%r reason=payload",
+            user_id,
+            domain,
+            act,
+        )
         return err
     assert body_data is not None
     canonical = _canonical_payload(body_data)
@@ -860,6 +898,12 @@ async def ha_control(
             new_token = secrets.token_hex(4)
             _PENDING[key] = {"token": new_token, "ts": now}
             detail = f"（data={canonical}）" if canonical != "{}" else ""
+            logger.info(
+                "ha_control challenge issued: user=%r entity=%s action=%s",
+                user_id,
+                eid,
+                act,
+            )
             return (
                 f"确认：将对 {eid} 执行 {domain}.{act}{detail}\n"
                 f"确认码 {new_token}（{_CONFIRM_TTL} 秒内有效）。"
@@ -869,15 +913,47 @@ async def ha_control(
         pending = _PENDING.get(key)
         if pending is None or not secrets.compare_digest(pending["token"], token):
             _PENDING.pop(key, None)
+            logger.warning(
+                "ha_control challenge rejected: user=%r entity=%s action=%s",
+                user_id,
+                eid,
+                act,
+            )
             return "错误：确认码不正确或已过期——请重新发起（不带 token 调用一次）"
         _PENDING.pop(key, None)
+        logger.info(
+            "ha_control challenge consumed: user=%r entity=%s action=%s",
+            user_id,
+            eid,
+            act,
+        )
 
-    _, response, err = await _request(
+    status, response, err = await _request(
         "POST",
         f"/api/services/{domain}/{act}",
         {**body_data, "entity_id": eid},
     )
+    # HA service 正常回包应含 JSON；204/空 200 无法确认设备是否实际执行。
+    if not err and 200 <= status < 300 and response is None:
+        err = "Home Assistant 返回空响应"
     if err:
+        uncertain = _control_error_is_uncertain(status, err)
+        logger.log(
+            logging.WARNING if uncertain else logging.INFO,
+            "ha_control request failed: user=%r entity=%s action=%s "
+            "status=%s uncertain=%s",
+            user_id,
+            eid,
+            act,
+            status,
+            uncertain,
+        )
+        if uncertain:
+            return (
+                "uncertain: 设备控制结果不确定（"
+                + err
+                + "）；本轮不要重试，请先用文字说明情况。"
+            )
         return err
     logger.info("ha_control: user=%s entity=%s action=%s", user_id, eid, act)
 
@@ -912,36 +988,36 @@ def _action_description() -> str:
 
 
 _STATE_DESCRIPTION = (
-    "查询 Home Assistant 中**管理员登记过**的实体状态（仅管理员）。"
-    "不给 entity_id 时返回全部登记实体的当前状态，给了则只查那一个；"
-    "读不到未登记的实体。历史曲线用 ha_history，设备能力用 ha_capabilities。"
+    "查询 Home Assistant 实体状态（仅管理员）。"
+    "不给 entity_id 时返回全部实体的当前状态，可用 domain 过滤；"
+    "给了 entity_id 则只查那一个。历史曲线用 ha_history，设备能力用 ha_capabilities。"
 )
 
 _CAPABILITIES_DESCRIPTION = (
-    "列出 Home Assistant 中**管理员登记过**的实体能力属性，以及各 domain 的 "
+    "列出 Home Assistant 全部实体的能力属性，以及各 domain 的 "
     "HA service 与 YunBot 实际可执行动作（仅管理员，只读）。"
 )
 
 _HISTORY_DESCRIPTION = (
-    "查询单个登记实体的详细状态历史曲线（仅管理员，只读）。"
+    "查询单个实体的详细状态历史曲线（仅管理员，只读）。"
     "时间需含时区的 ISO 8601；默认最近 24 小时，最多 31 天。"
     "Recorder 默认详细历史约保留 10 天，被排除记录的实体没有数据。"
 )
 
 _LOGBOOK_DESCRIPTION = (
-    "查询单个登记实体的事件/操作记录（仅管理员，只读）。"
+    "查询单个实体的事件/操作记录（仅管理员，只读）。"
     "时间需含时区的 ISO 8601；默认最近 24 小时，最多 31 天。"
 )
 
 _STATISTICS_DESCRIPTION = (
-    "查询单个登记实体的长期统计（仅管理员，只读，走 HA WebSocket recorder）。"
+    "查询单个实体的长期统计（仅管理员，只读，走 HA WebSocket recorder）。"
     "时间需含时区的 ISO 8601；默认最近 24 小时，最多 366 天；"
     "interval 仅支持 hourly/daily/monthly。需要 Recorder 且实体未被排除统计。"
 )
 
 _CONTROL_DESCRIPTION = (
-    "控制 Home Assistant 中**管理员登记过**的设备（仅管理员，medium+）。"
-    "entity_id 必须在 AGENT_HA_ENTITIES 内，动作与参数按 domain/action 固定："
+    "控制 Home Assistant 设备（仅管理员，medium+）。"
+    "entity_id 形态须为 domain.object_id，动作与参数按 domain/action 固定："
     + _action_description()
     + "。没有任意 service 调用面。lock/cover/alarm_control_panel/climate/scene "
     "需两段确认：先不带 token 调用拿到确认码，再带 token 且参数完全一致地"
@@ -950,7 +1026,7 @@ _CONTROL_DESCRIPTION = (
 
 
 def register_homeassistant_skills(registry: SkillRegistry) -> list[str]:
-    """注册 HA 技能；未配置 base_url/token/entities 时整体关闭。"""
+    """注册 HA 技能；未配置 base_url/token 时整体关闭。"""
     if not _configured():
         return []
     names = ["ha_state", "ha_capabilities", "ha_history", "ha_logbook", "ha_statistics"]
@@ -963,14 +1039,20 @@ def register_homeassistant_skills(registry: SkillRegistry) -> list[str]:
             "properties": {
                 "entity_id": {
                     "type": "string",
-                    "description": "要查询的实体，如 light.living_room；省略则列出全部登记实体",
-                }
+                    "description": "要查询的实体，如 light.living_room；省略则列出实体",
+                },
+                "domain": {
+                    "type": "string",
+                    "description": "按 domain 过滤，如 light；与 entity_id 二选一",
+                },
             },
         },
         permission="superuser",
     )
-    async def ha_state_skill(entity_id: str = "", user_id: str = "") -> str:
-        return await ha_state(entity_id=entity_id, user_id=user_id)
+    async def ha_state_skill(
+        entity_id: str = "", domain: str = "", user_id: str = ""
+    ) -> str:
+        return await ha_state(entity_id=entity_id, domain=domain, user_id=user_id)
 
     @registry.register(
         "ha_capabilities",
@@ -989,7 +1071,7 @@ def register_homeassistant_skills(registry: SkillRegistry) -> list[str]:
             "properties": {
                 "entity_id": {
                     "type": "string",
-                    "description": "登记过的实体，如 sensor.living_temp",
+                    "description": "实体 ID，如 sensor.living_temp",
                 },
                 "start_time": {
                     "type": "string",
@@ -1025,7 +1107,7 @@ def register_homeassistant_skills(registry: SkillRegistry) -> list[str]:
             "properties": {
                 "entity_id": {
                     "type": "string",
-                    "description": "登记过的实体，如 lock.front_door",
+                    "description": "实体 ID，如 lock.front_door",
                 },
                 "start_time": {
                     "type": "string",
@@ -1061,7 +1143,7 @@ def register_homeassistant_skills(registry: SkillRegistry) -> list[str]:
             "properties": {
                 "entity_id": {
                     "type": "string",
-                    "description": "登记过的实体，如 sensor.energy_total",
+                    "description": "实体 ID，如 sensor.energy_total",
                 },
                 "start_time": {
                     "type": "string",
@@ -1106,7 +1188,7 @@ def register_homeassistant_skills(registry: SkillRegistry) -> list[str]:
                 "properties": {
                     "entity_id": {
                         "type": "string",
-                        "description": "登记过的实体，如 light.living_room",
+                        "description": "实体 ID，如 light.living_room",
                     },
                     "action": {
                         "type": "string",

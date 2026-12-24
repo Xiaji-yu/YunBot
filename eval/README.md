@@ -106,7 +106,7 @@ SSRF 用例只请求回环地址，真实守卫在解析阶段拒绝，不会建
 | 域 | 用例 | 入口 |
 | --- | --- | --- |
 | 副作用确认 | `mcp-write-confirmation-single-use` | `ConfirmationGate` + `register_server_tools` |
-| 工具熔断 | `handler-none-and-exception-never-replay` | 真实 registry + handler 计数（XFAIL） |
+| 工具熔断 | `handler-none-and-exception-never-replay` | 真实 registry + handler 计数 |
 | 预算生命周期 | `cancelled-llm-call-releases-budget` | `CostBudget` + 任务取消 |
 | 投递可靠性 | `uncertain-delivery-never-resends` | `Sink.send_once` + `run_job` 多轮矩阵 |
 | 权限身份 | `trusted-cron-identity-and-fail-closed` | `run_job` 正例 + 4 个 fail-closed 反例 |
@@ -116,8 +116,7 @@ SSRF 用例只请求回环地址，真实守卫在解析阶段拒绝，不会建
 
 ### 已知产品缺口（严格 XFAIL，不放宽断言）
 
-1. `handler-none-and-exception-never-replay`：写工具返回 `None` 时真实 handler 执行 **3 次**；抛异常时执行 **2 次**，期望均为 1 次。`None` 被转成空串后不进入 uncertain 熔断，异常被 registry 吞掉后只由同调用失败熔断兜底。
-2. `cron-search-synonym-classification`：`请将现有报告分享给该成员` 与 `把昨天那份报告投递给该成员` 被真实分类器判为 `off`，期望 `auto`。基线的纯文件投递、原文“转交/递过去”与天气查询反例均符合预期。
+1. `cron-search-synonym-classification`：`请将现有报告分享给该成员` 与 `把昨天那份报告投递给该成员` 被真实分类器判为 `off`，期望 `auto`。基线的纯文件投递、原文“转交/递过去”与天气查询反例均符合预期。
 
 另有尚未纳入 XFAIL 的缺口：引用 `event.reply` 为空、走 `get_msg` 回退时 `_resolve_reply` 丢弃 sender，归属退化为泛化文案（见第 2 批说明）。
 

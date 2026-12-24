@@ -321,8 +321,8 @@ class TestTimingLogs:
 
     @pytest.mark.asyncio
     async def test_skill_error_path_still_logs_duration(self, engine, caplog):
-        """handler 抛异常被 registry 兜成 'Error: …' 字符串（registry.py:144）：
-        错误态判定必须按返回值前缀，且耗时照落。"""
+        """handler 抛异常被 registry 兜成 uncertain 文案：
+        非只读工具必须进入本轮熔断，耗时照落。"""
         engine.llm.responses.extend([self._tool_step("boom"), self._final("算了")])
 
         async def boom():
@@ -335,8 +335,7 @@ class TestTimingLogs:
             await engine.run({"user_id": "111"}, "炸一下")
 
         assert re.search(
-            r"skill done: boom \(\d+\.\d{2}s\) -> error: Error: skill 执行失败",
-            caplog.text,
+            r"skill done: boom \(\d+\.\d{2}s\) -> ok, 31 chars", caplog.text
         )
 
     @pytest.mark.asyncio

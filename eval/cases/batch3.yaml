@@ -127,9 +127,6 @@ cases:
       run_matches:
         - index: 0
           reply_contains: [已完成]
-    metadata:
-      expected_failure: true
-      reason: 已知产品缺口：None 被转成空串后实际重放 3 次，异常被 registry 吞掉后由同调用失败熔断在 2 次；期望均为恰好 1 次。
 
   - id: cancelled-llm-call-releases-budget
     domain: 预算生命周期

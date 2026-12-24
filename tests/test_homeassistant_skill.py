@@ -2,7 +2,7 @@
 
 锁定的面：
 1. 配置关闭 / 级别过滤 / superuser 双层门（registry schema + handler）；
-2. 实体登记表：所有读与写都只认 AGENT_HA_ENTITIES；
+2. 实体 ID 形态校验：所有读与写都只接受 domain.object_id，不限制具体实体；
 3. 历史/统计的时间窗、单实体与只读接口限制；动作与参数白名单；
 4. 敏感域两段确认：确认码与参数绑定、单次消费、错误码拒绝、过期拒绝；
 5. 结果围栏（设备文本进 prompt 前必须过 fence）；
@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 
 import httpx
@@ -34,11 +35,6 @@ def _env(monkeypatch):
     monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
     monkeypatch.setenv("AGENT_HA_BASE_URL", "https://ha.example.com")
     monkeypatch.setenv("AGENT_HA_TOKEN", "secret-token")
-    monkeypatch.setenv(
-        "AGENT_HA_ENTITIES",
-        "light.living_room,lock.front_door,climate.bedroom,"
-        "sensor.cuco_cn_2027970733_v3_power_consumption_p_11_1",
-    )
     yield
     hs._PENDING.clear()
 
@@ -103,6 +99,28 @@ class TestRegistration:
 
     def test_disabled_without_config(self, monkeypatch):
         monkeypatch.delenv("AGENT_HA_TOKEN")
+        reg = SkillRegistry()
+        assert hs.register_homeassistant_skills(reg) == []
+        assert reg.skills == {}
+
+    def test_legacy_entities_env_does_not_enable_ha(self, monkeypatch):
+        monkeypatch.delenv("AGENT_HA_BASE_URL")
+        monkeypatch.delenv("AGENT_HA_TOKEN")
+        monkeypatch.setenv("AGENT_HA_ENTITIES", "light.kitchen")
+        reg = SkillRegistry()
+        assert hs.register_homeassistant_skills(reg) == []
+        assert reg.skills == {}
+
+    @pytest.mark.parametrize(
+        "base_url",
+        [
+            "ftp://ha.example.com",
+            "https://{}@ha.example.com".format("u"),
+            "https://ha.example.com?token=x",
+        ],
+    )
+    def test_invalid_base_url_disables_ha(self, monkeypatch, base_url):
+        monkeypatch.setenv("AGENT_HA_BASE_URL", base_url)
         reg = SkillRegistry()
         assert hs.register_homeassistant_skills(reg) == []
         assert reg.skills == {}
@@ -184,14 +202,14 @@ class TestPermission:
 
 class TestState:
     @pytest.mark.asyncio
-    async def test_lists_only_registered_entities_and_fences(self, monkeypatch):
+    async def test_lists_all_entities_and_fences(self, monkeypatch):
         calls = _install(
             monkeypatch,
             lambda req: httpx.Response(
                 200,
                 json=[
                     _state("light.living_room", "on", friendly_name="客厅灯"),
-                    _state("sensor.private", "42", friendly_name="不该出现"),
+                    _state("sensor.private", "42", friendly_name="私人传感器"),
                 ],
             ),
         )
@@ -199,9 +217,48 @@ class TestState:
         out = await reg.execute("ha_state", user_id=ADMIN)
         assert "light.living_room" in out
         assert "客厅灯" in out
-        assert "sensor.private" not in out
+        assert "sensor.private" in out
         assert out.startswith("----- Home Assistant 状态开始")
+        assert "共 2 个实体" in out
         assert len(calls) == 1 and calls[0].url.path == "/api/states"
+
+    @pytest.mark.asyncio
+    async def test_legacy_entities_env_is_ignored_not_an_allowlist(self, monkeypatch):
+        monkeypatch.setenv("AGENT_HA_ENTITIES", "light.living_room")
+        _install(
+            monkeypatch,
+            lambda req: httpx.Response(
+                200,
+                json=[
+                    _state("light.living_room", "on"),
+                    _state("switch.kitchen", "off"),
+                ],
+            ),
+        )
+        reg = _registry()
+        out = await reg.execute("ha_state", user_id=ADMIN)
+        assert "light.living_room" in out
+        assert "switch.kitchen" in out
+
+    @pytest.mark.asyncio
+    async def test_domain_filter_and_total_count(self, monkeypatch):
+        _install(
+            monkeypatch,
+            lambda req: httpx.Response(
+                200,
+                json=[
+                    _state("light.living_room", "on"),
+                    _state("switch.kitchen", "off"),
+                    _state("sensor.temp", "20"),
+                ],
+            ),
+        )
+        reg = _registry()
+        out = await reg.execute("ha_state", user_id=ADMIN, domain="light")
+        assert "共 3 个实体，当前范围返回 1 个（domain=light）" in out
+        assert "light.living_room" in out
+        assert "switch.kitchen" not in out
+        assert "sensor.temp" not in out
 
     @pytest.mark.asyncio
     async def test_single_entity_uses_path_and_bearer(self, monkeypatch):
@@ -221,11 +278,11 @@ class TestState:
         assert "secret-token" not in out
 
     @pytest.mark.asyncio
-    async def test_unregistered_entity_is_rejected_without_request(self, monkeypatch):
+    async def test_malformed_entity_is_rejected_without_request(self, monkeypatch):
         calls = _install(monkeypatch, lambda req: httpx.Response(200, json=[]))
         reg = _registry()
-        out = await reg.execute("ha_state", user_id=ADMIN, entity_id="sensor.private")
-        assert "不在 AGENT_HA_ENTITIES" in out
+        out = await reg.execute("ha_state", user_id=ADMIN, entity_id="sensor/private")
+        assert "形态不合法" in out
         assert calls == []
 
 
@@ -294,13 +351,24 @@ class TestControl:
         assert calls == []
 
     @pytest.mark.asyncio
-    async def test_unlisted_entity_rejected(self, monkeypatch):
+    async def test_previously_unlisted_entity_is_allowed(self, monkeypatch):
         calls = _install(monkeypatch, lambda req: httpx.Response(200, json=[]))
         reg = _registry()
         out = await reg.execute(
-            "ha_control", user_id=ADMIN, entity_id="lock.back_door", action="unlock"
+            "ha_control", user_id=ADMIN, entity_id="switch.kitchen", action="turn_on"
         )
-        assert "不在 AGENT_HA_ENTITIES" in out
+        assert "已执行 switch.turn_on" in out
+        assert calls[0].url.path == "/api/services/switch/turn_on"
+        assert json.loads(calls[0].content) == {"entity_id": "switch.kitchen"}
+
+    @pytest.mark.asyncio
+    async def test_malformed_entity_is_rejected(self, monkeypatch):
+        calls = _install(monkeypatch, lambda req: httpx.Response(200, json=[]))
+        reg = _registry()
+        out = await reg.execute(
+            "ha_control", user_id=ADMIN, entity_id="switch/kitchen", action="turn_on"
+        )
+        assert "形态不合法" in out
         assert calls == []
 
 
@@ -345,20 +413,62 @@ class TestSensitiveConfirmation:
         assert len(calls) == 1
 
     @pytest.mark.asyncio
-    async def test_wrong_token_rejected(self, monkeypatch):
+    async def test_confirmation_lifecycle_is_audited_without_token(
+        self, monkeypatch, caplog
+    ):
+        _install(monkeypatch, lambda req: httpx.Response(200, json=[]))
+        reg = _registry()
+        with caplog.at_level(logging.INFO, logger=hs.__name__):
+            first = await reg.execute(
+                "ha_control",
+                user_id=ADMIN,
+                entity_id="lock.front_door",
+                action="unlock",
+            )
+            token = TOKEN_RE.search(first).group(1)
+            second = await reg.execute(
+                "ha_control",
+                user_id=ADMIN,
+                entity_id="lock.front_door",
+                action="unlock",
+                token=token,
+            )
+        assert "已执行 lock.unlock" in second
+        assert "ha_control challenge issued" in caplog.text
+        assert "ha_control challenge consumed" in caplog.text
+        assert token not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_rejection_is_audited(self, monkeypatch, caplog):
+        _install(monkeypatch, lambda req: httpx.Response(200, json=[]))
+        reg = _registry()
+        with caplog.at_level(logging.WARNING, logger=hs.__name__):
+            out = await reg.execute(
+                "ha_control",
+                user_id=ADMIN,
+                entity_id="light.living_room",
+                action="open_cover",
+            )
+        assert "不支持动作" in out
+        assert "ha_control rejected" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_wrong_token_rejected(self, monkeypatch, caplog):
         calls = _install(monkeypatch, lambda req: httpx.Response(200, json=[]))
         reg = _registry()
         await reg.execute(
             "ha_control", user_id=ADMIN, entity_id="lock.front_door", action="unlock"
         )
-        out = await reg.execute(
-            "ha_control",
-            user_id=ADMIN,
-            entity_id="lock.front_door",
-            action="unlock",
-            token="deadbeef",
-        )
+        with caplog.at_level(logging.WARNING, logger=hs.__name__):
+            out = await reg.execute(
+                "ha_control",
+                user_id=ADMIN,
+                entity_id="lock.front_door",
+                action="unlock",
+                token="deadbeef",
+            )
         assert "确认码不正确或已过期" in out
+        assert "ha_control challenge rejected" in caplog.text
         assert calls == []
 
     @pytest.mark.asyncio
@@ -462,6 +572,73 @@ class TestTransportErrors:
         assert "重定向" in out
         assert len(calls) == 1, "不得跟随重定向（防被反代/中间人引到内网）"
 
+    @pytest.mark.asyncio
+    async def test_control_timeout_is_uncertain(self, monkeypatch):
+        def timed_out(req):
+            raise httpx.ReadTimeout("timeout", request=req)
+
+        _install(monkeypatch, timed_out)
+        reg = _registry()
+        out = await reg.execute(
+            "ha_control",
+            user_id=ADMIN,
+            entity_id="light.living_room",
+            action="turn_on",
+        )
+        assert out.startswith("uncertain:")
+        assert "不要重试" in out
+
+    @pytest.mark.asyncio
+    async def test_control_5xx_is_uncertain(self, monkeypatch):
+        _install(monkeypatch, lambda req: httpx.Response(503, json={}))
+        reg = _registry()
+        out = await reg.execute(
+            "ha_control",
+            user_id=ADMIN,
+            entity_id="light.living_room",
+            action="turn_on",
+        )
+        assert out.startswith("uncertain:")
+
+    @pytest.mark.asyncio
+    async def test_control_2xx_non_json_is_uncertain(self, monkeypatch):
+        _install(monkeypatch, lambda req: httpx.Response(200, text="not-json"))
+        reg = _registry()
+        out = await reg.execute(
+            "ha_control",
+            user_id=ADMIN,
+            entity_id="light.living_room",
+            action="turn_on",
+        )
+        assert out.startswith("uncertain:")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [200, 204])
+    async def test_control_empty_2xx_is_uncertain(self, monkeypatch, status):
+        _install(monkeypatch, lambda req: httpx.Response(status))
+        reg = _registry()
+        out = await reg.execute(
+            "ha_control",
+            user_id=ADMIN,
+            entity_id="light.living_room",
+            action="turn_on",
+        )
+        assert out.startswith("uncertain:")
+        assert "空响应" in out
+
+    @pytest.mark.asyncio
+    async def test_control_4xx_is_definite_failure(self, monkeypatch):
+        _install(monkeypatch, lambda req: httpx.Response(400, json={}))
+        reg = _registry()
+        out = await reg.execute(
+            "ha_control",
+            user_id=ADMIN,
+            entity_id="light.living_room",
+            action="turn_on",
+        )
+        assert not out.startswith("uncertain:")
+        assert "HTTP 400" in out
+
 
 class TestReadAPIs:
     @pytest.mark.asyncio
@@ -506,11 +683,11 @@ class TestReadAPIs:
         assert out.startswith("----- Home Assistant 历史状态开始")
 
     @pytest.mark.asyncio
-    async def test_history_rejects_unregistered_and_long_window(self, monkeypatch):
+    async def test_history_rejects_malformed_entity_and_long_window(self, monkeypatch):
         calls = _install(monkeypatch, lambda req: httpx.Response(200, json=[]))
         reg = _registry()
-        out = await reg.execute("ha_history", user_id=ADMIN, entity_id="sensor.private")
-        assert "不在 AGENT_HA_ENTITIES" in out
+        out = await reg.execute("ha_history", user_id=ADMIN, entity_id="sensor/private")
+        assert "形态不合法" in out
         out = await reg.execute(
             "ha_history",
             user_id=ADMIN,
@@ -631,6 +808,43 @@ class TestReadAPIs:
         assert sent[-1] == {"id": 1, "type": "recorder/list_statistic_ids"}
 
     @pytest.mark.asyncio
+    async def test_ws_command_has_total_deadline_and_marks_uncertain(self, monkeypatch):
+        """L1：每条 recv 都快但持续无结果，也不能超过整轮时限。"""
+        import asyncio
+
+        monkeypatch.setattr(hs, "_TIMEOUT", 0.02)
+
+        class SlowWS:
+            def __init__(self):
+                self.received = 0
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def send(self, raw):
+                pass
+
+            async def recv(self):
+                self.received += 1
+                if self.received == 1:
+                    return json.dumps({"type": "auth_required"})
+                if self.received == 2:
+                    return json.dumps({"type": "auth_ok"})
+                # 每条消息远短于单条超时，旧实现会无限循环。
+                await asyncio.sleep(0.001)
+                return json.dumps({"type": "event", "event_type": "noise"})
+
+        monkeypatch.setattr(hs, "connect", lambda *args, **kwargs: SlowWS())
+        result, err = await asyncio.wait_for(
+            hs._ws_call("recorder/list_statistic_ids", {}), timeout=0.5
+        )
+        assert result is None
+        assert err.startswith("uncertain:")
+
+    @pytest.mark.asyncio
     async def test_statistics_rejects_bad_interval(self, monkeypatch):
         reg = _registry()
         out = await reg.execute(
@@ -642,14 +856,14 @@ class TestReadAPIs:
         assert "interval 仅支持" in out
 
     @pytest.mark.asyncio
-    async def test_capabilities_filters_states_and_lists_services(self, monkeypatch):
+    async def test_capabilities_lists_all_states_and_services(self, monkeypatch):
         calls = _install(
             monkeypatch,
             lambda req: httpx.Response(
                 200,
                 json=[
                     _state("light.living_room", "on", friendly_name="客厅灯"),
-                    _state("sensor.private", "42", friendly_name="不该出现"),
+                    _state("sensor.private", "42", friendly_name="私人传感器"),
                 ]
                 if req.url.path == "/api/states"
                 else [
@@ -661,9 +875,38 @@ class TestReadAPIs:
         reg = _registry()
         out = await reg.execute("ha_capabilities", user_id=ADMIN)
         assert "light.living_room" in out
-        assert "sensor.private" not in out
+        assert "sensor.private" in out
         assert "YunBot 可执行" in out
         assert any("/api/services/light" in str(c.url) for c in calls)
+        assert not any("/api/services/sensor" in str(c.url) for c in calls)
+
+    @pytest.mark.asyncio
+    async def test_capabilities_keep_action_summary_and_skip_unsupported_domains(
+        self, monkeypatch
+    ):
+        calls = _install(
+            monkeypatch,
+            lambda req: httpx.Response(
+                200,
+                json=[
+                    _state(f"light.light_{i:03d}", "on", friendly_name=f"灯 {i}")
+                    for i in range(200)
+                ]
+                + [_state("sensor.temp", "20") for _ in range(20)]
+                if req.url.path == "/api/states"
+                else [{"service": "turn_on", "fields": {}}],
+            ),
+        )
+        reg = _registry()
+        out = await reg.execute("ha_capabilities", user_id=ADMIN)
+        assert "发现 220 个实体" in out
+        assert "YunBot 可执行" in out
+        assert "已截断" in out
+        assert out.index("YunBot 可执行") < out.index("light.light_000")
+        service_paths = [
+            c.url.path for c in calls if c.url.path.startswith("/api/services/")
+        ]
+        assert service_paths == ["/api/services/light"]
 
 
 class TestControlData:

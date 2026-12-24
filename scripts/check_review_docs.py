@@ -52,7 +52,12 @@ STATS_BEGIN_RE = re.compile(
     r"<!-- DOCS-STATS:BEGIN.*?-->.*?<!-- DOCS-STATS:END -->", re.S
 )
 STATS_PARSE_RE = re.compile(
-    r"测试 (\d+) 个文件（\*\*(\d+) 收集：(\d+) 通过 \+ (\d+) 跳过\*\*——`pytest -q` 实测 (\S+?)）"
+    r"测试 (\d+) 个文件（\*\*(\d+) 收集：(\d+) 通过 \+ (\d+) 跳过 "
+    r"\+ (\d+) xfailed \+ (\d+) xpassed\*\*——`pytest -q` 实测 (\S+?)）"
+)
+# --write-stats 还需认识旧格式（只记通过/跳过），首次更新不能因旧块无法匹配而失败。
+STATS_REPLACE_RE = re.compile(
+    r"测试 \d+ 个文件（\*\*\d+ 收集：[^\n]+?——`pytest -q` 实测 \S+?）"
 )
 # os.walk 剪枝：这些目录里的同名文件不是评审产物
 _PRUNE_DIRS = {
@@ -260,8 +265,8 @@ def check_changelog() -> list[str]:
     return problems
 
 
-def run_pytest_summary() -> tuple[int, int, int, int]:
-    """跑默认套件，返回 (测试文件数, 收集数, 通过数, 跳过数)。"""
+def run_pytest_summary() -> tuple[int, int, int, int, int, int]:
+    """跑默认套件，返回 (文件数, 收集数, 通过, 跳过, xfailed, xpassed)。"""
     env = {k: v for k, v in os.environ.items() if k != "TEST_DATABASE_URL"}
     proc = subprocess.run(
         [sys.executable, "-m", "pytest", "-q"],
@@ -278,16 +283,24 @@ def run_pytest_summary() -> tuple[int, int, int, int]:
             f"pytest 未通过或输出无法解析：{tail!r}\n{proc.stderr[-800:]}"
         )
     skipped = re.search(r"(\d+) skipped", tail)
+    xfailed = re.search(r"(\d+) xfailed\b", tail)
+    xpassed = re.search(r"(\d+) xpassed\b", tail)
     files = len(list((REPO_ROOT / "tests").glob("test_*.py")))
     n_passed = int(passed.group(1))
     n_skipped = int(skipped.group(1)) if skipped else 0
-    return files, n_passed + n_skipped, n_passed, n_skipped
+    n_xfailed = int(xfailed.group(1)) if xfailed else 0
+    n_xpassed = int(xpassed.group(1)) if xpassed else 0
+    collected = n_passed + n_skipped + n_xfailed + n_xpassed
+    return files, collected, n_passed, n_skipped, n_xfailed, n_xpassed
 
 
-def _render_stats(files: int, collected: int, passed: int, skipped: int) -> str:
+def _render_stats(
+    files: int, collected: int, passed: int, skipped: int, xfailed: int, xpassed: int
+) -> str:
     date = time.strftime("%Y-%m-%d")
     return (
-        f"测试 {files} 个文件（**{collected} 收集：{passed} 通过 + {skipped} 跳过**"
+        f"测试 {files} 个文件（**{collected} 收集：{passed} 通过 + {skipped} 跳过 "
+        f"+ {xfailed} xfailed + {xpassed} xpassed**"
         f"——`pytest -q` 实测 {date}）"
     )
 
@@ -307,13 +320,15 @@ def check_stats() -> tuple[list[str], str]:
     parsed = STATS_PARSE_RE.search(block)
     if not parsed:
         return [f"BACKLOG 计数块格式无法解析：{block!r}"], block
-    files, collected, passed, skipped = run_pytest_summary()
-    doc = tuple(int(g) for g in parsed.groups()[:4])
-    if doc != (files, collected, passed, skipped):
+    files, collected, passed, skipped, xfailed, xpassed = run_pytest_summary()
+    doc = tuple(int(g) for g in parsed.groups()[:6])
+    if doc != (files, collected, passed, skipped, xfailed, xpassed):
         return [
             "计数漂移（M13 类）：BACKLOG 记录 "
-            f"{doc[0]} 文件 / {doc[1]} 收集：{doc[2]} 通过 + {doc[3]} 跳过，"
-            f"实测 {files} / {collected}：{passed} 通过 + {skipped} 跳过"
+            f"{doc[0]} 文件 / {doc[1]} 收集：{doc[2]} 通过 + {doc[3]} 跳过 "
+            f"+ {doc[4]} xfailed + {doc[5]} xpassed，"
+            f"实测 {files} / {collected}：{passed} 通过 + {skipped} 跳过 "
+            f"+ {xfailed} xfailed + {xpassed} xpassed"
             "——跑 scripts/check_review_docs.py --write-stats 重新生成，勿手改",
         ], block
     return [], block
@@ -325,9 +340,9 @@ def write_stats() -> tuple[int, str]:
     match = STATS_BEGIN_RE.search(text)
     if not match:
         return 1, "BACKLOG 头部缺少 DOCS-STATS 计数块标记，无法定位重写位置"
-    files, collected, passed, skipped = run_pytest_summary()
-    rendered = _render_stats(files, collected, passed, skipped)
-    new_block, replaced = STATS_PARSE_RE.subn(rendered, match.group(0), count=1)
+    files, collected, passed, skipped, xfailed, xpassed = run_pytest_summary()
+    rendered = _render_stats(files, collected, passed, skipped, xfailed, xpassed)
+    new_block, replaced = STATS_REPLACE_RE.subn(rendered, match.group(0), count=1)
     if replaced != 1:
         return 1, f"计数块内未找到可替换的统计句：{match.group(0)!r}"
     BACKLOG.write_text(

@@ -153,8 +153,37 @@ def test_skill_registered_as_public():
     ti.register_text_image_skill(registry)
     skill = registry.skills["render_text_image"]
     assert skill.permission == "public"
+    assert skill.read_only is False
+    assert skill.group_member_allowed is True
     assert skill.params_schema["required"] == ["content"]
     assert "| --- | --- |" in skill.description
+
+
+@pytest.mark.asyncio
+async def test_ordinary_group_member_can_see_and_send_in_allowed_group(monkeypatch):
+    from plugins.qq_agent_adapter import outbound
+
+    bot = FakeBot()
+    monkeypatch.setattr(ti, "_first_bot", lambda: bot)
+    monkeypatch.setattr(outbound, "default_throttle", _throttle)
+    registry = SkillRegistry(
+        PermissionChecker(superusers={"123", "cron:j1"}, allowed_groups={"456"})
+    )
+    ti.register_text_image_skill(registry)
+
+    schemas = registry.get_schemas("222", "456")
+    assert [s["function"]["name"] for s in schemas] == ["render_text_image"]
+    result = await registry.execute(
+        "render_text_image", user_id="222", group_id="456", content="群员群聊正文"
+    )
+
+    assert result.startswith(ti.IMAGE_SEND_OK_PREFIX), result
+    assert len(bot.calls) == 1
+    kind, ident, msg = bot.calls[0]
+    assert (kind, ident) == ("group", 456)
+    assert msg.type == "image"
+    assert registry.get_schemas("222", "999") == []
+    assert registry.get_schemas("222", None) == []
 
 
 @pytest.mark.asyncio

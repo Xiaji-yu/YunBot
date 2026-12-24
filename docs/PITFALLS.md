@@ -32,8 +32,9 @@
 | 想换备用模型，改了 `.env` 没用 | provider 文件一旦存在就是权威值，`.env` 的 `LLM_*` 只在首次迁移时用 | 在 web「模型」标签里调整候选顺序：链首是主模型，其后依次是备用 |
 | 主模型被停用后，推送或恢复通知里的模型名不对 | 通知里的两个名字曾取自不同来源（同上事故） | 已修。仍不对时，以 `model_status()` / web「模型」页显示为准 |
 | TTS 报 `TTS provider 拒绝请求：HTTP 404`，随后 `TTS_SEND_FAILED` | 未单独配置 TTS 时，TTS 复用当前聊天 Provider 的地址和密钥；该服务商不提供语音接口（2026-12-11 事故，当时已 `/tts off`） | **成对**配置 `AGENT_TTS_BASE_URL` 与 `AGENT_TTS_API_KEY`，不要只改其中一个；恢复步骤见出处 |
+| 推理模型回复经常是空内容，日志反复出现 `LLM empty output ... finish_reason=length` | 旧版未配置 `LLM_MAX_TOKENS` 时默认 1024，推理模型把预算耗在 reasoning 上（issue #137，已修） | 已修：未配置时 OpenAI 兼容线路省略 `max_tokens`、Anthropic 默认 8192；空正文截断会自适应提高重试预算并记录生效值与 reasoning token。仍出现时显式调大 `LLM_MAX_TOKENS` 或给 provider 设 `max_tokens` |
 
-出处：[BACKLOG §6.24](../BACKLOG.md)、[configuration.md](configuration.md)（`LLM_FALLBACK_MODEL` 说明）、[BACKLOG §6.26](../BACKLOG.md)。
+出处：[BACKLOG §6.24](../BACKLOG.md)、[configuration.md](configuration.md)（`LLM_FALLBACK_MODEL` 说明）、[BACKLOG §6.26](../BACKLOG.md)、[issue #137](https://github.com/Xiaji-yu/YunBot/issues/137)。
 
 ## 对话、记忆与人格
 
@@ -76,7 +77,7 @@
 | 文字卡片、表格渲染失败，没有任何报错 | 把空卷挂到了整个 `/app/data`，镜像自带的字体目录被遮住 | 只挂 `data/` 下的运行期子目录，不要挂 `data/` 本身 |
 | 容器重建或升级后，web 里配的 provider、2FA、主动联系目标都不见了 | 这些状态文件默认在容器内的 `data/` 根下，不在挂载范围内 | 按 `.env.example` 的「data/ 根单文件状态重定向」注释块，把相关文件迁到 `data/state/` |
 | 绿联 Docker UI 提示「无效的配置文件」 | 其解析器不支持带默认值的变量、长格式的依赖声明等写法 | 使用 [deploy-nas.md](deploy-nas.md) §4 的最小可用配置 |
-| bot 起不来 | `config.yaml` 以单文件方式挂载，但宿主机上没有这个文件，Docker 把它建成了目录 | 用 `deploy.py docker` 预建该文件后再启动 |
+| bot 启动失败，日志报 `not a directory: Are you trying to mount a directory onto a file`、项目显示 `Project launch failed`，但 `db` 正常 | `config.yaml` 以单文件方式挂载，但首次部署时宿主机上没有这个文件，Docker 把它建成了目录 | 停项目后执行 `ls -ld /volume2/docker/yunbot/config.yaml` 确认是 `d`，再 `rmdir /volume2/docker/yunbot/config.yaml && touch /volume2/docker/yunbot/config.yaml && chmod 600 /volume2/docker/yunbot/config.yaml`（非空目录先移走内容），或删目录后上传仓库自带的 `config.yaml`；重新部署。也可用 `deploy.py docker` 预建并检测该文件，详见 [deploy-nas.md](deploy-nas.md) §1 |
 | 调大停机刷新超时后，停机时反而丢消息 | 刷新超时大于容器/systemd 的停止宽限期，进程被强制终止 | 调大 `AGENT_SHUTDOWN_FLUSH_TIMEOUT` 时同步调大 `stop_grace_period`（systemd 为 `TimeoutStopSec`） |
 
 出处：[operations.md「挂载边界」「容器部署的三条运维注意」](operations.md)、[deploy-nas.md](deploy-nas.md)。

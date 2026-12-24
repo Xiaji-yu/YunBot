@@ -10,8 +10,8 @@
 |---|---|---|---|
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | **必配**（全局） | 示例值为占位符 | 对话与判定所用模型（OpenAI 兼容） |
 | `DATABASE_URL` | **必配**（全局） | 留空 = 内存模式，重启清零 | 会话与消息持久化 |
-| `ALLOWED_GROUPS` | **必配**（群聊） | 空 = 所有群不响应 | 现有群白名单，fail-closed；普通数字群成员命中后仅获得 public low 只读 agent/命令能力，不是用户白名单 |
-| `ONEBOT_ONEV11_ACCESS_TOKEN` | **必配**（协议端启用鉴权时） | 空 | 反向 WS 鉴权 |
+| `ALLOWED_GROUPS` | **必配**（群聊） | 空 = 所有群不响应 | 现有群白名单，fail-closed；普通数字群成员命中后默认仅获得 public low 只读 agent/命令能力（显式允许群员的 `render_text_image`、`render_pivot_image` 除外），不是用户白名单 |
+| `ONEBOT_V11_ACCESS_TOKEN` | **必配**（协议端启用鉴权时） | 空 | 反向 WS 鉴权 |
 | `AGENT_WAKE_WORDS` | 选配 | 空（`.env.example` 随附 `小助手,助手`） | 群聊唤醒词（与 @机器人 等效）；不配 = 群聊只能 @机器人 |
 | `BLOCKED_USERS` | 选配 | 空 | 用户黑名单（命中静默拒绝） |
 | `AGENT_DEBOUNCE` / `AGENT_DEBOUNCE_MAX_PARTS` | 选配 | `3` / `20` | 防抖窗口秒数 / 单窗口最大合并条数 |
@@ -36,8 +36,10 @@
   superuser 私聊可用且不受 `ALLOWED_GROUPS` 限制
 - **群聊**：可命中**自定义唤醒词**或 **@机器人**，且群号必须命中现有
   `ALLOWED_GROUPS`。superuser 获得其三级权限能力；普通数字群成员可进入 agent，
-  但仅可用 public low 只读技能（如网页搜索、`current_model`、本会话 `doc_list/doc_read`
-  与 guest prompt 技能），写技能、执行工具、管理技能与 medium/high 技能均不可用。
+  默认仅可用 public low 只读技能（如网页搜索、`current_model`、本会话 `doc_list/doc_read`
+  与 guest prompt 技能）；显式允许普通群员的 `render_text_image`、`render_pivot_image` 也可用
+  （仍保持非只读、串行执行与群白名单限制），写技能、执行工具、管理技能与 medium/high
+  技能均不可用。
   非白名单群仍不响应，不存在普通用户白名单。
   superuser 群内按 `AGENT_PERMISSION_LEVEL` 的真实级别放行，high 档可使用
   high 专属写/执行技能，QQ 写命令从 medium 档起可用，low 档纯只读；
@@ -103,7 +105,8 @@
 ## NoneBot 消息管理
 
 以下管理能力只面向 `SUPERUSERS`：普通群成员在 `ALLOWED_GROUPS` 群内仅能获得
-public low 只读 agent 能力与 low 只读 QQ 命令，不会获得这些管理工具。
+public low 只读 agent 能力与 low 只读 QQ 命令（显式允许普通群员的 `render_text_image`、
+`render_pivot_image` 除外），不会获得这些管理工具。
 superuser 私聊可用；群内还要求当前群命中
 `ALLOWED_GROUPS`，并按 `AGENT_PERMISSION_LEVEL` 的真实级别执行：high 含写/执行、
 medium 可执行、low 纯只读。工具自身不接收模型传入的 bot、用户、群号，均绑定当前轮身份。

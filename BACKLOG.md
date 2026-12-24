@@ -2,7 +2,7 @@
 
 > **基线**：`main @ ba0b33f`（A2 已提交）+ DDL 笔误修复；M0–M5 已落地；M6 仍为空壳；
 > **M7 已全部落地**（调度面五个 job + 成本预算 + 日志归档 + 定时内容推送）
-> **规模**：<!-- DOCS-STATS:BEGIN（机器生成勿手改：scripts/check_review_docs.py --write-stats 维护 / --check-stats 核对） -->测试 162 个文件（**6021 收集：5897 通过 + 124 跳过**——`pytest -q` 实测 2026-12-23）<!-- DOCS-STATS:END -->；上一基线 2026-10-07 REVIEW-de09478..workdir 全量修复
+> **规模**：<!-- DOCS-STATS:BEGIN（机器生成勿手改：scripts/check_review_docs.py --write-stats 维护 / --check-stats 核对） -->测试 167 个文件（**6154 收集：6029 通过 + 124 跳过 + 1 xfailed + 0 xpassed**——`pytest -q` 实测 2026-12-24）<!-- DOCS-STATS:END -->；上一基线 2026-10-07 REVIEW-de09478..workdir 全量修复
 > （本机 Windows 同套件实测收集 3896 条：3700 通过 + 105 跳过 + 91 条 Windows 存量环境失败〔须 `PYTHONUTF8=1`
 > + O_NOFOLLOW/fcntl shim 才测得：`os.O_NOFOLLOW` 缺失、GBK locale 读 UTF-8、缺 docker/systemctl/cat/ps/df、
 > WinError1314、st_mode 无 POSIX 权限位、负时间戳 OSError〕；本机 105 条跳过里 28 条是 Windows 专属（POSIX
@@ -24,8 +24,8 @@
 > `run_shell` 与 Home Assistant 标准组件 `ha_*` 六个工具）+ 4 个默认安装的 prompt 技能
 > + search_web/search_multi（`install` 注册，配 `SEARCH_API_KEY` 才有）+ wiki_prts/wiki_blhx
 > （`install` 注册，`AGENT_WIKI_SITES` 控制，缺省 `prts,blhx` 启用）
-> （Home Assistant 六件需 `AGENT_HA_BASE_URL` / `AGENT_HA_TOKEN` / `AGENT_HA_ENTITIES`
-> 三项齐备才注册；未配置时不暴露 schema，fail-closed）
+> （Home Assistant 六件需 `AGENT_HA_BASE_URL` / `AGENT_HA_TOKEN`
+> 两项齐备才注册；未配置时不暴露 schema，fail-closed）
 >
 > **更新说明（2026-09-11，按代码实测重写）**：上一版基线停在 `c0978c9`（314 测试），
 > 其中「§0 已发现缺陷」「CI + pre-commit」「M5 RAG」「M7 的调度/归档/备份」**均已落地**，
@@ -79,7 +79,7 @@
 | **定时任务联网意图与强制搜索修复**（2026-12-09，33a453c 审查） | ✅ 已落地：显式离线/联网指令优先，纯已有文件投递与搜集/生成后投递分开识别，补油价/股市/气温/头条/最近发生了什么等时效词，移除 `web/url/update` 等本地任务误伤；分类理由注入 prompt。搜索成功仅认内置搜索工具的有效字符串结果，拒同名 prompt 桩、coroutine 与空占位；搜索成功立即更新状态，同批后续副作用不再误拦；抑制投递仍闭合历史，unknown 调用继续进入既有熔断。回归：`tests/test_scheduler_jobs.py` 35 个分类正反例 + `tests/test_engine.py` 双搜索工具/失败空结果/同名桩/同批副作用/历史闭合/unknown 熔断；7 组变异复核全部改坏后失败、还原后通过 | ✅ 已完成 |
 | **cron 管理补全：启用不立即执行 / 单目标修改 / 多目标投递**（2026-12-12，分支 `fix/cron-management`） | ✅ 已落地：**P0** `/cron on` 与 Web 启用先 strict 写未来 `nextRunAtMs` 再落盘 enabled，失败保持停用；**P1** 新增共享 `cron_service`、QQ `/cron update`（edit 别名、两段确认、预览冲突检测）与 LLM `cron_job_update`，按字段决定是否重算下次时间，运行中旧任务不覆盖新周期；**P2** `payload.targets`（与 to 互斥、最多 8、规范化去重）一次 engine.run 后逐目标投递，ACL/budget 逐目标预检，write-ahead `lastRun` 记录 pending/sending/sent/failed/uncertain/blocked/not_attempted，聚合 ok/failed/uncertain/partial；once partial 停用，partial 禁止手动整轮重跑，崩溃中间态重启归一化但不自动续投；registry 对 targets-aware handler 放行、只拒绝单数 delivery handler，Web/QQ/技能/文档同步。回归：全量 **5074 passed + 90 skipped**，ruff check/format、pyright agentcore、review docs 自检全绿；变异复核 4/4（截断目标列表 / write-ahead 非 strict / 去掉多目标拒绝 / Web 编辑丢 targets）均先红后还原 | ✅ 已完成（未 commit、未 push） |
 | **cron 多目标图片/文件投递修复**（2026-12-12，生产测试反馈）：`render_text_image` / `send_markdown_file` / `send_workspace_file` 增加 `delivery_targets`，图片一次渲染、文件一次读取后逐目标发送并汇总 OK/PARTIAL/UNCERTAIN/FAILED；registry 允许同时声明单数与 targets 的 handler，多目标只注入 targets；path 分支鉴权改用轮次身份，非 trusted cron 不能靠投递目标为超管 QQ 绕过工作区文件权限 | ✅ 已落地（开发分支；相关 138 passed，ruff/pyright 全绿；变异复核 3/3：registry 误拒 targets-aware / 图片只发首目标 / 文件只发首目标均先红后还原；待同步生产复测） |
-| **Home Assistant skill 纳入标准内置组件**（2026-12-22）：`agentcore/skills/builtin.py` 统一注册 `ha_state` / `ha_capabilities` / `ha_history` / `ha_logbook` / `ha_statistics` / `ha_control` 六件；配置来自 `AGENT_HA_*`，三项齐备才启用，未配置不暴露 schema。README 核心能力/文档索引/功能索引/目录树与 `docs/features-skills.md` 工具表、专节同步标明“标准内置组件”；BACKLOG 工具面计数更新为 57。注册守卫测试锁定 builtin 接线、superuser 权限、查询只读/控制非只读及未配置关闭。**不默认填入任何地址或令牌** | ✅ 已落地：全量 `pytest -q` 5768 passed / 98 skipped，pyright 0 errors |
+| **Home Assistant skill 纳入标准内置组件**（2026-12-22）：`agentcore/skills/builtin.py` 统一注册 `ha_state` / `ha_capabilities` / `ha_history` / `ha_logbook` / `ha_statistics` / `ha_control` 六件；配置来自 `AGENT_HA_BASE_URL` / `AGENT_HA_TOKEN`，两项齐备才启用，未配置不暴露 schema。README 核心能力/文档索引/功能索引/目录树与 `docs/features-skills.md` 工具表、专节同步标明“标准内置组件”；BACKLOG 工具面计数更新为 57。注册守卫测试锁定 builtin 接线、superuser 权限、查询只读/控制非只读及未配置关闭。**不默认填入任何地址或令牌** | ✅ 已落地：全量 `pytest -q` 5768 passed / 98 skipped，pyright 0 errors |
 
 ---
 
@@ -91,7 +91,7 @@
 - **现状（更新，2026-09-11）**：已落地 `agentcore/budget.py`（按日账本 + 软/硬闸门 + 成本估算），
   `LLMClient._post` 与两个 embedding 客户端均上报 usage，`/status` 展示当日用量；
   **残余**：独立 `/cost` 命令、per-user 维度、超限「降级换小模型」尚未实现（当前是拦截/告警）。
-- **后果**：花费不可知；恶意刷消息线性放大成账单；`LLM_MAX_TOKENS=1024` 对 reasoning 模型本就偏小，改了也不知道代价。
+- **后果**：花费不可知；恶意刷消息线性放大成账单；`LLM_MAX_TOKENS` 旧默认 1024 对 reasoning 模型偏小（issue #137 已改为未配置时省略/Anthropic 默认 8192），改了也不知道代价。
 - **做**：解析 usage（含 embedding 调用）→ `/cost` 出 per-user / per-day → 日预算上限，超限**降级**（换小模型/拒答）而非仅告警。
 - **验收**：`/cost` 输出与上游账单同量级；预算命中时降级有日志与用户可见提示。
 - **备注**：M7 的成本预算部分已完成；本条剩余项（`/cost` 命令、per-user 拆分、降级策略）转入 P2。

@@ -85,7 +85,7 @@ class TestSkillRegistry:
         reg.register("boom", "爆炸", {"type": "object"}, permission="public")(handler)
         result = await reg.execute("boom", user_id="222", group_id=None)
         assert "internal secret detail" not in result
-        assert "执行失败" in result
+        assert result.startswith("uncertain:")
 
     def test_is_allowed(self, reg):
         reg.register("public_skill", "公开", {"type": "object"}, permission="public")(
@@ -362,9 +362,11 @@ class TestReadOnlyFlag:
 
         direct = Skill("direct", "直接", {}, handler)
         assert direct.low_readonly is False
+        assert direct.group_member_allowed is False
         reg = SkillRegistry()
         reg.register("registered", "注册", {})(handler)
         assert reg.skills["registered"].low_readonly is False
+        assert reg.skills["registered"].group_member_allowed is False
 
 
 class TestMinLevelGate:
@@ -484,6 +486,60 @@ class TestMinLevelGate:
         assert await reg.execute("medium_read", user_id="222", group_id="456") == (
             "Error: unknown skill medium_read"
         )
+
+    @pytest.mark.asyncio
+    async def test_explicit_group_member_tool_stays_non_readonly(self, monkeypatch):
+        monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+        reg = self._registry()
+
+        @reg.register(
+            "public_group_tool",
+            "明确允许群员的工具",
+            {},
+            read_only=False,
+            group_member_allowed=True,
+        )
+        async def allowed():
+            return "allowed"
+
+        @reg.register("public_write", "公开写", {})
+        async def denied():
+            return "denied"
+
+        names = [s["function"]["name"] for s in reg.get_schemas("222", "456")]
+        assert names == ["public_group_tool"]
+        assert reg.skills["public_group_tool"].read_only is False
+        assert await reg.execute(
+            "public_group_tool", user_id="222", group_id="456"
+        ) == ("allowed")
+        assert await reg.execute("public_write", user_id="222", group_id="456") == (
+            "Error: unknown skill public_write"
+        )
+        assert reg.get_schemas("222", "999") == []
+        assert reg.get_schemas("222", None) == []
+
+    @pytest.mark.asyncio
+    async def test_bare_registry_allows_explicit_group_member_flag(self, monkeypatch):
+        monkeypatch.setenv("SUPERUSERS", "111")
+        monkeypatch.setenv("ALLOWED_GROUPS", "456")
+        reg = SkillRegistry()
+
+        @reg.register(
+            "group_tool",
+            "明确允许群员的工具",
+            {},
+            group_member_allowed=True,
+        )
+        async def handler():
+            return "ok"
+
+        assert reg.skills["group_tool"].group_member_allowed is True
+        assert [s["function"]["name"] for s in reg.get_schemas("222", "456")] == [
+            "group_tool"
+        ]
+        assert await reg.execute("group_tool", user_id="222", group_id="456") == "ok"
+        assert reg.get_schemas("222", "999") == []
+        assert reg.get_schemas("222", "__cron_multi_group__") == []
 
     @pytest.mark.asyncio
     async def test_bare_registry_allows_public_low_in_allowed_group(self, monkeypatch):
