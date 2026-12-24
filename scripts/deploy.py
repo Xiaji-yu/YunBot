@@ -819,7 +819,7 @@ def cmd_all(skip_db: bool, skip_install: bool, dev: bool, force: bool) -> int:
         "\n部署准备完成。**刻意不自动启动**——请先编辑 .env：\n"
         "  1. LLM_BASE_URL / LLM_API_KEY / LLM_MODEL（必填，模板里的 ... 是占位符）\n"
         "  2. SUPERUSERS = 你自己的 QQ 号（否则没有管理员）\n"
-        "  3. ONEBOT_ONEV11_ACCESS_TOKEN 与协议端一致\n"
+        "  3. ONEBOT_V11_ACCESS_TOKEN 与协议端一致\n"
         "然后：python bot.py（前台试跑）或 python scripts/deploy.py systemd --install（常驻）"
     )
     return 0

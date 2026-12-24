@@ -320,7 +320,7 @@ def test_minimal_env_template_is_subset_and_has_core_keys():
         "LLM_MODEL",
         "SUPERUSERS",
         "ALLOWED_GROUPS",
-        "ONEBOT_ONEV11_ACCESS_TOKEN",
+        "ONEBOT_V11_ACCESS_TOKEN",
     }
     assert minimal <= full
 

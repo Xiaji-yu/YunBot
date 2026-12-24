@@ -11,7 +11,7 @@
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | **必配**（全局） | 示例值为占位符 | 对话与判定所用模型（OpenAI 兼容） |
 | `DATABASE_URL` | **必配**（全局） | 留空 = 内存模式，重启清零 | 会话与消息持久化 |
 | `ALLOWED_GROUPS` | **必配**（群聊） | 空 = 所有群不响应 | 现有群白名单，fail-closed；普通数字群成员命中后默认仅获得 public low 只读 agent/命令能力（显式允许群员的 `render_text_image`、`render_pivot_image` 除外），不是用户白名单 |
-| `ONEBOT_ONEV11_ACCESS_TOKEN` | **必配**（协议端启用鉴权时） | 空 | 反向 WS 鉴权 |
+| `ONEBOT_V11_ACCESS_TOKEN` | **必配**（协议端启用鉴权时） | 空 | 反向 WS 鉴权 |
 | `AGENT_WAKE_WORDS` | 选配 | 空（`.env.example` 随附 `小助手,助手`） | 群聊唤醒词（与 @机器人 等效）；不配 = 群聊只能 @机器人 |
 | `BLOCKED_USERS` | 选配 | 空 | 用户黑名单（命中静默拒绝） |
 | `AGENT_DEBOUNCE` / `AGENT_DEBOUNCE_MAX_PARTS` | 选配 | `3` / `20` | 防抖窗口秒数 / 单窗口最大合并条数 |

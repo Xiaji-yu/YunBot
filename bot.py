@@ -30,6 +30,30 @@ if _file_handler is not None:
     # 模块，root 上的文件 handler 收不到——2026-11-04 线上事故因此隐形两个多小时。
     bridge_loguru(_file_handler)
 
+# NoneBot + pydantic v2 兼容：环境变量键名必须是 adapter 字段别名转换后的
+# ONEBOT_V11_*。旧模板误写的 ONEBOT_ONEV11_* 不会被 NoneBot 读取；启动期在
+# init() 前映射到新键并告警，避免已配置鉴权的部署静默变成无鉴权。
+_LEGACY_ONEBOT_ENV = {
+    "ONEBOT_ONEV11_ACCESS_TOKEN": "ONEBOT_V11_ACCESS_TOKEN",
+    "ONEBOT_ONEV11_SECRET": "ONEBOT_V11_SECRET",
+}
+for _old_key, _new_key in _LEGACY_ONEBOT_ENV.items():
+    if _old_key not in os.environ:
+        continue
+    if _new_key in os.environ:
+        logging.getLogger(__name__).warning(
+            "环境变量 %s 已废弃（NoneBot 不读取）；已采用 %s，请删除旧键",
+            _old_key,
+            _new_key,
+        )
+    else:
+        os.environ[_new_key] = os.environ[_old_key]
+        logging.getLogger(__name__).warning(
+            "环境变量 %s 已废弃（NoneBot 不读取），已兼容映射为 %s；请改用新键",
+            _old_key,
+            _new_key,
+        )
+
 # NoneBot + pydantic v2 兼容：SUPERUSERS 期望 set[str]，
 # 但纯数字 env var 会被推断为 int，这里提前转成 JSON 数组。
 # 空值必须规范成 "[]" 而不是 pop：pydantic-settings 对「存在但为空」的
