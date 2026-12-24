@@ -4,11 +4,13 @@
 其他用户白名单或群白名单：
 
 - superuser 私聊不受群白名单限制；群内必须在白名单群。
-- 普通数字用户在 ALLOWED_GROUPS 群内可进入 agent，但仅获得 public、
-  read_only 且 required<=low 的技能；私聊仍仅 superuser。
+- 普通数字用户在 ALLOWED_GROUPS 群内可进入 agent，默认仅获得 public、
+  read_only 且 required<=low 的技能；私聊仍仅 superuser。代码注册时显式
+  声明 ``group_member_allowed=True`` 的 public low 工具是窄例外：只在白名单
+  群可见，不能进入私聊或 cron 哨兵，且不改变 ``read_only=False``（仍不可并行）。
 - 级别只调节 superuser 的能力上限：私聊与白名单群内按真实级别放行，
-  包括 high 写/执行技能；low 档仍只开放只读面。普通群成员始终按 low
-  只读面收窄，不能借全局级别或 grant/extra 获得写/执行能力。
+  包括 high 写/执行技能；low 档仍只开放只读面。普通群成员按 low 收窄，
+  不能借全局级别或 grant/extra 获得写/执行能力。
 - 群内特权范围：superuser + 白名单群 + 所需级别；非 superuser 永不得经
   grant/extra 获得 ``permission=superuser`` 技能。
 
@@ -81,6 +83,7 @@ class AccessContext:
         sessions: str = "all",
         group_extra: bool = False,
         default_permission: str = "public",
+        group_member_allowed: bool = False,
     ) -> bool:
         """该上下文能否获得此技能；schema 与 execute 必须用同一判据。"""
         if permission not in PERMISSIONS or sessions not in {"all", "private"}:
@@ -107,18 +110,27 @@ class AccessContext:
                 return current >= required
             return current >= LEVELS["medium"] and current >= required
 
-        # 普通群成员只保留公开 low 只读面；即使上下文被手工构造，也不能
+        # 普通群成员默认只保留公开 low 只读面；即使上下文被手工构造，也不能
         # 借 global level=medium/high 或 low_readonly 声明获得写/执行能力。
         if not self.is_superuser:
-            if permission != "public":
+            if permission != "public" or default_permission != "public":
                 # extra 只能加开 public 且只读的 private（sessions）技能。
                 return False
-            return (
+            readonly_surface = (
                 read_only
                 and required == LEVELS["low"]
                 and (sessions != "private" or group_extra)
-                and default_permission == "public"
             )
+            # 代码显式登记的窄例外（当前为 render_text_image / render_pivot_image）：只限真实
+            # ALLOWED_GROUPS 群内普通数字成员，不能外溢到私聊/非白名单群/
+            # __cron_multi_group__ 哨兵；不伪装成 read_only，仍保持串行执行。
+            explicit_group_tool = (
+                group_member_allowed
+                and self.group_allowed
+                and required == LEVELS["low"]
+                and sessions == "all"
+            )
+            return readonly_surface or explicit_group_tool
 
         if sessions == "private" and permission not in {"superuser", "restricted"}:
             # public/private 的 sessions=private 仍受 where 轴约束；只有

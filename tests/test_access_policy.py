@@ -103,6 +103,49 @@ class TestIdentitySceneTruthTable:
             _allows(policy, "222", "123", read_only=True, sessions="private") is False
         )
 
+    @pytest.mark.parametrize("level", ["low", "medium", "high"])
+    def test_explicit_group_member_skill_only_in_allowed_group(self, level):
+        policy = _policy(level)
+        assert _allows(policy, "222", "123", group_member_allowed=True) is True
+        assert _allows(policy, "222", "456", group_member_allowed=True) is False
+        assert _allows(policy, "222", None, group_member_allowed=True) is False
+        assert (
+            _allows(
+                policy, "cron:j1", "__cron_multi_group__", group_member_allowed=True
+            )
+            is False
+        )
+        assert (
+            _allows(
+                policy,
+                "222",
+                "123",
+                group_member_allowed=True,
+                min_level="medium",
+            )
+            is False
+        )
+        assert (
+            _allows(
+                policy,
+                "222",
+                "123",
+                group_member_allowed=True,
+                sessions="private",
+            )
+            is False
+        )
+        assert (
+            _allows(
+                policy,
+                "222",
+                "123",
+                permission="superuser",
+                group_member_allowed=True,
+            )
+            is False
+        )
+
     def test_permission_identity_wins_but_data_identity_is_kept(self):
         policy = _policy("medium")
         ctx = policy.evaluate("cron:j1", "123", permission_user_id="111")

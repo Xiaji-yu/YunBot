@@ -552,6 +552,11 @@ def _build_skill_registry(CONFIG: dict):
 
     register_text_image_skill(skill_registry)
 
+    # 数据透视表图片：同为纯绘制 + 平台发送，与文字卡片共用渲染闸门/投递层
+    from .pivot_image import register_pivot_image_skill
+
+    register_pivot_image_skill(skill_registry)
+
     skills_dir = os.getenv("AGENT_SKILLS_DIR", "data/skills")
     installer = SkillInstaller(skills_dir=Path(skills_dir))
     for manifest in installer.list_manifests():

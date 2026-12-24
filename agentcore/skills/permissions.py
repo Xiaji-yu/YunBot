@@ -62,6 +62,7 @@ class PermissionChecker:
         low_readonly: bool = False,
         sessions: str = "all",
         group_extra: bool = False,
+        group_member_allowed: bool = False,
     ) -> bool:
         context = self.policy.evaluate(user_id, group_id)
         if context.allows_skill(
@@ -72,6 +73,7 @@ class PermissionChecker:
             sessions=sessions,
             group_extra=group_extra,
             default_permission=self.default_permission,
+            group_member_allowed=group_member_allowed,
         ):
             return True
         # group_skills / user_skills 通配或显式项只能授权 public low 只读技能，
