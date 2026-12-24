@@ -45,6 +45,7 @@ _ENTITY_RE = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
 _DOMAIN_RE = re.compile(r"^[a-z0-9_]+$")
 _SEP_RE = re.compile(r"[\s._\-/:]+")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_MAC_RE = re.compile(r"^(?:[0-9a-f]{2}[:-]?){5}[0-9a-f]{2}$|^[0-9a-f]{12}$")
 
 # 设备控制动作表：domain → 允许的 action（service 名与 action 同名）
 _ACTIONS_BY_DOMAIN: dict[str, frozenset[str]] = {
@@ -432,6 +433,88 @@ def _parse_int_param(
     return value, ""
 
 
+def _normalize_mac(value: object) -> str:
+    raw = _line_text(value, 80).strip().casefold()
+    if not raw or not _MAC_RE.fullmatch(raw):
+        return ""
+    return re.sub(r"[^0-9a-f]", "", raw)
+
+
+def _stable_keys_from_pairs(raw: object) -> set[str]:
+    keys: set[str] = set()
+    if not isinstance(raw, list):
+        return keys
+    for pair in raw:
+        if not isinstance(pair, list | tuple) or len(pair) < 2:
+            continue
+        kind = _line_text(pair[0], 40).strip().casefold()
+        value = _line_text(pair[1], 120).strip()
+        if not kind or not value:
+            continue
+        mac = _normalize_mac(value)
+        if mac:
+            keys.add(f"mac:{mac}")
+            continue
+        if any(token in kind for token in ("serial", "imei", "uuid")) or kind == "sn":
+            norm = re.sub(r"[^0-9a-z]+", "", value.casefold())
+            if norm:
+                keys.add(f"stable:{kind}:{norm}")
+    return keys
+
+
+def _state_mac_key(state: dict) -> str:
+    attrs = _state_attrs(state)
+    for key in ("mac", "mac_address", "device_mac", "wifi_mac"):
+        mac = _normalize_mac(attrs.get(key))
+        if mac:
+            return f"mac:{mac}"
+    return ""
+
+
+def _platform_priority() -> tuple[str, ...]:
+    raw = os.getenv("AGENT_HA_PLATFORM_PRIORITY") or ""
+    out: list[str] = []
+    for part in re.split(r"[,;\s]+", raw.strip().casefold()):
+        if part and _DOMAIN_RE.match(part) and part not in out:
+            out.append(part)
+    return tuple(out)
+
+
+def _platform_rank(platform: str, priority: tuple[str, ...]) -> tuple[int, str]:
+    low = platform.casefold()
+    try:
+        rank = priority.index(low)
+    except ValueError:
+        rank = len(priority)
+    return rank, low
+
+
+def _state_usable(state: dict) -> bool:
+    value = str(state.get("state") or "").strip().casefold()
+    return value not in {"", "unavailable", "unknown"}
+
+
+def _state_value_display(state: dict) -> str:
+    raw = state.get("state")
+    value = _line_text("unknown" if raw in (None, "") else raw, 80)
+    unit = _line_text(_state_attrs(state).get("unit_of_measurement"), 20)
+    if unit and _state_usable(state):
+        return f"{value}{unit}"
+    return value
+
+
+def _state_values_equal(left: dict, right: dict) -> bool:
+    a = str(left.get("state") or "").strip()
+    b = str(right.get("state") or "").strip()
+    try:
+        fa, fb = float(a), float(b)
+        if math.isfinite(fa) and math.isfinite(fb):
+            return fa == fb
+    except ValueError:
+        pass
+    return a.casefold() == b.casefold()
+
+
 async def _registry_command(command: str) -> object | None:
     try:
         result, err = await asyncio.wait_for(
@@ -466,9 +549,28 @@ async def _fetch_registries() -> dict[str, dict[str, str]] | None:
     for item in devices_raw:
         if not isinstance(item, dict) or not item.get("id"):
             continue
+        device_name = _line_text(
+            item.get("name_by_user") or item.get("name"), 80
+        ).strip()
+        manufacturer = _line_text(item.get("manufacturer"), 80).strip()
+        model = _line_text(item.get("model"), 80).strip()
+        device_area = areas.get(str(item.get("area_id") or ""), "")
+        stable_keys = _stable_keys_from_pairs(item.get("connections")) | (
+            _stable_keys_from_pairs(item.get("identifiers"))
+        )
+        fallback_key = ""
+        if manufacturer and model and device_area and device_name:
+            fallback_key = "|".join(
+                _line_text(part, 80).strip().casefold()
+                for part in (manufacturer, model, device_area, device_name)
+            )
         devices[str(item["id"])] = {
-            "name": _line_text(item.get("name_by_user") or item.get("name"), 80),
-            "area_name": areas.get(str(item.get("area_id") or ""), ""),
+            "name": device_name,
+            "manufacturer": manufacturer,
+            "model": model,
+            "area_name": device_area,
+            "stable_keys": " ".join(sorted(stable_keys)),
+            "fallback_key": fallback_key,
         }
 
     entities: dict[str, dict[str, str]] = {}
@@ -478,7 +580,8 @@ async def _fetch_registries() -> dict[str, dict[str, str]] | None:
         eid = str(item.get("entity_id") or "").strip().lower()
         if not eid:
             continue
-        device = devices.get(str(item.get("device_id") or ""), {})
+        device_id = str(item.get("device_id") or "").strip()
+        device = devices.get(device_id, {})
         area_name = areas.get(str(item.get("area_id") or ""), "") or device.get(
             "area_name", ""
         )
@@ -488,14 +591,21 @@ async def _fetch_registries() -> dict[str, dict[str, str]] | None:
             if isinstance(raw_aliases, list)
             else ""
         )
+        original_name = _line_text(item.get("original_name"), 80)
         entities[eid] = {
-            "entity_name": _line_text(
-                item.get("name") or item.get("original_name"), 80
-            ),
+            "entity_name": _line_text(item.get("name") or original_name, 80),
+            "original_name": original_name,
             "device_name": device.get("name", ""),
             "area_name": area_name,
             "aliases": _line_text(aliases, 160),
             "hidden": "1" if item.get("hidden_by") is not None else "",
+            "platform": _line_text(item.get("platform"), 80).strip().casefold(),
+            "device_id": device_id,
+            "entity_category": _line_text(item.get("entity_category"), 40)
+            .strip()
+            .casefold(),
+            "stable_keys": device.get("stable_keys", ""),
+            "fallback_key": device.get("fallback_key", ""),
         }
     return entities
 
@@ -818,24 +928,211 @@ def _area_not_found_text(query: str, available: list[str]) -> str:
     )
 
 
-def _format_state_entry(state: dict, registries: dict[str, dict[str, str]]) -> str:
+def _capability_key(state: dict, entry: dict[str, str]) -> tuple[str, ...]:
+    eid = str(state.get("entity_id") or "").lower()
+    domain = eid.split(".", 1)[0]
+    attrs = _state_attrs(state)
+    if domain == "sensor":
+        dc = _line_text(attrs.get("device_class"), 50).strip().casefold()
+        unit = _line_text(attrs.get("unit_of_measurement"), 30).strip().casefold()
+        return ("sensor", dc, unit)
+    name = (
+        str(entry.get("original_name") or "").strip()
+        or str(entry.get("entity_name") or "").strip()
+    )
+    if not name:
+        name = _line_text(attrs.get("friendly_name"), 80)
+    if not name:
+        return (domain, f"__eid__:{eid}")
+    return (domain, _norm_text(name))
+
+
+def _dedup_states(
+    states: list[dict], registries: dict[str, dict[str, str]]
+) -> tuple[list[dict], dict[str, dict], dict[str, int]]:
+    """按物理设备身份 + 能力合并跨集成平台重复实体，保留首选平台。"""
+    stats = {"merged": 0, "conflicts": 0}
+    if len(states) < 2 or not registries:
+        return states, {}, stats
+
+    n = len(states)
+    parent = list(range(n))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(left: int, right: int) -> None:
+        root_l, root_r = find(left), find(right)
+        if root_l != root_r:
+            parent[root_r] = root_l
+
+    meta: list[tuple[str, tuple[str, ...]]] = []
+    key_owner: dict[str, int] = {}
+    fallback_owner: dict[str, int] = {}
+    for index, state in enumerate(states):
+        eid = str(state.get("entity_id") or "").lower()
+        raw_entry = registries.get(eid)
+        entry = raw_entry if isinstance(raw_entry, dict) else {}
+        keys = set(str(entry.get("stable_keys") or "").split())
+        state_mac = _state_mac_key(state)
+        if state_mac:
+            keys.add(state_mac)
+        platform = str(entry.get("platform") or "")
+        fallback = str(entry.get("fallback_key") or "")
+        meta.append((platform, _capability_key(state, entry)))
+        if keys:
+            for key in keys:
+                owner = key_owner.get(key)
+                if owner is None:
+                    key_owner[key] = index
+                else:
+                    union(index, owner)
+        elif fallback:
+            owner = fallback_owner.get(fallback)
+            if owner is None:
+                fallback_owner[fallback] = index
+            else:
+                union(index, owner)
+
+    groups: dict[tuple[int, tuple[str, ...]], list[int]] = {}
+    for index in range(n):
+        groups.setdefault((find(index), meta[index][1]), []).append(index)
+
+    priority = _platform_priority()
+    keep = set(range(n))
+    dedup_info: dict[str, dict] = {}
+    for ids in groups.values():
+        if len(ids) < 2:
+            continue
+        by_platform: dict[str, list[int]] = {}
+        for index in ids:
+            platform = meta[index][0]
+            if platform:
+                by_platform.setdefault(platform, []).append(index)
+        if len(by_platform) < 2:
+            continue
+        usable_platforms = [
+            platform
+            for platform, platform_ids in by_platform.items()
+            if any(_state_usable(states[index]) for index in platform_ids)
+        ]
+        if not usable_platforms:
+            continue
+        best = min(
+            usable_platforms,
+            key=lambda platform: _platform_rank(platform, priority),
+        )
+        best_ids = by_platform[best]
+        usable_best = [i for i in best_ids if _state_usable(states[i])]
+        canonical_pool = usable_best or best_ids
+        canonical_index = min(
+            canonical_pool,
+            key=lambda i: str(states[i].get("entity_id") or ""),
+        )
+        canonical_state = states[canonical_index]
+        canonical_eid = str(canonical_state.get("entity_id") or "").lower()
+        others: list[tuple[str, str, bool]] = []
+        conflict = False
+        for platform, platform_ids in by_platform.items():
+            if platform == best:
+                continue
+            for index in platform_ids:
+                keep.discard(index)
+                stats["merged"] += 1
+                other_state = states[index]
+                other_usable = _state_usable(other_state)
+                if (
+                    other_usable
+                    and _state_usable(canonical_state)
+                    and not _state_values_equal(canonical_state, other_state)
+                ):
+                    conflict = True
+                others.append(
+                    (platform, _state_value_display(other_state), other_usable)
+                )
+        if others:
+            dedup_info[canonical_eid] = {
+                "platform": best,
+                "others": others,
+                "conflict": conflict,
+            }
+            if conflict:
+                stats["conflicts"] += 1
+
+    if not dedup_info:
+        return states, {}, stats
+    kept = [state for index, state in enumerate(states) if index in keep]
+    return kept, dedup_info, stats
+
+
+def _dedup_suffix(info: dict | None) -> str:
+    if not isinstance(info, dict):
+        return ""
+    platform = _line_text(info.get("platform"), 60)
+    others = info.get("others")
+    if not platform or not isinstance(others, list) or not others:
+        return ""
+    parts: list[str] = []
+    unavailable = False
+    for item in others:
+        if not isinstance(item, tuple) or len(item) != 3:
+            continue
+        other_platform, display, usable = item
+        if usable:
+            parts.append(f"{other_platform}={display}")
+        else:
+            unavailable = True
+            parts.append(f"{other_platform}=不可用（已回退）")
+    if not parts:
+        return ""
+    if info.get("conflict"):
+        return f"〔来源={platform}；{'、'.join(parts)}，数值不同〕"
+    if unavailable:
+        return f"〔来源={platform}；{'、'.join(parts)}〕"
+    merged_names = "、".join(
+        str(item[0]) for item in others if isinstance(item, tuple) and item
+    )
+    return f"〔来源={platform}；已合并 {merged_names}〕"
+
+
+def _dedup_note(stats: dict[str, int]) -> str:
+    merged = int(stats.get("merged") or 0)
+    if merged <= 0:
+        return ""
+    note = f"去重：已合并 {merged} 个跨平台重复实体"
+    conflicts = int(stats.get("conflicts") or 0)
+    if conflicts:
+        note += f"，{conflicts} 组数值不同（保留首选并标注另一平台值）"
+    return note
+
+
+def _format_state_entry(
+    state: dict,
+    registries: dict[str, dict[str, str]],
+    dedup: dict | None = None,
+) -> str:
     line = _format_state(state)
     eid = str(state.get("entity_id") or "").lower()
     entry = registries.get(eid)
-    if not isinstance(entry, dict):
-        return line
-    extras: list[str] = []
-    device = _line_text(entry.get("device_name"), 40)
-    area = _line_text(entry.get("area_name"), 40)
-    if device:
-        extras.append(f"设备={device}")
-    if area:
-        extras.append(f"区域={area}")
-    if entry.get("hidden"):
-        extras.append("已隐藏")
-    if extras:
-        line += "〔" + "，".join(extras) + "〕"
-    return line[:360]
+    if isinstance(entry, dict):
+        extras: list[str] = []
+        device = _line_text(entry.get("device_name"), 40)
+        area = _line_text(entry.get("area_name"), 40)
+        if device:
+            extras.append(f"设备={device}")
+        if area:
+            extras.append(f"区域={area}")
+        if entry.get("hidden"):
+            extras.append("已隐藏")
+        if extras:
+            line += "〔" + "，".join(extras) + "〕"
+    suffix = _dedup_suffix(dedup)
+    if suffix:
+        line += suffix
+    return line[:520]
 
 
 def _filter_desc(domain: str, query: str, device_class: str, area: str) -> str:
@@ -1068,19 +1365,16 @@ async def ha_state(
     filters_desc = _filter_desc(dom, q, dc, area_q)
     show_filters = bool(q or dc or area_q)
 
-    registries: dict[str, dict[str, str]] | None = None
-    registry_unavailable = False
+    registries = await _load_registries()
+    registry_unavailable = registries is None
+    if area_q and registries is None:
+        return (
+            "无法按区域过滤：读取 Home Assistant 区域/设备注册表失败"
+            "（令牌可能权限不足，或 WebSocket 不可用）；可改用 domain/query。"
+        )
+    registry_map = registries or {}
     area_names: set[str] | None = None
     area_note = ""
-    if q or area_q:
-        registries = await _load_registries()
-        registry_unavailable = registries is None
-        if area_q and registries is None:
-            return (
-                "无法按区域过滤：读取 Home Assistant 区域/设备注册表失败"
-                "（令牌可能权限不足，或 WebSocket 不可用）；可改用 domain/query。"
-            )
-    registry_map = registries or {}
     if area_q:
         area_names, area_note, available_areas = _resolve_area_names(
             area_q, registry_map
@@ -1100,6 +1394,7 @@ async def ha_state(
         device_class=dc,
         area_names=area_names,
     )
+    matched, dedup_info, dedup_stats = _dedup_states(matched, registry_map)
     ordered = _sort_states(matched, registry_map, q)
     matched_count = len(ordered)
 
@@ -1113,7 +1408,13 @@ async def ha_state(
         if area_note:
             header += f"\n（{area_note}）"
         if registry_unavailable:
-            header += "\n（设备/区域注册表不可用，仅匹配 entity_id/friendly_name）"
+            header += (
+                "\n（设备/区域/平台注册表不可用，未做跨平台去重；"
+                "仅匹配 entity_id/friendly_name）"
+            )
+        dedup_line = _dedup_note(dedup_stats)
+        if dedup_line:
+            header += f"\n{dedup_line}"
         return header
 
     if not ordered:
@@ -1135,7 +1436,14 @@ async def ha_state(
         return fence_untrusted("Home Assistant 状态", body, "智能家居设备上报")
 
     page = ordered[offset_val : offset_val + limit_val]
-    shown_rows = [_format_state_entry(st, registry_map) for st in page]
+    shown_rows = [
+        _format_state_entry(
+            st,
+            registry_map,
+            dedup_info.get(str(st.get("entity_id") or "").lower()),
+        )
+        for st in page
+    ]
     while True:
         shown = len(shown_rows)
         remaining = max(0, matched_count - (offset_val + shown))
@@ -1243,19 +1551,16 @@ async def ha_capabilities(
     filters_desc = _filter_desc(dom, q, dc, area_q)
     first_line = f"发现 {total} 个实体，涉及 {len(all_domains)} 个 domain。"
 
-    registries: dict[str, dict[str, str]] | None = None
-    registry_unavailable = False
+    registries = await _load_registries()
+    registry_unavailable = registries is None
+    if area_q and registries is None:
+        return (
+            "无法按区域过滤：读取 Home Assistant 区域/设备注册表失败"
+            "（令牌可能权限不足，或 WebSocket 不可用）；可改用 domain/query。"
+        )
+    registry_map = registries or {}
     area_names: set[str] | None = None
     area_note = ""
-    if q or area_q:
-        registries = await _load_registries()
-        registry_unavailable = registries is None
-        if area_q and registries is None:
-            return (
-                "无法按区域过滤：读取 Home Assistant 区域/设备注册表失败"
-                "（令牌可能权限不足，或 WebSocket 不可用）；可改用 domain/query。"
-            )
-    registry_map = registries or {}
     if area_q:
         area_names, area_note, available_areas = _resolve_area_names(
             area_q, registry_map
@@ -1274,6 +1579,7 @@ async def ha_capabilities(
         device_class=dc,
         area_names=area_names,
     )
+    matched, dedup_info, dedup_stats = _dedup_states(matched, registry_map)
     ordered = _sort_states(matched, registry_map, q)
     matched_count = len(ordered)
 
@@ -1287,7 +1593,10 @@ async def ha_capabilities(
         if area_note:
             body += f"\n（{area_note}）"
         if registry_unavailable:
-            body += "\n（设备/区域注册表不可用，仅匹配 entity_id/friendly_name）"
+            body += (
+                "\n（设备/区域/平台注册表不可用，未做跨平台去重；"
+                "仅匹配 entity_id/friendly_name）"
+            )
         body += "\n没有匹配的实体；可调整或去掉 query/device_class/area 条件。"
         if q:
             suggestions = _query_suggestions(scope_states, registry_map, q)
@@ -1337,10 +1646,12 @@ async def ha_capabilities(
             if isinstance(value, dict | list):
                 value = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
             cap.append(f"{key}={str(value).replace(chr(10), ' ')[:120]}")
-        line = _format_state_entry(st, registry_map) + (
-            "；" + "，".join(cap) if cap else ""
-        )
-        entity_lines.append(line[:600])
+        line = _format_state_entry(
+            st,
+            registry_map,
+            dedup_info.get(str(st.get("entity_id") or "").lower()),
+        ) + ("；" + "，".join(cap) if cap else "")
+        entity_lines.append(line[:700])
 
     shown_rows = list(entity_lines)
     while True:
@@ -1359,8 +1670,12 @@ async def ha_capabilities(
             fixed_lines.append(f"（{area_note}）")
         if registry_unavailable:
             fixed_lines.append(
-                "（设备/区域注册表不可用，仅匹配 entity_id/friendly_name）"
+                "（设备/区域/平台注册表不可用，未做跨平台去重；"
+                "仅匹配 entity_id/friendly_name）"
             )
+        dedup_line = _dedup_note(dedup_stats)
+        if dedup_line:
+            fixed_lines.append(dedup_line)
         fixed_lines.extend(action_lines)
         fixed_lines.extend(service_lines)
         if offset_val >= matched_count:
@@ -1815,6 +2130,9 @@ _STATE_DESCRIPTION = (
     "entity_id/friendly_name/设备名/区域名/别名，支持分词与拼写容错）、"
     "device_class、area（支持区域名近似匹配）、limit/offset 过滤分页，"
     "结果附带设备/区域/隐藏标记；隐藏实体排后。"
+    "列表/查询会按物理设备与能力合并跨集成平台重复实体，"
+    "按 AGENT_HA_PLATFORM_PRIORITY 选首选并标注另一平台来源/数值差异；"
+    "精确 entity_id 查询不去重。"
     "无任何筛选参数时只返回各 domain 数量与示例摘要，"
     "避免倒出上百条状态；查明细请传 query 或筛选/分页参数。"
     "无匹配时会给候选实体与可用 domain。"
@@ -1826,6 +2144,7 @@ _CAPABILITIES_DESCRIPTION = (
     "HA service 与 YunBot 实际可执行动作（仅管理员，只读）。"
     "支持 domain、query（分词/拼写容错/别名匹配）、device_class、"
     "area（区域近似匹配）过滤与 limit/offset 分页；"
+    "列表会按物理设备与能力合并跨集成平台重复实体并标注来源差异；"
     "可执行动作摘要始终在最前面。"
 )
 

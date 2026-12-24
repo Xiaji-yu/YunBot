@@ -255,6 +255,7 @@ class TestState:
                 ],
             ),
         )
+        _fake_registry_ws(monkeypatch)
         reg = _registry()
         out = await reg.execute("ha_state", user_id=ADMIN, domain="light")
         assert "共 3 个实体，当前范围返回 1 个（domain=light）" in out
@@ -642,6 +643,601 @@ class TestStateDiscovery:
         assert "light.light_000" not in out
         assert "匹配 1 个实体，本次显示 1 个，剩余 0 个" in out
         assert "YunBot 可执行" in out
+
+
+def _dedup_registries(
+    monkeypatch,
+    *,
+    areas=None,
+    devices=None,
+    entities=None,
+):
+    return _fake_registry_ws(
+        monkeypatch,
+        areas=areas or [{"area_id": "a1", "name": "客厅"}],
+        devices=devices or [],
+        entities=entities or [],
+    )
+
+
+class TestCrossPlatformDedup:
+    @pytest.mark.asyncio
+    async def test_same_mac_dedup_priority_conflict_and_unique_kept(self, monkeypatch):
+        states = [
+            _state(
+                "sensor.home_temp",
+                "17.0",
+                friendly_name="温湿度计温度",
+                device_class="temperature",
+                unit_of_measurement="°C",
+            ),
+            _state(
+                "sensor.miot_temp",
+                "17.2",
+                friendly_name="温湿度计温度",
+                device_class="temperature",
+                unit_of_measurement="°C",
+            ),
+            _state(
+                "sensor.home_hum",
+                "58",
+                friendly_name="温湿度计湿度",
+                device_class="humidity",
+                unit_of_measurement="%",
+            ),
+            _state(
+                "sensor.miot_hum",
+                "58",
+                friendly_name="温湿度计湿度",
+                device_class="humidity",
+                unit_of_measurement="%",
+            ),
+            _state(
+                "sensor.home_battery",
+                "80",
+                friendly_name="温湿度计电量",
+                device_class="battery",
+                unit_of_measurement="%",
+            ),
+            _state(
+                "sensor.miot_illuminance",
+                "120",
+                friendly_name="光照",
+                device_class="illuminance",
+                unit_of_measurement="lx",
+            ),
+        ]
+        _install(monkeypatch, lambda req: httpx.Response(200, json=states))
+        _dedup_registries(
+            monkeypatch,
+            devices=[
+                {
+                    "id": "d_home",
+                    "name": "温湿度计",
+                    "manufacturer": "Xiaomi",
+                    "model": "LYWSD03MMC",
+                    "area_id": "a1",
+                    "connections": [["mac", "AA:BB:CC:DD:EE:FF"]],
+                },
+                {
+                    "id": "d_miot",
+                    "name": "温湿度计",
+                    "manufacturer": "Xiaomi",
+                    "model": "LYWSD03MMC",
+                    "area_id": "a1",
+                    "connections": [["mac", "aa-bb-cc-dd-ee-ff"]],
+                },
+            ],
+            entities=[
+                {
+                    "entity_id": "sensor.home_temp",
+                    "platform": "xiaomi_home",
+                    "device_id": "d_home",
+                    "original_name": "Temperature",
+                },
+                {
+                    "entity_id": "sensor.miot_temp",
+                    "platform": "xiaomi_miot",
+                    "device_id": "d_miot",
+                    "original_name": "Temperature",
+                },
+                {
+                    "entity_id": "sensor.home_hum",
+                    "platform": "xiaomi_home",
+                    "device_id": "d_home",
+                    "original_name": "Humidity",
+                },
+                {
+                    "entity_id": "sensor.miot_hum",
+                    "platform": "xiaomi_miot",
+                    "device_id": "d_miot",
+                    "original_name": "Humidity",
+                },
+                {
+                    "entity_id": "sensor.home_battery",
+                    "platform": "xiaomi_home",
+                    "device_id": "d_home",
+                    "original_name": "Battery",
+                },
+                {
+                    "entity_id": "sensor.miot_illuminance",
+                    "platform": "xiaomi_miot",
+                    "device_id": "d_miot",
+                    "original_name": "Illuminance",
+                },
+            ],
+        )
+        monkeypatch.setenv("AGENT_HA_PLATFORM_PRIORITY", "xiaomi_home,xiaomi_miot")
+        reg = _registry()
+
+        out = await reg.execute("ha_state", user_id=ADMIN, domain="sensor")
+        assert "匹配 4 个" in out
+        assert "去重：已合并 2 个跨平台重复实体，1 组数值不同" in out
+        assert "sensor.home_temp" in out
+        assert "sensor.miot_temp" not in out
+        assert "来源=xiaomi_home" in out
+        assert "xiaomi_miot=17.2°C" in out
+        assert "数值不同" in out
+        assert "sensor.home_hum" in out
+        assert "sensor.miot_hum" not in out
+        assert "已合并 xiaomi_miot" in out
+        assert "sensor.home_battery" in out
+        assert "sensor.miot_illuminance" in out
+
+        monkeypatch.setenv("AGENT_HA_PLATFORM_PRIORITY", "xiaomi_miot,xiaomi_home")
+        out = await reg.execute("ha_state", user_id=ADMIN, domain="sensor")
+        assert "sensor.miot_temp" in out
+        assert "sensor.home_temp" not in out
+        assert "xiaomi_home=17.0°C" in out
+        assert "来源=xiaomi_miot" in out
+
+    @pytest.mark.asyncio
+    async def test_preferred_unavailable_falls_back(self, monkeypatch):
+        states = [
+            _state(
+                "sensor.home_temp",
+                "unavailable",
+                friendly_name="温湿度计温度",
+                device_class="temperature",
+                unit_of_measurement="°C",
+            ),
+            _state(
+                "sensor.miot_temp",
+                "17.2",
+                friendly_name="温湿度计温度",
+                device_class="temperature",
+                unit_of_measurement="°C",
+            ),
+        ]
+        _install(monkeypatch, lambda req: httpx.Response(200, json=states))
+        _dedup_registries(
+            monkeypatch,
+            devices=[
+                {
+                    "id": "d_home",
+                    "name": "温湿度计",
+                    "area_id": "a1",
+                    "connections": [["mac", "AA:BB:CC:DD:EE:FF"]],
+                },
+                {
+                    "id": "d_miot",
+                    "name": "温湿度计",
+                    "area_id": "a1",
+                    "connections": [["mac", "aabbccddeeff"]],
+                },
+            ],
+            entities=[
+                {
+                    "entity_id": "sensor.home_temp",
+                    "platform": "xiaomi_home",
+                    "device_id": "d_home",
+                },
+                {
+                    "entity_id": "sensor.miot_temp",
+                    "platform": "xiaomi_miot",
+                    "device_id": "d_miot",
+                },
+            ],
+        )
+        monkeypatch.setenv("AGENT_HA_PLATFORM_PRIORITY", "xiaomi_home,xiaomi_miot")
+        out = await _registry().execute("ha_state", user_id=ADMIN, domain="sensor")
+        assert "sensor.miot_temp" in out
+        assert "sensor.home_temp" not in out
+        assert "17.2" in out
+        assert "xiaomi_home=不可用（已回退）" in out
+        assert "来源=xiaomi_miot" in out
+
+    @pytest.mark.asyncio
+    async def test_same_room_same_model_different_mac_not_merged(self, monkeypatch):
+        states = [
+            _state(
+                "sensor.d1_home",
+                "17",
+                friendly_name="温湿度计",
+                device_class="temperature",
+                unit_of_measurement="°C",
+            ),
+            _state(
+                "sensor.d2_home",
+                "18",
+                friendly_name="温湿度计",
+                device_class="temperature",
+                unit_of_measurement="°C",
+            ),
+            _state(
+                "sensor.d2_miot",
+                "18",
+                friendly_name="温湿度计",
+                device_class="temperature",
+                unit_of_measurement="°C",
+            ),
+        ]
+        _install(monkeypatch, lambda req: httpx.Response(200, json=states))
+        base_device = {
+            "name": "温湿度计",
+            "manufacturer": "Xiaomi",
+            "model": "LYWSD03MMC",
+            "area_id": "a1",
+        }
+        _dedup_registries(
+            monkeypatch,
+            devices=[
+                {
+                    **base_device,
+                    "id": "home_1",
+                    "connections": [["mac", "AA:AA:AA:AA:AA:01"]],
+                },
+                {
+                    **base_device,
+                    "id": "home_2",
+                    "connections": [["mac", "AA:AA:AA:AA:AA:02"]],
+                },
+                {
+                    **base_device,
+                    "id": "miot_2",
+                    "connections": [["mac", "AA:AA:AA:AA:AA:02"]],
+                },
+            ],
+            entities=[
+                {
+                    "entity_id": "sensor.d1_home",
+                    "platform": "xiaomi_home",
+                    "device_id": "home_1",
+                },
+                {
+                    "entity_id": "sensor.d2_home",
+                    "platform": "xiaomi_home",
+                    "device_id": "home_2",
+                },
+                {
+                    "entity_id": "sensor.d2_miot",
+                    "platform": "xiaomi_miot",
+                    "device_id": "miot_2",
+                },
+            ],
+        )
+        monkeypatch.setenv("AGENT_HA_PLATFORM_PRIORITY", "xiaomi_home,xiaomi_miot")
+        out = await _registry().execute("ha_state", user_id=ADMIN, domain="sensor")
+        assert "sensor.d1_home" in out
+        assert "sensor.d2_home" in out
+        assert "sensor.d2_miot" not in out
+        assert "去重：已合并 1 个跨平台重复实体" in out
+
+    @pytest.mark.asyncio
+    async def test_no_mac_strict_fallback_only_when_confirmable(self, monkeypatch):
+        states = [
+            _state(
+                "sensor.strict_home",
+                "20",
+                friendly_name="温湿度计",
+                device_class="temperature",
+                unit_of_measurement="°C",
+            ),
+            _state(
+                "sensor.strict_miot",
+                "20",
+                friendly_name="温湿度计",
+                device_class="temperature",
+                unit_of_measurement="°C",
+            ),
+            _state(
+                "sensor.unconf_home",
+                "30",
+                friendly_name="未知设备",
+                device_class="temperature",
+                unit_of_measurement="°C",
+            ),
+            _state(
+                "sensor.unconf_miot",
+                "30",
+                friendly_name="未知设备",
+                device_class="temperature",
+                unit_of_measurement="°C",
+            ),
+        ]
+        _install(monkeypatch, lambda req: httpx.Response(200, json=states))
+        _dedup_registries(
+            monkeypatch,
+            devices=[
+                {
+                    "id": "strict_home",
+                    "name": "温湿度计",
+                    "manufacturer": "Xiaomi",
+                    "model": "LYWSD03MMC",
+                    "area_id": "a1",
+                },
+                {
+                    "id": "strict_miot",
+                    "name": "温湿度计",
+                    "manufacturer": "Xiaomi",
+                    "model": "LYWSD03MMC",
+                    "area_id": "a1",
+                },
+                {
+                    "id": "unconf_home",
+                    "name": "未知设备",
+                    "manufacturer": "Xiaomi",
+                    "area_id": "a1",
+                },
+                {
+                    "id": "unconf_miot",
+                    "name": "未知设备",
+                    "manufacturer": "Xiaomi",
+                    "area_id": "a1",
+                },
+            ],
+            entities=[
+                {
+                    "entity_id": "sensor.strict_home",
+                    "platform": "xiaomi_home",
+                    "device_id": "strict_home",
+                },
+                {
+                    "entity_id": "sensor.strict_miot",
+                    "platform": "xiaomi_miot",
+                    "device_id": "strict_miot",
+                },
+                {
+                    "entity_id": "sensor.unconf_home",
+                    "platform": "xiaomi_home",
+                    "device_id": "unconf_home",
+                },
+                {
+                    "entity_id": "sensor.unconf_miot",
+                    "platform": "xiaomi_miot",
+                    "device_id": "unconf_miot",
+                },
+            ],
+        )
+        out = await _registry().execute("ha_state", user_id=ADMIN, domain="sensor")
+        assert "sensor.strict_home" in out
+        assert "sensor.strict_miot" not in out
+        assert "sensor.unconf_home" in out
+        assert "sensor.unconf_miot" in out
+        assert "去重：已合并 1 个跨平台重复实体" in out
+
+    @pytest.mark.asyncio
+    async def test_state_attr_mac_enables_dedup_without_registry_ids(self, monkeypatch):
+        states = [
+            _state(
+                "sensor.attr_home",
+                "21",
+                friendly_name="温度",
+                device_class="temperature",
+                unit_of_measurement="°C",
+                mac="AA:BB:CC:DD:EE:01",
+            ),
+            _state(
+                "sensor.attr_miot",
+                "21",
+                friendly_name="温度",
+                device_class="temperature",
+                unit_of_measurement="°C",
+                mac="aa:bb:cc:dd:ee:01",
+            ),
+        ]
+        _install(monkeypatch, lambda req: httpx.Response(200, json=states))
+        _dedup_registries(
+            monkeypatch,
+            devices=[
+                {"id": "d_home", "name": "温湿度计", "area_id": "a1"},
+                {"id": "d_miot", "name": "温湿度计", "area_id": "a1"},
+            ],
+            entities=[
+                {
+                    "entity_id": "sensor.attr_home",
+                    "platform": "xiaomi_home",
+                    "device_id": "d_home",
+                },
+                {
+                    "entity_id": "sensor.attr_miot",
+                    "platform": "xiaomi_miot",
+                    "device_id": "d_miot",
+                },
+            ],
+        )
+        monkeypatch.setenv("AGENT_HA_PLATFORM_PRIORITY", "xiaomi_home,xiaomi_miot")
+        out = await _registry().execute("ha_state", user_id=ADMIN, domain="sensor")
+        assert "sensor.attr_home" in out
+        assert "sensor.attr_miot" not in out
+
+    @pytest.mark.asyncio
+    async def test_non_sensor_dedup_by_domain_and_original_name(self, monkeypatch):
+        states = [
+            _state("switch.home_left", "on", friendly_name="左灯"),
+            _state("switch.miot_left", "on", friendly_name="左灯"),
+            _state("switch.home_right", "off", friendly_name="右灯"),
+            _state("switch.miot_right", "off", friendly_name="右灯"),
+        ]
+        _install(monkeypatch, lambda req: httpx.Response(200, json=states))
+        _dedup_registries(
+            monkeypatch,
+            devices=[
+                {
+                    "id": "d_home",
+                    "name": "双联开关",
+                    "area_id": "a1",
+                    "connections": [["mac", "AA:BB:CC:DD:EE:10"]],
+                },
+                {
+                    "id": "d_miot",
+                    "name": "双联开关",
+                    "area_id": "a1",
+                    "connections": [["mac", "AA:BB:CC:DD:EE:10"]],
+                },
+            ],
+            entities=[
+                {
+                    "entity_id": "switch.home_left",
+                    "platform": "xiaomi_home",
+                    "device_id": "d_home",
+                    "original_name": "Left",
+                },
+                {
+                    "entity_id": "switch.miot_left",
+                    "platform": "xiaomi_miot",
+                    "device_id": "d_miot",
+                    "original_name": "Left",
+                },
+                {
+                    "entity_id": "switch.home_right",
+                    "platform": "xiaomi_home",
+                    "device_id": "d_home",
+                    "original_name": "Right",
+                },
+                {
+                    "entity_id": "switch.miot_right",
+                    "platform": "xiaomi_miot",
+                    "device_id": "d_miot",
+                    "original_name": "Right",
+                },
+            ],
+        )
+        monkeypatch.setenv("AGENT_HA_PLATFORM_PRIORITY", "xiaomi_home,xiaomi_miot")
+        out = await _registry().execute("ha_state", user_id=ADMIN, domain="switch")
+        assert "switch.home_left" in out
+        assert "switch.home_right" in out
+        assert "switch.miot_left" not in out
+        assert "switch.miot_right" not in out
+        assert "去重：已合并 2 个跨平台重复实体" in out
+
+    @pytest.mark.asyncio
+    async def test_capabilities_dedup_but_exact_entity_and_control_unchanged(
+        self, monkeypatch
+    ):
+        temp_home = _state(
+            "sensor.home_temp",
+            "17.0",
+            friendly_name="温湿度计温度",
+            device_class="temperature",
+            unit_of_measurement="°C",
+        )
+        temp_miot = _state(
+            "sensor.miot_temp",
+            "17.2",
+            friendly_name="温湿度计温度",
+            device_class="temperature",
+            unit_of_measurement="°C",
+        )
+        states = [temp_home, temp_miot]
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path == "/api/states":
+                return httpx.Response(200, json=states)
+            if req.url.path == "/api/states/sensor.miot_temp":
+                return httpx.Response(200, json=temp_miot)
+            if req.url.path == "/api/services/switch/turn_on":
+                return httpx.Response(200, json=[])
+            return httpx.Response(404, json={})
+
+        calls = _install(monkeypatch, handler)
+        _dedup_registries(
+            monkeypatch,
+            devices=[
+                {
+                    "id": "d_home",
+                    "name": "温湿度计",
+                    "area_id": "a1",
+                    "connections": [["mac", "AA:BB:CC:DD:EE:FF"]],
+                },
+                {
+                    "id": "d_miot",
+                    "name": "温湿度计",
+                    "area_id": "a1",
+                    "connections": [["mac", "AA:BB:CC:DD:EE:FF"]],
+                },
+            ],
+            entities=[
+                {
+                    "entity_id": "sensor.home_temp",
+                    "platform": "xiaomi_home",
+                    "device_id": "d_home",
+                },
+                {
+                    "entity_id": "sensor.miot_temp",
+                    "platform": "xiaomi_miot",
+                    "device_id": "d_miot",
+                },
+            ],
+        )
+        monkeypatch.setenv("AGENT_HA_PLATFORM_PRIORITY", "xiaomi_home,xiaomi_miot")
+        reg = _registry()
+
+        out = await reg.execute("ha_capabilities", user_id=ADMIN, domain="sensor")
+        assert "sensor.home_temp" in out
+        assert "sensor.miot_temp" not in out
+        assert "去重：已合并 1 个跨平台重复实体" in out
+
+        out = await reg.execute("ha_state", user_id=ADMIN, entity_id="sensor.miot_temp")
+        assert "17.2" in out
+        assert "来源=" not in out
+        assert calls[-1].url.path == "/api/states/sensor.miot_temp"
+
+        out = await reg.execute(
+            "ha_control",
+            user_id=ADMIN,
+            entity_id="switch.miot_plug",
+            action="turn_on",
+        )
+        assert "已执行 switch.turn_on → switch.miot_plug" in out
+        assert calls[-1].url.path == "/api/services/switch/turn_on"
+        assert json.loads(calls[-1].content) == {"entity_id": "switch.miot_plug"}
+
+    @pytest.mark.asyncio
+    async def test_registry_failure_skips_dedup_fallback(self, monkeypatch):
+        states = [
+            _state(
+                "sensor.home_temp",
+                "17.0",
+                friendly_name="温度",
+                device_class="temperature",
+                unit_of_measurement="°C",
+            ),
+            _state(
+                "sensor.miot_temp",
+                "17.2",
+                friendly_name="温度",
+                device_class="temperature",
+                unit_of_measurement="°C",
+            ),
+        ]
+        _install(monkeypatch, lambda req: httpx.Response(200, json=states))
+
+        async def failing_ws(command, message):
+            return None, "Home Assistant 拒绝命令（unauthorized）"
+
+        monkeypatch.setattr(hs, "_ws_call", failing_ws)
+        reg = _registry()
+
+        out = await reg.execute("ha_state", user_id=ADMIN, domain="sensor")
+        assert "sensor.home_temp" in out
+        assert "sensor.miot_temp" in out
+        assert "未做跨平台去重" in out
+
+        out = await reg.execute("ha_capabilities", user_id=ADMIN, domain="sensor")
+        assert "sensor.home_temp" in out
+        assert "sensor.miot_temp" in out
+        assert "未做跨平台去重" in out
 
 
 class TestControl:
@@ -1230,6 +1826,7 @@ class TestReadAPIs:
                 ],
             ),
         )
+        _fake_registry_ws(monkeypatch)
         reg = _registry()
         out = await reg.execute("ha_capabilities", user_id=ADMIN)
         assert "light.living_room" in out
@@ -1255,6 +1852,7 @@ class TestReadAPIs:
                 else [{"service": "turn_on", "fields": {}}],
             ),
         )
+        _fake_registry_ws(monkeypatch)
         reg = _registry()
         out = await reg.execute("ha_capabilities", user_id=ADMIN)
         assert "发现 220 个实体" in out
