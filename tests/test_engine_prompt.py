@@ -487,9 +487,14 @@ class TestAbortWording:
         ]
 
     @staticmethod
-    def _engine_with_probe(llm):
+    def _engine_with_probe(llm, max_iterations: int = 8):
         memory = InMemoryMemoryStore()
-        engine = AgentEngine(llm, _superuser_registry("1"), memory)
+        engine = AgentEngine(
+            llm,
+            _superuser_registry("1"),
+            memory,
+            {"max_iterations": max_iterations},
+        )
 
         @engine.skills.register(
             "probe",
@@ -514,8 +519,10 @@ class TestAbortWording:
         reply = await engine.run({"user_id": "1"}, "x")
         assert len(llm.calls) == 9
         assert llm.calls[-1]["tools"] is None, "收尾调用必须不带工具"
-        assert reply == "基于已有信息的最终答案"
+        assert reply.startswith("基于已有信息的最终答案")
         assert "想得太久" not in reply
+        assert "工具调用步数已用完" in reply
+        assert "调大 agent.max_iterations" in reply
         assert any(
             "不要再请求任何工具" in (m.get("content") or "")
             for m in llm.calls[-1]["messages"]
@@ -525,7 +532,7 @@ class TestAbortWording:
         session = await engine.memory.resolve_session("1", None)
         history = await engine.memory.get_history(session)
         assert history[-1]["role"] == "assistant"
-        assert history[-1]["content"] == "基于已有信息的最终答案"
+        assert history[-1]["content"] == reply
 
     @pytest.mark.asyncio
     async def test_final_answer_skipped_when_budget_blocked(self, monkeypatch):
@@ -568,8 +575,115 @@ class TestAbortWording:
         )
         engine = self._engine_with_probe(llm)
         reply = await engine.run({"user_id": "1"}, "x")
-        assert reply.startswith("被截断的回答")
-        assert reply.endswith("…（回答因长度上限被截断）")
+        assert reply.startswith("被截断的回答…（回答因长度上限被截断）")
+        assert "工具调用步数已用完" in reply
+
+    @pytest.mark.asyncio
+    async def test_step_budget_nudge_includes_remaining_and_write_priority(self):
+        """步数将尽时必须提醒剩余步数与优先完成写操作。"""
+        llm = FakeLLM(
+            self._probe_calls(5) + [{"choices": [{"message": {"content": "最终答复"}}]}]
+        )
+        engine = self._engine_with_probe(llm, max_iterations=5)
+        await engine.run({"user_id": "1"}, "x")
+        nudges = [
+            str(m.get("content") or "")
+            for m in llm.calls[-1]["messages"]
+            if m.get("role") == "user" and "步数预算提示" in str(m.get("content") or "")
+        ]
+        assert len(nudges) == 1, "剩余步数提示只注入一次，避免每步重复膨胀"
+        assert "还剩 3 步" in nudges[0]
+        assert "写操作" in nudges[0]
+        assert "创建定时任务" in nudges[0]
+        assert llm.calls[-1]["tools"] is None
+
+    @pytest.mark.asyncio
+    async def test_multi_step_queries_still_have_steps_for_cron_job_add(self):
+        """旧默认 8 步会在查询阶段耗尽；默认上限下仍能执行用户明确要求的写操作。"""
+        queries = self._probe_calls(8)
+        cron_call = {
+            "choices": [
+                {
+                    "message": {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "cron1",
+                                "type": "function",
+                                "function": {
+                                    "name": "cron_job_add",
+                                    "arguments": json.dumps(
+                                        {
+                                            "when": "0 */3 * * *",
+                                            "task": "推送电费与室内温湿度",
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                },
+                            }
+                        ],
+                    }
+                }
+            ]
+        }
+        llm = FakeLLM(
+            queries
+            + [cron_call, {"choices": [{"message": {"content": "定时任务已创建"}}]}]
+        )
+        memory = InMemoryMemoryStore()
+        registry = _superuser_registry("1")
+
+        @registry.register(
+            "probe",
+            "查询",
+            {
+                "type": "object",
+                "properties": {"n": {"type": "integer"}},
+            },
+            permission="public",
+            read_only=True,
+        )
+        async def probe(n: int = 0, user_id: str = "", group_id: str = ""):
+            return f"step {n}"
+
+        cron_calls: list[dict] = []
+
+        @registry.register(
+            "cron_job_add",
+            "创建定时任务",
+            {
+                "type": "object",
+                "properties": {
+                    "when": {"type": "string"},
+                    "task": {"type": "string"},
+                },
+                "required": ["when", "task"],
+            },
+            permission="superuser",
+            min_level="medium",
+        )
+        async def cron_job_add(
+            when: str = "",
+            task: str = "",
+            user_id: str = "",
+            group_id: str = "",
+        ):
+            cron_calls.append({"when": when, "task": task, "user_id": user_id})
+            return "已创建定时任务"
+
+        engine = AgentEngine(llm, registry, memory)
+        assert engine.max_iterations == 20
+        reply = await engine.run({"user_id": "1"}, "查数据并建定时任务")
+        assert cron_calls == [
+            {
+                "when": "0 */3 * * *",
+                "task": "推送电费与室内温湿度",
+                "user_id": "1",
+            }
+        ]
+        assert reply == "定时任务已创建"
+        assert "工具调用步数已用完" not in reply
+        assert len(llm.calls) == 10
 
     @pytest.mark.asyncio
     async def test_max_steps_wording_is_actionable(self):
@@ -584,6 +698,7 @@ class TestAbortWording:
         assert len(llm.calls) == 9, "8 步后必须再给一次无工具收尾"
         assert llm.calls[-1]["tools"] is None
         assert "想得太久" in reply
+        assert "工具调用步数已用完（上限 8 步）" in reply
         assert "直接换个说法" in reply, "要给出路，而不是只让用户 /reset"
         assert "发送 /reset" not in reply, "/reset 不能是唯一出路"
 

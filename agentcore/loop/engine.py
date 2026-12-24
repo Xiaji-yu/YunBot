@@ -69,11 +69,26 @@ _FETCH_BUDGET_NUDGE = (
     "不要再调用 summarize_url / fetch_url；请直接基于 search_web 已返回的内容回答，"
     "无法确认的细节明确说明不确定。）"
 )
-# 步数用尽后的收尾提示：强制模型基于已获得的工具结果出正文，而不是让用户
-# 白等一轮只拿到「想得太久」。
+# 剩余步数接近上限时提前提示模型：把用户明确要求的写操作排在查询/解释之前，
+# 避免复合任务在查询阶段把整轮额度消耗完。
+_STEP_BUDGET_WARN_REMAINING = 3
+_STEP_BUDGET_NUDGE = (
+    "（步数预算提示：本轮最多 {limit} 步，当前是第 {step} 步，"
+    "还剩 {remaining} 步（含本步）。请优先完成用户明确要求的写操作"
+    "（如创建定时任务、发送文件、修改配置等），再做补充查询或解释；"
+    "若剩余步数不足以完成，请直接说明未完成的操作和原因，不要继续空转。）"
+)
+# 步数用尽后的收尾提示：强制模型基于已获得的工具结果出正文，并明确交代未完成项，
+# 而不是让用户白等一轮只拿到「想得太久」。
 _FINAL_ANSWER_NUDGE = (
     "（工具调用步数已用完。不要再请求任何工具；请直接基于上面已经获得的信息"
-    "给出最终回答。无法确认的细节明确说明不知道。）"
+    "给出最终回答，并明确说明用户要求的操作哪些已完成、哪些未完成及原因；"
+    "无法确认的细节明确说明不知道。）"
+)
+# 步数耗尽时给用户的可见提示：不能只记日志或依赖模型自觉说明。
+_STEP_LIMIT_NOTICE = (
+    "（提示：本轮工具调用步数已用完（上限 {limit} 步），部分任务可能未完成；"
+    "可回复「继续」接着做，或在设置中调大 agent.max_iterations。）"
 )
 # 主动联系（generate_proactive）的输出预算下限：推理型模型会把 max_tokens 整个
 # 耗在思维链上，正文长度上限不能直接当输出预算用（实测见该方法内注释）。
@@ -1032,7 +1047,7 @@ class AgentEngine:
         # 配置数值统一脏值回退：config.yaml 一个笔误（如 "3k"/"0,15"/null）
         # 此前会在 _init_agent 期炸掉整个启动；max_iterations 非整数则每回合
         # range() TypeError、全部回复退化成 echo（重审 P1，与 rag/service.py 同源）
-        self.max_iterations = _cfg_int(self.config, "max_iterations", 8, minimum=1)
+        self.max_iterations = _cfg_int(self.config, "max_iterations", 20, minimum=1)
         self.embedding = embedding
         self.persona_manager = persona_manager
         # 人格成长层（可选）：per-user 关系成长，达阈值回顾提议（管理员确认后写入）
@@ -2252,6 +2267,8 @@ class AgentEngine:
         # 同时避免 pyright 把带同名默认参数的嵌套函数判成自引用。
         search_state = {"succeeded": False}
         search_nudges = 0  # 模型跳过强制搜索时的纠偏次数（有上限，避免空转）
+        step_budget_nudged = False
+        step_limit_notice = _STEP_LIMIT_NOTICE.format(limit=self.max_iterations)
 
         def _failure_text(text: str) -> str:
             if require_search and not search_state["succeeded"]:
@@ -2309,6 +2326,28 @@ class AgentEngine:
                 # 若已在第 2+ 步，降级会让模型"看不到"用户发来的图
                 # （线上实测 2026-10-02，群 6675****，review/FIX-images-lost-after-tool-call.md）
                 messages[image_msg_index] = {"role": "user", "content": user_message}
+            remaining_steps = self.max_iterations - step
+            if (
+                remaining_steps <= _STEP_BUDGET_WARN_REMAINING
+                and not step_budget_nudged
+            ):
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": _STEP_BUDGET_NUDGE.format(
+                            limit=self.max_iterations,
+                            step=step + 1,
+                            remaining=remaining_steps,
+                        ),
+                    }
+                )
+                step_budget_nudged = True
+                logger.info(
+                    "step budget nudge injected: step %s/%s, remaining=%s",
+                    step + 1,
+                    self.max_iterations,
+                    remaining_steps,
+                )
             step_started = time.monotonic()
             ok, reason, reservation = _reserve_chat_budget()
             if not ok:
@@ -2907,6 +2946,13 @@ class AgentEngine:
                     logger.exception("final answer attempt failed after tool loop")
                 finally:
                     _release_chat_budget(reservation)
+                if final_content:
+                    final_content += f"\n\n{step_limit_notice}"
+                    logger.warning(
+                        "tool loop exhausted at max_iterations=%s; "
+                        "final answer returned with user-visible notice",
+                        self.max_iterations,
+                    )
                 logger.info(
                     "final answer after tool loop: %s | content=%r",
                     tz.format_duration(time.monotonic() - final_started),
@@ -2927,12 +2973,19 @@ class AgentEngine:
                     return final_content
 
         if last_step_empty:
-            # 最后一步是空响应：真正的死因是"模型没吐内容"，不是步数耗尽
-            return await _abort_turn(session_id, "（LLM 返回空内容，请换个方式提问）")
+            # 最后一步是空响应：步数耗尽同样要发可见提示，不能只记日志。
+            return await _abort_turn(
+                session_id,
+                f"（本轮工具调用步数已用完（上限 {self.max_iterations} 步），"
+                "且最后一次模型未返回内容；未完成的操作没有执行。"
+                "请重试或调大 agent.max_iterations。）",
+            )
         return await _abort_turn(
             session_id,
-            "（这轮想得太久了，我先停在这儿。直接换个说法再问就行；"
-            "想彻底重新开始可以发 /reset）",
+            "（这轮想得太久了：本轮工具调用步数已用完（上限 "
+            f"{self.max_iterations} 步），后续步骤未执行，部分任务可能尚未完成。"
+            "直接换个说法再问就行，或在设置中调大 agent.max_iterations；"
+            "想彻底重新开始可以发 /reset。）",
         )
 
     async def run(

@@ -160,7 +160,8 @@ class TestAgentEngine:
         engine = AgentEngine(llm, skills, InMemoryMemoryStore(), {"max_iterations": 1})
         engine.growth = _Growth()
         reply = await engine.run({"user_id": "cron:j1", "unattended": True}, "算一下")
-        assert reply == "收尾答案"
+        assert reply.startswith("收尾答案\n\n（提示：本轮工具调用步数已用完")
+        assert "调大 agent.max_iterations" in reply
         assert calls == []
 
     @pytest.mark.asyncio
@@ -1449,7 +1450,7 @@ class TestEngineConfigRobustness:
                 "summary_max_chars": 0,  # 越界 → 默认
             },
         )
-        assert engine.max_iterations == 8
+        assert engine.max_iterations == 20
         assert engine.facts_top_k == 5
         assert engine.facts_threshold == 0.15
         assert engine.history_token_budget == 3000
@@ -1457,6 +1458,10 @@ class TestEngineConfigRobustness:
         assert engine.summary_fetch_limit == 200
         assert engine.summary_max_chars == 2000
         assert engine.history_stale_after == 21600
+
+    def test_default_max_iterations_is_twenty(self):
+        engine = AgentEngine(FakeLLM([]), SkillRegistry(), InMemoryMemoryStore())
+        assert engine.max_iterations == 20
 
     def test_valid_config_still_applies(self):
         engine = AgentEngine(

@@ -4,7 +4,9 @@
 # AGENT_LOG_DIR / WORKSPACE_DIR / AGENT_MUSIC_CACHE_DIR）。
 
 agent:
-  max_iterations: 8
+  # 单轮工具调用步数上限（默认 20）；步数将尽会提示模型优先完成写操作，
+  # 耗尽会向用户附可见提示而不是只记日志。
+  max_iterations: 20
   # DATABASE_URL 一律从 .env 读取（原 database.url_env 间接层从未被实现，已删）
   # M4 长期记忆
   extract_facts: true        # 每轮对话后从用户消息抽取事实存入记忆
