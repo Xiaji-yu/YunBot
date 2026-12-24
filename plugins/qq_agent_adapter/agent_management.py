@@ -17,11 +17,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import logging
 import re
+import secrets
 import stat as stat_module
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -210,6 +213,204 @@ async def recall_group_member_message(message_id: str) -> dict:
     if not sender or sender == str(context.self_id):
         return _denied("not_group_member")
     return await _delete_one(context.bot, mid)
+
+
+# ---------------------------------------------------------------------------
+# 群成员管理：禁言/解禁、踢人/封禁/解封
+# ---------------------------------------------------------------------------
+# 有副作用的动作一律两段式：prepare 只校验并签发一次性确认码，confirm 才调用
+# 协议端。确认码绑定 (bot, 群, 操作者, 动作, 目标)，换会话/超时/重放均拒绝。
+GROUP_ACTION_TTL_SECONDS = 180
+MAX_MUTE_SECONDS = 30 * 24 * 3600
+_GROUP_ACTION_TIMEOUT_SECONDS = 8.0
+_MAX_PENDING_GROUP_ACTIONS = 32
+
+_pending_group_actions: dict[str, dict] = {}
+
+
+def _user_id(value) -> str:
+    text = str(value or "").strip()
+    return text if text.isascii() and text.isdigit() and len(text) <= 20 else ""
+
+
+def _audit_group_action(action: str, status: str, **fields) -> None:
+    """结构化留痕：只有标识符与状态，不包含昵称、群名或消息正文。"""
+    try:
+        from agentcore import diagnostics
+
+        diagnostics.record(f"qq_group_{action}", status=status, **fields)
+    except Exception:
+        logger.warning("group admin audit failed: %s", action, exc_info=True)
+
+
+def _group_action_context(
+    action: str, user_id, duration: int = 0
+) -> tuple[RoundContext | None, dict | None]:
+    context, error = _group_bound_context()
+    if error is not None:
+        return None, error
+    assert context is not None
+    if not acl.is_superuser_id(context.user_id):
+        return None, _denied("not_superuser")
+    target = _user_id(user_id)
+    if not target:
+        return None, _denied("invalid_user_id")
+    if target in {context.self_id, context.user_id} or acl.is_superuser_id(target):
+        return None, _denied("protected_target")
+    if action == "mute":
+        if (
+            isinstance(duration, bool)
+            or not isinstance(duration, int)
+            or not 1 <= duration <= MAX_MUTE_SECONDS
+        ):
+            return None, _denied("invalid_duration")
+    elif duration:
+        return None, _denied("duration_not_supported")
+    return context, None
+
+
+async def _call_group_action(
+    context: RoundContext, action: str, target: str, duration: int
+) -> dict:
+    api = {
+        "mute": "set_group_mute",
+        "unmute": "set_group_unmute",
+        "kick": "set_group_kick",
+        "ban": "set_group_ban",
+        "unban": "set_group_unban",
+    }[action]
+    params: dict[str, Any] = {"user_id": int(target)}
+    if action == "mute":
+        params["duration"] = duration
+    try:
+        response = await asyncio.wait_for(
+            context.bot.call_api(api, **params), timeout=_GROUP_ACTION_TIMEOUT_SECONDS
+        )
+    except TimeoutError:
+        return _uncertain("group_action_timeout", action=api, retryable=False)
+    except Exception as e:  # noqa: BLE001
+        if _is_uncertain(e):
+            return _uncertain("group_action_unconfirmed", action=api, retryable=False)
+        text = str(e).lower()
+        if "not found" in text or "不存在" in text or "不在" in text:
+            return _not_found("member_not_found", action=api)
+        if "permission" in text or "权限" in text or "admin" in text:
+            return _denied("bot_not_group_admin", action=api)
+        if "unsupported" in text or "unknown action" in text:
+            return _unsupported("action_unsupported", action=api)
+        return _uncertain("group_action_failed", action=api, retryable=False)
+    if not isinstance(response, dict):
+        return _uncertain("invalid_group_action_response", action=api, retryable=False)
+    status = str(response.get("status") or "").lower()
+    retcode = response.get("retcode")
+    if status in {"failed", "error"} or (
+        isinstance(retcode, int) and not isinstance(retcode, bool) and retcode != 0
+    ):
+        # 协议端也可能在正常响应里携带失败状态，不能把非零 retcode 当成功。
+        text = f"{status} {retcode}".lower()
+        if retcode == 1404 or any(marker in text for marker in _UNSUPPORTED_MARKERS):
+            return _unsupported("action_unsupported", action=api)
+        if retcode == 1202 or "not found" in text or "不存在" in text or "不在" in text:
+            return _not_found("member_not_found", action=api)
+        if retcode == 555 or "permission" in text or "权限" in text or "admin" in text:
+            return _denied("bot_not_group_admin", action=api)
+        return _uncertain("group_action_failed", action=api, retryable=False)
+    return _ok()
+
+
+def _prepare_group_action(action: str, user_id, duration: int = 0) -> dict:
+    context, error = _group_action_context(action, user_id, duration)
+    if error is not None:
+        return error
+    assert context is not None
+    code = secrets.token_urlsafe(24)
+    entry = {
+        "code": code,
+        "action": action,
+        "target": _user_id(user_id),
+        "duration": duration,
+        "self_id": context.self_id,
+        "group_id": context.group_id,
+        "user_id": context.user_id,
+        "expires": time.monotonic() + GROUP_ACTION_TTL_SECONDS,
+    }
+    while len(_pending_group_actions) >= _MAX_PENDING_GROUP_ACTIONS:
+        del _pending_group_actions[next(iter(_pending_group_actions))]
+    _pending_group_actions[code] = entry
+    preview = f"在群 {context.group_id} 对 QQ {entry['target']} "
+    if action == "mute":
+        preview += f"禁言 {duration} 秒"
+    else:
+        preview += {"unmute": "解禁", "kick": "踢出", "ban": "封禁", "unban": "解封"}[
+            action
+        ]
+    return _ok(
+        confirmation_code=code, preview=preview, expires_in=GROUP_ACTION_TTL_SECONDS
+    )
+
+
+async def confirm_group_action(confirmation_code: str) -> dict:
+    """执行同一 bot/群/操作者签发、尚未使用的确认码；不确定结果也不重放。"""
+    code = str(confirmation_code or "").strip()
+    entry = _pending_group_actions.get(code)
+    # 无论后续校验成败都消费确认码，避免同一个码在异常后还能再次尝试。
+    _pending_group_actions.pop(code, None)
+    if not code or entry is None:
+        return _denied("invalid_confirmation_code")
+    if time.monotonic() >= entry["expires"]:
+        return _denied("confirmation_expired")
+    context, error = _group_action_context(
+        entry["action"], entry["target"], entry["duration"]
+    )
+    if error is not None:
+        return error
+    assert context is not None
+    if (
+        context.self_id != entry["self_id"]
+        or context.group_id != entry["group_id"]
+        or context.user_id != entry["user_id"]
+    ):
+        return _denied("confirmation_context_mismatch")
+    _audit_group_action(
+        entry["action"],
+        "submitted",
+        group_id=context.group_id,
+        operator=context.user_id,
+        target=entry["target"],
+    )
+    result = await _call_group_action(
+        context, entry["action"], entry["target"], entry["duration"]
+    )
+    _audit_group_action(
+        entry["action"],
+        result["status"],
+        group_id=context.group_id,
+        operator=context.user_id,
+        target=entry["target"],
+    )
+    if result["status"] == "ok":
+        result.update(group_id=context.group_id, target=entry["target"])
+    return result
+
+
+async def mute_group_member(user_id, duration_seconds: int) -> dict:
+    return _prepare_group_action("mute", user_id, duration_seconds)
+
+
+async def unmute_group_member(user_id) -> dict:
+    return _prepare_group_action("unmute", user_id)
+
+
+async def kick_group_member(user_id) -> dict:
+    return _prepare_group_action("kick", user_id)
+
+
+async def ban_group_member(user_id) -> dict:
+    return _prepare_group_action("ban", user_id)
+
+
+async def unban_group_member(user_id) -> dict:
+    return _prepare_group_action("unban", user_id)
 
 
 # (self_id, file_id) -> {group_id, name, size}。仅用于「已在本群列举过」的文件做
@@ -671,6 +872,17 @@ def _id_schema(description: str) -> dict:
     }
 
 
+def _target_user_schema(description: str) -> dict:
+    return {
+        "type": "object",
+        "properties": {
+            "target_user_id": {"type": "string", "description": description}
+        },
+        "required": ["target_user_id"],
+        "additionalProperties": False,
+    }
+
+
 def _file_id_schema(description: str) -> dict:
     return {
         "type": "object",
@@ -697,6 +909,24 @@ def register_management_skills(registry) -> list[str]:
 
     async def recall_group_member(message_id: str) -> str:
         return _json_result(await recall_group_member_message(message_id))
+
+    async def mute_member(target_user_id: str, duration_seconds: int) -> str:
+        return _json_result(await mute_group_member(target_user_id, duration_seconds))
+
+    async def unmute_member(target_user_id: str) -> str:
+        return _json_result(await unmute_group_member(target_user_id))
+
+    async def kick_member(target_user_id: str) -> str:
+        return _json_result(await kick_group_member(target_user_id))
+
+    async def ban_member(target_user_id: str) -> str:
+        return _json_result(await ban_group_member(target_user_id))
+
+    async def unban_member(target_user_id: str) -> str:
+        return _json_result(await unban_group_member(target_user_id))
+
+    async def confirm_action(confirmation_code: str) -> str:
+        return _json_result(await confirm_group_action(confirmation_code))
 
     async def list_files(limit: int = 20) -> str:
         return _json_result(await list_group_files(limit))
@@ -738,6 +968,83 @@ def register_management_skills(registry) -> list[str]:
             False,
             "medium",
             recall_group_member,
+        ),
+        (
+            "qq_group_mute",
+            "禁言当前白名单群的目标成员；返回一次性确认码，必须再由 "
+            "qq_group_confirm 确认后才执行。duration_seconds 为 1–2592000 秒。",
+            {
+                "type": "object",
+                "properties": {
+                    "target_user_id": {
+                        "type": "string",
+                        "description": "目标群成员 QQ 号（纯数字）。",
+                    },
+                    "duration_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_MUTE_SECONDS,
+                        "description": "禁言时长（秒），最长 30 天。",
+                    },
+                },
+                "required": ["target_user_id", "duration_seconds"],
+                "additionalProperties": False,
+            },
+            False,
+            "medium",
+            mute_member,
+        ),
+        (
+            "qq_group_unmute",
+            "解除当前白名单群目标成员的禁言；需 qq_group_confirm 二次确认。",
+            _target_user_schema("要解禁的群成员 QQ 号。"),
+            False,
+            "medium",
+            unmute_member,
+        ),
+        (
+            "qq_group_kick",
+            "踢出当前白名单群的目标成员；需 qq_group_confirm 二次确认。",
+            _target_user_schema("要踢出的群成员 QQ 号。"),
+            False,
+            "medium",
+            kick_member,
+        ),
+        (
+            "qq_group_ban",
+            "封禁当前白名单群的目标成员；需 qq_group_confirm 二次确认。",
+            _target_user_schema("要封禁的群成员 QQ 号。"),
+            False,
+            "medium",
+            ban_member,
+        ),
+        (
+            "qq_group_unban",
+            "解除当前白名单群目标成员的封禁；需 qq_group_confirm 二次确认。",
+            _target_user_schema("要解封的群成员 QQ 号。"),
+            False,
+            "medium",
+            unban_member,
+        ),
+        (
+            "qq_group_confirm",
+            "执行刚取得的群管理一次性确认码（禁言/解禁/踢出/封禁/解封）；"
+            "确认码 180 秒内有效且只能使用一次，必须在同一群的同一轮操作。",
+            {
+                "type": "object",
+                "properties": {
+                    "confirmation_code": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "群管理工具返回的 confirmation_code，原样提交。",
+                    },
+                },
+                "required": ["confirmation_code"],
+                "additionalProperties": False,
+            },
+            False,
+            "medium",
+            confirm_action,
         ),
         (
             "qq_group_file_list",
@@ -878,11 +1185,15 @@ def register_management_skills(registry) -> list[str]:
 __all__ = [
     "PRIVILEGES",
     "RoundContext",
+    "ban_group_member",
+    "confirm_group_action",
     "current_context",
     "delete_qzone_message",
     "download_group_file",
     "get_group_file",
+    "kick_group_member",
     "list_group_files",
+    "mute_group_member",
     "list_qzone_messages",
     "probe_qzone",
     "send_qzone_message",
@@ -890,5 +1201,7 @@ __all__ = [
     "recall_group_member_message",
     "recall_own_message",
     "turn_context",
+    "unban_group_member",
+    "unmute_group_member",
     "turn_context_var",
 ]

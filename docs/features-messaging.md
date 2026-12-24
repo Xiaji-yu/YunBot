@@ -121,6 +121,24 @@ medium 可执行、low 纯只读。工具自身不接收模型传入的 bot、�
   当前群使用。必须先用 `get_msg` 回查，确认是**同群的普通成员消息**（不是bot 自己、
   不是私聊/其他群消息），才调用 `delete_msg`；查不到或身份不符不会删除。
   回查/删除超时或结果不确定时返回 `uncertain`，不重试、不声称成功。
+- **群成员管理（禁言/解禁、踢出、封禁/解封）**：仅 superuser 在 `ALLOWED_GROUPS` 内的
+   当前群使用，全部为 `min_level=medium` 写技能：
+   - `qq_group_mute`：接受 `target_user_id` 与 `duration_seconds`（1–2592000 秒，最长 30 天）；
+     `qq_group_unmute` / `qq_group_kick` / `qq_group_ban` / `qq_group_unban`：只接受 `target_user_id`。
+   - **两段式执行**：上述工具只校验参数并返回 `confirmation_code`、动作预览与有效期，
+     **不调用协议端**。管理员核对预览后，须在同一群把确认码原样提交给 `qq_group_confirm`
+     才会执行。确认码 180 秒有效、只能使用一次，绑定 bot、群号、操作者、动作与目标；
+     跨群/跨操作者/换 bot、过期或重放均拒绝。待确认动作最多同时保留 32 条，超限淘汰最旧。
+   - 目标必须是明确的纯数字 QQ 号，不接受昵称、@列表或群号猜测；机器人自身与
+     `SUPERUSERS` 为受保护目标，禁止禁言/踢出/封禁。操作者失去超管身份后已签发的
+     确认码也在执行前失效。
+   - 实际动作走 OneBot `set_group_mute` / `set_group_unmute` / `set_group_kick` /
+     `set_group_ban` / `set_group_unban`，**bot 必须是群管理员**，否则协议端拒绝。
+     每次确认最多调用一次，8 秒超时；超时、断连或其他无法确认的结果返回
+     `uncertain`（`retryable=false`），**不重试、不自动换码重放**，由管理员核对群状态后决定。
+     确认码在调用前即消费，因此失败后也不能靠重放确认码重试。
+   - 提交与结果写入结构化 diagnostics（`qq_group_mute` 等事件），仅含动作、状态、群号、
+     操作者、目标 QQ 号，不含昵称或消息正文；进程重启后确认码与诊断历史清空。
 - **`qq_group_file_list` / `qq_group_file_get` / `qq_group_file_download`（群文件）**：
   仅 superuser 在 `ALLOWED_GROUPS` 内的当前群使用；`file_id` 应来自**本群文件列举**结果。
   列举与获取声明为只读，下载会写本地文件。已知属于其他群或其他 bot 的 `file_id` 硬拒绝；归属记录按 `(self_id, file_id)` 隔离，多 bot 相同 file_id 不会互相误判。本地未知的
