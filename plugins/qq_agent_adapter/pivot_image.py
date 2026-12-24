@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Any
 
@@ -45,11 +44,15 @@ _REASON_TEXT = {
 def _pivot_text_fallback(reason: str, result: PivotResult) -> str:
     """降级为可读 Markdown 表格；限制总长度，避免把超长内容塞回聊天。"""
     body = result.to_markdown_table(include_title=True)
-    if result.notes:
-        body = f"{body}\n{' '.join(result.notes)}"
-    preview = body[:MAX_FALLBACK_CHARS]
-    suffix = "\n... (内容过长，已截断)" if len(body) > MAX_FALLBACK_CHARS else ""
-    return f"[数据透视表图片渲染失败：{reason}，返回文本表格]\n{preview}{suffix}"
+    notes_block = f"\n{' '.join(result.notes)}" if result.notes else ""
+    suffix = "\n... (内容过长，已截断)"
+    table_limit = max(0, MAX_FALLBACK_CHARS - len(notes_block) - len(suffix))
+    truncated = len(body) > table_limit
+    table_preview = body[:table_limit] + (suffix if truncated else "")
+    return (
+        f"[数据透视表图片渲染失败：{reason}，返回文本表格]\n"
+        f"{table_preview}{notes_block}"
+    )
 
 
 async def send_pivot_image(
@@ -88,11 +91,11 @@ async def send_pivot_image(
         return f"Error: {exc}"
 
     try:
-        async with RENDER_SEMAPHORE:
-            rendered = await asyncio.wait_for(
-                asyncio.to_thread(render_pivot_report, result),
-                RENDER_TIMEOUT_S,
-            )
+        rendered = await _delivery.render_with_gate(
+            lambda: render_pivot_report(result),
+            timeout_s=RENDER_TIMEOUT_S,
+            semaphore=RENDER_SEMAPHORE,
+        )
     except TimeoutError:
         logger.error(
             "数据透视表渲染超时（%ss，%d 行分组，%d 系列）",

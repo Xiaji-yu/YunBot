@@ -160,8 +160,8 @@ class TestAgentEngine:
         engine = AgentEngine(llm, skills, InMemoryMemoryStore(), {"max_iterations": 1})
         engine.growth = _Growth()
         reply = await engine.run({"user_id": "cron:j1", "unattended": True}, "算一下")
-        assert reply.startswith("收尾答案\n\n（提示：本轮工具调用步数已用完")
-        assert "调大 agent.max_iterations" in reply
+        assert reply == "收尾答案", "无人值守轮次不得附加交互式操作提示"
+        assert "调大 agent.max_iterations" not in reply
         assert calls == []
 
     @pytest.mark.asyncio

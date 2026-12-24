@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 
 from agentcore.render.text_card import (
@@ -94,11 +93,11 @@ async def send_text_image(
         title = title[:MAX_TITLE_CHARS]
 
     try:
-        async with _RENDER_SEMAPHORE:  # L14：渲染并发闸门（排队计入 10s 超时）
-            result = await asyncio.wait_for(
-                asyncio.to_thread(render_text_card_png, text, title),
-                RENDER_TIMEOUT_S,
-            )
+        result = await _delivery.render_with_gate(
+            lambda: render_text_card_png(text, title),
+            timeout_s=RENDER_TIMEOUT_S,
+            semaphore=_RENDER_SEMAPHORE,
+        )
     except TimeoutError:
         logger.error(
             "文字卡片渲染超时（%ss，%d 字），线程仍在后台收尾",

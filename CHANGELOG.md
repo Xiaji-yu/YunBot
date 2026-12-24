@@ -3,6 +3,26 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
+## [2.0.6] - 2026-12-24
+
+### 新增
+
+- **Home Assistant 实体发现与筛选分页**：`ha_state` / `ha_capabilities` 支持 `query` / `device_class` / `area` 过滤与 `limit` / `offset` 分页；读取并缓存区域、设备、实体注册表，支持别名、分词、粘连查询与拼写容错，隐藏实体降权；无筛选时返回 domain 摘要，结果按记录截断并给出下一步查询提示；注册表不可用时回退 `entity_id` / `friendly_name` 匹配。
+- **Home Assistant 跨集成重复实体去重**：`ha_state` 列表/查询与 `ha_capabilities` 基于物理设备稳定标识与能力合并不同集成平台（如 `xiaomi_home` 与 `xiaomi_miot`）的重叠实体，保留独有实体；`AGENT_HA_PLATFORM_PRIORITY` 指定首选平台并支持不可用回退，数值冲突保留来源与另一平台值；不同 MAC 不合并，注册表不可用时报错回退。
+- **工具循环步数预算提示**：默认 `agent.max_iterations` 从 8 提高到 20；剩余不超过 3 步时提示模型优先完成写操作；交互轮次步数耗尽后的收尾回答附带可见提示，并说明如何继续或调整上限。
+
+### 修复
+
+- **数据透视表分组精度**：`build_pivot` 的行列维改用精确原始值分组，展示格式不再合并不同数值（如 `1.000001` / `1.000002`、极小值归零）、数值与同文本字符串或空值/空白；展示输出保持既定格式。
+- **群管理动作与确认安全**：`qq_group_*` 改用标准 OneBot v11 动作（`set_group_ban` / `set_group_kick` 等）并补齐 `group_id`；拒绝前导零/0 QQ 号；敏感动作改为向管理员私聊发送一次性短码、要求管理员本人在同群回复 `确认群管理 <码>` 才执行，模型不能自行确认或重放；群管理调用结果不确定返回 `uncertain:` 并接入引擎禁重试；兼容真实 `Bot.call_api` 返回值与 `ActionFailed` 分类。
+- **图片/文件发送不确定结果防重复**：`IMAGE_UNCERTAIN:` / `IMAGE_PARTIAL:` / `FILE_UNCERTAIN:` / `FILE_PARTIAL:` 接入引擎 `uncertain_skills` 熔断并撤销工具 schema，结果未知或部分成功不再重试；多目标图片全部确定失败时保留文本降级表格，部分成功或结果不确定时不误附完整降级表格。
+- **图片渲染资源与隐私**：共享渲染闸门的总超时包含信号量排队，执行超时/取消时槽位保持到后台线程结束再释放，避免普通成员可用渲染累积无界线程；图片渲染参数在日志和持久化工具历史中仅记录规模/字段计数/长度，不再记录标题、单元格或正文原文；长文本降级表格优先截断表格并保留截断标注与标题提示。
+- **模型输出预算与设置**：`LLM_MAX_TOKENS` 未配置默认不向 OpenAI 兼容上游发送旧默认 1024，Anthropic 保底 8192，空正文 + `length` 自适应提高重试预算（4096–32768）；支持 Web 清空恢复未配置，显式值限定正整数（0 非法），YAML `agent.max_iterations` 默认值同步为 20；工具循环收尾请求沿用自适应 `retry_max_tokens`。
+- **预算、提示与归因**：缓存用量仅在 `cache_creation_input_tokens` 上报时也记录写入与已上报请求计数；强制联网未完成且剩余步数较低时不再注入诱导写工具的预算提示，低 `max_iterations` 不提前注入步数提示；无人值守/定时任务中途或收尾预算拦截时返回空结果不外泄系统原因，交互轮次收尾预算拦截返回真实预算原因而非误报步数上限；uncertain 技能结果日志不记 `ok`。
+- **OneBot 鉴权旧键兼容**：新版 `ONEBOT_V11_*` 为空字符串或空白而旧键有值时回落旧键并告警，仅在非空新键存在时优先采用新键；鉴权回归测试子进程在导入 bot 前禁用 `load_dotenv`，不读取开发者真实 `.env`。
+- **Home Assistant 去重/查询健壮性与性能**：多探头设备能力键纳入实体名称避免误合并；过滤 `unknown`/占位 stable 标识并检查 MAC 冲突；`ha_capabilities` 截断按完整记录优先保留实体与动作摘要、分页 offset 持续前进；并行拉取注册表并共用总 deadline、缓存并发请求合并与 token/权限上下文隔离；查询增加字符上界预过滤和候选上限、规范化空查询不匹配全部实体；offset schema 声明上限且显式 0 正常参与分页；无候选建议遵循 `device_class` / `area` 范围。
+- **文档与权限口径**：同步 `.env` 键数（225）与 YAML 标量数（36），扩展测试守卫防止文档计数漂移；修正 CHANGELOG 中 QQ 命令权限及 high 档描述，明确仅 `/2fa`、`/skill` 保留私聊限制。
+
 ## [2.0.5] - 2026-12-24
 
 ### 新增
@@ -12,7 +32,7 @@
 
 ### 修复
 
-- **管理 QQ 命令权限回归默认级别**：`/2fa`、`/export`、`/openclaw`、`/skill`、`/skill install`、`/skill uninstall` 的 QQ 命令门禁由 `high` 调整为 `medium`，在默认 `AGENT_PERMISSION_LEVEL=medium` 下恢复可用；继续保留 superuser、群白名单与私聊限制，不改变 Agent 工具权限。
+- **管理 QQ 命令权限回归默认级别**：`/2fa`、`/export`、`/openclaw`、`/skill`、`/skill install`、`/skill uninstall` 的 QQ 命令门禁由 `high` 调整为 `medium`，在默认 `AGENT_PERMISSION_LEVEL=medium` 下恢复可用；其中 `/2fa`、`/skill` 继续限定 superuser 私聊，其余四项在 superuser 私聊或 `ALLOWED_GROUPS` 白名单群内 medium 档可用。未放宽普通群成员、superuser 身份与群白名单门禁，不改变 Agent 工具权限。
 
 ## [2.0.4] - 2026-12-24
 
@@ -26,7 +46,8 @@
 
 ### 修复
 
-- **OneBot 鉴权环境变量键名**：统一改为 NoneBot 实际读取的 `ONEBOT_V11_ACCESS_TOKEN` / `ONEBOT_V11_SECRET`；旧键 `ONEBOT_ONEV11_*` 启动期兼容映射并打印 WARNING，新旧键并存时新键优先；同步模板、文档与部署检查，补充真实反向 WebSocket 鉴权回归测试。
+- **OneBot 鉴权环境变量键名**：统一改为 NoneBot 实际读取的 `ONEBOT_V11_ACCESS_TOKEN` / `ONEBOT_V11_SECRET`；旧键 `ONEBOT_ONEV11_*` 启动期兼容映射并打印 WARNING，新旧键并存时非空新键优先；同步模板、文档与部署检查，补充真实反向 WebSocket 鉴权回归测试。
+- **模型输出预算默认与自适应重试**：未配置 `LLM_MAX_TOKENS` 时 OpenAI 兼容请求不再发送旧默认 1024（交由模型/服务端决定），Anthropic Messages 必填保底 8192；未配置时推理模型不会仅因 1024 预算耗尽思维链而返回空正文。tool-loop 遇到空正文且 `finish_reason=length` 时自适应提高下一次重试预算（至少 4096、上限 32768），并记录生效 `max_tokens` 来源与 reasoning token 数；`LLM_MAX_TOKENS` 仍可显式设置正整数覆盖。
 
 ### 文档
 

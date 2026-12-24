@@ -65,7 +65,7 @@ LLM_FALLBACK_NOTIFY=1
 LLM_FALLBACK_NOTIFY_COOLDOWN=1800
 
 # Web 总览与全部设置（默认只读；写面需 AGENT_WEB_WRITE=1 + CIDR）。留空 = 整个 web 面不挂载
-# 写面开启后 .env 的 215 个键与 config.yaml 的 36 个标量**全部可编辑**：凭据只写不回显，
+# 写面开启后 .env 的 225 个键与 config.yaml 的 36 个标量**全部可编辑**：凭据只写不回显，
 # 危险键（自锁 web / ACL / 数据库 / 结构路径等 73 个）保存前先看影响说明，改错只能经 SSH 改回 .env
 AGENT_WEB_TOKEN=
 AGENT_WEB_ALLOW_CIDRS=
@@ -88,7 +88,7 @@ AGENT_WEB_SESSION_TTL_MIN=720
 
 **`LLM_MAX_TOKENS`（全局输出预算，可选）**：留空/未设置时，OpenAI 兼容请求体
 **不发送** `max_tokens`（交由模型/服务端决定）；Anthropic Messages 必填，使用协议
-保底值 8192。优先级：单次调用显式值 > provider 的 `max_tokens` >
+保底值 8192。Web 设置可清除回留空；显式值必须是正整数（`0` 视为非法值而非“关闭”）。优先级：单次调用显式值 > provider 的 `max_tokens` >
 `LLM_MAX_TOKENS` > 协议默认/省略。旧版未配置时默认 1024，推理模型会把预算耗在
 reasoning 上并返回空 content（issue #137）；推理模型建议显式设置 4096 或更高，
 或在 web「模型」页给对应 provider 配 `max_tokens`。tool-loop 遇到空正文且

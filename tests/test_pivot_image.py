@@ -12,6 +12,7 @@ from agentcore.render.pivot_report import PivotRenderResult
 from agentcore.skills.delivery_receipts import DeliverySession
 from agentcore.skills.permissions import PermissionChecker
 from agentcore.skills.registry import SkillRegistry
+from plugins.qq_agent_adapter import image_delivery as delivery
 from plugins.qq_agent_adapter import pivot_image as pi
 from plugins.qq_agent_adapter import text_image as ti
 from plugins.qq_agent_adapter.outbound import OutboundThrottle
@@ -315,6 +316,7 @@ async def test_multi_target_revoked_target_is_skipped_and_recorded(monkeypatch):
         )
     assert result.startswith(pi.IMAGE_SEND_PARTIAL_PREFIX), result
     assert "group:456=blocked" in result
+    assert "返回文本表格" not in result
     assert [(kind, ident) for kind, ident, _msg in bot.calls] == [("private", 123)]
     assert session.collect() == {
         "private:123": {"status": "sent"},
@@ -353,6 +355,37 @@ async def test_multi_target_uncertain_never_retries(monkeypatch):
         **_args(),
     )
     assert result.startswith(pi.IMAGE_SEND_UNCERTAIN_PREFIX), result
+    assert len(bot.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_multi_target_all_failed_includes_table_fallback(monkeypatch):
+    class AllFailBot(FakeBot):
+        async def send_private_msg(self, user_id=0, message=None):
+            self.calls.append(("private", user_id, message))
+            raise ValueError("private send failed")
+
+        async def send_group_msg(self, group_id=0, message=None):
+            self.calls.append(("group", group_id, message))
+            raise ValueError("group send failed")
+
+    bot = AllFailBot()
+    monkeypatch.setattr(
+        pi,
+        "render_pivot_report",
+        lambda *a, **k: PivotRenderResult(png=b"\x89PNG-fake", width=900, height=100),
+    )
+    result = await pi.send_pivot_image(
+        "cron:j1",
+        bot=bot,
+        targets=["private:123", "group:456"],
+        throttle=_throttle(),
+        **_args(),
+    )
+    assert result.startswith(pi.IMAGE_SEND_FAILED_PREFIX), result
+    assert "private:123=failed" in result and "group:456=failed" in result
+    assert "返回文本表格" in result
+    assert "| 日期 | 金额(sum) |" in result
     assert len(bot.calls) == 2
 
 
@@ -398,8 +431,31 @@ async def test_fallback_text_is_length_limited(monkeypatch):
     assert len(result) <= 2200
 
 
+@pytest.mark.asyncio
+async def test_fallback_keeps_title_note_when_table_truncated(monkeypatch):
+    rows = [[f"{index:02d}" + "维" * 48, "类" * 48, index + 1] for index in range(30)]
+    monkeypatch.setattr(
+        pi, "render_pivot_report", lambda *a, **k: PivotRenderResult(reason="no_font")
+    )
+    result = await pi.send_pivot_image(
+        "123",
+        bot=FakeBot(),
+        **_args(
+            title="题" * 120,
+            columns=["维度甲", "维度乙", "金额"],
+            rows=rows,
+            row_fields=["维度甲", "维度乙"],
+        ),
+    )
+    assert "内容过长，已截断" in result
+    assert "标题超 100 字已截断" in result
+    assert result.rstrip().endswith("（标题超 100 字已截断）")
+    assert len(result) <= 2200
+
+
 def test_render_semaphore_is_shared_with_text_image():
     assert pi.RENDER_SEMAPHORE is ti._RENDER_SEMAPHORE
+    assert pi.RENDER_SEMAPHORE is delivery.RENDER_SEMAPHORE
     assert isinstance(pi.RENDER_SEMAPHORE, asyncio.Semaphore)
     assert pi.RENDER_SEMAPHORE._value <= 2
 

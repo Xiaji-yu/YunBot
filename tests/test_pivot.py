@@ -79,6 +79,69 @@ def test_blank_dimensions_normalized_and_kept_first_seen_order():
     assert result.cells == ((11.0,), (4.0,))
 
 
+def test_numeric_dimension_precision_not_merged_by_display_rounding():
+    result = build_pivot(
+        **_args(
+            rows=[
+                [1.000001, "A", 10, 1],
+                [1.000002, "A", 20, 1],
+            ],
+            row_fields=["日期"],
+            values=[{"field": "金额", "agg": "sum"}],
+        )
+    )
+    assert len(result.row_dimensions) == 2
+    assert result.row_labels == ("1", "1")
+    assert result.cells == ((10.0,), (20.0,))
+
+
+def test_numeric_and_string_dimensions_not_merged_in_rows_and_columns():
+    rows = build_pivot(
+        **_args(
+            rows=[
+                [1, "A", 10, 1],
+                ["1", "A", 20, 1],
+            ],
+            row_fields=["日期"],
+            values=[{"field": "金额", "agg": "sum"}],
+        )
+    )
+    assert len(rows.row_dimensions) == 2
+    assert rows.row_labels == ("1", "1")
+    assert rows.cells == ((10.0,), (20.0,))
+
+    columns = build_pivot(
+        **_args(
+            rows=[
+                ["12-01", 1, 10, 1],
+                ["12-02", "1", 20, 1],
+            ],
+            row_fields=["日期"],
+            column_field="渠道",
+            values=[{"field": "金额", "agg": "sum"}],
+        )
+    )
+    assert columns.column_headers == ("1", "1")
+    assert columns.cells == ((10.0, None), (None, 20.0))
+
+
+def test_tiny_numeric_dimensions_do_not_merge_with_zero():
+    result = build_pivot(
+        **_args(
+            rows=[
+                [1e-13, "A", 10, 1],
+                [2e-13, "A", 20, 1],
+                [0, "A", 30, 1],
+            ],
+            row_fields=["日期"],
+            values=[{"field": "金额", "agg": "sum"}],
+        )
+    )
+    assert len(result.row_dimensions) == 3
+    assert result.row_labels == ("0", "0", "0")
+    assert result.cells == ((10.0,), (20.0,), (30.0,))
+
+
 def test_two_row_fields_labels_and_order():
     result = build_pivot(
         **_args(

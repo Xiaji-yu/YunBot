@@ -334,9 +334,7 @@ class TestTimingLogs:
         with caplog.at_level(logging.INFO, logger="agentcore.loop.engine"):
             await engine.run({"user_id": "111"}, "炸一下")
 
-        assert re.search(
-            r"skill done: boom \(\d+\.\d{2}s\) -> ok, 31 chars", caplog.text
-        )
+        assert re.search(r"skill done: boom \(\d+\.\d{2}s\) -> uncertain", caplog.text)
 
     @pytest.mark.asyncio
     async def test_handler_error_text_is_ok_not_error(self, engine, caplog):

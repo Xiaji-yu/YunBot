@@ -412,9 +412,11 @@ def build_pivot(
     )
     measure_indices = [column_index[m.field] for m in measures]
 
-    row_groups: dict[tuple[str, ...], list[int]] = {}
+    # 分组使用原始维度值（已校验为 str/float/None），展示再用 _dimension_text
+    # 格式化；否则 1.000001/1.000002、1/"1"、1e-13/0 等会被展示文本误合并。
+    row_groups: dict[tuple[str | float | None, ...], list[int]] = {}
     for row_index, row in enumerate(clean_rows):
-        key = tuple(_dimension_text(row[index]) for index in row_field_indices)
+        key = tuple(row[index] for index in row_field_indices)
         row_groups.setdefault(key, []).append(row_index)
     if len(row_groups) > MAX_ROW_GROUPS:
         raise PivotError(
@@ -422,36 +424,39 @@ def build_pivot(
             "请先汇总或减少维度"
         )
 
-    column_values: list[str] = []
+    column_keys: list[str | float | None] = []
     if column_field_index is not None:
-        seen_columns: set[str] = set()
+        seen_columns: set[str | float | None] = set()
         for row in clean_rows:
-            value = _dimension_text(row[column_field_index])
+            value = row[column_field_index]
             if value not in seen_columns:
                 seen_columns.add(value)
-                column_values.append(value)
-        if len(column_values) > MAX_COLUMN_GROUPS:
+                column_keys.append(value)
+        if len(column_keys) > MAX_COLUMN_GROUPS:
             raise PivotError(
-                f"列分组有 {len(column_values)} 个，超过上限 {MAX_COLUMN_GROUPS}"
+                f"列分组有 {len(column_keys)} 个，超过上限 {MAX_COLUMN_GROUPS}"
             )
 
     result_rows: list[tuple[str, ...]] = []
     row_labels: list[str] = []
     result_cells: list[tuple[float | int | None, ...]] = []
     for key, indices in row_groups.items():
-        result_rows.append(key)
-        row_labels.append(" / ".join(key))
+        display_key = tuple(_dimension_text(value) for value in key)
+        result_rows.append(display_key)
+        row_labels.append(" / ".join(display_key))
         if column_field_index is not None:
-            buckets: dict[str, list[int]] = {value: [] for value in column_values}
+            buckets: dict[str | float | None, list[int]] = {
+                value: [] for value in column_keys
+            }
             for row_index in indices:
-                label = _dimension_text(clean_rows[row_index][column_field_index])
+                label = clean_rows[row_index][column_field_index]
                 buckets[label].append(row_index)
             measure = measures[0]
             field_index = measure_indices[0]
             result_cells.append(
                 tuple(
                     _aggregate(measure.agg, field_index, buckets[value], clean_rows)
-                    for value in column_values
+                    for value in column_keys
                 )
             )
         else:
@@ -470,7 +475,7 @@ def build_pivot(
             )
 
     if clean_column_field is not None:
-        column_headers = tuple(column_values)
+        column_headers = tuple(_dimension_text(value) for value in column_keys)
     else:
         column_headers = tuple(measure.label for measure in measures)
 

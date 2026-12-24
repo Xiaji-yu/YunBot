@@ -555,7 +555,8 @@ class TestAbortWording:
         reply = await engine.run({"user_id": "1"}, "x")
         assert budget.calls == 9
         assert len(llm.calls) == 8, "收尾调用必须被硬闸拦下"
-        assert "想得太久" in reply
+        assert reply == "（今日 LLM 预算已用完）"
+        assert "步数已用完" not in reply and "max_iterations" not in reply
 
     @pytest.mark.asyncio
     async def test_final_answer_marks_truncation(self):
@@ -782,6 +783,305 @@ class TestAbortWording:
         engine = AgentEngine(llm, SkillRegistry(), InMemoryMemoryStore())
         reply = await engine.run({"user_id": "1"}, "x")
         assert "空内容" in reply
+
+
+class TestReviewEngineFixes:
+    """本轮评审修复的引擎回归：不确定前缀熔断、步数提示边界与收尾预算传递。"""
+
+    @staticmethod
+    def _engine(llm, max_iterations: int = 8):
+        memory = InMemoryMemoryStore()
+        engine = AgentEngine(
+            llm,
+            _superuser_registry("1", "cron:j1"),
+            memory,
+            {"max_iterations": max_iterations},
+        )
+
+        @engine.skills.register(
+            "probe",
+            "p",
+            {"type": "object", "properties": {"n": {"type": "integer"}}},
+            permission="public",
+        )
+        async def _probe(n: int = 0, user_id: str = "", group_id: str = ""):
+            return f"step {n}"
+
+        return engine, memory
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "prefix",
+        [
+            "IMAGE_UNCERTAIN:",
+            "IMAGE_PARTIAL:",
+            "FILE_UNCERTAIN:",
+            "FILE_PARTIAL:",
+        ],
+    )
+    async def test_uncertain_media_prefix_blocks_retry(self, prefix):
+        llm = FakeLLM(
+            [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "m1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "send_media_test",
+                                            "arguments": '{"target":"a"}',
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "m2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "send_media_test",
+                                            "arguments": '{"target":"b"}',
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+                {"choices": [{"message": {"content": "结果未确认，已停止重发"}}]},
+            ]
+        )
+        engine, _memory = self._engine(llm, max_iterations=3)
+        calls: list[str] = []
+
+        @engine.skills.register(
+            "send_media_test",
+            "发送媒体",
+            {
+                "type": "object",
+                "properties": {"target": {"type": "string"}},
+                "required": ["target"],
+            },
+            permission="public",
+        )
+        async def _send(target: str = "", user_id: str = "", group_id: str = ""):
+            calls.append(target)
+            return f"{prefix} 0/1 目标确认成功"
+
+        reply = await engine.run({"user_id": "1"}, "发图")
+        assert reply == "结果未确认，已停止重发"
+        assert calls == ["a"], "不确定/部分成功结果不得在引擎层重试"
+        schema_names = {
+            str((schema.get("function") or {}).get("name"))
+            for schema in (llm.calls[1].get("tools") or [])
+        }
+        assert "send_media_test" not in schema_names
+
+    @pytest.mark.asyncio
+    async def test_step_nudge_skipped_for_low_limit_and_unsatisfied_search(self):
+        low_llm = FakeLLM(
+            [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "c1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "probe",
+                                            "arguments": '{"n":1}',
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+                {"choices": [{"message": {"content": "低上限回答"}}]},
+            ]
+        )
+        low_engine, _ = self._engine(low_llm, max_iterations=1)
+        low_reply = await low_engine.run({"user_id": "1"}, "x")
+        assert low_reply.startswith("低上限回答")
+        assert "步数预算提示" not in json.dumps(
+            low_llm.calls[-1]["messages"], ensure_ascii=False
+        )
+
+        search_llm = FakeLLM(
+            [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": f"s{i}",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "probe",
+                                            "arguments": json.dumps({"n": i}),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+                for i in range(5)
+            ]
+        )
+        search_engine, _ = self._engine(search_llm, max_iterations=5)
+        reply = await search_engine.run(
+            {"user_id": "1", "search_policy": "required"}, "查一下"
+        )
+        assert reply == ""
+        assert "步数预算提示" not in json.dumps(
+            search_llm.calls[-1]["messages"], ensure_ascii=False
+        )
+
+    @pytest.mark.asyncio
+    async def test_final_answer_uses_adaptive_retry_budget(self):
+        llm = FakeLLM(
+            [
+                {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]},
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "c1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "probe",
+                                            "arguments": '{"n":1}',
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+                {"choices": [{"message": {"content": "最终回答"}}]},
+            ]
+        )
+        engine, _ = self._engine(llm, max_iterations=2)
+        reply = await engine.run({"user_id": "1"}, "x")
+        assert reply.startswith("最终回答")
+        boosted = llm.calls[1]["max_tokens"]
+        assert boosted == 4096
+        assert llm.calls[-1]["tools"] is None
+        assert llm.calls[-1]["max_tokens"] == boosted, "收尾调用必须沿用自适应预算"
+
+    @pytest.mark.asyncio
+    async def test_unattended_mid_loop_budget_abort_returns_empty(self, monkeypatch):
+        import agentcore.loop.engine as eng
+
+        class _CountingBudget:
+            def __init__(self):
+                self.calls = 0
+
+            def chat_blocked(self):
+                self.calls += 1
+                return self.calls > 1, "（今日 LLM 预算已用完）"
+
+        budget = _CountingBudget()
+        monkeypatch.setattr(eng, "get_budget", lambda: budget)
+        llm = FakeLLM(
+            [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "c1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "probe",
+                                            "arguments": '{"n":1}',
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            ]
+        )
+        engine, memory = self._engine(llm, max_iterations=3)
+        reply = await engine.run({"user_id": "cron:j1", "unattended": True}, "x")
+        assert reply == ""
+        assert len(llm.calls) == 1
+        session = await memory.resolve_session("cron:j1", None)
+        history = await memory.get_history(session)
+        assert history[-1]["role"] == "assistant"
+        assert "今日 LLM 预算已用完" not in json.dumps(history, ensure_ascii=False)
+
+    @pytest.mark.asyncio
+    async def test_unattended_final_budget_block_returns_empty(self, monkeypatch):
+        import agentcore.loop.engine as eng
+
+        class _LateBlockedBudget:
+            def __init__(self):
+                self.calls = 0
+
+            def chat_blocked(self):
+                self.calls += 1
+                return self.calls > 1, "（今日 LLM 预算已用完）"
+
+        budget = _LateBlockedBudget()
+        monkeypatch.setattr(eng, "get_budget", lambda: budget)
+        llm = FakeLLM(
+            [
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "c1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "probe",
+                                            "arguments": '{"n":1}',
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+                {"choices": [{"message": {"content": "不应调用"}}]},
+            ]
+        )
+        engine, memory = self._engine(llm, max_iterations=1)
+        reply = await engine.run({"user_id": "cron:j1", "unattended": True}, "x")
+        assert reply == ""
+        assert len(llm.calls) == 1
+        session = await memory.resolve_session("cron:j1", None)
+        history = await memory.get_history(session)
+        assert history[-1]["role"] == "assistant"
+        assert "今日 LLM 预算已用完" not in json.dumps(history, ensure_ascii=False)
 
 
 class TestMentionIsNotSpeaker:

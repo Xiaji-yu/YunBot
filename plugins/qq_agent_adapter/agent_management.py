@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import logging
@@ -33,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from nonebot.adapters.onebot.v11 import MessageEvent
 
 from agentcore.docs import config as doc_config
 from agentcore.docs import fetch
@@ -218,19 +220,34 @@ async def recall_group_member_message(message_id: str) -> dict:
 # ---------------------------------------------------------------------------
 # 群成员管理：禁言/解禁、踢人/封禁/解封
 # ---------------------------------------------------------------------------
-# 有副作用的动作一律两段式：prepare 只校验并签发一次性确认码，confirm 才调用
-# 协议端。确认码绑定 (bot, 群, 操作者, 动作, 目标)，换会话/超时/重放均拒绝。
+# 有副作用的动作一律两段式人工确认：prepare 只校验并签发一次性短码，短码通过
+# 私聊发给管理员且服务端只保存哈希；管理员本人必须在同群回复「确认群管理 <码>」，
+# 由消息 matcher 校验身份、群/操作者/bot 绑定、TTL 与一次性后调用协议端。
+# 模型工具 qq_group_confirm 永远拒绝执行，避免同一轮自助确认。
 GROUP_ACTION_TTL_SECONDS = 180
 MAX_MUTE_SECONDS = 30 * 24 * 3600
 _GROUP_ACTION_TIMEOUT_SECONDS = 8.0
 _MAX_PENDING_GROUP_ACTIONS = 32
+_GROUP_ACTIONS = frozenset({"mute", "unmute", "kick", "ban", "unban"})
+_GROUP_CONFIRM_PATTERN = re.compile(r"^确认群管理\s+([0-9A-Fa-f]{8})$")
 
+# sha256(大写确认码) -> 待执行动作；不保存确认码原文，避免进入日志/历史/内存快照。
 _pending_group_actions: dict[str, dict] = {}
+_group_confirm_matcher: Any = None
 
 
 def _user_id(value) -> str:
+    """只接受规范 ASCII 十进制 QQ 号：拒绝前导零，避免 0900 与 900 双身份绕过。"""
     text = str(value or "").strip()
-    return text if text.isascii() and text.isdigit() and len(text) <= 20 else ""
+    if (
+        not text
+        or len(text) > 20
+        or not text.isascii()
+        or not text.isdigit()
+        or text.startswith("0")
+    ):
+        return ""
+    return text
 
 
 def _audit_group_action(action: str, status: str, **fields) -> None:
@@ -243,6 +260,46 @@ def _audit_group_action(action: str, status: str, **fields) -> None:
         logger.warning("group admin audit failed: %s", action, exc_info=True)
 
 
+def _group_action_preview(action: str, target: str, duration: int = 0) -> str:
+    if action == "mute":
+        return f"对 QQ {target} 禁言 {duration} 秒"
+    verb = {
+        "unmute": "解禁",
+        "kick": "踢出",
+        "ban": "封禁（30 天，OneBot 标准最长禁言）",
+        "unban": "解封（取消禁言）",
+    }[action]
+    return f"对 QQ {target} {verb}"
+
+
+def _validate_group_action(
+    context: RoundContext, action: str, user_id, duration: int = 0
+) -> tuple[str, dict | None]:
+    if action not in _GROUP_ACTIONS:
+        return "", _denied("invalid_action")
+    if not acl.is_superuser_id(context.user_id):
+        return "", _denied("not_superuser")
+    if context.group_id is None or not acl.group_allowed(str(context.group_id)):
+        return "", _denied("group_not_allowed")
+    target = _user_id(user_id)
+    if not target:
+        return "", _denied("invalid_user_id")
+    if target in {str(context.self_id), str(context.user_id)} or acl.is_superuser_id(
+        target
+    ):
+        return "", _denied("protected_target")
+    if action == "mute":
+        if (
+            isinstance(duration, bool)
+            or not isinstance(duration, int)
+            or not 1 <= duration <= MAX_MUTE_SECONDS
+        ):
+            return "", _denied("invalid_duration")
+    elif duration:
+        return "", _denied("duration_not_supported")
+    return target, None
+
+
 def _group_action_context(
     action: str, user_id, duration: int = 0
 ) -> tuple[RoundContext | None, dict | None]:
@@ -250,64 +307,92 @@ def _group_action_context(
     if error is not None:
         return None, error
     assert context is not None
-    if not acl.is_superuser_id(context.user_id):
-        return None, _denied("not_superuser")
-    target = _user_id(user_id)
-    if not target:
-        return None, _denied("invalid_user_id")
-    if target in {context.self_id, context.user_id} or acl.is_superuser_id(target):
-        return None, _denied("protected_target")
-    if action == "mute":
-        if (
-            isinstance(duration, bool)
-            or not isinstance(duration, int)
-            or not 1 <= duration <= MAX_MUTE_SECONDS
-        ):
-            return None, _denied("invalid_duration")
-    elif duration:
-        return None, _denied("duration_not_supported")
+    _, error = _validate_group_action(context, action, user_id, duration)
+    if error is not None:
+        return None, error
     return context, None
+
+
+def _group_action_request(
+    context: RoundContext, action: str, target: str, duration: int = 0
+) -> tuple[str, dict[str, Any]]:
+    """OneBot v11 标准群管理动作映射，所有动作都显式携带 group_id。
+
+    标准没有独立的永久封禁/解封动作；``ban`` 使用 ``set_group_ban`` 最长 30 天，
+    ``unban``/``unmute`` 使用同一动作 duration=0 解禁，``kick`` 才调用踢人动作。
+    """
+    group_id = int(context.group_id)
+    user_id = int(target)
+    if action == "mute":
+        return "set_group_ban", {
+            "group_id": group_id,
+            "user_id": user_id,
+            "duration": duration,
+        }
+    if action == "ban":
+        return "set_group_ban", {
+            "group_id": group_id,
+            "user_id": user_id,
+            "duration": MAX_MUTE_SECONDS,
+        }
+    if action in {"unmute", "unban"}:
+        return "set_group_ban", {
+            "group_id": group_id,
+            "user_id": user_id,
+            "duration": 0,
+        }
+    if action == "kick":
+        return "set_group_kick", {"group_id": group_id, "user_id": user_id}
+    raise ValueError(f"unknown group action: {action}")
+
+
+def _group_action_error_text(err: BaseException) -> tuple[int | None, str]:
+    """从 ActionFailed.info（或普通异常）提取 retcode 与可匹配文本。"""
+    info = getattr(err, "info", None)
+    retcode: int | None = None
+    parts: list[str] = []
+    if isinstance(info, dict):
+        raw_code = info.get("retcode")
+        if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+            retcode = raw_code
+        elif isinstance(raw_code, str) and raw_code.strip().lstrip("-").isdigit():
+            retcode = int(raw_code.strip())
+        for key in ("status", "msg", "message", "wording", "detail", "retcode"):
+            value = info.get(key)
+            if value is not None:
+                parts.append(str(value))
+    else:
+        for attr in ("retcode", "code"):
+            raw_code = getattr(err, attr, None)
+            if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+                retcode = raw_code
+                parts.append(str(raw_code))
+                break
+        parts.append(str(err))
+    return retcode, " ".join(parts).lower()
+
+
+def _code_hash(code: str) -> str:
+    return hashlib.sha256(code.encode("ascii")).hexdigest()
 
 
 async def _call_group_action(
     context: RoundContext, action: str, target: str, duration: int
 ) -> dict:
-    api = {
-        "mute": "set_group_mute",
-        "unmute": "set_group_unmute",
-        "kick": "set_group_kick",
-        "ban": "set_group_ban",
-        "unban": "set_group_unban",
-    }[action]
-    params: dict[str, Any] = {"user_id": int(target)}
-    if action == "mute":
-        params["duration"] = duration
+    api, params = _group_action_request(context, action, target, duration)
     try:
-        response = await asyncio.wait_for(
+        # 真实 NoneBot Bot.call_api 成功返回协议端 data（常为 None/空），失败抛
+        # ActionFailed（错误码和文案在 .info）；不能要求返回 status/retcode 包装。
+        await asyncio.wait_for(
             context.bot.call_api(api, **params), timeout=_GROUP_ACTION_TIMEOUT_SECONDS
         )
     except TimeoutError:
         return _uncertain("group_action_timeout", action=api, retryable=False)
-    except Exception as e:  # noqa: BLE001
-        if _is_uncertain(e):
+    except Exception as e:  # noqa: BLE001 - 管理面统一折成结构化回执
+        retcode, text = _group_action_error_text(e)
+        is_action_failed = isinstance(getattr(e, "info", None), dict)
+        if not is_action_failed and _is_uncertain(e):
             return _uncertain("group_action_unconfirmed", action=api, retryable=False)
-        text = str(e).lower()
-        if "not found" in text or "不存在" in text or "不在" in text:
-            return _not_found("member_not_found", action=api)
-        if "permission" in text or "权限" in text or "admin" in text:
-            return _denied("bot_not_group_admin", action=api)
-        if "unsupported" in text or "unknown action" in text:
-            return _unsupported("action_unsupported", action=api)
-        return _uncertain("group_action_failed", action=api, retryable=False)
-    if not isinstance(response, dict):
-        return _uncertain("invalid_group_action_response", action=api, retryable=False)
-    status = str(response.get("status") or "").lower()
-    retcode = response.get("retcode")
-    if status in {"failed", "error"} or (
-        isinstance(retcode, int) and not isinstance(retcode, bool) and retcode != 0
-    ):
-        # 协议端也可能在正常响应里携带失败状态，不能把非零 retcode 当成功。
-        text = f"{status} {retcode}".lower()
         if retcode == 1404 or any(marker in text for marker in _UNSUPPORTED_MARKERS):
             return _unsupported("action_unsupported", action=api)
         if retcode == 1202 or "not found" in text or "不存在" in text or "不在" in text:
@@ -318,64 +403,134 @@ async def _call_group_action(
     return _ok()
 
 
-def _prepare_group_action(action: str, user_id, duration: int = 0) -> dict:
+async def _prepare_group_action(action: str, user_id, duration: int = 0) -> dict:
     context, error = _group_action_context(action, user_id, duration)
     if error is not None:
         return error
     assert context is not None
-    code = secrets.token_urlsafe(24)
+    target = _user_id(user_id)
+    code = secrets.token_hex(4).upper()
+    code_hash = _code_hash(code)
+    while code_hash in _pending_group_actions:
+        code = secrets.token_hex(4).upper()
+        code_hash = _code_hash(code)
     entry = {
-        "code": code,
         "action": action,
-        "target": _user_id(user_id),
+        "target": target,
         "duration": duration,
-        "self_id": context.self_id,
-        "group_id": context.group_id,
-        "user_id": context.user_id,
+        "self_id": str(context.self_id),
+        "group_id": str(context.group_id),
+        "user_id": str(context.user_id),
         "expires": time.monotonic() + GROUP_ACTION_TTL_SECONDS,
     }
     while len(_pending_group_actions) >= _MAX_PENDING_GROUP_ACTIONS:
         del _pending_group_actions[next(iter(_pending_group_actions))]
-    _pending_group_actions[code] = entry
-    preview = f"在群 {context.group_id} 对 QQ {entry['target']} "
-    if action == "mute":
-        preview += f"禁言 {duration} 秒"
-    else:
-        preview += {"unmute": "解禁", "kick": "踢出", "ban": "封禁", "unban": "解封"}[
-            action
-        ]
+    _pending_group_actions[code_hash] = entry
+    preview = (
+        f"在群 {context.group_id} {_group_action_preview(action, target, duration)}"
+    )
+    private_text = (
+        f"【群管理确认】{preview}。\n"
+        f"请在 {GROUP_ACTION_TTL_SECONDS} 秒内于该群回复：确认群管理 {code}\n"
+        "仅限操作管理员本人回复；跨群、非管理员、过期或重复回复均无效。"
+    )
+    try:
+        await asyncio.wait_for(
+            context.bot.call_api(
+                "send_private_msg",
+                user_id=int(context.user_id),
+                message=private_text,
+            ),
+            timeout=_GROUP_ACTION_TIMEOUT_SECONDS,
+        )
+    except Exception as e:  # noqa: BLE001 - 确认码未可靠送达时不保留待确认项
+        _pending_group_actions.pop(code_hash, None)
+        if isinstance(e, TimeoutError) or _is_uncertain(e):
+            return _uncertain("confirmation_delivery_unconfirmed", retryable=False)
+        return _denied("confirmation_delivery_failed")
     return _ok(
-        confirmation_code=code, preview=preview, expires_in=GROUP_ACTION_TTL_SECONDS
+        preview=preview,
+        expires_in=GROUP_ACTION_TTL_SECONDS,
+        confirmation_channel="private",
+        confirmation_code_masked=f"{code[:2]}****",
+        instructions=(
+            "确认码已私聊发送给管理员；请管理员本人在该群回复"
+            "「确认群管理 <确认码>」。模型不能代为确认。"
+        ),
     )
 
 
 async def confirm_group_action(confirmation_code: str) -> dict:
-    """执行同一 bot/群/操作者签发、尚未使用的确认码；不确定结果也不重放。"""
-    code = str(confirmation_code or "").strip()
-    entry = _pending_group_actions.get(code)
-    # 无论后续校验成败都消费确认码，避免同一个码在异常后还能再次尝试。
-    _pending_group_actions.pop(code, None)
-    if not code or entry is None:
+    """模型工具永远不能确认执行；必须由管理员本人在群内回复确认码。"""
+    return _denied("manual_admin_confirmation_required")
+
+
+def _not_self_message(event) -> bool:
+    self_id = str(getattr(event, "self_id", "") or "")
+    return not (self_id and str(event.get_user_id()) == self_id)
+
+
+def _group_confirm_rule(event: MessageEvent) -> bool:
+    if not _not_self_message(event):
+        return False
+    if getattr(event, "group_id", None) is None:
+        return False
+    from .command_levels import MEDIUM, action_allowed
+
+    if not action_allowed(event, MEDIUM, read_only=False):
+        return False
+    return bool(_GROUP_CONFIRM_PATTERN.match(str(event.get_message()).strip()))
+
+
+async def handle_group_confirm_event(event, *, bot) -> dict:
+    """管理员群内回复确认码：权限/绑定/TTL/一次性全过才调用协议端，并审计。"""
+    from .command_levels import MEDIUM, action_allowed
+
+    if not _not_self_message(event):
+        return _denied("self_message")
+    group_id = str(getattr(event, "group_id", "") or "")
+    if not group_id:
+        return _denied("group_only")
+    if not action_allowed(event, MEDIUM, read_only=False):
+        return _denied("not_authorized")
+    match = _GROUP_CONFIRM_PATTERN.match(str(event.get_message()).strip())
+    if match is None:
         return _denied("invalid_confirmation_code")
+    code = match.group(1).upper()
+    code_hash = _code_hash(code)
+    entry = _pending_group_actions.get(code_hash)
+    if entry is None:
+        return _denied("invalid_confirmation_code")
+    operator = str(event.get_user_id() or "")
+    self_id = str(getattr(event, "self_id", "") or "")
+    if (
+        group_id != str(entry["group_id"])
+        or operator != str(entry["user_id"])
+        or self_id != str(entry["self_id"])
+    ):
+        return _denied("confirmation_context_mismatch")
     if time.monotonic() >= entry["expires"]:
+        _pending_group_actions.pop(code_hash, None)
         return _denied("confirmation_expired")
-    context, error = _group_action_context(
-        entry["action"], entry["target"], entry["duration"]
+    # 确认码先消费再执行：即使后续失败或超时也不能重放。
+    _pending_group_actions.pop(code_hash, None)
+    context = RoundContext(
+        self_id=self_id,
+        user_id=operator,
+        group_id=group_id,
+        bot=bot,
+        privilege="medium",
+    )
+    _, error = _validate_group_action(
+        context, entry["action"], entry["target"], entry["duration"]
     )
     if error is not None:
         return error
-    assert context is not None
-    if (
-        context.self_id != entry["self_id"]
-        or context.group_id != entry["group_id"]
-        or context.user_id != entry["user_id"]
-    ):
-        return _denied("confirmation_context_mismatch")
     _audit_group_action(
         entry["action"],
         "submitted",
-        group_id=context.group_id,
-        operator=context.user_id,
+        group_id=group_id,
+        operator=operator,
         target=entry["target"],
     )
     result = await _call_group_action(
@@ -384,33 +539,66 @@ async def confirm_group_action(confirmation_code: str) -> dict:
     _audit_group_action(
         entry["action"],
         result["status"],
-        group_id=context.group_id,
-        operator=context.user_id,
+        group_id=group_id,
+        operator=operator,
         target=entry["target"],
     )
     if result["status"] == "ok":
-        result.update(group_id=context.group_id, target=entry["target"])
+        result.update(group_id=group_id, target=entry["target"])
     return result
 
 
+def _ensure_group_confirm_matcher():
+    global _group_confirm_matcher
+    if _group_confirm_matcher is not None:
+        return _group_confirm_matcher
+    try:
+        from nonebot import on_message
+
+        matcher = on_message(rule=_group_confirm_rule, priority=8, block=True)
+    except Exception:
+        logger.warning("群管理人工确认入口注册失败", exc_info=True)
+        return None
+
+    @matcher.handle()
+    async def _handle_group_confirm(event: MessageEvent):
+        from nonebot import get_bot
+
+        try:
+            bot = get_bot(str(getattr(event, "self_id", "") or "") or None)
+        except Exception:
+            await matcher.finish("未找到当前 bot，群管理操作未执行。")
+        result = await handle_group_confirm_event(event, bot=bot)
+        if result.get("status") == "ok":
+            await matcher.finish(
+                f"已执行群管理操作（群 {result.get('group_id')}，"
+                f"目标 QQ {result.get('target')}）。"
+            )
+        reason = result.get("reason") or result.get("status") or "denied"
+        await matcher.finish(f"群管理确认未执行：{reason}")
+
+    _group_confirm_matcher = matcher
+    return matcher
+
+
 async def mute_group_member(user_id, duration_seconds: int) -> dict:
-    return _prepare_group_action("mute", user_id, duration_seconds)
+    return await _prepare_group_action("mute", user_id, duration_seconds)
 
 
 async def unmute_group_member(user_id) -> dict:
-    return _prepare_group_action("unmute", user_id)
+    return await _prepare_group_action("unmute", user_id)
 
 
 async def kick_group_member(user_id) -> dict:
-    return _prepare_group_action("kick", user_id)
+    return await _prepare_group_action("kick", user_id)
 
 
 async def ban_group_member(user_id) -> dict:
-    return _prepare_group_action("ban", user_id)
+    return await _prepare_group_action("ban", user_id)
 
 
 async def unban_group_member(user_id) -> dict:
-    return _prepare_group_action("unban", user_id)
+    return await _prepare_group_action("unban", user_id)
 
 
 # (self_id, file_id) -> {group_id, name, size}。仅用于「已在本群列举过」的文件做
@@ -858,7 +1046,10 @@ async def delete_qzone_message(tid: str) -> dict:
 # Skill 注册
 # ---------------------------------------------------------------------------
 def _json_result(result: dict) -> str:
-    return json.dumps(result, ensure_ascii=False)
+    body = json.dumps(result, ensure_ascii=False)
+    if result.get("status") == "uncertain":
+        return f"uncertain: {body}"
+    return body
 
 
 def _id_schema(description: str) -> dict:
@@ -971,8 +1162,9 @@ def register_management_skills(registry) -> list[str]:
         ),
         (
             "qq_group_mute",
-            "禁言当前白名单群的目标成员；返回一次性确认码，必须再由 "
-            "qq_group_confirm 确认后才执行。duration_seconds 为 1–2592000 秒。",
+            "禁言当前白名单群的目标成员；只签发一次性确认码并私聊发送给管理员，"
+            "需管理员本人在群内回复「确认群管理 <确认码>」后才执行，模型不能自行确认。"
+            "duration_seconds 为 1–2592000 秒。",
             {
                 "type": "object",
                 "properties": {
@@ -996,7 +1188,8 @@ def register_management_skills(registry) -> list[str]:
         ),
         (
             "qq_group_unmute",
-            "解除当前白名单群目标成员的禁言；需 qq_group_confirm 二次确认。",
+            "申请解除当前白名单群目标成员的禁言；只签发确认码，需管理员本人在群内"
+            "回复「确认群管理 <确认码>」后执行。",
             _target_user_schema("要解禁的群成员 QQ 号。"),
             False,
             "medium",
@@ -1004,7 +1197,8 @@ def register_management_skills(registry) -> list[str]:
         ),
         (
             "qq_group_kick",
-            "踢出当前白名单群的目标成员；需 qq_group_confirm 二次确认。",
+            "申请踢出当前白名单群的目标成员；只签发确认码，需管理员本人在群内"
+            "回复「确认群管理 <确认码>」后执行。",
             _target_user_schema("要踢出的群成员 QQ 号。"),
             False,
             "medium",
@@ -1012,7 +1206,8 @@ def register_management_skills(registry) -> list[str]:
         ),
         (
             "qq_group_ban",
-            "封禁当前白名单群的目标成员；需 qq_group_confirm 二次确认。",
+            "申请封禁当前白名单群的目标成员（OneBot 标准以最长 30 天禁言实现）；"
+            "只签发确认码，需管理员本人在群内回复「确认群管理 <确认码>」后执行。",
             _target_user_schema("要封禁的群成员 QQ 号。"),
             False,
             "medium",
@@ -1020,7 +1215,8 @@ def register_management_skills(registry) -> list[str]:
         ),
         (
             "qq_group_unban",
-            "解除当前白名单群目标成员的封禁；需 qq_group_confirm 二次确认。",
+            "申请解除当前白名单群目标成员的封禁/禁言；只签发确认码，需管理员本人在"
+            "群内回复「确认群管理 <确认码>」后执行。",
             _target_user_schema("要解封的群成员 QQ 号。"),
             False,
             "medium",
@@ -1028,15 +1224,15 @@ def register_management_skills(registry) -> list[str]:
         ),
         (
             "qq_group_confirm",
-            "执行刚取得的群管理一次性确认码（禁言/解禁/踢出/封禁/解封）；"
-            "确认码 180 秒内有效且只能使用一次，必须在同一群的同一轮操作。",
+            "模型工具不能执行群管理确认；调用只会被拒绝。群管理动作必须由管理员本人"
+            "持有私聊收到的确认码，在同一群里回复「确认群管理 <确认码>」触发。",
             {
                 "type": "object",
                 "properties": {
                     "confirmation_code": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "群管理工具返回的 confirmation_code，原样提交。",
+                        "description": "模型无权确认；管理员应直接在群内回复确认码。",
                     },
                 },
                 "required": ["confirmation_code"],
@@ -1179,6 +1375,7 @@ def register_management_skills(registry) -> list[str]:
             min_level=min_level,
         )(handler)
         names.append(name)
+    _ensure_group_confirm_matcher()
     return names
 
 
@@ -1191,6 +1388,7 @@ __all__ = [
     "delete_qzone_message",
     "download_group_file",
     "get_group_file",
+    "handle_group_confirm_event",
     "kick_group_member",
     "list_group_files",
     "mute_group_member",

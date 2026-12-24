@@ -627,16 +627,17 @@ def _cache_usage(usage: dict) -> tuple[int, int, int]:
     if isinstance(details, dict) and "cached_tokens" in details:
         read = _token_count(details.get("cached_tokens"))
         reported = True
-    if "cache_read_input_tokens" in usage:
+    anthropic_cache = (
+        "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage
+    )
+    if anthropic_cache:
         read = _token_count(usage.get("cache_read_input_tokens"))
         write = _token_count(usage.get("cache_creation_input_tokens"))
         reported = True
     if not reported:
         return 0, 0, 0
     prompt = _token_count(usage.get("prompt_tokens") or usage.get("input_tokens"))
-    input_tokens = (
-        prompt + read + write if "cache_read_input_tokens" in usage else prompt
-    )
+    input_tokens = prompt + read + write if anthropic_cache else prompt
     return min(read, input_tokens), write, input_tokens
 
 

@@ -260,6 +260,22 @@ class TestUsageHooks:
         assert day["cache_input_tokens"] == 110
         assert day["cache_reported_requests"] == 1
 
+    def test_anthropic_cache_creation_only_is_reported(self, tmp_path, monkeypatch):
+        usage = {
+            "input_tokens": 40,
+            "output_tokens": 5,
+            "cache_creation_input_tokens": 10,
+        }
+        assert budget_mod._cache_usage(usage) == (0, 10, 50)
+        monkeypatch.setattr(budget_mod, "_default", CostBudget(root=tmp_path))
+        budget_mod.record_chat_usage(usage, model="claude")
+        day = budget_mod._default.today()
+        assert day["prompt"] == 40
+        assert day["cache_read_tokens"] == 0
+        assert day["cache_write_tokens"] == 10
+        assert day["cache_input_tokens"] == 50
+        assert day["cache_reported_requests"] == 1
+
     def test_cache_stats_persist_and_old_ledger_defaults_to_unknown(self, tmp_path):
         b = CostBudget(root=tmp_path)
         b.record(
