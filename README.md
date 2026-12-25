@@ -7,7 +7,7 @@
 
 **YunBot 是一款可部署在云服务器或自部署服务器上的 QQ 智能体**，围绕自然聊天、长期记忆与服务器运维构建。
 名字里的 **Yun 取自“云”**：既强调云端部署，也强调你可以把它放在自己的服务器上自部署，数据与配置由自己掌握。
-它通过 OneBot v11 协议端接入 QQ，LLM 走 OpenAI 兼容接口（从 `.env` 读取，**不绑死任何供应商**）；核心 `agentcore` 与平台解耦，
+它通过 OneBot v11 协议端接入 QQ，LLM 走 OpenAI 兼容接口（从 `.env` 读取，可同时配置多个 provider）；核心 `agentcore` 与平台解耦，
 插件层只做协议适配，可单测、可替换。
 
 **核心能力**
@@ -23,7 +23,7 @@
 
 | 文档 | 内容 |
 |---|---|
-| [docs/configuration.md](docs/configuration.md) | 配置项详解：LLM（不绑死供应商）/ OneBot 反向 WS / 数据库 / 成本预算 |
+| [docs/configuration.md](docs/configuration.md) | 配置项详解：LLM / OneBot 反向 WS / 数据库 / 成本预算 |
 | [docs/features-messaging.md](docs/features-messaging.md) | 消息路由与唤醒词、防抖合并、群聊上下文、图片识别与引用/转发解析、长回复分层投递 |
 | [docs/features-memory-and-kb.md](docs/features-memory-and-kb.md) | 长期记忆、历史裁剪与滚动摘要、对话时间线、公共知识库（RAG）、MediaWiki 直查 |
 | [docs/features-community.md](docs/features-community.md) | 群发言榜与词云、群消息原文归档、定时提醒、定时内容推送、主动联系 |
@@ -233,7 +233,7 @@ B 步的 `os.execve` 只带启动时抓的出生环境快照，不会重读文�
 
 | 配置项 | 必配原因 |
 |---|---|
-| `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | 对话与判定的模型端点（OpenAI 兼容，不绑死供应商）；多 provider 配置（`data/llm-providers.json`，OpenAI / Anthropic 双协议，web 可配 key 但只写不回显）+ `/model` 运行期切主。**这三键只在首次启动当种子**：`data/llm-providers.json` 生成后以它为准，改 `.env` 不再生效（启动会告警；换模型走 web「模型」标签或 `/model`，要用 `.env` 覆盖则备份并删掉那个文件后重启） |
+| `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | 对话与判定的模型端点（OpenAI 兼容）；多 provider 配置（`data/llm-providers.json`，OpenAI / Anthropic / Gemini / Ollama 四种协议，web 可配 key 但只写不回显、添加时可直接拉取端点的模型列表）+ `/model` 运行期切主。**这三键只在首次启动当种子**：`data/llm-providers.json` 生成后以它为准，改 `.env` 不再生效（启动会告警；换模型走 web「模型」标签或 `/model`，要用 `.env` 覆盖则备份并删掉那个文件后重启） |
 | `DATABASE_URL` | PostgreSQL + pgvector；留空 = 内存模式（重启清零，仅适合试跑） |
 | `SUPERUSERS` / `ALLOWED_GROUPS` | `SUPERUSERS` 是管理权限身份；`ALLOWED_GROUPS` 是群白名单。superuser 私聊可用且不受群白名单限制，群内只允许白名单群；普通群成员在白名单群内可进入 agent，默认仅可用 public low 只读技能与 low 只读 QQ 命令（显式允许普通群员的 `render_text_image`、`render_pivot_image` 除外）。普通用户私聊、非白名单群仍不可用，黑名单静默。**留空 = 无**（fail-closed：管理面/群聊不可用），详见[工具与权限](docs/features-skills.md) |
 | `ONEBOT_V11_ACCESS_TOKEN` | 协议端启用鉴权时必填 |
@@ -322,7 +322,7 @@ B 步的 `os.execve` 只带启动时抓的出生环境快照，不会重读文�
 ```text
 yunbot/
 ├─ agentcore/              # 纯 Python 包，不依赖 NoneBot
-│  ├─ llm/                 # LLM 客户端（供应商无关）
+│  ├─ llm/                 # LLM 客户端（多协议：OpenAI / Anthropic / Gemini / Ollama）
 │  ├─ embedding/           # Embedding 客户端（OpenAI 兼容 / 本地降级）
 │  ├─ loop/                # tool-loop 引擎
 │  ├─ personas/            # 人格系统（md 定义 + manager）

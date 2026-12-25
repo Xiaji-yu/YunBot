@@ -458,6 +458,7 @@ async def build_settings(settings_rev: Callable[[str], str]) -> dict:
     # LLM 线路：model_status 只含模型名与线路类型，不含 api_key/base_url
     # （其 docstring 明文约定，返回值会经模型转述给用户）——设置页直接复用
     try:
+        from agentcore.llm.protocols import PROTOCOLS as _LLM_PROTOCOLS
         from agentcore.skills.registry import get_shared_llm_client
 
         client = get_shared_llm_client()
@@ -466,6 +467,11 @@ async def build_settings(settings_rev: Callable[[str], str]) -> dict:
             **(client.model_status() or {}),
             # 完整 endpoint 只在这里（鉴权 web 面）出现；model_status/skill 不含
             "providers": (client.provider_status() or {}).get("providers", []),
+            # 协议下拉由后端注册表渲染：新增协议不用改前端（与 search formats 同范式）
+            "protocols": [
+                {"value": name, "label": label}
+                for name, label in _LLM_PROTOCOLS.items()
+            ],
         }
     except Exception as e:
         out["llm"] = None

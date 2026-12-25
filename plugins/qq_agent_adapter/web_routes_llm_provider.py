@@ -69,6 +69,74 @@ def mount(app, _auth, ctx) -> None:
             )
             return JSONResponse({"ok": not detail, "detail": detail})
 
+        if action == "models":
+            # 拉上游模型列表（只读、不写配置，故不需要两段确认）。端点/协议/key
+            # 可来自表单（新增 provider 还没保存），也可来自已存 provider（编辑时
+            # 用服务端 key，不回显）。响应只含白名单过滤后的模型 ID。
+            raw = payload.get("provider")
+            raw = raw if isinstance(raw, dict) else {}
+            pid = str(payload.get("id") or raw.get("id") or "").strip().lower()
+            existing = cfg.by_id(pid) if pid else None
+            if pid and existing is None:
+                raise HTTPException(status_code=404, detail="provider_not_found")
+            endpoint = str(
+                raw.get("endpoint")
+                or raw.get("base_url")
+                or (existing.base_url if existing else "")
+            ).strip()
+            protocol = (
+                str(raw.get("protocol") or (existing.protocol if existing else ""))
+                .strip()
+                .lower()
+            )
+            api_key = str(raw.get("api_key") or "").strip()
+            if existing is not None:
+                # H2 同口径：改端点/协议却没给新 key = 把已存 key 发到新端点。
+                if (
+                    endpoint.rstrip("/") != existing.base_url
+                    or protocol != existing.protocol
+                ) and not api_key:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="provider_key_required_for_endpoint_change",
+                    )
+                if not api_key:
+                    api_key = existing.api_key
+            if not endpoint:
+                raise HTTPException(status_code=422, detail="endpoint_required")
+            try:
+                probe = ps.validate_provider(
+                    {
+                        "id": pid or "models-probe",
+                        "name": "models-probe",
+                        "protocol": protocol,
+                        "base_url": endpoint,
+                        "model": "models-probe",
+                        "api_key": api_key,
+                    }
+                )
+            except ps.ProviderConfigError as e:
+                raise HTTPException(status_code=422, detail=str(e)) from e
+
+            from agentcore.diagnostics import record as _record
+            from agentcore.llm.model_list import ModelListError, fetch_model_ids
+
+            models: list[str] = []
+            detail = ""
+            try:
+                models = await fetch_model_ids(probe)
+            except ModelListError as e:
+                detail = str(e)
+            # 把凭据发到 provider 端点：留审计（不含 key、不含上游响应体）。
+            _record(
+                "config_write",
+                key="llm:models",
+                new=f"{probe.protocol}:{probe.public()['endpoint_host']}",
+                mode="llm-provider-models",
+                source_ip=request.client.host if request.client else "",
+            )
+            return JSONResponse({"ok": not detail, "models": models, "detail": detail})
+
         # ---- 先算出待确认的规范值（HMAC 绑定）----
         if action == "save":
             raw = payload.get("provider")

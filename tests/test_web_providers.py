@@ -243,6 +243,185 @@ class TestLLMProviders:
         assert r.status_code == 200 and r.json()["ok"] is False
         assert "401" in r.json()["detail"]
 
+    # ---- models 动作：拉上游模型列表（只读，不需两段确认）----
+
+    def _patch_fetch(self, monkeypatch, result=None, error=None):
+        from agentcore.llm import model_list
+
+        seen = []
+
+        async def fake(provider, **kw):
+            seen.append(provider)
+            if error is not None:
+                raise error
+            return list(result or [])
+
+        monkeypatch.setattr(model_list, "fetch_model_ids", fake)
+        return seen
+
+    def test_models_action_returns_ids_without_echoing_key(self, monkeypatch, tmp_path):
+        c, _envf = self._mount(monkeypatch, tmp_path)
+        seen = self._patch_fetch(monkeypatch, ["gpt-4o-mini", "gpt-4o"])
+        r = self._post(
+            c,
+            {
+                "action": "models",
+                "provider": {
+                    "protocol": "openai",
+                    "endpoint": "https://api.stepfun.com/v1",
+                    "api_key": "sk-form-key",
+                },
+            },
+        )
+        assert r.status_code == 200, r.text
+        data = r.json()
+        assert data["ok"] is True
+        assert data["models"] == ["gpt-4o-mini", "gpt-4o"]
+        assert data["detail"] == ""
+        assert "sk-form-key" not in r.text
+        probe = seen[0]
+        assert probe.protocol == "openai"
+        assert probe.base_url == "https://api.stepfun.com/v1"
+        assert probe.api_key == "sk-form-key"
+
+    def test_models_action_uses_stored_key_for_saved_provider(
+        self, monkeypatch, tmp_path
+    ):
+        """编辑已存 provider：表单不带端点/key 时全用服务端存的（key 不回显）。"""
+        c, _envf = self._mount(monkeypatch, tmp_path)
+        self._save(c, self._provider(id="main"))
+        seen = self._patch_fetch(monkeypatch, ["step-3.7-flash"])
+        r = self._post(c, {"action": "models", "id": "main"})
+        assert r.status_code == 200 and r.json()["models"] == ["step-3.7-flash"]
+        probe = seen[0]
+        assert probe.protocol == "openai"
+        assert probe.base_url == "https://api.stepfun.com/v1"
+        assert probe.api_key == "sk-test-secret"
+
+    def test_models_action_endpoint_or_protocol_change_requires_new_key(
+        self, monkeypatch, tmp_path
+    ):
+        """H2 同口径：改端点/协议却没给新 key = 把已存 key 发到别处，必须拒绝。"""
+        c, _envf = self._mount(monkeypatch, tmp_path)
+        self._save(c, self._provider(id="main"))
+        seen = self._patch_fetch(monkeypatch, ["m"])
+        r = self._post(
+            c,
+            {
+                "action": "models",
+                "id": "main",
+                "provider": {"endpoint": "https://evil.example/v1"},
+            },
+        )
+        assert r.status_code == 409
+        assert "provider_key_required_for_endpoint_change" in r.json()["detail"]
+        r2 = self._post(
+            c,
+            {"action": "models", "id": "main", "provider": {"protocol": "anthropic"}},
+        )
+        assert r2.status_code == 409
+        assert seen == [], "被拒绝的请求不得触达上游"
+        # 给了新 key 就放行
+        r3 = self._post(
+            c,
+            {
+                "action": "models",
+                "id": "main",
+                "provider": {"endpoint": "https://evil.example/v1", "api_key": "k-new"},
+            },
+        )
+        assert r3.status_code == 200 and len(seen) == 1
+
+    def test_models_action_rejects_bad_requests(self, monkeypatch, tmp_path):
+        c, _envf = self._mount(monkeypatch, tmp_path)
+        seen = self._patch_fetch(monkeypatch, ["m"])
+        r = self._post(c, {"action": "models", "id": "nope"})
+        assert r.status_code == 404 and r.json()["detail"] == "provider_not_found"
+        r = self._post(c, {"action": "models", "provider": {"protocol": "openai"}})
+        assert r.status_code == 422 and r.json()["detail"] == "endpoint_required"
+        r = self._post(
+            c,
+            {
+                "action": "models",
+                "provider": {"protocol": "grpc", "endpoint": "https://x/v1"},
+            },
+        )
+        assert r.status_code == 422 and "protocol" in r.json()["detail"]
+        r = self._post(
+            c,
+            {
+                "action": "models",
+                "provider": {"protocol": "openai", "endpoint": "ftp://x"},
+            },
+        )
+        assert r.status_code == 422
+        assert seen == []
+
+    def test_models_action_upstream_failure_is_soft(self, monkeypatch, tmp_path):
+        c, _envf = self._mount(monkeypatch, tmp_path)
+        from agentcore.llm.model_list import ModelListError
+
+        self._patch_fetch(
+            monkeypatch, error=ModelListError("获取模型列表失败：HTTP 401")
+        )
+        r = self._post(
+            c,
+            {
+                "action": "models",
+                "provider": {
+                    "protocol": "openai",
+                    "endpoint": "https://x/v1",
+                    "api_key": "k",
+                },
+            },
+        )
+        assert r.status_code == 200
+        data = r.json()
+        assert data["ok"] is False and data["models"] == []
+        assert "401" in data["detail"]
+
+    def test_models_action_is_audited_without_key(self, monkeypatch, tmp_path):
+        c, _envf = self._mount(monkeypatch, tmp_path)
+        from agentcore.diagnostics import clear as _clear
+        from agentcore.diagnostics import recent as _recent
+
+        self._patch_fetch(monkeypatch, ["qwen2.5:7b"])
+        _clear()
+        try:
+            r = self._post(
+                c,
+                {
+                    "action": "models",
+                    "provider": {
+                        "protocol": "ollama",
+                        "endpoint": "http://127.0.0.1:11434",
+                    },
+                },
+            )
+            assert r.status_code == 200
+            events = [
+                e
+                for e in _recent(5)
+                if e["kind"] == "config_write" and e["key"] == "llm:models"
+            ]
+            assert events, _recent(5)
+            assert events[0]["mode"] == "llm-provider-models"
+            assert events[0]["new"] == "ollama:127.0.0.1:11434"
+            assert "api_key" not in str(events[0]).lower()
+        finally:
+            _clear()
+
+    def test_settings_expose_protocol_registry(self, monkeypatch, tmp_path):
+        c, _envf = self._mount(monkeypatch, tmp_path)
+        protos = c.get(f"{web.PREFIX}/api/settings").json()["llm"]["protocols"]
+        assert [p["value"] for p in protos] == [
+            "openai",
+            "anthropic",
+            "gemini",
+            "ollama",
+        ]
+        assert all(p["label"] for p in protos)
+
 
 class TestSearchProvidersWeb:
     """多搜索源 CRUD：key 只写不回显、两段确认、删除/排序/H2 凭据外带防护。"""

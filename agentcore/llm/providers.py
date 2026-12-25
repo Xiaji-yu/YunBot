@@ -28,12 +28,14 @@ from urllib.parse import urlsplit
 
 from agentcore.boolenv import env_flag
 
+# 协议白名单与 web 协议下拉共用 protocols 的有序注册表：新增协议只改那一处。
+from agentcore.llm.protocols import PROTOCOLS as _PROTOCOLS
+
 logger = logging.getLogger(__name__)
 
 FILE_ENV = "AGENT_LLM_PROVIDERS_FILE"
 _DEFAULT_PATH = "data/llm-providers.json"
 _BACKUP_KEEP = 10
-_PROTOCOLS = {"openai", "anthropic"}
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
 

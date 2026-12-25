@@ -16,7 +16,7 @@
 
 | 配置项 | 说明 |
 |---|---|
-| `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | OpenAI 兼容端点与模型（不绑死供应商） |
+| `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | OpenAI 兼容端点与模型（`.env` 种子；多 provider 的协议在 web 面按 provider 选） |
 | `DATABASE_URL` | PostgreSQL + pgvector；留空 = 内存模式（重启清零，仅适合试跑） |
 | `SUPERUSERS` / `ALLOWED_GROUPS` | 管理员与允许响应的群；**留空 = 无**（fail-closed：管理面/群聊不可用） |
 | `ONEBOT_V11_ACCESS_TOKEN` | 协议端启用鉴权时必填 |
@@ -35,7 +35,7 @@
 | 运维与预算 | `AGENT_LOG_*` · `AGENT_ARCHIVE_*` · `AGENT_BACKUP_*` · `AGENT_BUDGET_*` · `AGENT_SHUTDOWN_FLUSH_TIMEOUT` | [operations.md](operations.md) |
 
 > `.env.example` 是**唯一事实源**：每个键一行注释、给出默认值与「值内出现 `#` 需加引号」的写法约定。
-## LLM（从 .env 读取，不绑死供应商）｜**必配**
+## LLM（从 .env 读取）｜**必配**
 
 ```env
 LLM_BASE_URL=https://api.stepfun.com/v1
@@ -44,7 +44,7 @@ LLM_MODEL=step-1-flash   # 代码内置默认；部署模板值见 .env.example�
 LLM_TEMPERATURE=0.7
 LLM_MAX_TOKENS=
 
-# 多 provider 配置文件（独立 JSON，0600；支持 openai / anthropic 两种协议）
+# 多 provider 配置文件（独立 JSON，0600；支持 openai / anthropic / gemini / ollama 四种协议）
 # 留空 = data/llm-providers.json；首次启动从下面的旧键自动迁移
 AGENT_LLM_PROVIDERS_FILE=
 
@@ -97,7 +97,7 @@ reasoning 上并返回空 content（issue #137）；推理模型建议显式设�
 
 **多 provider**：聊天模型配置在 `data/llm-providers.json`（见
 [features-interaction.md](features-interaction.md#运行期切换模型多-provider)），
-支持 OpenAI Chat 与 Anthropic Messages 两种协议。`LLM_MODEL(S)` 与
+支持 OpenAI Chat、Anthropic Messages、Google Gemini 与 Ollama 原生四种协议。`LLM_MODEL(S)` 与
 `LLM_FALLBACK_*` 只用于首次启动的自动迁移（legacy）：迁移后 `LLM_MODEL` /
 `LLM_FALLBACK_MODEL` 在设置页标为"已迁移"，**仍可写入**（2026-12-11 起不再返回 409
 `legacy_model_key`；确认框提示"此处等同直接改 .env，模型页仍是首选"），
