@@ -238,8 +238,8 @@ class AccessPolicy:
             # 只有可信权限身份可把它当作群上下文，避免伪用户绕过准入。
             group_allowed = is_superuser
         else:
-            group_allowed = str(group_id) in self.allowed_groups and platforms_match(
-                identity, str(group_id)
+            group_allowed = str(group_id) in self.allowed_groups and (
+                identity.startswith("cron:") or platforms_match(identity, str(group_id))
             )
         # superuser 私聊不受群白名单限制；普通成员（QQ 数字身份或规范化
         # feishu:<open_id>）只在与自己平台匹配的 ALLOWED_GROUPS 群内获得
