@@ -124,6 +124,7 @@ def register_cron_skills(
             "required": ["when", "task"],
         },
         permission="superuser",
+        platforms=frozenset({"qq"}),
         sessions="all",
         min_level="medium",
     )
@@ -260,6 +261,7 @@ def register_cron_skills(
         "列出当前所有的定时自主任务（agent_turn jobs）。",
         {"type": "object", "properties": {}},
         permission="superuser",
+        platforms=frozenset({"qq"}),
         sessions="all",
         read_only=True,
         min_level="low",
@@ -336,6 +338,7 @@ def register_cron_skills(
             "required": ["job_id"],
         },
         permission="superuser",
+        platforms=frozenset({"qq"}),
         sessions="all",
         min_level="medium",
     )
@@ -421,6 +424,7 @@ def register_cron_skills(
             "required": ["job_id"],
         },
         permission="superuser",
+        platforms=frozenset({"qq"}),
         sessions="all",
         min_level="medium",
     )

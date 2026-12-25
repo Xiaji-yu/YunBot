@@ -14,6 +14,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+from agentcore.platform_ids import load_feishu_superusers
+
 # 权限身份（AC-cron-trusted）：cron trusted 轮次以 job owner 作权限身份，
 # 但数据身份仍是 ``cron:<job_id>`` 伪用户。registry 的可见性/execute 判定
 # 用 perm_user_id 已经覆盖，但 handler 内的 ``is_superuser(user_id)`` 二次
@@ -43,16 +45,21 @@ def workspace_root() -> Path:
 
 
 def load_superusers() -> set[str]:
+    """返回 QQ 超管（SUPERUSERS）与规范化飞书超管（FEISHU_SUPERUSERS）的并集。"""
+    users = load_feishu_superusers()
     raw = (os.getenv("SUPERUSERS") or "").strip()
     if not raw:
-        return set()
+        return users
     if raw.startswith("["):
         try:
             data = json.loads(raw)
-            return {str(x) for x in data} if isinstance(data, list) else set()
+            if isinstance(data, list):
+                users |= {str(x) for x in data}
         except Exception:
-            return set()
-    return {x.strip() for x in raw.split(",") if x.strip()}
+            pass
+        return users
+    users |= {x.strip() for x in raw.split(",") if x.strip()}
+    return users
 
 
 def is_superuser(user_id: str) -> bool:

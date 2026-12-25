@@ -85,9 +85,15 @@ driver.register_adapter(OneBotV11Adapter)
 
 @driver.on_shutdown
 async def _close_agent():
-    # H5：flush 必须早于 memory.aclose()——NoneBot 停机钩子按注册顺序逆序执行，
-    # 顺序不能依赖注册先后，故统一交给 lifecycle.shutdown_agent 固定
-    # （插件侧钩子做同样收尾，两者幂等）。
+    # 与平台插件共享同一幂等停机入口（运行时存在时由它统一编排 QQ+飞书
+    # quiesce / scheduler / 双防抖 / memory / extra closers）；运行时未构建
+    # （启动失败等）则保留原有兜底收尾，不因钩子顺序丢消息。
+    runtime = getattr(driver, "_agent_runtime", None)
+    if runtime is not None:
+        from plugins.agent_runtime.runtime import shutdown_runtime
+
+        await shutdown_runtime(driver)
+        return
     from plugins.qq_agent_adapter.lifecycle import shutdown_agent
 
     deb = None

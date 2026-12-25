@@ -112,6 +112,16 @@ class TestACL:
     def test_private_without_group_attr_superuser_allowed(self):
         assert self.acl.is_allowed(FakePrivateNoGroupAttr(111)) is True
 
+    def test_cross_platform_identities_are_rejected(self):
+        self.configure(
+            superusers={"111", "feishu:ou_su"},
+            allowed_groups={"333", "feishu-group:oc_ok"},
+        )
+        assert self.acl.is_allowed(FakePrivateEvent("feishu:ou_su")) is False
+        assert self.acl.is_allowed(FakeGroupEvent(111, "feishu-group:oc_ok")) is False
+        assert self.acl.is_allowed(FakeGroupEvent(999, "feishu-group:oc_ok")) is False
+        assert self.acl.group_allowed("feishu-group:oc_ok") is False
+
 
 class TestStrictAllowed:
     """戳一戳等「会暴露本机信息」入口的判据：superuser **且** 群在白名单里。
@@ -148,6 +158,17 @@ class TestStrictAllowed:
     def test_empty_allowed_groups_denies_group(self):
         self.configure(allowed_groups=set())
         assert self.acl.is_strict_allowed(FakeGroupEvent(111, 333)) is False
+
+    def test_cross_platform_identities_are_rejected(self):
+        self.configure(
+            superusers={"111", "feishu:ou_su"},
+            allowed_groups={"333", "feishu-group:oc_ok"},
+        )
+        assert self.acl.is_strict_allowed(FakePrivateEvent("feishu:ou_su")) is False
+        assert (
+            self.acl.is_strict_allowed(FakeGroupEvent(111, "feishu-group:oc_ok"))
+            is False
+        )
 
 
 class TestBlockedUsers:

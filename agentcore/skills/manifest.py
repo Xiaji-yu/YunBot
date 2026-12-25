@@ -28,6 +28,8 @@ class SkillManifest:
     guest: bool = False
     # 最低权限级别（仅调节 superuser 的能力上限）；缺省 low 兼容旧 YAML。
     min_level: str = "low"
+    # 平台能力声明：None=全平台通用；依赖 QQ/OneBot 的技能显式标 ("qq",)。
+    platforms: frozenset[str] | None = None
 
     def __post_init__(self):
         self.validate()
@@ -47,6 +49,11 @@ class SkillManifest:
             raise ValueError("Skill guest must be boolean")
         if not isinstance(self.parameters, list):
             raise ValueError("Skill parameters must be a list")
+        if self.platforms is not None:
+            if not isinstance(self.platforms, frozenset):
+                raise ValueError("Skill platforms must be a frozenset or None")
+            if any(not isinstance(p, str) or not p.strip() for p in self.platforms):
+                raise ValueError("Skill platforms entries must be non-empty strings")
         seen: set[str] = set()
         for param in self.parameters:
             if not isinstance(param, dict):
@@ -78,6 +85,18 @@ class SkillManifest:
         guest = raw_guest if isinstance(raw_guest, bool) else parse_bool(raw_guest)
         if guest is None:
             raise ValueError("Skill guest must be boolean")
+        raw_platforms = data.get("platforms")
+        platforms: frozenset[str] | None = None
+        if raw_platforms is not None:
+            if isinstance(raw_platforms, str):
+                raw_platforms = [p.strip() for p in raw_platforms.split(",")]
+            if not isinstance(raw_platforms, list):
+                raise ValueError("Skill platforms must be a list or comma string")
+            platforms = frozenset(
+                str(p).strip().lower() for p in raw_platforms if str(p).strip()
+            )
+            if not platforms:
+                raise ValueError("Skill platforms must not be empty")
         manifest = cls(
             name=str(data.get("name", "")).strip(),
             description=str(data.get("description", "")).strip(),
@@ -87,6 +106,7 @@ class SkillManifest:
             permission=str(data.get("permission", "public")).strip(),
             guest=guest,
             min_level=str(data.get("min_level", "low")).strip().lower(),
+            platforms=platforms,
         )
         manifest.validate()
         return manifest
@@ -102,6 +122,11 @@ class SkillManifest:
                 "permission": self.permission,
                 "guest": self.guest,
                 "min_level": self.min_level,
+                **(
+                    {"platforms": sorted(self.platforms)}
+                    if self.platforms is not None
+                    else {}
+                ),
             },
             allow_unicode=True,
             sort_keys=False,

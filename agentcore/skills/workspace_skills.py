@@ -250,6 +250,7 @@ def register_workspace_skills(registry: SkillRegistry) -> None:
             "required": ["path"],
         },
         permission="superuser",
+        platforms=frozenset({"qq"}),
     )
     async def send_workspace_file_skill(
         path: str,

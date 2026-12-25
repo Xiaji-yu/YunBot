@@ -1371,6 +1371,7 @@ def register_management_skills(registry) -> list[str]:
             description,
             params_schema,
             permission="superuser",
+            platforms=frozenset({"qq"}),
             read_only=read_only,
             min_level=min_level,
         )(handler)

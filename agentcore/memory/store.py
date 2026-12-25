@@ -697,6 +697,9 @@ class InMemoryMemoryStore(BaseMemoryStore):
 
     def __init__(self):
         self.sessions: dict[str, str] = {}
+        # 显式记录 session_id → (user_id, group_id)：含冒号的跨平台身份
+        # （feishu:<open_id> / feishu-group:<chat_id>）不能从旧 key 字符串安全反解析。
+        self._session_identities: dict[str, tuple[str, str | None]] = {}
         self.messages: dict[str, list[dict]] = {}
         self.facts: dict[str, list[dict]] = {}
         self._fact_seq: int = 0
@@ -772,15 +775,37 @@ class InMemoryMemoryStore(BaseMemoryStore):
         if key not in self.sessions:
             self.sessions[key] = str(self._next_id)
             self._next_id += 1
-        return self.sessions[key]
+        sid = self.sessions[key]
+        self._session_identities[sid] = (
+            str(user_id),
+            None if not group_id else str(group_id),
+        )
+        return sid
 
     async def get_session_identity(self, session_id: str) -> tuple[str, str | None]:
-        for key, sid in self.sessions.items():
-            if sid == str(session_id):
-                if key.startswith("p:"):
-                    return key[2:], None
-                _, grp, uid = key.split(":", 2)
-                return uid, grp
+        sid = str(session_id)
+        explicit = self._session_identities.get(sid)
+        if explicit is not None:
+            return explicit
+        for key, value in self.sessions.items():
+            if value != sid:
+                continue
+            # 仅兼容修复前未登记映射的旧 QQ 会话（裸 ASCII 数字）；
+            # 不猜测含冒号的跨平台身份，避免返回被拆坏的 user/group。
+            if key.startswith("p:"):
+                uid = key[2:]
+                return (uid, None) if uid.isascii() and uid.isdigit() else ("", None)
+            parts = key.split(":", 2)
+            if (
+                len(parts) == 3
+                and parts[0] == "g"
+                and parts[1].isascii()
+                and parts[1].isdigit()
+                and parts[2].isascii()
+                and parts[2].isdigit()
+            ):
+                return parts[2], parts[1]
+            return "", None
         return "", None
 
     # ---------- A2 滚动摘要（内存实现） ----------

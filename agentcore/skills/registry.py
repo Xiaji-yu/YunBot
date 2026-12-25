@@ -34,6 +34,16 @@ def _group_extra_skills() -> set[str]:
 Handler = Callable[..., Awaitable[Any]]
 
 
+def _normalize_platforms(value: Any) -> frozenset[str] | None:
+    """None = 全平台通用；其余归一为非空字符串集合（空集合 = 全平台禁用）。"""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        parts = [p.strip().lower() for p in value.split(",") if p.strip()]
+        return frozenset(parts)
+    return frozenset(str(p).strip().lower() for p in value if str(p).strip())
+
+
 class Skill:
     def __init__(
         self,
@@ -48,6 +58,7 @@ class Skill:
         min_level: str = "low",
         low_readonly: bool = False,
         group_member_allowed: bool = False,
+        platforms: frozenset[str] | None = None,
     ):
         if min_level not in LEVELS:
             raise ValueError(f"未知级别：{min_level!r}（合法：{sorted(LEVELS)})")
@@ -72,6 +83,9 @@ class Skill:
         # 显式允许白名单群内的普通数字成员使用（保持 read_only 语义不变，
         # 仅用于代码注册的 public low 工具；默认 False，fail-closed）。
         self.group_member_allowed = group_member_allowed
+        # 平台能力声明：None = 所有平台通用；非 None 时只对列出的平台暴露/可执行。
+        # 依赖 OneBot/QQ 投递/文件或图片发送等的技能必须显式标 {"qq"}。
+        self.platforms = _normalize_platforms(platforms)
         # 最低权限级别：schema 披露与 execute 使用同一门禁。
         self.min_level = min_level
 
@@ -106,6 +120,7 @@ class SkillRegistry:
         min_level: str = "low",
         low_readonly: bool = False,
         group_member_allowed: bool = False,
+        platforms: frozenset[str] | None = None,
     ):
         if min_level not in LEVELS:
             raise ValueError(f"未知级别：{min_level!r}（合法：{sorted(LEVELS)})")
@@ -131,6 +146,7 @@ class SkillRegistry:
                 min_level,
                 low_readonly=low_readonly,
                 group_member_allowed=group_member_allowed,
+                platforms=platforms,
             )
             return handler
 
@@ -178,17 +194,23 @@ class SkillRegistry:
         user_id: str | None = None,
         group_id: str | None = None,
         perm_user_id: str | None = None,
+        *,
+        platform: str | None = "qq",
     ) -> list[dict]:
         """按可见性过滤技能 schema。
 
         ``perm_user_id``：权限身份（AC-cron-trusted，cron trusted 轮次传
         owner）——只影响谁看得到/调得动；数据身份仍用 user_id。
+        ``platform``：平台能力过滤；缺省 ``"qq"`` 兼容既有调用方。
         """
         self._warn_unknown_extras()
+        effective_platform = platform or "qq"
         return [
             s.to_openai_schema()
             for s in self.skills.values()
-            if self._is_allowed(s, perm_user_id or user_id, group_id)
+            if self._is_allowed(
+                s, perm_user_id or user_id, group_id, platform=effective_platform
+            )
         ]
 
     def _handler_level_override(
@@ -228,6 +250,7 @@ class SkillRegistry:
         delivery_group_id: str | None = None,
         delivery_targets: list[str] | None = None,
         perm_user_id: str | None = None,
+        platform: str | None = "qq",
         **kwargs,
     ) -> str:
         self._warn_unknown_extras()
@@ -236,7 +259,13 @@ class SkillRegistry:
             return f"Error: unknown skill {name}"
         # perm_user_id：权限身份（cron trusted 轮次 = owner）；数据身份仍是
         # user_id（handler 收到的还是它，投递走 delivery_*）。
-        if not self._is_allowed(skill, perm_user_id or user_id, group_id):
+        effective_platform = platform or "qq"
+        if not self._is_allowed(
+            skill,
+            perm_user_id or user_id,
+            group_id,
+            platform=effective_platform,
+        ):
             # 拒绝与 unknown 同文案（「直接忽略」语义）：对无权限者不确认
             # 该技能的存在——schema 未过滤到的幻觉调用得不到任何探针信息。
             # 只在 execute 拒绝时留 WARNING（含会话键）：get_schemas 每轮
@@ -322,11 +351,13 @@ class SkillRegistry:
         skill_name: str,
         user_id: str | None,
         group_id: str | None,
+        *,
+        platform: str | None = "qq",
     ) -> bool:
         skill = self.skills.get(skill_name)
         if not skill:
             return False
-        return self._is_allowed(skill, user_id, group_id)
+        return self._is_allowed(skill, user_id, group_id, platform=(platform or "qq"))
 
     def _warn_unknown_extras(self) -> None:
         for name in _group_extra_skills() - set(self.skills):
@@ -370,12 +401,21 @@ class SkillRegistry:
             return True
         return self._is_group_extra(skill)
 
+    def _platform_allowed(self, skill: Skill, platform: str) -> bool:
+        if skill.platforms is None:
+            return True
+        return platform in skill.platforms
+
     def _is_allowed(
         self,
         skill: Skill,
         user_id: str | None,
         group_id: str | None,
+        *,
+        platform: str = "qq",
     ) -> bool:
+        if not self._platform_allowed(skill, platform):
+            return False
         group_extra = self._is_group_extra(skill)
         if self.permission_checker:
             # 完整 policy 负责 sessions：superuser 的 high 只读 private 是
@@ -408,7 +448,13 @@ class SkillRegistry:
             group_member_allowed=skill.group_member_allowed,
         )
 
-    def install(self, manifest: Any, handler: Handler | None = None) -> None:
+    def install(
+        self,
+        manifest: Any,
+        handler: Handler | None = None,
+        *,
+        platforms: frozenset[str] | None = None,
+    ) -> None:
         """动态安装 skill：若未提供 handler，则安装为 prompt skill。
 
         tool 型 manifest **必须**携带 handler：旧实现会把它静默包装成 prompt
@@ -455,6 +501,9 @@ class SkillRegistry:
         # 没有这层映射，YAML 里写 guest: true 会静默无效——安装面的群聊
         # 准入必须有一个真实的落点。
         guest_open = bool(getattr(manifest, "guest", False))
+        effective_platforms = (
+            platforms if platforms is not None else getattr(manifest, "platforms", None)
+        )
         self.skills[manifest.name] = Skill(
             name=manifest.name,
             description=manifest.description,
@@ -472,6 +521,7 @@ class SkillRegistry:
             ),
             sessions="all" if guest_open else "private",
             min_level=getattr(manifest, "min_level", "low"),
+            platforms=effective_platforms,
         )
         logger.info("Installed skill: %s", manifest.name)
 
