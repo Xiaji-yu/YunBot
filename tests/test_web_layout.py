@@ -288,6 +288,37 @@ class TestModalJs:
         assert "0 failed" in r.stdout, r.stdout
 
 
+class TestProviderFormJs:
+    """provider 表单（协议下拉 + 自动获取模型 ID）的 JS 行为验证。
+
+    同 ``TestModalJs`` 的理由：页面 JS 的语法/交互错误 pytest 看不到，只有
+    node + DOM shim 能锁住「协议来自后端注册表 / 请求体形状 / 409 与失败提示 /
+    空模型框自动回填 / 编辑已存 provider 用服务端 key 自动拉取」。
+    """
+
+    @staticmethod
+    def _page_js_path(tmp_path) -> Path:
+        import re as _re
+
+        js = _re.findall(r"<script>(.*?)</script>", web._PAGE, _re.DOTALL)[-1]
+        p = tmp_path / "page.js"
+        p.write_text(js, encoding="utf-8")
+        return p
+
+    def test_provider_form_behaviors(self, tmp_path):
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node 不可用：provider 表单 DOM 行为断言跳过")
+        p = self._page_js_path(tmp_path)
+        script = Path(__file__).parent / "provider_form_dom_test.js"
+        r = subprocess.run([node, str(script), str(p)], capture_output=True, text=True)
+        assert r.returncode == 0, "provider 表单行为断言失败：\n" + r.stdout + r.stderr
+        assert "0 failed" in r.stdout, r.stdout
+
+
 class TestNebulaJs:
     """记忆星云的多指手势（移动端双指缩放）行为验证。
 

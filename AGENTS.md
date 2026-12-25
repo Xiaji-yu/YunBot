@@ -4,7 +4,7 @@
 
 ## 项目与分层
 
-YunBot 是 QQ 机器人 Agent：OneBot v11 协议端 ↔ NoneBot2（反向 WS）↔ 本仓库。LLM 走 OpenAI 兼容接口，配置来自环境，不绑定供应商。
+YunBot 是 QQ 机器人 Agent：OneBot v11 协议端 ↔ NoneBot2（反向 WS）↔ 本仓库。LLM 走多协议接口（OpenAI 兼容 / Anthropic / Gemini / Ollama），配置来自环境。
 
 - `plugins/qq_agent_adapter/`：唯一平台适配层，NoneBot 相关能力只在这里。
 - `agentcore/`：纯 Python，不得依赖 NoneBot。唯一既存豁免是 `agentcore/skills/file_sender.py` 的受保护可选导入；新增平台能力放 `plugins/`，不要扩大豁免。

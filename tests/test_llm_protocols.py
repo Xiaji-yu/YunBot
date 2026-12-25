@@ -409,3 +409,654 @@ class TestPromptCache:
         body2 = {}
         proto.apply_prompt_cache(body2)
         assert body2["prompt_cache_key"] == proto.PROMPT_CACHE_KEY
+
+
+class TestOpenAIStripsPrivateKeys:
+    """协议私有键（``_`` 前缀）不能发给严格网关：OpenAI 原样透传 messages。"""
+
+    def test_private_keys_stripped_without_touching_history(self):
+        messages = [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_0",
+                        "type": "function",
+                        "_thought_signature": "sig",
+                        "function": {"name": "f", "arguments": "{}", "_private": 1},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_0", "content": "ok"},
+        ]
+        _u, _h, body = proto.get_protocol("openai").build(
+            _p(),
+            messages,
+            None,
+            16,
+            default_temperature=0,
+            default_max_tokens=16,
+        )
+        call = body["messages"][1]["tool_calls"][0]
+        assert "_thought_signature" not in call
+        assert "_private" not in call["function"]
+        assert call["function"]["name"] == "f"
+        # 引擎历史要靠私有键重放：剥的只能是出站副本
+        assert messages[1]["tool_calls"][0]["_thought_signature"] == "sig"
+        assert messages[1]["tool_calls"][0]["function"]["_private"] == 1
+
+    def test_messages_untouched_when_no_private_keys(self):
+        messages = [{"role": "user", "content": "hi"}]
+        _u, _h, body = proto.get_protocol("openai").build(
+            _p(),
+            messages,
+            None,
+            16,
+            default_temperature=0,
+            default_max_tokens=16,
+        )
+        assert body["messages"] is messages
+
+
+class TestGeminiBuild:
+    def _build(
+        self,
+        messages,
+        tools=None,
+        provider=None,
+        max_tokens=128,
+        default_max_tokens=1024,
+    ):
+        return proto.get_protocol("gemini").build(
+            provider
+            or _p(
+                "gemini",
+                base="https://generativelanguage.googleapis.com/v1beta",
+                model="gemini-2.0-flash",
+            ),
+            messages,
+            tools,
+            max_tokens,
+            default_temperature=0.7,
+            default_max_tokens=default_max_tokens,
+        )
+
+    def test_url_headers_and_generation_config(self):
+        url, headers, body = self._build([{"role": "user", "content": "hi"}])
+        assert url == (
+            "https://generativelanguage.googleapis.com/v1beta"
+            "/models/gemini-2.0-flash:generateContent"
+        )
+        assert headers["x-goog-api-key"] == "sk-x"
+        assert body["contents"] == [{"role": "user", "parts": [{"text": "hi"}]}]
+        assert body["generationConfig"] == {"temperature": 0.2, "maxOutputTokens": 128}
+        assert "systemInstruction" not in body
+        assert "tools" not in body and "toolConfig" not in body
+
+    def test_base_without_version_gets_v1beta(self):
+        url, _h, _b = self._build(
+            [{"role": "user", "content": "hi"}],
+            provider=_p("gemini", base="https://host", model="m"),
+        )
+        assert url == "https://host/v1beta/models/m:generateContent"
+
+    def test_model_prefix_stripped(self):
+        url, _h, _b = self._build(
+            [{"role": "user", "content": "hi"}],
+            provider=_p("gemini", base="https://host/v1beta", model="models/gemini-x"),
+        )
+        assert url == "https://host/v1beta/models/gemini-x:generateContent"
+
+    def test_system_goes_to_system_instruction(self):
+        _u, _h, body = self._build(
+            [{"role": "system", "content": "S"}, {"role": "user", "content": "hi"}]
+        )
+        assert body["systemInstruction"] == {"parts": [{"text": "S"}]}
+        assert body["contents"] == [{"role": "user", "parts": [{"text": "hi"}]}]
+
+    def test_max_output_tokens_omitted_when_unset(self):
+        _u, _h, body = self._build(
+            [{"role": "user", "content": "hi"}],
+            max_tokens=None,
+            default_max_tokens=None,
+        )
+        assert body["generationConfig"] == {"temperature": 0.2}
+
+    def test_tool_roundtrip_and_schema_whitelist(self):
+        messages = [
+            {"role": "system", "content": "S"},
+            {"role": "user", "content": "查天气"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "_thought_signature": "sig",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": '{"city": "上海"}',
+                        },
+                    },
+                    {
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {"name": "get_time", "arguments": "{}"},
+                    },
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_2", "content": "12:00"},
+            {"role": "tool", "tool_call_id": "call_1", "content": '{"temp": 20}'},
+        ]
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "d",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "city": {
+                                "type": ["string", "null"],
+                                "description": "c",
+                            }
+                        },
+                        "required": ["city"],
+                        "additionalProperties": False,
+                    },
+                },
+            }
+        ]
+        _u, _h, body = self._build(messages, tools)
+        assert body["contents"] == [
+            {"role": "user", "parts": [{"text": "查天气"}]},
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {
+                            "name": "get_weather",
+                            "args": {"city": "上海"},
+                        },
+                        "thoughtSignature": "sig",
+                    },
+                    {"functionCall": {"name": "get_time", "args": {}}},
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "name": "get_time",
+                            "response": {"result": "12:00"},
+                        }
+                    },
+                    {
+                        "functionResponse": {
+                            "name": "get_weather",
+                            "response": {"temp": 20},
+                        }
+                    },
+                ],
+            },
+        ]
+        # 工具入参按 Gemini Schema 白名单重写：additionalProperties 会被 400
+        assert body["tools"] == [
+            {
+                "functionDeclarations": [
+                    {
+                        "name": "get_weather",
+                        "description": "d",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "city": {
+                                    "type": "string",
+                                    "nullable": True,
+                                    "description": "c",
+                                }
+                            },
+                            "required": ["city"],
+                        },
+                    }
+                ]
+            }
+        ]
+        assert body["toolConfig"] == {"functionCallingConfig": {"mode": "AUTO"}}
+
+    def test_unknown_tool_call_id_falls_back_to_block_order(self):
+        messages = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_x",
+                        "type": "function",
+                        "function": {"name": "f", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "other", "content": "ok"},
+        ]
+        _u, _h, body = self._build(messages)
+        assert body["contents"][-1]["parts"][0]["functionResponse"]["name"] == "f"
+
+    def test_function_response_wraps_plain_text_and_array(self):
+        for content, expected in (
+            ("ok", {"result": "ok"}),
+            ("[1, 2]", {"result": [1, 2]}),
+            ('{"a": 1}', {"a": 1}),
+        ):
+            messages = [
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_0",
+                            "type": "function",
+                            "function": {"name": "f", "arguments": "{}"},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_0", "content": content},
+            ]
+            _u, _h, body = self._build(messages)
+            assert (
+                body["contents"][-1]["parts"][0]["functionResponse"]["response"]
+                == expected
+            )
+
+    def test_consecutive_same_role_merged(self):
+        _u, _h, body = self._build(
+            [
+                {"role": "user", "content": "a"},
+                {"role": "user", "content": "b"},
+            ]
+        )
+        assert body["contents"] == [
+            {"role": "user", "parts": [{"text": "a"}, {"text": "b"}]}
+        ]
+
+    def test_image_data_url_becomes_inline_data_http_dropped(self):
+        _u, _h, body = self._build(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "看图"},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/png;base64,QUJD"},
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "https://x/y.png"},
+                        },
+                    ],
+                }
+            ]
+        )
+        assert body["contents"][0]["parts"] == [
+            {"text": "看图"},
+            {"inlineData": {"mimeType": "image/png", "data": "QUJD"}},
+        ]
+
+
+class TestGeminiParse:
+    def _parse(self, data):
+        return proto.get_protocol("gemini").parse(data)
+
+    def test_text_and_usage(self):
+        out = self._parse(
+            {
+                "candidates": [
+                    {
+                        "content": {"parts": [{"text": "你"}, {"text": "好"}]},
+                        "finishReason": "STOP",
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 3,
+                    "candidatesTokenCount": 5,
+                    "totalTokenCount": 8,
+                    "cachedContentTokenCount": 2,
+                },
+            }
+        )
+        assert out["choices"][0]["message"] == {"role": "assistant", "content": "你好"}
+        assert out["choices"][0]["finish_reason"] == "stop"
+        assert out["usage"] == {
+            "prompt_tokens": 3,
+            "completion_tokens": 5,
+            "total_tokens": 8,
+            "cache_read_input_tokens": 2,
+        }
+
+    def test_function_call_skips_thought_parts(self):
+        out = self._parse(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"thought": True, "text": "内心戏"},
+                                {
+                                    "functionCall": {"name": "f", "args": {"a": 1}},
+                                    "thoughtSignature": "sig",
+                                },
+                            ]
+                        },
+                        "finishReason": "STOP",
+                    }
+                ]
+            }
+        )
+        message = out["choices"][0]["message"]
+        assert message["content"] == ""
+        assert message["tool_calls"] == [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "f", "arguments": '{"a": 1}'},
+                "_thought_signature": "sig",
+            }
+        ]
+        assert out["choices"][0]["finish_reason"] == "tool_calls"
+
+    @pytest.mark.parametrize(
+        "reason,expected",
+        [
+            ("MAX_TOKENS", "length"),
+            ("SAFETY", "content_filter"),
+            ("RECITATION", "content_filter"),
+            ("STOP", "stop"),
+            ("", "stop"),
+        ],
+    )
+    def test_finish_reason_mapping(self, reason, expected):
+        out = self._parse(
+            {
+                "candidates": [
+                    {"content": {"parts": [{"text": "x"}]}, "finishReason": reason}
+                ]
+            }
+        )
+        assert out["choices"][0]["finish_reason"] == expected
+
+    def test_prompt_feedback_block_reason(self):
+        out = self._parse({"promptFeedback": {"blockReason": "SAFETY"}})
+        assert out["choices"][0]["finish_reason"] == "content_filter"
+        assert out["choices"][0]["message"]["content"] == ""
+
+    def test_thought_signature_survives_roundtrip(self):
+        parsed = self._parse(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "functionCall": {"name": "f", "args": {}},
+                                    "thoughtSignature": "sig",
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        )
+        call = parsed["choices"][0]["message"]["tool_calls"][0]
+        messages = [
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": call["id"], "content": "ok"},
+        ]
+        _u, _h, body = proto.get_protocol("gemini").build(
+            _p("gemini", base="https://host/v1beta", model="m"),
+            messages,
+            None,
+            16,
+            default_temperature=0,
+            default_max_tokens=16,
+        )
+        assert body["contents"][0]["parts"][0]["thoughtSignature"] == "sig"
+
+
+class TestOllamaBuild:
+    def _build(
+        self,
+        messages,
+        tools=None,
+        provider=None,
+        max_tokens=128,
+        default_max_tokens=1024,
+    ):
+        return proto.get_protocol("ollama").build(
+            provider or _p("ollama", base="http://127.0.0.1:11434", model="qwen2.5"),
+            messages,
+            tools,
+            max_tokens,
+            default_temperature=0.7,
+            default_max_tokens=default_max_tokens,
+        )
+
+    def test_url_options_and_headers(self):
+        url, headers, body = self._build([{"role": "user", "content": "hi"}])
+        assert url == "http://127.0.0.1:11434/api/chat"
+        assert headers["Authorization"] == "Bearer sk-x"
+        assert body["model"] == "qwen2.5"
+        assert body["stream"] is False
+        assert body["options"] == {"temperature": 0.2, "num_predict": 128}
+        assert body["messages"] == [{"role": "user", "content": "hi"}]
+        assert "tools" not in body
+
+    def test_no_key_no_auth_header(self):
+        provider = Provider("p", "P", "ollama", "http://127.0.0.1:11434", "qwen2.5", "")
+        _u, headers, _b = self._build(
+            [{"role": "user", "content": "hi"}], provider=provider
+        )
+        assert "Authorization" not in headers
+
+    def test_num_predict_omitted_when_unset(self):
+        _u, _h, body = self._build(
+            [{"role": "user", "content": "hi"}],
+            max_tokens=None,
+            default_max_tokens=None,
+        )
+        assert body["options"] == {"temperature": 0.2}
+
+    def test_tool_arguments_are_objects(self):
+        messages = [
+            {"role": "user", "content": "查天气"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_0",
+                        "type": "function",
+                        "function": {"name": "f", "arguments": '{"city": "x"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_0", "content": "ok"},
+        ]
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "f",
+                    "description": "d",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+        _u, _h, body = self._build(messages, tools)
+        assert body["messages"][1]["tool_calls"] == [
+            {"function": {"name": "f", "arguments": {"city": "x"}}}
+        ]
+        # tool 结果按 role=tool 原样带 id（Ollama 不认 tool_call_id，多带无害）
+        assert body["messages"][2]["role"] == "tool"
+        assert body["tools"] == [
+            {
+                "type": "function",
+                "function": {
+                    "name": "f",
+                    "description": "d",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+
+    def test_images_from_data_url_http_dropped(self):
+        _u, _h, body = self._build(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "看图"},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/png;base64,QUJD"},
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "https://x/y.png"},
+                        },
+                    ],
+                }
+            ]
+        )
+        assert body["messages"][0]["content"] == "看图"
+        assert body["messages"][0]["images"] == ["QUJD"]
+
+
+class TestOllamaParse:
+    def _parse(self, data):
+        return proto.get_protocol("ollama").parse(data)
+
+    def test_text_and_usage(self):
+        out = self._parse(
+            {
+                "message": {"role": "assistant", "content": "hi"},
+                "done_reason": "stop",
+                "prompt_eval_count": 4,
+                "eval_count": 6,
+            }
+        )
+        assert out["choices"][0]["message"] == {"role": "assistant", "content": "hi"}
+        assert out["choices"][0]["finish_reason"] == "stop"
+        assert out["usage"] == {
+            "prompt_tokens": 4,
+            "completion_tokens": 6,
+            "total_tokens": 10,
+        }
+
+    def test_tool_calls_arguments_become_json_string(self):
+        out = self._parse(
+            {
+                "message": {
+                    "content": "",
+                    "tool_calls": [{"function": {"name": "f", "arguments": {"a": 1}}}],
+                },
+                "done_reason": "stop",
+            }
+        )
+        message = out["choices"][0]["message"]
+        assert message["tool_calls"] == [
+            {
+                "id": "call_0",
+                "type": "function",
+                "function": {"name": "f", "arguments": '{"a": 1}'},
+            }
+        ]
+        assert out["choices"][0]["finish_reason"] == "tool_calls"
+
+    def test_length_finish_reason(self):
+        out = self._parse({"message": {"content": "半句"}, "done_reason": "length"})
+        assert out["choices"][0]["finish_reason"] == "length"
+
+
+class TestModelListRequests:
+    """各协议的模型列表 GET（url + 鉴权头）与 ID 提取。"""
+
+    def test_openai(self):
+        p = _p()
+        url, headers = proto.get_protocol("openai").models_request(p)
+        assert url == "http://api/models"
+        assert headers["Authorization"] == "Bearer sk-x"
+        assert proto.get_protocol("openai").parse_models(
+            {"data": [{"id": "a"}, {"id": "b"}, {}, {"id": ""}]}
+        ) == ["a", "b"]
+        with pytest.raises(ValueError):
+            proto.get_protocol("openai").parse_models({"models": []})
+
+    def test_anthropic(self):
+        url, headers = proto.get_protocol("anthropic").models_request(_p("anthropic"))
+        assert url == "http://api/v1/models"
+        assert headers["x-api-key"] == "sk-x"
+        assert headers["anthropic-version"] == proto.ANTHROPIC_VERSION
+        url2, _h2 = proto.get_protocol("anthropic").models_request(
+            _p("anthropic", base="http://api/v1")
+        )
+        assert url2 == "http://api/v1/models"
+        assert proto.get_protocol("anthropic").parse_models(
+            {"data": [{"id": "claude-x"}]}
+        ) == ["claude-x"]
+
+    def test_gemini(self):
+        url, headers = proto.get_protocol("gemini").models_request(
+            _p("gemini", base="https://host", model="m")
+        )
+        assert url == "https://host/v1beta/models?pageSize=200"
+        assert headers["x-goog-api-key"] == "sk-x"
+        assert proto.get_protocol("gemini").parse_models(
+            {
+                "models": [
+                    {
+                        "name": "models/gemini-2.0-flash",
+                        "supportedGenerationMethods": ["generateContent"],
+                    },
+                    {
+                        "name": "models/text-embedding-004",
+                        "supportedGenerationMethods": ["embedContent"],
+                    },
+                    {"name": "models/legacy"},
+                ]
+            }
+        ) == ["gemini-2.0-flash", "legacy"]
+        with pytest.raises(ValueError):
+            proto.get_protocol("gemini").parse_models({"data": []})
+
+    def test_ollama(self):
+        url, headers = proto.get_protocol("ollama").models_request(
+            _p("ollama", base="http://127.0.0.1:11434", model="m")
+        )
+        assert url == "http://127.0.0.1:11434/api/tags"
+        assert headers["Authorization"] == "Bearer sk-x"
+        no_key = Provider("p", "P", "ollama", "http://h:11434", "m", "")
+        _u2, headers2 = proto.get_protocol("ollama").models_request(no_key)
+        assert headers2 == {}
+        assert proto.get_protocol("ollama").parse_models(
+            {"models": [{"name": "qwen2.5:7b"}, {"name": ""}]}
+        ) == ["qwen2.5:7b"]
+        with pytest.raises(ValueError):
+            proto.get_protocol("ollama").parse_models({"data": []})
+
+
+class TestRegistry:
+    def test_every_registered_protocol_resolves(self):
+        assert set(proto.PROTOCOLS) == {"openai", "anthropic", "gemini", "ollama"}
+        for name, label in proto.PROTOCOLS.items():
+            assert proto.get_protocol(name).name == name
+            assert label.strip()
+
+    def test_unknown_protocol_still_raises(self):
+        with pytest.raises(ValueError, match="unsupported"):
+            proto.get_protocol("grpc")

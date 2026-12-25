@@ -192,10 +192,14 @@ function providerPanel(d) {
         '<button type="button" class="btn btn--danger" data-provider-action="delete" data-pid="' + pid + '"><span>删除</span></button>') +
       "</div>";
   }).join("");
+  // 协议清单来自后端注册表（settings.llm.protocols），新增协议不用再改页面
+  const protoLabels = (l.protocols || []).filter(o => o && o.value).map(o => String(o.label || o.value));
+  const protoNames = (protoLabels.length ? protoLabels : ["OpenAI 兼容", "Anthropic Messages"])
+    .map(s => s.split("（")[0].trim()).join(" / ");
   return '<div class="sgrp-h">LLM Providers（' + ps.length + '）</div>' +
     (rows || '<div class="row row__v--muted">尚未配置 provider</div>') +
     '<div class="wrow"><span class="wk">新增 provider' +
-    '<span style="color:var(--muted);font-size:11px">OpenAI / Anthropic；key 只写不回显</span></span>' +
+    '<span style="color:var(--muted);font-size:11px">' + esc(protoNames) + '；key 只写不回显</span></span>' +
     '<button type="button" class="btn btn--solid" data-provider-action="edit"><span>新增</span></button></div>';
 }
 // LLM/搜索源共用 modelView 委托；data-pid 已转义，浏览器读回原始 id。
@@ -401,20 +405,83 @@ function field(label, html, hint) {
   return '<div class="mfield"><span class="mfield__label">' + esc(label) + "</span>" + html +
     (hint ? '<div class="mfield__hint">' + esc(hint) + "</div>" : "") + "</div>";
 }
+// 协议下拉的选项来自后端注册表（settings.llm.protocols）；后端没给时回退两项，
+// 保证旧数据/旧响应下表单仍可用。
+function providerProtocols() {
+  const list = ((lastSettings.llm || {}).protocols) || [];
+  const out = list
+    .filter(o => o && o.value)
+    .map(o => ({ value: String(o.value), label: String(o.label || o.value) }));
+  return out.length ? out : [
+    { value: "openai", label: "OpenAI 兼容（/chat/completions）" },
+    { value: "anthropic", label: "Anthropic Messages（/v1/messages）" },
+  ];
+}
+// 拉取端点的模型列表：只读动作（不需两段确认），服务端只用 key 去请求上游，
+// 响应只回白名单过滤后的模型 id，不回显上游响应体。
+async function providerFetchModels(id) {
+  const hint = document.getElementById("pvModelsHint");
+  const list = document.getElementById("pvModelList");
+  const modelInput = document.getElementById("pvModel");
+  const protocolEl = document.getElementById("pvProtocol");
+  const endpointEl = document.getElementById("pvEndpoint");
+  const keyEl = document.getElementById("pvKey");
+  const say = text => { if (hint) hint.textContent = text; };
+  if (!protocolEl || !endpointEl) return null;
+  const endpoint = endpointEl.value.trim();
+  if (!endpoint) { say("先填端点，再获取模型列表"); return null; }
+  const provider = { protocol: protocolEl.value, endpoint: endpoint };
+  const key = keyEl ? keyEl.value : "";
+  if (key) provider.api_key = key;
+  const body = { action: "models", provider: provider };
+  if (id) body.id = id;
+  const btn = document.getElementById("pvFetch");
+  const done = setBusy(btn, "获取中…");
+  let res;
+  try {
+    res = await doPost("api/settings/llm/providers", body);
+  } finally {
+    done();
+  }
+  if (res.status !== 200) {
+    const detail = res.data.detail || JSON.stringify(res.data);
+    say("失败：" + (detail === "provider_key_required_for_endpoint_change"
+      ? "改了端点或协议，需同时填入新的 API key" : detail));
+    return null;
+  }
+  if (!res.data.ok) { say(res.data.detail || "获取模型列表失败"); return null; }
+  const models = res.data.models || [];
+  if (list) list.innerHTML = models.map(m => '<option value="' + esc(m) + '"></option>').join("");
+  if (modelInput && !modelInput.value.trim() && models.length) modelInput.value = models[0];
+  say(models.length ? "已获取 " + models.length + " 个模型，可下拉选择或直接输入" : "端点未返回模型");
+  return models;
+}
 function providerEdit(id) {
   const ps = (lastSettings.llm || {}).providers || [];
   const p = ps.find(x => x.id === id) ||
     { name: "", protocol: "openai", endpoint: "", model: "", enabled: true, key_set: false, temperature: null, max_tokens: null };
   const sel = (v, want) => (v === want ? " selected" : "");
+  // 协议选项来自后端注册表；已存 provider 的协议若不在注册表里（理论上不会）也保留
+  const protoOpts = providerProtocols();
+  if (p.protocol && !protoOpts.some(o => o.value === p.protocol)) {
+    protoOpts.push({ value: p.protocol, label: p.protocol });
+  }
   const body =
     field("展示名", '<input id="pvName" class="mfield__input" value="' + esc(p.name) + '">') +
     field("协议",
       '<select id="pvProtocol" class="mfield__sel">' +
-        '<option value="openai"' + sel(p.protocol, "openai") + ">OpenAI 兼容（/chat/completions）</option>" +
-        '<option value="anthropic"' + sel(p.protocol, "anthropic") + ">Anthropic Messages（/v1/messages）</option>" +
+        protoOpts.map(o =>
+          '<option value="' + esc(o.value) + '"' + sel(p.protocol, o.value) + ">" + esc(o.label) + "</option>").join("") +
       "</select>") +
     field("端点", '<input id="pvEndpoint" class="mfield__input" value="' + esc(p.endpoint || "") + '" placeholder="https://api.stepfun.com/v1">') +
-    field("模型名", '<input id="pvModel" class="mfield__input" value="' + esc(p.model) + '">') +
+    field("模型名",
+      '<input id="pvModel" class="mfield__input" list="pvModelList" value="' + esc(p.model) +
+        '" placeholder="可直接输入，或获取后下拉选择">' +
+      '<datalist id="pvModelList"></datalist>' +
+      '<div style="margin-top:6px">' +
+        '<button type="button" class="btn" id="pvFetch"><span>获取模型列表</span></button>' +
+        '<span id="pvModelsHint" style="color:var(--muted);font-size:11px;margin-left:8px"></span>' +
+      "</div>") +
     field("API key",
       '<input id="pvKey" class="mfield__input" type="password" value="" placeholder="' +
         (p.key_set ? "已设置；留空 = 保持不变" : "只写不回显") + '">') +
@@ -447,6 +514,15 @@ function providerEdit(id) {
       toast("已保存 provider：" + name);
     }
   });
+  // 模型列表：按钮显式拉取；端点 / key 改完（失焦）自动拉一次；编辑已存
+  // provider 且 key 在服务端时打开即拉，省掉一次点击。
+  const fetchBtn = document.getElementById("pvFetch");
+  if (fetchBtn) fetchBtn.onclick = () => providerFetchModels(id);
+  const endpointEl = document.getElementById("pvEndpoint");
+  if (endpointEl) endpointEl.addEventListener("change", () => providerFetchModels(id));
+  const keyInput = document.getElementById("pvKey");
+  if (keyInput) keyInput.addEventListener("change", () => providerFetchModels(id));
+  if (id && p.key_set && p.endpoint) providerFetchModels(id);
 }
 // M3 Embedding 编辑：modal 表单（挂 body 下，不受 5s 轮询清空）。端点/key 是
 // 凭据，用密码框只写不回显（留空=保持不变）；保存时逐个走 writeSetting

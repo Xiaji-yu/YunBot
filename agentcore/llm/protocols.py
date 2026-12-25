@@ -1,16 +1,21 @@
-"""LLM 协议适配：请求构造 + 响应归一化（OpenAI Chat / Anthropic Messages）。
+"""LLM 协议适配：请求构造 + 响应归一化 + 模型列表（OpenAI / Anthropic / Gemini / Ollama）。
 
 引擎只认识 **OpenAI Chat** 形状（``choices[0].message.content`` +
 ``tool_calls[].function.{name,arguments}``，``role=tool`` 回填）。所以协议层
-只做两件事：
+只做三件事：
 
 1. ``build()``：把 OpenAI 形状的对话转成目标协议的 HTTP 请求；
-2. ``parse()``：把目标协议的响应归一化回 OpenAI 形状。
+2. ``parse()``：把目标协议的响应归一化回 OpenAI 形状；
+3. ``models_request()`` / ``parse_models()``：模型列表的 GET 请求与 ID 提取
+   （web「添加模型」自动获取模型 ID 用，响应体过滤在 ``agentcore.llm.model_list``）。
 
 这样上层（工具循环、usage、预算、降级链）完全不需要知道底下是哪家。
 Anthropic 的工具调用语义差异最大：tool_use / tool_result 是 content block，
 且连续 tool_result 必须合并进同一条 user 消息——这两条在 ``_anthropic_messages``
 里集中处理，单测覆盖。
+
+协议名 → 展示名的有序注册表在文件末尾的 ``PROTOCOLS``：provider 校验与 web
+协议下拉共用这一份，新增协议只改「实现类 + 注册表」两处。
 """
 
 from __future__ import annotations
@@ -95,6 +100,26 @@ class Protocol:
     def parse(self, data: dict) -> dict:
         raise NotImplementedError
 
+    def models_request(self, provider) -> tuple[str, dict[str, str]]:
+        """模型列表的 GET 请求：返回 ``(url, headers)``。
+
+        默认按 OpenAI 兼容的 ``GET {base}/models``；各协议按自己的列表端点与
+        鉴权头覆盖。只读 GET、不带 body——web「添加模型」用它自动获取模型 ID。
+        """
+        base = provider.base_url.rstrip("/")
+        return f"{base}/models", {"Authorization": f"Bearer {provider.api_key}"}
+
+    def parse_models(self, data: dict) -> list[str]:
+        """上游模型列表响应 → 模型 ID 列表（保持上游顺序，**未过滤**）。
+
+        过滤（字符集白名单 / 去重 / 限数量）统一在 ``agentcore.llm.model_list``
+        里做，协议层只负责「从各家形状里取出 ID」。形状不对抛 ValueError。
+        """
+        items = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            raise ValueError("models: missing data[]")
+        return [str(it["id"]) for it in items if isinstance(it, dict) and it.get("id")]
+
     def probe_body(
         self, provider, *, default_max_tokens: int | None
     ) -> tuple[str, dict, dict]:
@@ -106,6 +131,48 @@ class Protocol:
             default_temperature=0.0,
             default_max_tokens=default_max_tokens,
         )
+
+
+def _has_private_call(message) -> bool:
+    """这条消息的 tool_calls 里有没有协议私有键（``_`` 前缀）。"""
+    if not isinstance(message, dict):
+        return False
+    for tc in message.get("tool_calls") or []:
+        if not isinstance(tc, dict):
+            continue
+        if any(str(k).startswith("_") for k in tc):
+            return True
+        fn = tc.get("function")
+        if isinstance(fn, dict) and any(str(k).startswith("_") for k in fn):
+            return True
+    return False
+
+
+def _strip_private_call(tc):
+    if not isinstance(tc, dict):
+        return tc
+    out = {k: v for k, v in tc.items() if not str(k).startswith("_")}
+    fn = tc.get("function")
+    if isinstance(fn, dict):
+        out["function"] = {k: v for k, v in fn.items() if not str(k).startswith("_")}
+    return out
+
+
+def _strip_private_messages(messages):
+    """剥掉 tool_calls 上的协议私有键（``_`` 前缀），没有就原样返回。
+
+    归一化后的 tool_call 会带着别家协议挂的私有键（如 Gemini 的
+    ``_thought_signature``——引擎历史重放时原样保留），而 OpenAI 兼容网关对
+    未知字段可能整请求 400，所以发出去前必须剥干净。
+    """
+    if not any(_has_private_call(m) for m in messages or []):
+        return messages
+    out = []
+    for m in messages or []:
+        if _has_private_call(m):
+            m = {**m, "tool_calls": [_strip_private_call(tc) for tc in m["tool_calls"]]}
+        out.append(m)
+    return out
 
 
 class OpenAIProtocol(Protocol):
@@ -123,7 +190,7 @@ class OpenAIProtocol(Protocol):
     ):
         body: dict[str, Any] = {
             "model": provider.model,
-            "messages": messages,
+            "messages": _strip_private_messages(messages),
             "temperature": (
                 provider.temperature
                 if provider.temperature is not None
@@ -151,16 +218,25 @@ class OpenAIProtocol(Protocol):
         return data
 
 
+def _data_image(url: str) -> tuple[str, str] | None:
+    """``data:image/...;base64,xxx`` → ``(media_type, base64 数据)``；其他形式 None。"""
+    url = str(url or "")
+    if not url.startswith("data:image/"):
+        return None
+    header, sep, data = url.partition(",")
+    if not sep or ";base64" not in header or not data:
+        return None
+    media_type = header[len("data:") :].split(";", 1)[0]
+    if not media_type.startswith("image/"):
+        return None
+    return media_type, data
+
+
 def _image_block(url: str) -> dict | None:
     """OpenAI image_url → Anthropic image block；不支持的形式返回 None。"""
-    url = str(url or "")
-    if url.startswith("data:image/"):
-        header, sep, data = url.partition(",")
-        if not sep or ";base64" not in header or not data:
-            return None
-        media_type = header[len("data:") :].split(";", 1)[0]
-        if not media_type.startswith("image/"):
-            return None
+    parsed = _data_image(url)
+    if parsed is not None:
+        media_type, data = parsed
         return {
             "type": "image",
             "source": {
@@ -169,6 +245,7 @@ def _image_block(url: str) -> dict | None:
                 "data": data,
             },
         }
+    url = str(url or "")
     if url.startswith(("http://", "https://")):
         return {"type": "image", "source": {"type": "url", "url": url}}
     return None
@@ -303,6 +380,14 @@ class AnthropicProtocol(Protocol):
     name = "anthropic"
     protocol_default_max_tokens = ANTHROPIC_DEFAULT_MAX_TOKENS
 
+    def models_request(self, provider):
+        base = provider.base_url.rstrip("/")
+        url = f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"
+        return url, {
+            "x-api-key": provider.api_key,
+            "anthropic-version": ANTHROPIC_VERSION,
+        }
+
     def build(
         self,
         provider,
@@ -406,11 +491,615 @@ class AnthropicProtocol(Protocol):
         }
 
 
-_PROTOCOLS = {"openai": OpenAIProtocol(), "anthropic": AnthropicProtocol()}
+# ---------------- Google Gemini（generateContent） ----------------
+
+# Gemini Schema 只认这一组字段：JSON Schema 里常见的 additionalProperties /
+# $schema / oneOf 等会直接 400（Unknown name），所以工具入参要按白名单重写。
+_GEMINI_SCHEMA_KEYS = frozenset(
+    {
+        "type",
+        "format",
+        "title",
+        "description",
+        "nullable",
+        "enum",
+        "maxItems",
+        "minItems",
+        "properties",
+        "required",
+        "minProperties",
+        "maxProperties",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "example",
+        "anyOf",
+        "propertyOrdering",
+        "default",
+        "items",
+        "minimum",
+        "maximum",
+    }
+)
+_GEMINI_LIST_KEYS = frozenset({"required", "enum", "propertyOrdering"})
+_GEMINI_TEXT_KEYS = frozenset({"description", "title", "format", "pattern"})
+
+
+def _gemini_schema(schema, depth: int = 0) -> dict:
+    """OpenAI 工具入参（JSON Schema）→ Gemini Schema（按白名单重写）。"""
+    if not isinstance(schema, dict) or depth > 12:
+        return {}
+    out: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key not in _GEMINI_SCHEMA_KEYS:
+            continue
+        if key == "type":
+            if isinstance(value, list):  # 联合类型 ["string","null"] → nullable
+                types = [t for t in value if isinstance(t, str) and t != "null"]
+                if types:
+                    out["type"] = types[0]
+                if "null" in value:
+                    out["nullable"] = True
+            elif isinstance(value, str):
+                out["type"] = value
+        elif key == "properties" and isinstance(value, dict):
+            out["properties"] = {
+                str(k): _gemini_schema(v, depth + 1) for k, v in value.items()
+            }
+        elif key == "items":
+            out["items"] = _gemini_schema(value, depth + 1)
+        elif key == "anyOf" and isinstance(value, list):
+            out["anyOf"] = [
+                _gemini_schema(v, depth + 1) for v in value if isinstance(v, dict)
+            ]
+        elif key in _GEMINI_LIST_KEYS and isinstance(value, list):
+            out[key] = [
+                v for v in value if v is None or isinstance(v, (str, int, float, bool))
+            ]
+        elif key in _GEMINI_TEXT_KEYS:
+            out[key] = str(value)
+        else:
+            out[key] = value
+    if "properties" in out or out.get("type") == "object":
+        out.setdefault("type", "object")
+        out.setdefault("properties", {})
+    return out
+
+
+def _gemini_tools(tools: list[dict] | None) -> list[dict] | None:
+    if not tools:
+        return None
+    decls = []
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function") or {}
+        name = str(fn.get("name") or "")
+        if not name:
+            continue
+        decls.append(
+            {
+                "name": name,
+                "description": str(fn.get("description") or ""),
+                "parameters": _gemini_schema(fn.get("parameters"))
+                or {"type": "object", "properties": {}},
+            }
+        )
+    return [{"functionDeclarations": decls}] if decls else None
+
+
+def _gemini_image_part(url: str) -> dict | None:
+    parsed = _data_image(url)
+    if parsed is None:
+        return None
+    media_type, data = parsed
+    return {"inlineData": {"mimeType": media_type, "data": data}}
+
+
+def _gemini_parts(content) -> list[dict]:
+    """OpenAI content（字符串或 block 数组）→ Gemini parts。"""
+    if not isinstance(content, list):
+        text = str(content or "")
+        return [{"text": text}] if text else []
+    parts: list[dict] = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        kind = part.get("type")
+        if kind == "text":
+            text = str(part.get("text") or "")
+            if text:
+                parts.append({"text": text})
+        elif kind == "image_url":
+            raw = part.get("image_url")
+            url = raw.get("url") if isinstance(raw, dict) else raw
+            block = _gemini_image_part(str(url or ""))
+            if block is not None:
+                parts.append(block)
+            else:
+                # fileData 只接受 Files API 上传后的 URI，裸 http(s) 链接会被拒
+                logger.warning("Gemini: 丢弃不支持的 image_url（只接受 data: base64）")
+    return parts
+
+
+def _gemini_function_response(content) -> dict:
+    """tool 结果 → Gemini functionResponse.response（必须是对象）。"""
+    if isinstance(content, list):
+        text = "".join(
+            str(p.get("text") or "")
+            for p in content
+            if isinstance(p, dict) and p.get("type") == "text"
+        )
+    else:
+        text = str(content or "")
+    stripped = text.strip()
+    if stripped[:1] in ("{", "["):
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            return parsed
+        if parsed is not None:
+            return {"result": parsed}
+    return {"result": text}
+
+
+def _gemini_contents(messages: list[dict]) -> tuple[str, list[dict]]:
+    """OpenAI messages → (system 文本, Gemini contents)。
+
+    - system 抽到 systemInstruction；
+    - assistant tool_calls → functionCall part；
+    - role=tool → functionResponse part：引擎的 tool 消息只有 ``tool_call_id``
+      没有函数名，按 id 回查，查不到时用同一块内的顺序兜底；
+    - 连续同 role 合并（Gemini 要求 user/model 交替）。
+    """
+    system_parts: list[str] = []
+    out: list[dict] = []
+    names: dict[str, str] = {}
+    block_names: list[str] = []
+    block_pos = 0
+
+    def _append(role: str, parts: list[dict]):
+        if not parts:
+            return
+        if out and out[-1]["role"] == role:
+            out[-1]["parts"] = out[-1]["parts"] + parts
+        else:
+            out.append({"role": role, "parts": parts})
+
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "")
+        content = m.get("content")
+        if role == "system":
+            if content:
+                system_parts.append(str(content))
+            continue
+        if role == "assistant":
+            parts = _gemini_parts(content)
+            calls = []
+            for tc in m.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") or {}
+                name = str(fn.get("name") or "")
+                if not name:
+                    continue
+                cid = str(tc.get("id") or "")
+                if cid:
+                    names[cid] = name
+                calls.append((cid, name, fn, tc))
+            if calls:
+                block_names = [name for _cid, name, _fn, _tc in calls]
+                block_pos = 0
+            for _cid, name, fn, tc in calls:
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                except (TypeError, ValueError):
+                    args = {}
+                if not isinstance(args, dict):
+                    args = {}
+                part: dict[str, Any] = {"functionCall": {"name": name, "args": args}}
+                sig = tc.get("_thought_signature")
+                if sig:
+                    part["thoughtSignature"] = str(sig)
+                parts.append(part)
+            _append("model", parts)
+            continue
+        if role == "tool":
+            cid = str(m.get("tool_call_id") or "")
+            name = names.get(cid) or ""
+            if not name and block_pos < len(block_names):
+                name = block_names[block_pos]
+            block_pos += 1
+            if not name:
+                name = cid  # Gemini 必填 name：实在查不到就用 id 兜底
+            _append(
+                "user",
+                [
+                    {
+                        "functionResponse": {
+                            "name": name,
+                            "response": _gemini_function_response(content),
+                        }
+                    }
+                ],
+            )
+            continue
+        _append("user", _gemini_parts(content))
+
+    return "\n\n".join(system_parts), out
+
+
+def _gemini_base(base_url: str) -> str:
+    """端点补齐版本段：``https://host`` → ``https://host/v1beta``（已带版本段原样）。"""
+    base = str(base_url or "").rstrip("/")
+    tail = base.rsplit("/", 1)[-1].lower()
+    if tail in {"v1", "v1alpha", "v1beta"}:
+        return base
+    return f"{base}/v1beta"
+
+
+class GeminiProtocol(Protocol):
+    name = "gemini"
+
+    def build(
+        self,
+        provider,
+        messages,
+        tools,
+        max_tokens,
+        *,
+        default_temperature,
+        default_max_tokens,
+    ):
+        base = _gemini_base(provider.base_url)
+        model = str(provider.model or "").strip()
+        if model.startswith("models/"):
+            model = model[len("models/") :]
+        url = f"{base}/models/{model}:generateContent"
+        system, contents = _gemini_contents(messages)
+        effective, _ = resolve_max_tokens(provider, max_tokens, default_max_tokens)
+        generation: dict[str, Any] = {
+            "temperature": (
+                provider.temperature
+                if provider.temperature is not None
+                else default_temperature
+            )
+        }
+        if effective is not None:
+            generation["maxOutputTokens"] = effective
+        body: dict[str, Any] = {"contents": contents, "generationConfig": generation}
+        if system:
+            body["systemInstruction"] = {"parts": [{"text": system}]}
+        tools_out = _gemini_tools(tools)
+        if tools_out:
+            body["tools"] = tools_out
+            body["toolConfig"] = {"functionCallingConfig": {"mode": "AUTO"}}
+        headers = {
+            "x-goog-api-key": provider.api_key,
+            "Content-Type": "application/json",
+        }
+        return url, headers, body
+
+    def parse(self, data):
+        candidates = data.get("candidates") or []
+        cand = (
+            candidates[0]
+            if isinstance(candidates, list)
+            and candidates
+            and isinstance(candidates[0], dict)
+            else {}
+        )
+        content = cand.get("content")
+        parts = content.get("parts") if isinstance(content, dict) else None
+        texts: list[str] = []
+        tool_calls = []
+        for idx, part in enumerate(parts or []):
+            if not isinstance(part, dict):
+                continue
+            if part.get("thought"):  # 思维链分段不进正文
+                continue
+            fc = part.get("functionCall")
+            if isinstance(fc, dict):
+                name = str(fc.get("name") or "")
+                if not name:
+                    continue
+                call: dict[str, Any] = {
+                    "id": str(fc.get("id") or f"call_{idx}"),
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": json.dumps(
+                            fc.get("args") or {}, ensure_ascii=False
+                        ),
+                    },
+                }
+                sig = part.get("thoughtSignature")
+                if sig:
+                    # 私有键：引擎历史重放会原样保留，Gemini 侧要求原样回传；
+                    # OpenAI 协议发出去前会剥掉（见 _strip_private_messages）。
+                    call["_thought_signature"] = str(sig)
+                tool_calls.append(call)
+                continue
+            text = part.get("text")
+            if text:
+                texts.append(str(text))
+        reason = str(cand.get("finishReason") or "").upper()
+        if not cand:
+            feedback = data.get("promptFeedback")
+            if isinstance(feedback, dict):
+                reason = str(feedback.get("blockReason") or "").upper()
+        if tool_calls:
+            finish = "tool_calls"
+        elif reason == "MAX_TOKENS":
+            finish = "length"
+        elif reason in {
+            "SAFETY",
+            "RECITATION",
+            "BLOCKLIST",
+            "PROHIBITED_CONTENT",
+            "SPII",
+            "IMAGE_SAFETY",
+        }:
+            finish = "content_filter"
+        else:
+            finish = "stop"
+        usage = data.get("usageMetadata") or {}
+        prompt = int(usage.get("promptTokenCount") or 0)
+        completion = int(usage.get("candidatesTokenCount") or 0)
+        message: dict[str, Any] = {"role": "assistant", "content": "".join(texts)}
+        if tool_calls:
+            message["tool_calls"] = tool_calls
+        normalized_usage = {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": int(usage.get("totalTokenCount") or (prompt + completion)),
+        }
+        if "cachedContentTokenCount" in usage:
+            normalized_usage["cache_read_input_tokens"] = int(
+                usage.get("cachedContentTokenCount") or 0
+            )
+        return {
+            "choices": [{"message": message, "finish_reason": finish}],
+            "usage": normalized_usage,
+        }
+
+    def models_request(self, provider):
+        base = _gemini_base(provider.base_url)
+        return f"{base}/models?pageSize=200", {"x-goog-api-key": provider.api_key}
+
+    def parse_models(self, data):
+        items = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            raise ValueError("models: missing models[]")
+        out = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            methods = it.get("supportedGenerationMethods")
+            if isinstance(methods, list) and "generateContent" not in methods:
+                continue  # 只列能对话的模型（embedContent 之类用不上）
+            name = str(it.get("name") or "")
+            if name.startswith("models/"):
+                name = name[len("models/") :]
+            if name:
+                out.append(name)
+        return out
+
+
+# ---------------- Ollama 原生（/api/chat） ----------------
+
+
+def _ollama_messages(messages: list[dict]) -> list[dict]:
+    out = []
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "user")
+        content = m.get("content")
+        item: dict[str, Any] = {"role": role}
+        if isinstance(content, list):
+            texts: list[str] = []
+            images: list[str] = []
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                kind = part.get("type")
+                if kind == "text":
+                    texts.append(str(part.get("text") or ""))
+                elif kind == "image_url":
+                    raw = part.get("image_url")
+                    url = raw.get("url") if isinstance(raw, dict) else raw
+                    parsed = _data_image(str(url or ""))
+                    if parsed is not None:
+                        images.append(parsed[1])
+                    else:
+                        # Ollama 只吃 base64 图片，服务端不代为抓 http(s) 链接
+                        logger.warning(
+                            "Ollama: 丢弃不支持的 image_url（只接受 data: base64）"
+                        )
+            item["content"] = "".join(texts)
+            if images:
+                item["images"] = images
+        else:
+            item["content"] = str(content or "")
+        if role == "assistant":
+            calls = []
+            for tc in m.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") or {}
+                name = str(fn.get("name") or "")
+                if not name:
+                    continue
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                except (TypeError, ValueError):
+                    args = {}
+                if not isinstance(args, dict):
+                    args = {}
+                # Ollama 的 arguments 是对象（不是 JSON 字符串）
+                calls.append({"function": {"name": name, "arguments": args}})
+            if calls:
+                item["tool_calls"] = calls
+        out.append(item)
+    return out
+
+
+def _ollama_tools(tools: list[dict] | None) -> list[dict] | None:
+    if not tools:
+        return None
+    out = []
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function") or {}
+        name = str(fn.get("name") or "")
+        if not name:
+            continue
+        out.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": str(fn.get("description") or ""),
+                    "parameters": fn.get("parameters")
+                    or {"type": "object", "properties": {}},
+                },
+            }
+        )
+    return out or None
+
+
+class OllamaProtocol(Protocol):
+    name = "ollama"
+
+    def build(
+        self,
+        provider,
+        messages,
+        tools,
+        max_tokens,
+        *,
+        default_temperature,
+        default_max_tokens,
+    ):
+        base = provider.base_url.rstrip("/")
+        url = f"{base}/api/chat"
+        effective, _ = resolve_max_tokens(provider, max_tokens, default_max_tokens)
+        options: dict[str, Any] = {
+            "temperature": (
+                provider.temperature
+                if provider.temperature is not None
+                else default_temperature
+            )
+        }
+        if effective is not None:
+            options["num_predict"] = effective
+        body: dict[str, Any] = {
+            "model": provider.model,
+            "messages": _ollama_messages(messages),
+            "stream": False,
+            "options": options,
+        }
+        tools_out = _ollama_tools(tools)
+        if tools_out:
+            body["tools"] = tools_out
+        headers = {"Content-Type": "application/json"}
+        if provider.api_key:  # 本地 Ollama 不需要 key；反代/网关要鉴权时可选带
+            headers["Authorization"] = f"Bearer {provider.api_key}"
+        return url, headers, body
+
+    def parse(self, data):
+        msg = data.get("message") or {}
+        if not isinstance(msg, dict):
+            msg = {}
+        text = str(msg.get("content") or "")
+        tool_calls = []
+        for idx, tc in enumerate(msg.get("tool_calls") or []):
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") or {}
+            name = str(fn.get("name") or "")
+            if not name:
+                continue
+            args = fn.get("arguments")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args or "{}")
+                except ValueError:
+                    args = {}
+            if not isinstance(args, dict):
+                args = {}
+            tool_calls.append(
+                {
+                    "id": str(tc.get("id") or f"call_{idx}"),
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": json.dumps(args, ensure_ascii=False),
+                    },
+                }
+            )
+        reason = str(data.get("done_reason") or "").lower()
+        if tool_calls:
+            finish = "tool_calls"
+        elif reason == "length":
+            finish = "length"
+        else:
+            finish = "stop"
+        prompt = int(data.get("prompt_eval_count") or 0)
+        completion = int(data.get("eval_count") or 0)
+        message: dict[str, Any] = {"role": "assistant", "content": text}
+        if tool_calls:
+            message["tool_calls"] = tool_calls
+        return {
+            "choices": [{"message": message, "finish_reason": finish}],
+            "usage": {
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+                "total_tokens": prompt + completion,
+            },
+        }
+
+    def models_request(self, provider):
+        base = provider.base_url.rstrip("/")
+        headers = (
+            {"Authorization": f"Bearer {provider.api_key}"} if provider.api_key else {}
+        )
+        return f"{base}/api/tags", headers
+
+    def parse_models(self, data):
+        items = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            raise ValueError("models: missing models[]")
+        return [
+            str(it["name"]) for it in items if isinstance(it, dict) and it.get("name")
+        ]
+
+
+# 协议名 → 展示名（有序）。providers 校验与 web 协议下拉共用这一份：
+# 新增协议 = 加实现类 + 在这里登记，web 面自动出现该选项。
+PROTOCOLS: dict[str, str] = {
+    "openai": "OpenAI 兼容（/chat/completions）",
+    "anthropic": "Anthropic Messages（/v1/messages）",
+    "gemini": "Google Gemini（generateContent）",
+    "ollama": "Ollama 原生（/api/chat）",
+}
+
+_IMPLS = {
+    "openai": OpenAIProtocol(),
+    "anthropic": AnthropicProtocol(),
+    "gemini": GeminiProtocol(),
+    "ollama": OllamaProtocol(),
+}
 
 
 def get_protocol(name: str) -> Protocol:
-    p = _PROTOCOLS.get((name or "openai").strip().lower())
+    p = _IMPLS.get((name or "openai").strip().lower())
     if p is None:
         raise ValueError(f"unsupported protocol: {name}")
     return p
