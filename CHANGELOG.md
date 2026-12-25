@@ -3,6 +3,13 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
+## [Unreleased]
+
+### 修复
+
+- **非 trusted cron 工具面统一**：单群、单私聊、同群多目标、纯私聊多目标、群/私混合与多群目标均保留 public low 只读工具（如 `search_web` / `search_multi`），不再因目标组合退化成空工具列表；群目标同时允许显式 `group_member_allowed=True` 的 public low 工具（如 `render_text_image`）。非白名单群仍不可用，写/执行、medium/high、`permission=private/superuser/restricted` 与普通群聊 `sessions=private` 技能仍隐藏；cron 私聊目标的 handler 级别固定 low。
+- **群友个人点评恢复**：`my_group_review` 在 `ALLOWED_GROUPS` 白名单群内对普通数字成员可见并可调用，非白名单群与普通用户私聊仍不可见；schema 仍无 `user_id` 参数，只能评价当前会话用户自己，冷却、发言门槛、周缓存、卡片发送与不确定结果不重发边界不变。
+
 ## [2.0.7] - 2026-12-25
 
 ### 变更

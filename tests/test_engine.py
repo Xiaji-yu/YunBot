@@ -1581,7 +1581,7 @@ class TestEngineSkillAccessDenied:
             ("222", None),
             ("", None),
             (None, None),
-            ("cron:j1", "123"),  # 伪身份不能借白名单群获得技能
+            ("cron:j1", "999"),  # cron 伪身份在非白名单群仍不能获得技能
             ("111", "456"),  # superuser 在非白名单群同样拒绝
         ],
     )

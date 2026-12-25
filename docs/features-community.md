@@ -211,6 +211,8 @@ AGENT_GROUP_ARCHIVE_BUFFER_MAX=50000     # 内存缓冲行数上限（超了丢�
 `cron_job_add / cron_job_list / cron_job_update / cron_job_cancel`，修改既有任务不会另建副本；新增/修改
 均支持 `targets`。
 
+非 trusted 自主任务不继承超级管理员权限，但在所有目标组合（单群、单私聊、多群、群/私混合）下都保留 public low 只读工具（如 `search_web` / `search_multi`），避免空工具列表导致任务失效；群目标还可使用显式 `group_member_allowed=True` 的 public low 工具（如 `render_text_image`）。写/执行、medium/high 与 private 技能仍不可见，非白名单群仍不运行。
+
 多目标执行**只跑一次 agent**，随后逐目标独立投递，任何目标失败都不会重跑整个任务。`lastRun` 记录
 每个目标的 `sent/failed/uncertain/blocked/not_attempted` 状态（不含正文）：全部成功为 `ok`，至少一个
 成功但不全成功为 `partial`，没有成功但有结果不确定为 `uncertain`，其余为 `failed`。一次性任务遇到
