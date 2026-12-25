@@ -356,7 +356,9 @@ def register_group_review_skill(registry, store, llm) -> None:
     （``music_route.register_music_skill``），本项目照做。
 
     越权面归零：schema **没有 user_id 参数**，user_id 只由 registry 从当前
-    会话注入——模型无法查看他人的评价。
+    会话注入——模型无法查看他人的评价。显式声明 ``group_member_allowed``，
+    让 ALLOWED_GROUPS 白名单群内的普通数字成员也能触发；冷却、门槛、缓存与
+    发送边界仍由 handler 统一执行。
     """
 
     @registry.register(
@@ -375,6 +377,7 @@ def register_group_review_skill(registry, store, llm) -> None:
             "required": [],
         },
         permission="public",
+        group_member_allowed=True,
     )
     async def my_group_review_skill(
         window: str = "", user_id: str = "", group_id: str | None = None

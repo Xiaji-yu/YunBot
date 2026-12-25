@@ -2036,12 +2036,24 @@ class TestMultiTarget:
         )
 
     @pytest.mark.asyncio
-    async def test_mixed_target_where_axis_keeps_public_skills(self, tmp_path):
-        """非 trusted 多目标 cron 保留 public low 只读工具，但不泄漏写/private。"""
+    @pytest.mark.parametrize(
+        ("targets", "expect_group_tool"),
+        [
+            (["group:20002"], True),
+            (["group:20002", "group:20002"], True),
+            (["private:10000"], False),
+            (["private:10000", "private:20000"], False),
+            (["group:20002", "private:10000"], True),
+            (["group:20002", "group:20005"], True),
+        ],
+    )
+    async def test_non_trusted_cron_keeps_public_skills_across_targets(
+        self, tmp_path, targets, expect_group_tool
+    ):
+        """非 trusted cron 的目标组合不得改变 public low 只读工具面。"""
         from agentcore.skills.permissions import PermissionChecker
         from agentcore.skills.registry import SkillRegistry
 
-        targets = ["group:123456789", "private:10000"]
         p = self._write(tmp_path, targets)
         engine = _FakeEngine()
         runner = AgentTurnRunner(
@@ -2049,9 +2061,10 @@ class TestMultiTarget:
         )
         jobs, _ = jobs_mod.load(p)
         assert await runner.run_job(jobs[0]) == "ok"
-        sentinel = engine.contexts[0]["group_id"]
-        assert sentinel == "__cron_multi_group__"
-        reg = SkillRegistry(PermissionChecker(superusers=set()))
+        context = engine.contexts[0]
+        reg = SkillRegistry(
+            PermissionChecker(superusers=set(), allowed_groups={"20002", "20005"})
+        )
 
         for name in ("search_web", "search_multi"):
 
@@ -2090,18 +2103,24 @@ class TestMultiTarget:
 
         names = {
             schema["function"]["name"]
-            for schema in reg.get_schemas(user_id="cron:j1", group_id=sentinel)
+            for schema in reg.get_schemas(
+                user_id=context["user_id"], group_id=context["group_id"]
+            )
         }
-        assert {"search_web", "search_multi", "render_text_image"} <= names
-        assert "private_only" not in names
-        assert "public_write" not in names
-        assert "public_medium" not in names
+        assert {"search_web", "search_multi"} <= names
+        assert ("render_text_image" in names) is expect_group_tool
+        for denied in ("private_only", "public_write", "public_medium"):
+            assert denied not in names
         assert "ok" == await reg.execute(
-            "search_web", user_id="cron:j1", group_id=sentinel
+            "search_web",
+            user_id=context["user_id"],
+            group_id=context["group_id"],
         )
-        for name in ("private_only", "public_write", "public_medium"):
+        for denied in ("private_only", "public_write", "public_medium"):
             assert "unknown skill" in await reg.execute(
-                name, user_id="cron:j1", group_id=sentinel
+                denied,
+                user_id=context["user_id"],
+                group_id=context["group_id"],
             )
 
     @pytest.mark.asyncio

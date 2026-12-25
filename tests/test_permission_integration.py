@@ -270,10 +270,16 @@ class TestPolicyWiring:
             await registry.execute("level_probe", user_id="30003", group_id="20002")
             == "low"
         )
+        assert (
+            await registry.execute("level_probe", user_id="cron:j1", group_id=None)
+            == "low"
+        )
         assert current_level() == "high"
 
     @pytest.mark.asyncio
-    async def test_non_trusted_cron_gets_no_skill_in_allowed_group(self, monkeypatch):
+    async def test_non_trusted_cron_keeps_public_readonly_across_targets(
+        self, monkeypatch
+    ):
         from agentcore.skills.permissions import PermissionChecker
         from agentcore.skills.registry import SkillRegistry
 
@@ -287,18 +293,37 @@ class TestPolicyWiring:
 
         registry.register("public_read", "公开只读", {}, read_only=True)(handler)
         registry.register("search_web", "网页搜索", {}, read_only=True)(handler)
+        registry.register("public_write", "公开写技能", {})(handler)
+        registry.register(
+            "private_only", "私聊技能", {}, sessions="private", read_only=True
+        )(handler)
         for user_id in ("cron:j1", "cron:j2"):
-            assert registry.get_schemas(user_id, "20002") == []
-            assert (
-                await registry.execute("public_read", user_id=user_id, group_id="20002")
-                == "Error: unknown skill public_read"
-            )
-            assert (
-                await registry.execute(
-                    "search_web", user_id=user_id, group_id="20002", query="x"
+            for group_id in ("20002", None):
+                names = {
+                    schema["function"]["name"]
+                    for schema in registry.get_schemas(user_id, group_id)
+                }
+                expected = {"public_read", "search_web"}
+                if group_id is None:
+                    # public + read_only + sessions=private 的技能可在 cron
+                    # 私聊目标使用；permission=private 仍由另一条门禁拒绝。
+                    expected.add("private_only")
+                assert names == expected
+                assert (
+                    await registry.execute(
+                        "public_read", user_id=user_id, group_id=group_id
+                    )
+                    == "ok"
                 )
-                == "Error: unknown skill search_web"
-            )
+                assert await registry.execute(
+                    "private_only", user_id=user_id, group_id=group_id
+                ) == ("ok" if group_id is None else "Error: unknown skill private_only")
+                assert (
+                    await registry.execute(
+                        "public_write", user_id=user_id, group_id=group_id
+                    )
+                    == "Error: unknown skill public_write"
+                )
 
     def test_ordinary_member_gains_no_admin_skill(self, monkeypatch):
         from agentcore.skills.permissions import PermissionChecker

@@ -250,6 +250,7 @@ FAIL 不得归档。该脚本机械检查：索引覆盖与链接、产物位置
 | [FIX-63f9444..858afcc.md](FIX-63f9444..858afcc.md) | REVIEW-63f9444..858afcc.md | H1/M×12/L×13 已落码；冷备可观测性遗留 |
 | [FIX-review-a9a28cf.md](FIX-review-a9a28cf.md) | REVIEW-upstream-a9a28cf.md | 6 项修复 + A 组 4 项；Windows 存量失败 |
 | [FIX-group-guest-mode.md](FIX-group-guest-mode.md) | AC-group-guest-mode.md（P0–P3） | P0–P3 已实施；变异 15/15；CI 未跑 |
+| [AC-tool-permissions.md](AC-tool-permissions.md) | 工具权限专题评审（M1/M2） | 已修复；定向 292 passed / 全量 6164 passed；CI 未跑 |
 | [FIX-ee39c8e..e55cab5.md](FIX-ee39c8e..e55cab5.md) | REVIEW-ee39c8e..e55cab5.md | 1H/9M/14L 已修；PG/POSIX age 待 CI 复核 |
 | [FIX-4d5c1b8..63f9444.md](FIX-4d5c1b8..63f9444.md) | REVIEW-4d5c1b8..63f9444.md | M1–M14 + L 批 + 历史遗留已修；变异 20/20 |
 | [FIX-d730827..2ed7c63.md](FIX-d730827..2ed7c63.md) | REVIEW-d730827..2ed7c63.md | H1/H2 + M1–M12 已修；L 修 25/遗留 3 |

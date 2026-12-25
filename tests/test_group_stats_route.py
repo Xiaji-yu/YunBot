@@ -713,10 +713,9 @@ class TestReviewSkill:
         from agentcore.skills.permissions import PermissionChecker
         from agentcore.skills.registry import SkillRegistry
 
-        # 本组测的是周报业务逻辑，不测普通群成员的权限边界。my_group_review
-        # 会生成/发送卡片，是写技能；生产对普通群成员 fail-closed 是正确的。
-        # 显式把测试身份 u1 设为 superuser、456 设为白名单群，并固定 medium
-        # 档，使写技能在群内可达，同时不依赖开发者机器/env 的全局配置。
+        # 本组主要测周报业务逻辑，统一用 superuser 身份避免权限档位影响。
+        # 普通白名单群成员的可见/可调用边界由
+        # test_ordinary_allowed_group_member_can_see_and_run_review 单独覆盖。
         monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
         return SkillRegistry(
             permission_checker=PermissionChecker(
@@ -790,6 +789,47 @@ class TestReviewSkill:
         schema = registry.skills["my_group_review"].params_schema
         assert "user_id" not in (schema.get("properties") or {})
         assert schema.get("required") == []
+
+    @pytest.mark.asyncio
+    async def test_ordinary_allowed_group_member_can_see_and_run_review(
+        self, registry, wired, store
+    ):
+        """M2：白名单群普通成员可见且可调用；非白名单群/私聊仍不可见。"""
+        llm, sink = wired
+        stats_route.register_group_review_skill(registry, store, llm)
+        names = {
+            schema["function"]["name"]
+            for schema in registry.get_schemas(user_id="20002", group_id="456")
+        }
+        assert "my_group_review" in names
+        assert "my_group_review" not in registry.get_schemas(
+            user_id="20002", group_id="999"
+        )
+        assert "my_group_review" not in registry.get_schemas(
+            user_id="20002", group_id=None
+        )
+
+        start, _ = ranking.previous_week()
+        await store.upsert_daily(
+            [
+                {
+                    "group_id": "456",
+                    "user_id": "20002",
+                    "day": start,
+                    "nickname": "群友乙",
+                    "msgs": 15,
+                    "chars": 120,
+                    "hours": {20: 15},
+                }
+            ]
+        )
+        out = await registry.execute("my_group_review", user_id="20002", group_id="456")
+        assert "看图" in out
+        assert len(llm.calls) == 1
+        assert len(sink.sent) == 1 and sink.sent[0][1].type == "image"
+        row = await store.get_review("456", start, "20002")
+        assert row["text"] == "锐评内容"
+        assert row["stats"]["msgs"] == 15
 
     @pytest.mark.asyncio
     async def test_insufficient_data_no_llm(self, registry, wired, store):
