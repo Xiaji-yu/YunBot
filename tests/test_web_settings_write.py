@@ -21,6 +21,11 @@ class TestSettingsWrite:
     PREVIEW = f"{web.PREFIX}/api/settings/preview"
 
     def _mount_write(self, monkeypatch, tmp_path, write="1", cidrs="10.0.0.0/8"):
+        import os
+
+        # 写入端点会把被写键同步进进程 os.environ（config_write.py），monkeypatch 管不到；
+        # 换成隔离副本，teardown 自动还原，避免污染同一 worker 里后续用例。
+        monkeypatch.setattr(os, "environ", dict(os.environ))
         envf = tmp_path / ".env"
         envf.write_text("AGENT_VISION=false\n", encoding="utf-8")
         monkeypatch.setenv("AGENT_ENV_FILE", str(envf))
