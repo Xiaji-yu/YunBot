@@ -190,6 +190,37 @@ async def test_ordinary_group_member_can_see_and_send_in_allowed_group(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_untrusted_cron_multi_target_can_see_and_render(monkeypatch):
+    """线上回归：非 trusted 多目标 cron 必须看到真实注册的渲染工具。"""
+    from agentcore.skills.permissions import PermissionChecker
+    from plugins.qq_agent_adapter import outbound
+
+    bot = FakeBot()
+    monkeypatch.setattr(ti, "_first_bot", lambda: bot)
+    monkeypatch.setattr(outbound, "default_throttle", _throttle)
+    registry = SkillRegistry(
+        PermissionChecker(superusers={"123"}, allowed_groups={"456"})
+    )
+    ti.register_text_image_skill(registry)
+
+    schemas = registry.get_schemas(user_id="cron:资讯", group_id="__cron_multi_group__")
+    assert [s["function"]["name"] for s in schemas] == ["render_text_image"]
+
+    result = await registry.execute(
+        "render_text_image",
+        user_id="cron:资讯",
+        group_id="__cron_multi_group__",
+        delivery_group_id="456",
+        content="多目标任务正文",
+    )
+    assert result.startswith(ti.IMAGE_SEND_OK_PREFIX), result
+    assert len(bot.calls) == 1
+    kind, ident, msg = bot.calls[0]
+    assert (kind, ident) == ("group", 456)
+    assert msg.type == "image"
+
+
+@pytest.mark.asyncio
 async def test_registry_execute_injects_user_id(monkeypatch):
     """端到端接线：registry 把 user_id 注入 handler，图片真的发到该会话。"""
     from plugins.qq_agent_adapter import outbound

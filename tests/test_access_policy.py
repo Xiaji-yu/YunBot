@@ -113,7 +113,7 @@ class TestIdentitySceneTruthTable:
             _allows(
                 policy, "cron:j1", "__cron_multi_group__", group_member_allowed=True
             )
-            is False
+            is True
         )
         assert (
             _allows(
@@ -145,6 +145,46 @@ class TestIdentitySceneTruthTable:
             )
             is False
         )
+
+    @pytest.mark.parametrize("level", ["low", "medium", "high"])
+    def test_cron_multi_group_tool_exception_stays_narrow(self, level):
+        policy = _policy(level)
+        for user_id in ("cron:j1", "cron:每日AI与科技资讯摘要"):
+            assert (
+                _allows(
+                    policy,
+                    user_id,
+                    "__cron_multi_group__",
+                    permission="public",
+                    read_only=False,
+                    group_member_allowed=True,
+                    min_level="low",
+                )
+                is True
+            )
+            for denied in (
+                {"group_member_allowed": False},
+                {"permission": "private"},
+                {"permission": "superuser"},
+                {"permission": "restricted"},
+                {"min_level": "medium"},
+                {"sessions": "private"},
+                {"default_permission": "private"},
+            ):
+                kwargs = {
+                    "permission": "public",
+                    "group_member_allowed": True,
+                    **denied,
+                }
+                assert (
+                    _allows(
+                        policy,
+                        user_id,
+                        "__cron_multi_group__",
+                        **kwargs,
+                    )
+                    is False
+                ), denied
 
     def test_permission_identity_wins_but_data_identity_is_kept(self):
         policy = _policy("medium")
