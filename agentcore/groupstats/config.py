@@ -11,6 +11,12 @@ import logging
 import os
 
 from agentcore.boolenv import env_flag
+from agentcore.platform_ids import (
+    is_qq_user_id,
+    load_feishu_allowed_groups,
+    normalize_feishu_group,
+    normalize_feishu_user,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -130,19 +136,52 @@ def extra_stopwords() -> frozenset[str]:
 
 
 def blocked_users() -> frozenset[str]:
-    """统计黑名单 QQ（逗号分隔）：其发言**不录入聚合统计**（榜单 + 词云）。
+    """统计黑名单：其发言**不录入聚合统计**（榜单 + 词云）。
 
     典型用途是群里的其它机器人（播报/复读/转发 bot）：它们的自动发言按
-    固定句式刷屏，计进来会同时扭曲发言榜与词云。bot 自己已由 matcher 的
-    ``_is_self_message`` 排除，其它 bot 只能按 QQ 号显式点名。
+    固定句式刷屏，计进来会同时扭曲发言榜与词云。bot 自己已由各平台适配层
+    排除，其它 bot 只能按平台用户 ID 显式点名。支持 QQ 裸数字与
+    ``feishu:<open_id>``；非法条目告警剔除。
 
     只影响聚合采集（新增消息）；原文归档不按用户剔除（运营底账口径，见
-    ``groupstats.record_raw`` 的说明）。字节级校验同白名单：全角数字告警剔除。
+    ``groupstats.record_raw`` 的说明）。
     """
-    return _qq_ids(
+    return _platform_ids(
         str(os.getenv("AGENT_GROUP_STATS_BLOCKED_USERS") or ""),
         "AGENT_GROUP_STATS_BLOCKED_USERS",
+        normalize_feishu_user,
     )
+
+
+def _platform_ids(
+    raw: str,
+    label: str,
+    feishu_normalizer,
+) -> frozenset[str]:
+    """解析 QQ 裸数字或飞书规范 ID；非法/全角条目告警剔除。"""
+    out: set[str] = set()
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        if is_qq_user_id(entry):
+            out.add(entry)
+            continue
+        if entry.isascii() and ":" not in entry:
+            # 兼容既有测试/旧配置里的不透明 QQ 群 ID；生产 QQ 身份仍是数字。
+            out.add(entry)
+            continue
+        if not entry.isascii():
+            logger.warning("%s 含非 ASCII 平台 ID 条目 %r（已剔除）", label, entry)
+            continue
+        normalized = feishu_normalizer(entry)
+        if normalized is None:
+            logger.warning(
+                "%s 含非法平台 ID 条目 %r（永远不会命中，已剔除）", label, entry
+            )
+            continue
+        out.add(normalized)
+    return frozenset(out)
 
 
 def _qq_ids(raw: str, label: str) -> frozenset[str]:
@@ -164,27 +203,31 @@ def _qq_ids(raw: str, label: str) -> frozenset[str]:
 
 
 def allowed_groups() -> frozenset[str]:
-    """统计采集范围。
+    """统计采集范围：QQ ``ALLOWED_GROUPS`` 与飞书 ``FEISHU_ALLOWED_GROUPS`` 并集。
 
-    默认与 ``acl.ALLOWED_GROUPS`` **同一口径**（同一 env 键）；配置
-    ``AGENT_GROUP_STATS_ALLOWED_GROUPS`` 可收窄到其中一部分群。收窄列表
-    永远不能超出 ``ALLOWED_GROUPS``：越界条目告警后忽略（fail-closed，
-    避免 ACL 不认的群被静默采集）。
-
-    这里不 import plugins.acl（分层铁律：agentcore 不碰插件层），按同一套
-    解析规则现算；口径一致性由 tests/test_group_stats.py 的锁死用例保证。
+    ``AGENT_GROUP_STATS_ALLOWED_GROUPS`` 可收窄到该并集的子集；越界条目告警后
+    忽略（fail-closed，避免 ACL 不认的群被静默采集）。这里不 import 插件层，
+    按平台 ID 规范化规则现算；口径一致性由测试锁死。
     """
-    chat_allowed = frozenset(
-        x.strip() for x in os.getenv("ALLOWED_GROUPS", "").split(",") if x.strip()
+    chat_allowed = (
+        frozenset(
+            x.strip() for x in os.getenv("ALLOWED_GROUPS", "").split(",") if x.strip()
+        )
+        | load_feishu_allowed_groups()
     )
     raw = (os.getenv("AGENT_GROUP_STATS_ALLOWED_GROUPS") or "").strip()
     if not raw:
         return chat_allowed
-    wanted = _qq_ids(raw, "AGENT_GROUP_STATS_ALLOWED_GROUPS")
+    wanted = _platform_ids(
+        raw,
+        "AGENT_GROUP_STATS_ALLOWED_GROUPS",
+        normalize_feishu_group,
+    )
     outside = wanted - chat_allowed
     if outside:
         logger.warning(
-            "AGENT_GROUP_STATS_ALLOWED_GROUPS 含不在 ALLOWED_GROUPS 的群 %s，已忽略",
+            "AGENT_GROUP_STATS_ALLOWED_GROUPS 含不在 ALLOWED_GROUPS/"
+            "FEISHU_ALLOWED_GROUPS 的群 %s，已忽略",
             ",".join(sorted(outside)),
         )
     return wanted & chat_allowed

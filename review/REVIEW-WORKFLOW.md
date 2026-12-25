@@ -181,6 +181,7 @@ FAIL 不得归档。该脚本机械检查：索引覆盖与链接、产物位置
 | [AC-settings-clusters-llm.md](AC-settings-clusters-llm.md) | 2026-10-19 · 设置簇 + 多 LLM Provider | AC 计划；17 簇 + 后端拒写 + 多 provider/密钥只写不回显 |
 | [AC-proactive-nudge.md](AC-proactive-nudge.md) | 2026-10-23 · 主动联系/沉默检测器 | AC 规格 + 落地；A–J 验收、变异 19/19 |
 | [AC-group-guest-mode.md](AC-group-guest-mode.md) | 2026-10-29/11-01 · 群访客模式 | AC 定夺；P0–P3 已实施，P1 技能轴/P4/memory 另议 |
+| [AC-feishu-group-chat-20261225.md](AC-feishu-group-chat-20261225.md) | 2026-12-25 · 飞书群聊对齐 QQ | AC：群统计、/发言榜、/词云、个人点评；不含群管理/周报推送 |
 | [INSTRUCTION-AUDIT.md](INSTRUCTION-AUDIT.md) | 2026-12-13 · 指令与技能审计 | 保留 3,542 B 最小根指令；7 类规则机械化 |
 | [INSTRUCTION-AUDIT-CROSS-VALIDATION.md](INSTRUCTION-AUDIT-CROSS-VALIDATION.md) | Step-5 交叉验证 | 18/18 复跑通过；维持最小根指令与既有门禁 |
 | [PR6-disposition.md](PR6-disposition.md) | 2026-11-01 · PR #6 处置 | 处置说明：采纳/移植/重做/不采纳清单 |
@@ -234,6 +235,7 @@ FAIL 不得归档。该脚本机械检查：索引覆盖与链接、产物位置
 | [REVIEW-25cf3de..dae2db8.md](REVIEW-25cf3de..dae2db8.md) | 25cf3de..dae2db8（2.0.2–2.0.5 增量） | H3（OneBot 空新键鉴权/前导零保护目标/Pivot 分组键误合并）+ M×18 + L×13；阻断发布 |
 | [REVIEW-tool-permissions.md](REVIEW-tool-permissions.md) | e01eefa · 工具权限专题 | 无 H；M×2（cron 目标组合工具面分裂、my_group_review 群友能力不符）；已由 FIX 记录复核关闭 |
 | [REVIEW-dae2db8..3be94e3.md](REVIEW-dae2db8..3be94e3.md) | dae2db8..3be94e3（2.0.6–2.0.7 增量） | 无 H/M；L×1（AC 文档 EOF 空行）；完整隔离副本 6265 passed，归档计数门禁通过 |
+| [REVIEW-fe52b46..workdir.md](REVIEW-fe52b46..workdir.md) | fe52b46..workdir（飞书群聊未提交改动） | 无 H；M×1（跨平台群统计文档失配）+ L×3；M1/L1/L2 已修复，L3 有意保留 |
 
 ### 9.1 修复记录索引
 
@@ -244,6 +246,7 @@ FAIL 不得归档。该脚本机械检查：索引覆盖与链接、产物位置
 | [FIX-full-2.0.0.md](FIX-full-2.0.0.md) | [REVIEW-full-2.0.0.md](REVIEW-full-2.0.0.md) | H2/M15/L11 共 28 项全部处置；PG 198 passed（显式 scratch 容器隔离）；2.0.1 最终全量 5728 passed / 86.36%；真实 CI 状态见 GitHub |
 | [FIX-272c802..25cf3de.md](FIX-272c802..25cf3de.md) | [REVIEW-272c802..25cf3de.md](REVIEW-272c802..25cf3de.md) | M1–M3/L1 已处置；完整 pytest 5935 passed / 124 skipped / 1 xfailed；eval 20 PASS / 1 XFAIL |
 | [FIX-tool-permissions-20261225.md](FIX-tool-permissions-20261225.md) | [REVIEW-tool-permissions.md](REVIEW-tool-permissions.md) + [REVIEW-dae2db8..3be94e3.md](REVIEW-dae2db8..3be94e3.md) | M1/M2 由 b2726d3+5024857 修复并回归 304 passed；L1 EOF 空行已修 |
+| [FIX-feishu-group-chat-20261226.md](FIX-feishu-group-chat-20261226.md) | [REVIEW-fe52b46..workdir.md](REVIEW-fe52b46..workdir.md) | M1 文档失配、L1 合并元数据、L2 词云降级已修；L3 有意保留；全量 6282 passed |
 | [FIX-410762e..workdir.md](FIX-410762e..workdir.md) | [REVIEW-410762e..workdir.md](REVIEW-410762e..workdir.md) | H1 + M1–M6 + L1–L4 已处置；定向 257 passed / PG 186 passed / 全量 5344 passed |
 | [FIX-workdir-20261215.md](FIX-workdir-20261215.md) | [REVIEW-workdir-20261215.md](REVIEW-workdir-20261215.md) | M1–M4 + L1–L8 全部处置；图表变异 7/7；CI 未跑 |
 | [FIX-web-mobile-full-settings.md](FIX-web-mobile-full-settings.md) | 用户指派功能变更 | 已交付；移动端 + 213 env/36 yaml 可写 + 护栏；真机手工验收未做 |

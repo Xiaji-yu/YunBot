@@ -36,6 +36,7 @@ _FORWARD_TAG_RE = re.compile(
     r"<forwarded_messages\b[^>]*/>|<forwarded_messages\b[^>]*>.*?</forwarded_messages>",
     re.IGNORECASE | re.DOTALL,
 )
+_GROUP_COMMANDS = ("/发言榜", "/词云")
 
 
 @dataclass
@@ -57,6 +58,7 @@ class ParsedInbound:
     image_resources: list[Any] = field(default_factory=list)
     chat_target: str = ""
     trigger: bool = False
+    command: str = ""
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
@@ -191,14 +193,26 @@ def analyze_inbound(
     cleaned_text = clean_mentions(raw_text, mentions, raw_self, self_id)
     cleaned_text = _strip_media_placeholders(cleaned_text, resources).strip()
 
+    command = ""
     wake_hit = (
         bool(match_wake_word(cleaned_text.lstrip())) if chat_type == "group" else False
     )
     if chat_type == "group":
+        stripped = cleaned_text.lstrip()
+        command = next(
+            (
+                cmd
+                for cmd in _GROUP_COMMANDS
+                if stripped == cmd or stripped.startswith(cmd + " ")
+            ),
+            "",
+        )
         text = strip_wake_word(cleaned_text).strip() if wake_hit else cleaned_text
     else:
         text = cleaned_text
-    trigger = True if chat_type == "p2p" else (mentioned_bot or wake_hit)
+    trigger = (
+        True if chat_type == "p2p" else (mentioned_bot or wake_hit or bool(command))
+    )
 
     image_resources = [
         r for r in resources if str(_get(r, "type", "") or "") == "image"
@@ -225,12 +239,13 @@ def analyze_inbound(
         image_resources=image_resources,
         chat_target=chat_target,
         trigger=trigger,
+        command=command,
     )
 
 
-def record_group_context(parsed: ParsedInbound) -> None:
-    """群消息在 ACL/触发前写入共享 group_context（含未授权/黑名单/未@）。"""
-    if not parsed.group_id or not context_enabled():
+async def record_group_context(parsed: ParsedInbound) -> None:
+    """群消息在 ACL/触发前写入上下文与 opt-in 群统计（含未授权/黑名单/未@）。"""
+    if not parsed.group_id:
         return
     create_time = _get(parsed.inbound, "create_time", 0)
     try:
@@ -238,15 +253,39 @@ def record_group_context(parsed: ParsedInbound) -> None:
     except (TypeError, ValueError):
         wall = None
     who = parsed.sender_name or parsed.raw_user_id
-    group_context.record(
-        parsed.group_id,
-        who,
-        parsed.cleaned_text,
-        message_id=_inbound_id(parsed.inbound) or None,
-        has_image=parsed.has_image,
-        user_id=parsed.user_id,
-        wall=wall,
-    )
+    if context_enabled():
+        group_context.record(
+            parsed.group_id,
+            who,
+            parsed.cleaned_text,
+            message_id=_inbound_id(parsed.inbound) or None,
+            has_image=parsed.has_image,
+            user_id=parsed.user_id,
+            wall=wall,
+        )
+
+    # 与 QQ .group_recorder 同口径：统计是独立 opt-in；合并转发整条不采集，
+    # 因为转发内容不是发送者本人的发言。jieba 分词移出事件循环。
+    from agentcore import groupstats
+
+    if not groupstats.enabled():
+        return
+    raw_text = _inbound_text(parsed.inbound)
+    if _FORWARD_TAG_RE.search(raw_text or ""):
+        return
+    if not parsed.cleaned_text:
+        return
+    try:
+        await asyncio.to_thread(
+            groupstats.record,
+            parsed.group_id,
+            parsed.user_id,
+            who,
+            parsed.cleaned_text,
+            wall,
+        )
+    except Exception as exc:
+        logger.warning("飞书群统计采集失败（%s）", type(exc).__name__)
 
 
 def _vision_sniff_type(raw: bytes) -> str:

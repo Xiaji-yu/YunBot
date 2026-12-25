@@ -10,11 +10,11 @@
 |---|---|---|---|
 | `DATABASE_URL` | **必配**（PG 专属功能） | 留空 = 归档不可用、统计仅进程内 | 统计持久化与原文归档仅 PG |
 | `AGENT_GROUP_STATS` | **必配**（启用统计） | `0`（关闭） | 群发言榜/词云总开关（opt-in） |
-| `AGENT_GROUP_STATS_ALLOWED_GROUPS` | 选配 | 空（继承 `ALLOWED_GROUPS`） | 统计采集群白名单，只能收窄、不能越界 |
+| `AGENT_GROUP_STATS_ALLOWED_GROUPS` | 选配 | 空（继承 `ALLOWED_GROUPS ∪ FEISHU_ALLOWED_GROUPS`） | 统计采集群白名单，只能收窄、不能越界 |
 | `AGENT_GROUP_ARCHIVE` | **必配**（启用归档） | `0`（关闭） | 原文归档开关（opt-in，仅 PG） |
 | `AGENT_GROUP_STATS_FLUSH_SECONDS` / `_RETENTION_DAYS` / `_TOP_N` / `_WORDS` / `_MIN_MSGS` / `_STOPWORDS` | 选配 | `30` / `35` / `5` / `80` / `20` / 空 | 统计聚合参数 |
-| `AGENT_GROUP_STATS_CRON` | 选配 | `0 9 * * 1` | 周报时间 |
-| `AGENT_GROUP_STATS_CMD_COOLDOWN` / `_WEEKLY_GROUPS` | 选配 | `30` / 空（不推） | 命令冷却 / 周报推送白名单 |
+| `AGENT_GROUP_STATS_CRON` | 选配 | `0 9 * * 1` | 周报时间（当前自动周报仅 QQ） |
+| `AGENT_GROUP_STATS_CMD_COOLDOWN` / `_WEEKLY_GROUPS` | 选配 | `30` / 空（不推） | 命令冷却 / QQ 周报推送白名单 |
 | `AGENT_GROUP_STATS_REVIEW_MIN_MSGS` / `_MAX_CHARS` / `_COOLDOWN` | 选配 | `10` / `80` / `30` | 个人点评 |
 | `AGENT_GROUP_ARCHIVE_RETENTION_DAYS` / `_FLUSH_SECONDS` / `_BUFFER_MAX` | 选配 | `30` / `30` / `50000` | 归档保留与刷盘 |
 | `AGENT_REMINDER_TICK` | 选配 | `30` | 提醒轮询秒数 |
@@ -35,27 +35,28 @@ matcher"。
 
 ```env
 AGENT_GROUP_STATS=0               # 总开关：默认关（opt-in），1 开启
-# 采集群白名单（逗号分隔）：留空 = 继承 ALLOWED_GROUPS；
-# 只能收窄到 ALLOWED_GROUPS 的子集，越界群号告警后忽略。
+# 采集群白名单（逗号分隔）：留空 = 继承 ALLOWED_GROUPS ∪ FEISHU_ALLOWED_GROUPS；
+# 只能收窄到该并集的子集，越界群号告警后忽略。飞书群用 feishu-group:<chat_id>。
 AGENT_GROUP_STATS_ALLOWED_GROUPS=
 AGENT_GROUP_STATS_FLUSH_SECONDS=30   # 聚合落库周期 = 榜单数据滞后上限
 AGENT_GROUP_STATS_RETENTION_DAYS=35  # 保留 5 周（够「上周对比」）
 AGENT_GROUP_STATS_TOP_N=5         # 榜单人数
-AGENT_GROUP_STATS_WORDS=80        # 词云词数上限（仅 QQ 链路；web 群统计 tab 固定 Top30。贯通到渲染，钳 10..500）
+AGENT_GROUP_STATS_WORDS=80        # 词云词数上限（QQ/飞书共用；web 群统计 tab 固定 Top30。贯通到渲染，钳 10..500）
 AGENT_GROUP_STATS_MIN_MSGS=20     # 周报最低群友条数，不足不发
 AGENT_GROUP_STATS_CRON=0 9 * * 1  # 周报时间；设为空串 = 只保留群命令
 AGENT_GROUP_STATS_CMD_COOLDOWN=30 # 同群命令冷却（防刷屏）
-# 统计黑名单 QQ（逗号分隔）：其消息不录入榜单与词云（排除其它机器人）
+# 统计黑名单（逗号分隔）：QQ 号或 feishu:<open_id>；其消息不录入榜单与词云（排除其它机器人）
 AGENT_GROUP_STATS_BLOCKED_USERS=
 AGENT_GROUP_STATS_STOPWORDS=      # 词云黑名单词汇（逗号分隔，叠加内置停用词）
 ```
 
-- **只统计 `ALLOWED_GROUPS` 白名单群；空集 = 不采集**（fail-closed，与聊天面
-  同键同语义——开关开着却没配白名单时启动日志有 WARNING 提醒）；
+- **只统计聊天白名单群**：默认取 `ALLOWED_GROUPS ∪ FEISHU_ALLOWED_GROUPS`；
+  空集 = 不采集（fail-closed，开关开着却没配白名单时启动日志有 WARNING 提醒）。
   需要「聊天白名单有 6 个群、但只给其中 3 个群做统计」时，用
-  `AGENT_GROUP_STATS_ALLOWED_GROUPS` 收窄；该列表只能取 `ALLOWED_GROUPS`
-  的子集，越界群号告警后忽略。**只统计群友，bot 自己的发言不计入**
-- **统计黑名单**（`AGENT_GROUP_STATS_BLOCKED_USERS`，逗号分隔 QQ 号）：命中
+  `AGENT_GROUP_STATS_ALLOWED_GROUPS` 收窄；该列表只能取上述并集的
+  子集，越界群号告警后忽略。**只统计群友，bot 自己的发言不计入**
+- **统计黑名单**（`AGENT_GROUP_STATS_BLOCKED_USERS`，逗号分隔 QQ 号或
+  `feishu:<open_id>`）：命中
   用户在采集层整条跳过，榜单与词频都不计——用于排除群里的其它机器人
   （播报/复读/转发 bot），避免固定句式刷屏污染词云。只对**新增**消息生效，
   已有的历史聚合要等 retention 到期（默认 35 天）才会消失；原文归档不按

@@ -61,6 +61,13 @@ AGENT_GROUP_CONTEXT_LINES=10
 AGENT_GROUP_CONTEXT_TTL=900
 AGENT_TURN_TIMEOUT=180
 AGENT_DEBOUNCE=3
+
+# 群统计（opt-in）：与 QQ 共用同一套聚合/渲染管线
+AGENT_GROUP_STATS=1
+# 可选：只统计部分飞书群；留空 = 继承 FEISHU_ALLOWED_GROUPS
+AGENT_GROUP_STATS_ALLOWED_GROUPS=
+# 统计黑名单：支持 QQ 数字或 feishu:<open_id>，排除其它机器人
+AGENT_GROUP_STATS_BLOCKED_USERS=
 ```
 
 > `AGENT_TURN_TIMEOUT`、`AGENT_DEBOUNCE`、`AGENT_VISION*` 等是既有配置，语义与
@@ -80,18 +87,27 @@ AGENT_DEBOUNCE=3
 - **黑名单**：`FEISHU_BLOCKED_USERS` 命中者在私聊/群聊均静默拒绝；superuser
   命中黑名单时豁免（防止误拉黑锁死）。拒绝文案复用 QQ `acl.deny` 的统一文案。
 - **技能权限**：QQ 专属技能（OneBot 文件/图片发送、语音点歌/TTS、提醒/定时
-  推送、群统计、文档/文件读取、QQ 管理动作等）在飞书会话中 schema 不可见且
+  推送、文档/文件读取、QQ 管理动作等）在飞书会话中 schema 不可见且
   execute 硬拒绝；中性技能（计算、时间、搜索、网页抓取、知识库、工作区读写、
-  运维只读、HA 等）按统一 AccessPolicy 对飞书开放。技能权限的白名单/级别
-  语义与 QQ 一致：飞书超管并集自 `FEISHU_SUPERUSERS`，群白名单并集自
+  运维只读、HA、`render_text_image`、`render_pivot_image` 等）按统一
+  AccessPolicy 对飞书开放。两个图片渲染 skill 与 QQ 同名，但注册表按平台
+  分发独立 handler：QQ 走 OneBot，飞书走 `OutboundImage`。技能权限的白名单/
+  级别语义与 QQ 一致：飞书超管并集自 `FEISHU_SUPERUSERS`，群白名单并集自
   `FEISHU_ALLOWED_GROUPS`。
+- **群统计**：`AGENT_GROUP_STATS=1` 时，飞书白名单群的消息进入与 QQ 共用的
+  聚合管线；`AGENT_GROUP_STATS_ALLOWED_GROUPS` 可收窄但不能越界，
+  `AGENT_GROUP_STATS_BLOCKED_USERS` 支持 `feishu:<open_id>`。合并转发整条不采集。
 
 ## 4. v1 能力与限制
 
 已支持：
 
 - 纯文本对话（私聊 / 白名单群 @ 或唤醒词触发），长回复使用飞书 SDK 纯文本
-  分块发送；出站 v1 仅 `OutboundText`，不渲染 Markdown/卡片/图片/文件。
+  分块发送；普通文本出站仅 `OutboundText`，不渲染 Markdown/卡片/文件。
+- 图片渲染 skill：`render_text_image`（文字/长文卡片）与 `render_pivot_image`
+  （数据透视表/图表）对飞书开放，白名单群普通成员可用；复用 agentcore 渲染器、
+  共享并发闸门、10 秒渲染超时与 5 MiB 图片上限，图片经专用 `OutboundImage`
+  通道发送，渲染或确定性发送失败降级文本，`uncertain` 不重发。
 - 入站图片：仅处理 `type=image` 的资源；`AGENT_VISION=1` 时才经飞书资源接口
   下载，校验数量/单图与总量预算/MIME 魔数/超时，复用现有 `data:` URI 与
   `extra_images` 约定。关闭识图时不下载、不送图；失败或超限记录非敏感日志并
@@ -102,6 +118,12 @@ AGENT_DEBOUNCE=3
 - 群上下文缓冲：所有非自身群消息（含未 @、未授权、黑名单）先写入共享
   `group_context`，按 `feishu-group:<chat_id>` 隔离；仅在无引用的裸唤醒注入
   不可信围栏，不进入事实抽取。
+- 群统计命令：白名单群内 `/发言榜`、`/词云` 无需 @ 机器人即可触发；沿用
+  冷却、上一完整周/滚动 7 天窗口与数据门槛，图片经飞书出站通道发送；
+  发送失败降级文本，`uncertain` 不重发。
+- 个人点评：白名单群普通成员可 @ 机器人说「点评我一下」等，由 LLM 调用
+  `my_group_review`；只评当前用户，沿用门槛/冷却/周缓存/事实围栏/预算硬闸门，
+  卡片发送失败降级文本。
 - 防抖合并：短信/图片/最新消息元数据在共享 `Debouncer` 中合并；引擎在主事件
   循环执行，受 `AGENT_TURN_TIMEOUT` 总超时约束，异常/超时/空回复回退
   `[echo] ...`（与 QQ 约定一致）；日志不输出正文与凭据。
@@ -116,7 +138,8 @@ AGENT_DEBOUNCE=3
 明确不支持（v1 范围外）：
 
 - 文件/语音/视频/合并转发消息不下载、不解析（仅保留为文本占位清理或忽略）；
-  不支持出站图片/文件/卡片/富文本。
+  普通对话出站仍仅纯文本，群统计、个人点评与图片渲染 skill 走专用图片通道，
+  不支持通用出站图片/文件/卡片/富文本。
 - 不支持交互卡片回调、表情回应事件、合并转发展开、`@所有人` 触发。
 - 不安装 QQ `RoundContext`；QQ 专属命令/路由（`/reboot`、`/update` 等）仍只
   走 QQ 侧。

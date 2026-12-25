@@ -86,6 +86,8 @@ class Skill:
         # 平台能力声明：None = 所有平台通用；非 None 时只对列出的平台暴露/可执行。
         # 依赖 OneBot/QQ 投递/文件或图片发送等的技能必须显式标 {"qq"}。
         self.platforms = _normalize_platforms(platforms)
+        # 同名技能可声明不同平台的不同 handler；仅 merge_platforms 注册会填充。
+        self.platform_handlers: dict[str, Handler] = {}
         # 最低权限级别：schema 披露与 execute 使用同一门禁。
         self.min_level = min_level
 
@@ -121,11 +123,13 @@ class SkillRegistry:
         low_readonly: bool = False,
         group_member_allowed: bool = False,
         platforms: frozenset[str] | None = None,
+        merge_platforms: bool = False,
     ):
         if min_level not in LEVELS:
             raise ValueError(f"未知级别：{min_level!r}（合法：{sorted(LEVELS)})")
 
         def decorator(handler: Handler):
+            normalized_platforms = _normalize_platforms(platforms)
             # sessions 缺省按权限自动推导：superuser-only → private（群聊
             # 不可见），其余 → all。显式传值可覆盖（只读运维类在白名单
             # AGENT_GROUP_EXTRA_SKILLS 里加开，不改注册）。
@@ -134,6 +138,42 @@ class SkillRegistry:
                 if sessions is not None
                 else ("private" if permission == "superuser" else "all")
             )
+            existing = self.skills.get(name)
+            if (
+                merge_platforms
+                and existing is not None
+                and existing.platforms is not None
+                and normalized_platforms is not None
+            ):
+                metadata = (
+                    description,
+                    params_schema,
+                    permission,
+                    read_only,
+                    low_readonly,
+                    group_member_allowed,
+                    min_level,
+                    effective_sessions,
+                )
+                existing_metadata = (
+                    existing.description,
+                    existing.params_schema,
+                    existing.permission,
+                    existing.read_only,
+                    existing.low_readonly,
+                    existing.group_member_allowed,
+                    existing.min_level,
+                    existing.sessions,
+                )
+                if existing_metadata != metadata:
+                    raise ValueError(
+                        f"技能 {name!r} 跨平台合并元数据不一致；"
+                        "同名技能必须共享描述、schema 与权限声明"
+                    )
+                existing.platforms = existing.platforms | normalized_platforms
+                for platform in normalized_platforms:
+                    existing.platform_handlers[platform] = handler
+                return handler
             self.skills[name] = Skill(
                 name,
                 description,
@@ -289,7 +329,8 @@ class SkillRegistry:
                     missing
                 )
             try:
-                sig = inspect.signature(skill.handler)
+                handler = skill.platform_handlers.get(effective_platform, skill.handler)
+                sig = inspect.signature(handler)
                 if "user_id" in sig.parameters and user_id is not None:
                     params["user_id"] = user_id
                 if "group_id" in sig.parameters and group_id is not None:
@@ -334,7 +375,7 @@ class SkillRegistry:
                     self._handler_level_override(user_id, group_id, perm_user_id)
                 ),
             ):
-                result = await skill.handler(**params)
+                result = await handler(**params)
                 # 写/执行工具的 None 可能是“已执行但不返回内容”，不能当成
                 # 空字符串成功结果，否则模型会在后续步骤原样重放副作用。
                 if result is None and not skill.read_only:

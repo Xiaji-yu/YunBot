@@ -186,6 +186,7 @@ def register_text_image_skill(registry: SkillRegistry) -> None:
         },
         permission="public",
         platforms=frozenset({"qq"}),
+        merge_platforms=True,
         group_member_allowed=True,
     )
     async def render_text_image_skill(

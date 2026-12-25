@@ -1,4 +1,4 @@
-"""飞书纯文本出站：三态判定与 outbox 记账（不存正文、不确定绝不重发）。"""
+"""飞书文本/图片出站：三态判定与 outbox 记账（不存正文、不确定绝不重发）。"""
 
 from __future__ import annotations
 
@@ -115,6 +115,62 @@ def _record(outcome: SendOutcome) -> None:
         )
     except Exception:
         logger.warning("飞书出站 outbox 记账失败（%s）", outcome.outcome)
+
+
+async def send_image(
+    channel: Any,
+    *,
+    user_id: str | None = None,
+    group_id: str | None = None,
+    image: bytes,
+    reply_to: str | None = None,
+    record: bool = True,
+) -> SendOutcome:
+    """发送单张图片（SDK 内部上传）；一次调用只发送一次，绝不自动重发。"""
+    target, receive_id, receive_id_type = target_for(user_id, group_id)
+
+    def _finish(outcome: str, ref: str = "", detail: str = "", result=None):
+        out = SendOutcome(target, outcome, ref=ref, detail=detail, result=result)
+        if record:
+            _record(out)
+        return out
+
+    if channel is None:
+        return _finish(outbox.OUTCOME_FAILED, detail="channel_unavailable")
+    if not receive_id:
+        return _finish(outbox.OUTCOME_FAILED, detail="invalid_target")
+    if not isinstance(image, (bytes, bytearray)) or not image:
+        return _finish(outbox.OUTCOME_FAILED, detail="empty_image")
+
+    try:
+        from lark_oapi.channel import MediaSource, OutboundImage, SendOpts
+
+        message = OutboundImage(source=MediaSource(kind="buffer", buffer=bytes(image)))
+        opts = SendOpts(
+            receive_id_type=receive_id_type,
+            reply_to=reply_to or None,
+            reply_target_gone="fresh",
+        )
+    except Exception as exc:
+        logger.warning("飞书出站图片对象构造失败（%s）", type(exc).__name__)
+        return _finish(outbox.OUTCOME_FAILED, detail="message_build_failed")
+
+    try:
+        result = await asyncio.wait_for(
+            channel.send(receive_id, message, opts),
+            timeout=FEISHU_SEND_TIMEOUT_SECONDS,
+        )
+    except (ValueError, TypeError) as exc:
+        logger.warning("飞书出站图片确定性校验失败（%s）", type(exc).__name__)
+        return _finish(outbox.OUTCOME_FAILED, detail=f"validation:{type(exc).__name__}")
+    except Exception as exc:
+        logger.warning("飞书出站图片结果不确定（%s）", type(exc).__name__)
+        return _finish(
+            outbox.OUTCOME_UNCERTAIN, detail=f"exception:{type(exc).__name__}"
+        )
+
+    outcome, ref, detail = _classify_result(result)
+    return _finish(outcome, ref=ref, detail=detail, result=result)
 
 
 async def send_text(
