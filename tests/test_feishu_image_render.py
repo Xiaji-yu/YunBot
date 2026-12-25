@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -198,6 +199,59 @@ async def test_pivot_render_uses_feishu_channel(monkeypatch):
     assert len(sent) == 1
     assert sent[0][1]["image"] == b"pivot-png"
     assert sent[0][1]["group_id"] == "feishu-group:oc_ok"
+
+
+@pytest.mark.asyncio
+async def test_image_send_waits_behind_same_chat_text(monkeypatch):
+    from plugins.feishu_agent_adapter.outbound_queue import OutboundQueue
+
+    registry = _registry()
+    queue = OutboundQueue()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    order = []
+
+    async def blocking_text():
+        order.append("text:start")
+        started.set()
+        await release.wait()
+        order.append("text:end")
+
+    async def send_image(*args, **kwargs):
+        order.append("image")
+        return SimpleNamespace(sent=True, uncertain=False, detail="")
+
+    monkeypatch.setattr(image_render.outbound, "send_image", send_image)
+    monkeypatch.setattr(
+        image_render,
+        "render_text_card_png",
+        lambda text, title: SimpleNamespace(
+            png=b"png", reason="", chars=len(text), truncated=False
+        ),
+    )
+    image_render.register_feishu_image_skills(
+        registry, lambda: _Channel(), outbound_queue=queue
+    )
+    text_task = asyncio.create_task(
+        queue.submit("feishu:g:feishu-group:oc_ok:feishu:ou_member", blocking_text)
+    )
+    await started.wait()
+    image_task = asyncio.create_task(
+        registry.execute(
+            "render_text_image",
+            user_id="feishu:ou_member",
+            group_id="feishu-group:oc_ok",
+            platform="feishu",
+            content="hello",
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert order == ["text:start"]
+    assert queue.pending("feishu:g:feishu-group:oc_ok:feishu:ou_member") == 2
+    release.set()
+    await asyncio.wait_for(asyncio.gather(text_task, image_task), 1)
+    assert order == ["text:start", "text:end", "image"]
+    await queue.close()
 
 
 @pytest.mark.asyncio

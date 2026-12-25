@@ -5,10 +5,19 @@
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-26
+
+### 新增
+
+- **飞书出站队列**：按会话串行发送、跨会话并行；`FEISHU_OUTBOX_QUEUE_MAX_PENDING` 控制上限（默认 64，含发送中与排队任务），满时在调用引擎前跳过；停机 drain 超时只取消并记账 `uncertain`，不重发。
+- **飞书持久化事件去重**：以应用/事件类型/事件 ID 唯一键记录在途与完成状态，默认 SQLite 保存 24 小时、最多 10000 条；重启后仍能拦截重复事件，存储不可用时丢弃当前事件而非重复执行。
+- **飞书处理中状态**：`FEISHU_PRESENCE=1` 时对授权回合添加 `TERMINATING` 表情，正常结束、异常、超时或取消均尝试清理；发送失败或短超时降级，不影响回复。
+
 ## [2.1.0] - 2026-12-26
 
 ### 新增
 
+- **飞书适配配置**：新增 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`、`FEISHU_SUPERUSERS`、`FEISHU_ALLOWED_GROUPS` 与 `FEISHU_BLOCKED_USERS`，用于启用飞书自建应用长连接、私聊超管放行、群白名单与黑名单；凭据只写本机 `.env`，Web 设置页对 App Secret 只写不回显。
 - **飞书群聊对齐 QQ**：飞书白名单群接入 `agentcore.groupstats` 数据管线，支持群内 `/发言榜`、`/词云`（无需 @ 机器人）与 `my_group_review` 个人点评；沿用窗口、冷却、数据门槛、周缓存、事实围栏与预算硬闸门，只评价当前会话用户。
 - **飞书图片渲染**：`render_text_image` / `render_pivot_image` 对飞书开放，文字卡与数据透视表走飞书图片出站通道；渲染失败降级文本，`uncertain` 不重发。QQ handler 保留，同名技能按平台分发。
 - **技能平台分发**：`SkillRegistry` 支持 `platforms` 与 `platform_handlers`，同名技能可显式跨平台合并；`merge_platforms` 对描述、schema、权限、只读标记、群成员可见性、级别与会话范围执行一致性校验，漂移时 fail-closed。

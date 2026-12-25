@@ -16,6 +16,7 @@ from agentcore.render.rank import RankRow, render_rank_png
 from agentcore.render.review import render_review_png
 
 from . import outbound
+from .outbound_queue import OutboundQueueFull
 
 logger = logging.getLogger(__name__)
 
@@ -107,11 +108,34 @@ def _cloud_text(words: list[tuple[str, int]]) -> str:
     return "群聊词云：" + "、".join(f"{word}({count})" for word, count in words)
 
 
+async def _send_image(
+    channel: Any,
+    *,
+    user_id: str,
+    group_id: str | None,
+    png: bytes,
+    outbound_queue: Any = None,
+):
+    if outbound_queue is None:
+        return await outbound.send_image(
+            channel, user_id=user_id, group_id=group_id, image=png
+        )
+    from .handler import chat_key
+
+    return await outbound_queue.submit(
+        chat_key(user_id, group_id),
+        lambda: outbound.send_image(
+            channel, user_id=user_id, group_id=group_id, image=png
+        ),
+    )
+
+
 async def handle_command(
     parsed: Any,
     *,
     channel: Any,
     store: Any,
+    outbound_queue: Any = None,
 ) -> str | None:
     """执行群统计命令；返回 None 表示已发图或结果不确定，不要再发文本。"""
     group_id = str(parsed.group_id or "")
@@ -139,12 +163,17 @@ async def handle_command(
         return (
             f"这段时间的群数据还太少（{why}），再等等。" if not fallback else fallback
         )
-    outcome = await outbound.send_image(
-        channel,
-        user_id=parsed.user_id,
-        group_id=parsed.group_id,
-        image=png,
-    )
+    try:
+        outcome = await _send_image(
+            channel,
+            user_id=parsed.user_id,
+            group_id=parsed.group_id,
+            png=png,
+            outbound_queue=outbound_queue,
+        )
+    except OutboundQueueFull:
+        logger.warning("飞书群统计图片出站队列已满/关闭，降级文本")
+        return fallback or "群统计图发送失败，请稍后再试。"
     if outcome.sent:
         return None
     if outcome.uncertain:
@@ -182,6 +211,7 @@ async def _send_review_card(
     end,
     facts: dict,
     comment: str,
+    outbound_queue: Any = None,
 ) -> str:
     title = f"我的群周报 | {ranking.fmt_range(start, end)}"
     png = await asyncio.to_thread(
@@ -194,12 +224,17 @@ async def _send_review_card(
     )
     if png is None:
         return _review_text(start, end, facts, comment)
-    outcome = await outbound.send_image(
-        channel,
-        user_id=user_id,
-        group_id=group_id,
-        image=png,
-    )
+    try:
+        outcome = await _send_image(
+            channel,
+            user_id=user_id,
+            group_id=group_id,
+            png=png,
+            outbound_queue=outbound_queue,
+        )
+    except OutboundQueueFull:
+        logger.warning("飞书个人点评图片出站队列已满/关闭，降级文本")
+        return _review_text(start, end, facts, comment)
     if outcome.sent:
         return "已经做好你的群周报卡片了，看图～"
     if outcome.uncertain:
@@ -214,6 +249,7 @@ async def _handle_review(
     window: str,
     user_id: str,
     group_id: str | None,
+    outbound_queue: Any = None,
 ) -> str:
     if group_id is None:
         return "这是群功能：在群聊里 @ 我并说「点评我一下」，才能看你的群周报。"
@@ -247,6 +283,7 @@ async def _handle_review(
                 end=end,
                 facts=cached.get("stats") or stats,
                 comment=cached.get("text") or "",
+                outbound_queue=outbound_queue,
             )
         names = await store.nicknames(gid, start, end)
         raw_words = await store.word_freq(gid, start, end, 60)
@@ -279,6 +316,7 @@ async def _handle_review(
             end=end,
             facts=facts,
             comment=comment or "",
+            outbound_queue=outbound_queue,
         )
     except Exception:
         logger.exception("飞书个人点评流程失败")
@@ -290,6 +328,7 @@ def register_review_skill(
     store: Any,
     llm: Any,
     channel_getter,
+    outbound_queue: Any = None,
 ) -> None:
     """注册飞书版 ``my_group_review``：只评当前会话用户。"""
 
@@ -319,4 +358,6 @@ def register_review_skill(
         channel = channel_getter()
         if channel is None:
             return "飞书通道尚未就绪，请稍后再试。"
-        return await _handle_review(store, llm, channel, window, user_id, group_id)
+        return await _handle_review(
+            store, llm, channel, window, user_id, group_id, outbound_queue
+        )

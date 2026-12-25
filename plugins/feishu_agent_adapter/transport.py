@@ -21,6 +21,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .config import FeishuConfig
+from .seen import SeenBackend, SeenStore, event_key
 
 logger = logging.getLogger(__name__)
 
@@ -146,11 +147,17 @@ class FeishuTransport:
         *,
         main_loop: asyncio.AbstractEventLoop | None = None,
         channel_factory: Callable[[FeishuConfig], Any] | None = None,
+        seen_store: SeenBackend | None = None,
+        seen_factory: Callable[[FeishuConfig], SeenBackend] | None = None,
     ):
         self.config = config
         self._on_message = on_message
         self._main_loop = main_loop
         self._channel_factory = channel_factory or create_channel
+        self._seen_store = seen_store
+        self._seen_factory = seen_factory
+        self._owns_seen_store = seen_store is None
+        self._seen_unavailable = False
         self._channel: Any = None
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -188,6 +195,10 @@ class FeishuTransport:
     @property
     def error(self) -> BaseException | None:
         return self._error
+
+    @property
+    def seen_store(self) -> SeenBackend | None:
+        return self._seen_store
 
     @property
     def bot_open_id(self) -> str | None:
@@ -245,6 +256,10 @@ class FeishuTransport:
             await self.stop()
             return False
         self._started_ok = True
+        # 打开失败不阻断 QQ/飞书启动，但后续事件全部 fail-closed。
+        if self._owns_seen_store:
+            self._seen_unavailable = False
+        self._get_seen_store()
         return True
 
     async def _wait_until_ready(self) -> bool:
@@ -380,15 +395,63 @@ class FeishuTransport:
 
         future.add_done_callback(_done)
 
+    def _get_seen_store(self) -> SeenBackend | None:
+        if self._seen_unavailable:
+            return None
+        if self._seen_store is None:
+            factory = self._seen_factory or (lambda config: SeenStore(config.app_id))
+            try:
+                self._seen_store = factory(self.config)
+            except Exception as exc:
+                self._seen_unavailable = True
+                logger.warning(
+                    "飞书事件去重不可用，入站事件丢弃（%s）", type(exc).__name__
+                )
+                return None
+        return self._seen_store
+
     async def _dispatch_to_main(self, inbound: Any) -> None:
         if not self._accepting or self._stopping:
+            return
+        store = self._get_seen_store()
+        if store is None:
+            return
+        try:
+            key = event_key(inbound, self.config.app_id)
+        except Exception as exc:
+            logger.warning("飞书入站事件缺少标识，丢弃（%s）", type(exc).__name__)
+            return
+        try:
+            claimed = await asyncio.to_thread(store.claim, *key)
+        except Exception as exc:
+            logger.warning(
+                "飞书事件去重写入失败，入站事件丢弃（%s）", type(exc).__name__
+            )
+            return
+        if not claimed:
             return
         try:
             result = self._on_message(inbound)
             if inspect.isawaitable(result):
                 await result
-        except Exception as exc:
+        except BaseException as exc:
+            # 只释放尚未正常返回的事件；引擎异常仍由 handler 正常返回收敛为
+            # done，不能在这里重跑，否则 LLM/工具副作用会重复。
+            if isinstance(exc, asyncio.CancelledError):
+                # 取消可能发生在副作用之后：保留 inflight 阻断重投，绝不 release。
+                raise
+            try:
+                await asyncio.to_thread(store.release, *key)
+            except Exception as release_exc:
+                logger.warning("飞书事件去重释放失败（%s）", type(release_exc).__name__)
+            if not isinstance(exc, Exception):
+                raise
             logger.warning("飞书入站处理异常（%s）", type(exc).__name__)
+            return
+        try:
+            await asyncio.to_thread(store.done, *key)
+        except Exception as exc:
+            logger.warning("飞书事件去重完成记录失败（%s）", type(exc).__name__)
 
     def send_text_blocking_placeholder(self) -> None:  # pragma: no cover
         return None
@@ -425,6 +488,11 @@ class FeishuTransport:
                 await asyncio.to_thread(thread.join, join_timeout)
             except Exception:
                 pass
+        if self._owns_seen_store and self._seen_store is not None:
+            close = getattr(self._seen_store, "close", None)
+            if callable(close):
+                close()
+            self._seen_store = None
         self._started_ok = False
         self._channel = None
         self._loop = None
