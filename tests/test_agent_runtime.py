@@ -80,6 +80,11 @@ def isolated_runtime_env(monkeypatch, tmp_path):
     monkeypatch.setenv("AGENT_GROUP_ARCHIVE", "0")
     monkeypatch.delenv("AGENT_WEB_TOKEN", raising=False)
     monkeypatch.delenv("DATABASE_URL", raising=False)
+    # 防御：写入端点测试可能把 EMBEDDING_* 留在进程 env（见 test_web_settings_write），
+    # 不清掉会让启动时的 probe_dim() 发真实请求并多发一条告警通知。
+    monkeypatch.delenv("EMBEDDING_BASE_URL", raising=False)
+    monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
+    monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
     import agentcore.scheduler as sched_mod
     import plugins.qq_agent_adapter.boot_marker as bm_mod
     import plugins.qq_agent_adapter.health as health_mod
