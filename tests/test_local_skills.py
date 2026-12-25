@@ -87,6 +87,25 @@ class TestFlatLoading:
         assert names == ["alpha", "beta"]
 
     @pytest.mark.asyncio
+    async def test_custom_platforms_are_propagated(self, tmp_path, registry):
+        skills = tmp_path / "skills"
+        skills.mkdir()
+        source = _skill_source("qq_tool", "QQ 专用").replace(
+            'permission="public",',
+            'permission="public", platforms=frozenset({"qq"}),',
+        )
+        _write_module(skills, "qq_tool.py", source)
+
+        loaded, skipped = load_local_skills(skills, registry)
+
+        assert loaded == ["qq_tool.py"] and skipped == []
+        assert registry.skills["qq_tool"].platforms == frozenset({"qq"})
+        assert "qq_tool" in {
+            s["function"]["name"] for s in registry.get_schemas("10001", platform="qq")
+        }
+        assert registry.get_schemas("feishu:ou_1", platform="feishu") == []
+
+    @pytest.mark.asyncio
     async def test_loaded_skill_is_executable(self, tmp_path, registry):
         skills = tmp_path / "skills"
         skills.mkdir()

@@ -65,8 +65,8 @@ LLM_FALLBACK_NOTIFY=1
 LLM_FALLBACK_NOTIFY_COOLDOWN=1800
 
 # Web 总览与全部设置（默认只读；写面需 AGENT_WEB_WRITE=1 + CIDR）。留空 = 整个 web 面不挂载
-# 写面开启后 .env 的 225 个键与 config.yaml 的 36 个标量**全部可编辑**：凭据只写不回显，
-# 危险键（自锁 web / ACL / 数据库 / 结构路径等 73 个）保存前先看影响说明，改错只能经 SSH 改回 .env
+# 写面开启后 .env 的 230 个键与 config.yaml 的 36 个标量**全部可编辑**：凭据只写不回显，
+# 危险键（自锁 web / ACL / 数据库 / 结构路径等 77 个）保存前先看影响说明，改错只能经 SSH 改回 .env
 AGENT_WEB_TOKEN=
 AGENT_WEB_ALLOW_CIDRS=
 # 可选：可信反向代理 CIDR/IP（逗号分隔）。仅这些代理的 X-Forwarded-For/X-Real-IP
@@ -167,6 +167,31 @@ NoneBot 锁定版本实际读取的键名是 `ONEBOT_V11_ACCESS_TOKEN` / `ONEBOT
 同时存在，**新键优先**；请把 `.env` 或 Compose 中的旧键改名为新键后重建/重启，并
 从配置里删除旧键。`ONEBOT_V11_SECRET` 只在协议端启用 HTTP 回调签名校验时需要，同样
 必须与协议端保持一致。
+
+## 飞书自建应用（可选）｜**选配**
+
+同一进程可选启用飞书适配层，与 QQ 共享同一套运行时/记忆/人格/知识库/调度；
+仅当 `FEISHU_APP_ID` 与 `FEISHU_APP_SECRET` 均非空时启用，缺失时只记一次非敏感日志
+并静默跳过，不影响 QQ。后台准备清单、真机联调步骤与 v1 能力限制见
+[docs/feishu.md](feishu.md)。
+
+```env
+FEISHU_APP_ID=cli_xxxxxxxxxxxxxxxx
+FEISHU_APP_SECRET=your-app-secret
+FEISHU_SUPERUSERS=ou_xxxxxxxxxxxxxxxx
+FEISHU_ALLOWED_GROUPS=oc_xxxxxxxxxxxxxxxx
+FEISHU_BLOCKED_USERS=
+```
+
+- 身份规范化：`feishu:<open_id>` / `feishu-group:<chat_id>`；配置里可写裸 ID 或带
+  前缀形式，统一归一化，空值/非法冒号条目拒绝并告警。
+- 飞书超管/群白名单与 QQ `SUPERUSERS`/`ALLOWED_GROUPS` 并集进入统一 AccessPolicy：
+  私聊仅超管；群聊需在白名单群，且普通成员可经 @机器人 或共享
+  `AGENT_WAKE_WORDS` 触发；黑名单静默拒绝（superuser 豁免）。
+- `FEISHU_APP_SECRET` 在 Web 设置页只写不回显、不写日志/审计；其他 4 个键按普通配置
+  键校验（ID 列表需为合法飞书 ID）。
+- 唤醒词与群上下文复用 `AGENT_WAKE_WORDS`、`AGENT_GROUP_CONTEXT*`；防抖/超时复用
+  `AGENT_DEBOUNCE*`、`AGENT_TURN_TIMEOUT`。飞书出站仅纯文本，不确定投递绝不重发。
 
 ## 数据库｜**必配**（生产；留空 = 内存降级）
 

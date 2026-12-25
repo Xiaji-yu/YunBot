@@ -66,6 +66,7 @@ def register_reminder_skills(registry, store, sink, superusers=None) -> None:
             "required": ["when", "text"],
         },
         permission="superuser",
+        platforms=frozenset({"qq"}),
         sessions="all",  # 超管私聊/群聊都可用（覆盖默认推导，见 docstring）
     )
     async def reminder_add_skill(
@@ -107,6 +108,7 @@ def register_reminder_skills(registry, store, sink, superusers=None) -> None:
         "每条后标注归属 QQ 与目标会话）。",
         {"type": "object", "properties": {}},
         permission="superuser",
+        platforms=frozenset({"qq"}),
         sessions="all",
     )
     async def reminder_list_skill(user_id: str = "") -> str:
@@ -144,6 +146,7 @@ def register_reminder_skills(registry, store, sink, superusers=None) -> None:
             "required": ["schedule_id"],
         },
         permission="superuser",
+        platforms=frozenset({"qq"}),
         sessions="all",
     )
     async def reminder_cancel_skill(schedule_id: str, user_id: str = "") -> str:

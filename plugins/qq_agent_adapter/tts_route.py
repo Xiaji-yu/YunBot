@@ -91,6 +91,7 @@ def register_tts_skill(registry) -> bool:
         },
         permission="restricted",
         sessions="all",
+        platforms=frozenset({"qq"}),
     )
     async def text_to_speech_skill(
         text: str = "",

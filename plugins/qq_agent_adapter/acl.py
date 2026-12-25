@@ -1,12 +1,19 @@
 import logging
 import os
 
+from plugins.agent_runtime.acl_common import DENY_MESSAGE
+
 logger = logging.getLogger(__name__)
 
 
 def _load_list(env_name: str):
     val = os.getenv(env_name, "")
     return {x.strip() for x in val.split(",") if x.strip()}
+
+
+def _is_qq_id(value: str) -> bool:
+    """QQ 用户/群号只接受 ASCII 数字，拒绝跨平台规范身份。"""
+    return bool(value) and value.isascii() and value.isdigit()
 
 
 def _load_blocked_users() -> set[str]:
@@ -59,7 +66,7 @@ def is_blocked(event) -> bool:
     （2026-09 与用户确认的优先级语义）。空名单 = 不启用，行为与旧版完全一致。
     """
     uid = str(event.get_user_id() or "")
-    if not uid or uid in _get_superusers():
+    if not _is_qq_id(uid) or uid in _get_superusers():
         return False
     return uid in BLOCKED_USERS
 
@@ -70,11 +77,17 @@ def group_allowed(group_id: str) -> bool:
     从 ``is_allowed`` 的群聊分支提取：cron 投递白名单（agent_turn M1）与
     消息准入用同一清单、同一判据——一处配置，两处生效。
     """
-    return bool(ALLOWED_GROUPS) and str(group_id) in ALLOWED_GROUPS
+    gid = str(group_id)
+    return _is_qq_id(gid) and gid in ALLOWED_GROUPS
 
 
 def is_allowed(event) -> bool:
     uid = str(event.get_user_id())
+    if not _is_qq_id(uid):
+        return False
+    group_id = getattr(event, "group_id", None)
+    if group_id is not None and not _is_qq_id(str(group_id)):
+        return False
     superusers = _get_superusers()
     # superuser 全开（也在黑名单之上：见 is_blocked 的豁免语义）
     if superusers and uid in superusers:
@@ -83,10 +96,8 @@ def is_allowed(event) -> bool:
     # 所以这里只可能拦到普通用户；白名单群里其他人不受影响
     if uid and uid in BLOCKED_USERS:
         return False
-    # 群聊：仅白名单群允许（空集合表示没有群允许）
-    # 注意用 `is not None` 而不是 hasattr：部分适配器/测试替身的私聊事件也带
-    # group_id 属性（值为 None），用 hasattr 会把私聊误判成群聊分支
-    group_id = getattr(event, "group_id", None)
+    # 群聊：仅白名单群允许（空集合表示没有群允许）。
+    # group_id 已在入口校验为 QQ 数字群号。
     if group_id is not None:
         return group_allowed(str(group_id))
     # 私聊：仅 superuser 允许（空集合表示没有私聊允许）
@@ -100,7 +111,7 @@ def is_superuser_id(user_id: str) -> bool:
     入口用它做 ACL（主聊天路径本就会拦，这里是纵深防御）。
     """
     uid = str(user_id or "")
-    if not uid:
+    if not _is_qq_id(uid):
         return False
     return uid in _get_superusers()
 
@@ -118,15 +129,16 @@ def is_strict_allowed(event) -> bool:
     黑名单在这里是 no-op：本判据已要求 superuser，而 superuser 对黑名单豁免。
     """
     uid = str(event.get_user_id())
-    if not uid or uid not in _get_superusers():
+    if not _is_qq_id(uid) or uid not in _get_superusers():
         return False
     group_id = getattr(event, "group_id", None)
     if group_id is None:
         return True
-    return bool(ALLOWED_GROUPS) and str(group_id) in ALLOWED_GROUPS
+    gid = str(group_id)
+    return _is_qq_id(gid) and gid in ALLOWED_GROUPS
 
 
-async def deny(matcher, event, message: str) -> None:
+async def deny(matcher, event, message: str = DENY_MESSAGE) -> None:
     """``is_allowed`` 拒绝后的统一出口（主聊天路径与 admin 命令共用）。
 
     - 命中黑名单：**静默**——不回复任何内容，只记 WARNING 日志。不告诉对方

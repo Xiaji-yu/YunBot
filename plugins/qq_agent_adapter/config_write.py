@@ -123,6 +123,8 @@ _NUMERIC_CSV_KEYS = frozenset(
         "AGENT_GROUP_STATS_ALLOWED_GROUPS",
     }
 )
+_FEISHU_USER_CSV_KEYS = frozenset({"FEISHU_SUPERUSERS", "FEISHU_BLOCKED_USERS"})
+_FEISHU_GROUP_CSV_KEYS = frozenset({"FEISHU_ALLOWED_GROUPS"})
 
 # 空值有明确语义的键（留空 = 不限制 / 回落默认），普通写入也允许写空
 _EMPTY_ALLOWED = frozenset(
@@ -215,6 +217,17 @@ def _guard_key(key: str, s: str) -> None:
             raise ValueValidationError(_REQUIRE_NON_EMPTY[key])
         if any(not (x.isascii() and x.isdigit()) for x in items):
             raise ValueValidationError("guard_csv_not_numeric")
+    if key in _FEISHU_USER_CSV_KEYS or key in _FEISHU_GROUP_CSV_KEYS:
+        from agentcore.platform_ids import normalize_feishu_group, normalize_feishu_user
+
+        normalizer = (
+            normalize_feishu_user
+            if key in _FEISHU_USER_CSV_KEYS
+            else normalize_feishu_group
+        )
+        items = [x.strip() for x in s.split(",") if x.strip()]
+        if any(normalizer(item) is None for item in items):
+            raise ValueValidationError("guard_feishu_id_invalid")
     if key == "AGENT_PERMISSION_LEVEL" and s.lower() not in _PERMISSION_LEVELS:
         raise ValueValidationError("guard_permission_level")
     if key == "AGENT_WEB_TOKEN" and len(s) < _WEB_TOKEN_MIN_LEN:

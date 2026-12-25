@@ -419,6 +419,7 @@ def register_file_skills(registry: SkillRegistry) -> None:
             },
         },
         permission="public",
+        platforms=frozenset({"qq"}),
     )
     async def send_markdown_file_skill(
         content: str | bytes = "",

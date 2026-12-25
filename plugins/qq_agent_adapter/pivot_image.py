@@ -247,6 +247,7 @@ def register_pivot_image_skill(registry: SkillRegistry) -> None:
             "required": ["columns", "rows", "row_fields", "values"],
         },
         permission="public",
+        platforms=frozenset({"qq"}),
         group_member_allowed=True,
     )
     async def render_pivot_image_skill(

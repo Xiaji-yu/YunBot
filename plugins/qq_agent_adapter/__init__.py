@@ -5,11 +5,8 @@ import logging
 import os
 from pathlib import Path
 
-from agentcore import tz
-
 # 进程内诊断事件（web 总览「最近事件」面板的数据源）；纯标量摘要，不带用户内容
 from agentcore.boolenv import env_bool
-from agentcore.diagnostics import record as _diag_record
 
 logger = logging.getLogger(__name__)
 
@@ -512,17 +509,18 @@ async def _init_group_archive(db_url: str):
 
 def _build_skill_registry(CONFIG: dict):
     """装配技能注册表（权限/内置/点歌/本地/安装型），返回真实实例。"""
+    from agentcore.skills.access import env_allowed_groups
     from agentcore.skills.builtin import register_builtin_skills
     from agentcore.skills.installer import SkillInstaller
     from agentcore.skills.local import load_local_skills
     from agentcore.skills.permissions import PermissionChecker
     from agentcore.skills.registry import SkillRegistry
-
-    from .acl import ALLOWED_GROUPS
+    from agentcore.workspace.utils import load_superusers
 
     skills_cfg = CONFIG.get("skills", {}) or {}
     skill_default = skills_cfg.get("default_permission", "public")
-    nb_superusers = set(_driver.config.superusers or [])
+    # 超管/群白名单统一并集：QQ SUPERUSERS/ALLOWED_GROUPS + 规范化飞书身份。
+    nb_superusers = set(load_superusers())
     # skill 的 superuser 门唯一来源：.env SUPERUSERS（经 NoneBot config）。
     # 旧 config.yaml skills.permissions 段已移除：其 " * " 通配会把
     # PermissionChecker 变成对所有人放行，registry 层的 superuser 门
@@ -533,8 +531,8 @@ def _build_skill_registry(CONFIG: dict):
         group_skills=_merge_music_group_grants({}),
         user_skills={},
         default_permission=skill_default,
-        # 与入口 ACL 共用现有 ALLOWED_GROUPS；不新增用户白名单。
-        allowed_groups=set(ALLOWED_GROUPS),
+        # 与入口 ACL 共用统一群白名单；不新增用户白名单。
+        allowed_groups=set(env_allowed_groups()),
     )
 
     skill_registry = SkillRegistry(permission_checker=checker)
@@ -737,7 +735,9 @@ def _register_groupstats_jobs(scheduler, stats_collector, stats_route, archive_b
         )
 
 
-async def _build_push(memory, sink, llm, scheduler, CONFIG):
+async def _build_push(
+    memory, sink, llm, scheduler, CONFIG, *, driver=None, notify=None
+):
     """定时内容推送：关闭/登记失败返回 None（响亮报错但不阻塞启动）。"""
     # 定时内容推送（M7）：与提醒共用 schedules 表与 Sink，但正文由 LLM 按
     # 配置的 prompt 生成（LLM 不可用/预算熔断时回退模板），详见
@@ -755,9 +755,13 @@ async def _build_push(memory, sink, llm, scheduler, CONFIG):
 
         async def _push_alert(text: str) -> None:
             try:
-                if not _driver.bots:
+                if notify is not None:
+                    await notify(text)
                     return
-                bot = next(iter(_driver.bots.values()))
+                drv = driver or _driver
+                if drv is None or not getattr(drv, "bots", None):
+                    return
+                bot = next(iter(drv.bots.values()))
                 await _notify_superusers(bot, text)
             except Exception:
                 logger.warning("push alert notify failed", exc_info=True)
@@ -787,7 +791,9 @@ async def _build_push(memory, sink, llm, scheduler, CONFIG):
     return push
 
 
-async def _build_nudge(memory, sink, engine, scheduler, CONFIG):
+async def _build_nudge(
+    memory, sink, engine, scheduler, CONFIG, *, driver=None, notify=None
+):
     """主动联系：未配目标/登记失败返回 None；关闭状态也注册轮询。"""
     # 主动联系（nudge）：沉默检测器，bot 在私聊里主动开口。与 push 的分界：
     # push 是配置驱动的"公告"，nudge 要带人格/记忆/历史并且把发出的话写回
@@ -807,9 +813,13 @@ async def _build_nudge(memory, sink, engine, scheduler, CONFIG):
 
         async def _nudge_alert(text: str) -> None:
             try:
-                if not _driver.bots:
+                if notify is not None:
+                    await notify(text)
                     return
-                bot = next(iter(_driver.bots.values()))
+                drv = driver or _driver
+                if drv is None or not getattr(drv, "bots", None):
+                    return
+                bot = next(iter(drv.bots.values()))
                 await _notify_superusers(bot, text)
             except Exception:
                 logger.warning("nudge alert notify failed", exc_info=True)
@@ -951,14 +961,11 @@ try:
     _driver = _get_driver()
 except Exception:
     # P1-5：区分「NoneBot 未初始化（测试/脚本环境，静默跳过）」与真实错误。
-    # NoneBot 已初始化却拿不到 driver 时是真实故障，必须显式记录并抛出，
-    # 而不是吞成"机器人不回复但日志干净"。
     from nonebot import get_driver as _gd
 
     try:
         _gd()
     except Exception:
-        # 确实未初始化：预期情况，静默跳过插件初始化
         _driver = None
     else:
         logger.exception("qq_agent_adapter 加载失败（NoneBot 已初始化）")
@@ -967,357 +974,24 @@ else:
 
     @_driver.on_startup
     async def _init_agent():
-        _load_plugin_modules()
+        from plugins.agent_runtime.runtime import ensure_runtime
 
-        import yaml
-
-        from agentcore.embedding import (
-            dim_is_verified,
-            load_embedding_client_from_env,
-        )
-        from agentcore.loop.engine import AgentEngine
-        from agentcore.skills.registry import get_shared_llm_client
-
-        cfg_path = os.getenv("AGENT_CONFIG", "config.yaml")
-        with open(cfg_path, encoding="utf-8") as f:
-            CONFIG = yaml.safe_load(f) or {}
-
-        # 探测 embedding 实际维度（远程模型以真实输出为准），失败不阻塞启动：
-        # M2（REVIEW-6ec3f7c..a36ea1d）起 probe_dim 走**单次尝试**预算，探测失败
-        # 即回落配置维度；运行期远程失败**不再降级 hash**，而是响亮失败
-        # （4xx 立即抛、临时故障退避重试后抛）。
-        embedding = load_embedding_client_from_env()
-
-        # 失败推送：Ollama 未启动 / 远程 embedding 不可达时，私聊提醒管理员
-        async def _embedding_error_notify(exc: Exception) -> None:
-            try:
-                bot = None
-                if _driver.bots:
-                    bot = next(iter(_driver.bots.values()))
-                if bot is None:
-                    return
-                text = (
-                    # 带类型名：httpx.ReadTimeout 等的 str() 是空串，只打 {exc}
-                    # 会得到「不可达：」这种没有原因的告警（超时与真的没启动
-                    # 需要区分——前者调大 EMBEDDING_TIMEOUT / 调小 EMBEDDING_BATCH）
-                    f"⚠️ 向量服务调用失败（{type(exc).__name__}）：{exc!r}\n"
-                    + _embedding_hint_for(exc)
-                    # M16：旧文案写「长期记忆召回已降级，聊天不受影响」，但
-                    # dc46b8f 之后远程失败是"退避重试后响亮失败"，交互路径会
-                    # 占用 turn 直到预算耗尽——如实描述影响，别让运维误判。
-                    + "\n本次调用已失败：本轮召回/事实抽取跳过（不会写入垃圾向量）。"
-                    "交互路径的重试受 EMBEDDING_INTERACTIVE_BUDGET 约束。"
-                )
-                await _notify_superusers(bot, text)
-            except Exception:
-                logger.warning("embedding notify push failed", exc_info=True)
-            _diag_record(
-                "embedding_error",
-                error=type(exc).__name__,
-                hint=_embedding_hint_for(exc)[:40],
-            )
-
-        embedding.on_error = _embedding_error_notify
-
-        def _embedding_progress(done: int, total: int) -> None:
-            """把大批量嵌入的进度写进 /kb samples 的任务状态。
-
-            与 on_error 同一注入模式（agentcore 不认识插件）。小批量调用由
-            `note_embedding_progress` 内部过滤，不会覆盖样本导入的进度。
-            """
-            if admin is not None:
-                admin.note_embedding_progress(done, total)
-
-        embedding.on_progress = _embedding_progress
-
-        try:
-            # M2：再套一层墙钟上限做纵深防御。probe_dim 自身已是单次尝试，
-            # 但单次仍等于 EMBEDDING_TIMEOUT（默认 30s）——on_startup 不该为
-            # 一个可选依赖等这么久。超时按"探测失败"处理，回落配置维度。
-            embedding_dim = await asyncio.wait_for(
-                embedding.probe_dim(), timeout=_probe_timeout_seconds()
-            )
-            # 只有探测真的成功（或本地确定性来源）才算"维度可信"；回落值不得
-            # 用于破坏性维度迁移（TRUNCATE facts/kb_chunks），见 schema_repair。
-            dim_verified = dim_is_verified(getattr(embedding, "dim_source", None))
-        except TimeoutError:
-            embedding_dim = embedding.dim
-            dim_verified = False
-            logger.warning(
-                "embedding probe 超时（>%ss），回退配置维度 dim=%s；不阻塞启动"
-                "（维度未证实：禁止破坏性维度迁移）",
-                _probe_timeout_seconds(),
-                embedding_dim,
-            )
-        except Exception:
-            embedding_dim = embedding.dim
-            dim_verified = False
-            logger.exception(
-                "embedding probe failed, fallback dim=%s; facts recall may degrade"
-                "（维度未证实：禁止破坏性维度迁移）",
-                embedding_dim,
-            )
-
-        db_url = os.getenv("DATABASE_URL", "")
-        memory = await _init_memory(db_url, embedding_dim, dim_verified=dim_verified)
-        # 群发言统计（/发言榜、/词云 + 周报）：opt-in，默认关闭。
-        # store 挂 driver 供命令与 web 只读页查询；collector 供停机 flush。
-        stats_store, stats_collector = await _init_group_stats(db_url)
-        # 群消息原文归档（独立 opt-in，仅 PG）：stats 开不开都独立工作。
-        archive_store, archive_buffer = await _init_group_archive(db_url)
-
-        skill_registry = _build_skill_registry(CONFIG)
-
-        # 多 provider：首次启动把 env 旧键迁移到独立 JSON（幂等；失败回落旧路径）。
-        # 必须早于 get_shared_llm_client()——客户端构造时只读文件，不迁移。
-        try:
-            from agentcore.llm.providers import ensure_migrated as _ensure_llm_providers
-
-            _ensure_llm_providers()
-        except Exception:
-            logger.warning("LLM providers 迁移失败，继续用 env 配置", exc_info=True)
-
-        # 多搜索源：首次启动把 env 旧键（SEARCH_PROVIDER/API_KEY/BASE_URL）迁移到
-        # 独立 JSON（幂等；未配搜索则不落盘，回落 env 单配置）。
-        try:
-            from agentcore.skills.search_providers import (
-                ensure_migrated as _ensure_search_providers,
-            )
-
-            _ensure_search_providers()
-        except Exception:
-            logger.warning("search providers 迁移失败，继续用 env 配置", exc_info=True)
-
-        # 引擎与 prompt 型 skill 共用一个 httpx 连接池（P1-4）
-        llm = get_shared_llm_client()
-
-        # 主备模型切换/恢复 → 私聊推送主人。与 embedding.on_error 同一注入模式
-        # （agentcore 不认识 bot）；冷却与边沿触发都在 LLMClient 内，宿主只负责
-        # 组织文案与发送。见 agentcore/llm/client.py::_notify_fallback。
-        async def _llm_fallback_notify(ev: dict) -> None:
-            try:
-                if not _driver.bots:
-                    return
-                bot = next(iter(_driver.bots.values()))
-                kind = ev.get("kind")
-                if kind == "switched":
-                    cooldown = int(ev.get("cooldown") or 0)
-                    text = (
-                        "⚠️ 主模型不可用，已切换到备用模型\n"
-                        f"主模型：{ev.get('primary_model')}\n"
-                        f"备用模型：{ev.get('fallback_model')}\n"
-                        f"错误类型：{ev.get('error')}\n"
-                        "对话仍在继续（走备用线路）；恢复后我会再通知你。"
-                    )
-                    if cooldown > 0:
-                        text += f"\n（持续故障每 {cooldown // 60} 分钟最多提醒一次）"
-                elif kind == "recovered":
-                    text = (
-                        "✅ 主模型已恢复\n"
-                        f"主模型：{ev.get('primary_model')}\n"
-                        f"已停用备用模型 {ev.get('fallback_model')}"
-                    )
-                else:
-                    text = f"LLM 主备状态变化：{kind}"
-                await _notify_superusers(bot, text)
-            except Exception:
-                logger.warning("llm fallback notify push failed", exc_info=True)
-            _diag_record(
-                kind,
-                primary_model=ev.get("primary_model"),
-                fallback_model=ev.get("fallback_model"),
-                error=ev.get("error"),
-            )
-
-        llm.on_fallback = _llm_fallback_notify
-
-        # 通用 MCP 客户端：配置缺失/损坏时只降级该功能，不阻断 bot。
-        # manager.start() 只拉起后台连接任务，单 server 失败由 supervisor 自处理。
-        mcp_manager = None
-        try:
-            from agentcore.mcp.config import load_config as _load_mcp_config
-            from agentcore.mcp.confirm import ConfirmationGate
-            from agentcore.mcp.drafts import DraftStore
-            from agentcore.mcp.manager import MCPManager
-
-            _mcp_cfg = _load_mcp_config()
-            # 即使配置为空也启动 manager：聊天内管理面本身要能创建第一个
-            # server；真正的连接任务只对 enabled server 创建。
-            if mcp_route is not None:
-                _mcp_gate = ConfirmationGate()
-                _mcp_drafts = DraftStore()
-
-                async def _mcp_sampling(messages, system_prompt, max_tokens):
-                    response = await _mcp_sampling_chat(llm, messages, max_tokens)
-                    choices = response.get("choices") or []
-                    content = (
-                        str((choices[0].get("message") or {}).get("content") or "")
-                        if choices
-                        else ""
-                    )
-                    if not content:
-                        raise RuntimeError("empty sampling response")
-                    model = str(llm.model_status().get("active") or "current")
-                    return content, model
-
-                mcp_manager = MCPManager(
-                    _mcp_cfg.servers,
-                    skill_registry,
-                    _mcp_gate,
-                    _mcp_drafts,
-                    sampling_handler=_mcp_sampling,
-                    elicitation_handler=mcp_route.handle_elicitation,
-                )
-                mcp_route.setup(mcp_manager, _mcp_gate)
-                await mcp_manager.start()
-
-                async def _close_mcp():
-                    await mcp_route.shutdown()
-                    await mcp_manager.stop()
-
-                setattr(_driver, "_agent_mcp_manager", mcp_manager)
-                setattr(_driver, "_agent_mcp_aclose", _close_mcp)
-                _diag_record("mcp_started", servers=len(_mcp_cfg.enabled()))
-        except Exception as exc:
-            mcp_manager = None
-            logger.warning("MCP 客户端启动失败，功能降级：%s", type(exc).__name__)
-
-        # 当前模型查询 skill：用户问"你用什么模型"时给准信（模型对自己型号的
-        # 自我认知不可靠，且主备切换是运行期动态的）。按 reminder_skills 同款
-        # 依赖注入模式注册，llm 已就绪。
-        from agentcore.skills.llm_info import register_llm_info_skills
-
-        register_llm_info_skills(skill_registry, llm)
-
-        # 群发言点评 skill（my_group_review）：LLM 判断是否调用。住 plugins 层
-        # （发图要 Sink），store 未装配（功能关闭/PG 降级失败）时自然不注册。
-        if stats_store is not None and stats_route is not None:
-            from agentcore import groupstats
-
-            stats_route.register_group_review_skill(skill_registry, stats_store, llm)
-            # 周报白名单启动期校验：配了 ALLOWED_GROUPS 之外的群 = 永远不会
-            # 推送（weekly_report 里也会逐群跳过，这里提前一次响亮告警）
-            from .acl import ALLOWED_GROUPS as _ACL_GROUPS
-
-            _weekly = groupstats.weekly_groups()
-            _bad = _weekly - _ACL_GROUPS if _ACL_GROUPS else _weekly
-            if _bad:
-                logger.warning(
-                    "群统计周报白名单含不在 ALLOWED_GROUPS 的群：%s——这些群不会"
-                    "收到周报（推送白名单是 ALLOWED_GROUPS 的子集才有效）",
-                    sorted(_bad),
-                )
-
-        # Web 只读总览：未配 AGENT_WEB_TOKEN 时整个面不挂载（fail-closed），
-        # 挂了也没有任何写接口。细节与安全模型见 web.py 模块 docstring。
-        from . import web as _web
-
-        # None = 未配置 Web（不是故障）；False = 配置了但挂载失败（健康检查应报错）。
-        web_enabled = bool(os.getenv("AGENT_WEB_TOKEN"))
-        setattr(
-            _driver,
-            "_agent_web_mounted",
-            bool(_web.mount_web()) if web_enabled else None,
-        )
-
-        from agentcore.personas import load_manager
-
-        # 必须走 load_manager()（带首启播种：data/personas 为空时把包内出厂模板
-        # 复制过去），直接 PersonaManager() 会扫描一个不存在的目录 → 所有人格
-        # 静默丢失、逐轮回退默认（2026-11-17 事故：生产自 11-03 起 superuser
-        # 私聊与 5 个群的 yun/DeepSeek 全部 fallback，WARNING 每轮刷但没人看）
-        persona_manager = load_manager()
-
-        growth = _build_growth(memory, llm)
-
-        memory, archive = _wire_archive(memory, CONFIG)
-
-        # M5：公共知识库（全局、脱敏）+ 每天从记忆蒸馏入库
-        from agentcore.rag import KnowledgeBase
-        from agentcore.scheduler import AgentScheduler
-
-        agent_cfg = CONFIG.get("agent", {}) or {}
-        kb_cfg = CONFIG.get("rag", {}) or {}
-        backup_cfg = CONFIG.get("backup", {}) or {}
-
-        kb = KnowledgeBase(memory, embedding, kb_cfg, llm=llm)
-        engine = AgentEngine(
-            llm,
-            skill_registry,
-            memory,
-            agent_cfg,
-            embedding=embedding,
-            persona_manager=persona_manager,
-            kb=kb,
-            growth=growth,
-        )
-        # 成长确认命令（「确认成长 XXXXXX」）挂在 admin 模块上
-        admin.set_growth(growth)
-
-        # M10（REVIEW-de09478..workdir）：cron 必须用进程统一时区（agentcore.tz，
-        # AGENT_SCHEDULER_TZ 可覆盖）。APScheduler 不传 timezone 时按宿主机
-        # get_localzone() 触发，而提醒/推送/预算日键全走 agentcore.tz——TZ=UTC
-        # 部署下蒸馏/备份整体偏移 8 小时。add_cron 的 CronTrigger 取
-        # scheduler.timezone，两处因此同源。
-        scheduler = AgentScheduler(timezone=str(tz.zoneinfo()))
-        if kb.enabled:
-            scheduler.add_cron(
-                "kb_digest", kb.digest_cron, kb.digest, name="每天从记忆蒸馏知识入库"
-            )
-
-        _register_doc_maintenance(scheduler)
-        sink = _register_reminder_jobs(scheduler, skill_registry, memory)
-
-        _register_groupstats_jobs(
-            scheduler, stats_collector, stats_route, archive_buffer
-        )
-
-        push = await _build_push(memory, sink, llm, scheduler, CONFIG)
-
-        nudge = await _build_nudge(memory, sink, engine, scheduler, CONFIG)
-
-        _build_cron_jobs(engine, sink, scheduler)
-
-        _register_backup_jobs(scheduler, archive, backup_cfg)
-
-        scheduler.start()
-
-        matcher.engine = engine
-        setattr(_driver, "_agent_memory", memory)
-        setattr(_driver, "_agent_archive", archive)
-        setattr(_driver, "_agent_embedding", embedding)
-        setattr(_driver, "_agent_persona_manager", persona_manager)
-        setattr(_driver, "_agent_engine", engine)
-        setattr(_driver, "_agent_kb", kb)
-        setattr(_driver, "_agent_scheduler", scheduler)
-        setattr(_driver, "_agent_sink", sink)
-        setattr(_driver, "_agent_push", push)
-        setattr(_driver, "_agent_nudge", nudge)
-        setattr(_driver, "_agent_group_stats_store", stats_store)
-        setattr(_driver, "_agent_group_stats", stats_collector)
-        setattr(_driver, "_agent_group_archive_store", archive_store)
-        setattr(_driver, "_agent_group_archive", archive_buffer)
-
-        # 启动标记：/update 的健康信号，也是「现在跑的是哪个提交」的唯一权威答案
-        # （/reboot 走 execve，PID 与 systemd 的启动时间都不变）。失败只告警。
-        from .boot_marker import write_boot_marker
-
-        write_boot_marker()
-
-        # 本地健康心跳：不监听端口，只写 data/state/health.json（0600）。
-        from .health import HealthMonitor
-
-        health = HealthMonitor(driver=_driver, memory=memory, scheduler=scheduler)
-        await health.start()
-        setattr(_driver, "_agent_health", health)
+        runtime = await ensure_runtime(_driver)
+        if matcher is not None:
+            matcher.engine = runtime.engine
 
     @_driver.on_shutdown
     async def _shutdown_agent():
+        runtime = getattr(_driver, "_agent_runtime", None)
+        if runtime is not None:
+            from plugins.agent_runtime.runtime import shutdown_runtime
+
+            await shutdown_runtime(_driver)
+            return
+        # 兼容 runtime 尚未构建（启动失败/旧测试直接调钩子）的旧收尾路径。
         health = getattr(_driver, "_agent_health", None)
         if health is not None:
             await health.stop()
-        # H5：NoneBot 的停机钩子按注册顺序**逆序**执行，所以这里也必须"先 flush
-        # 再 aclose"（顺序由 lifecycle.shutdown_agent 固定，不依赖注册先后）
         from .lifecycle import shutdown_agent
 
         deb = None
@@ -1331,11 +1005,6 @@ else:
         from .media import aclose_shared_client as _media_aclose
 
         closers.append(_media_aclose)
-        # E4（REVIEW 2026-11-02）：growth.aclose 此前零生产调用方——docstring 自称
-        # 「停机时取消在飞任务（lifecycle 编排调用）」却没有接线。停机窗口内在飞的
-        # 人格回顾任务会继续跑到 memory.aclose 之后才写 PG 池 → 连接已关、提议丢失。
-        # 放在 extra_closers 里太晚（那是在 memory 关闭之后），所以用 stats/archive
-        # 同款的**前置**槽位：赶在 memory.aclose 之前取消。
         growth = getattr(getattr(_driver, "_agent_engine", None), "growth", None)
         growth_closer = getattr(growth, "aclose", None)
         stats_col = getattr(_driver, "_agent_group_stats", None)
@@ -1344,11 +1013,167 @@ else:
             debouncer=deb,
             memory=getattr(_driver, "_agent_memory", None),
             scheduler=getattr(_driver, "_agent_scheduler", None),
-            # 群统计 flush 必须在 memory.aclose 之前（写自己的 PG 表）
             stats_flush=stats_col.flush if stats_col is not None else None,
             archive_flush=archive_buf.flush if archive_buf is not None else None,
-            # E4：成长层在飞任务赶在 memory.aclose 之前取消（见上方注释）
             growth_aclose=growth_closer,
             mcp_aclose=getattr(_driver, "_agent_mcp_aclose", None),
             extra_closers=closers,
         )
+
+
+# ---------------------------------------------------------------------------
+# 共享运行时扩展：QQ 平台专属能力
+# ---------------------------------------------------------------------------
+def _qq_debouncer_for_shutdown():
+    if matcher is None:
+        return None
+    try:
+        return matcher.get_debouncer()
+    except Exception:
+        logger.exception("get debouncer for shutdown failed")
+        return None
+
+
+def _build_persona_manager():
+    from agentcore.personas import load_manager
+
+    persona_manager = load_manager()
+    return persona_manager
+
+
+def _build_scheduler():
+    from agentcore import tz
+    from agentcore.scheduler import AgentScheduler
+
+    return AgentScheduler(timezone=str(tz.zoneinfo()))
+
+
+def _qq_prepare(runtime) -> None:
+    async def _notify(text: str) -> None:
+        bots = getattr(runtime.driver, "bots", None) or {}
+        if not bots:
+            return
+        bot = next(iter(bots.values()))
+        await _notify_superusers(bot, text)
+
+    runtime.register_notifier("qq", _notify)
+    runtime.register_debouncer("qq", _qq_debouncer_for_shutdown)
+    _load_plugin_modules()
+    runtime.services.update(
+        {
+            "admin": admin,
+            "mcp_route": mcp_route,
+            "stats_route": stats_route,
+            "music_route": music_route,
+            "tts_route": tts_route,
+            "build_persona_manager": _build_persona_manager,
+            "build_scheduler": _build_scheduler,
+        }
+    )
+
+
+def _qq_mount_web() -> bool:
+    from . import web as _web
+
+    return bool(_web.mount_web())
+
+
+def _qq_register_skills(runtime) -> None:
+    registry = runtime.skill_registry
+    checker = getattr(registry, "permission_checker", None)
+    if checker is not None:
+        checker.group_skills = _merge_music_group_grants(checker.group_skills)
+    try:
+        from .agent_management import register_management_skills
+
+        register_management_skills(registry)
+    except ImportError:
+        logger.warning("管理技能注册函数不可用，管理能力降级", exc_info=True)
+
+    try:
+        from .text_image import register_text_image_skill
+
+        register_text_image_skill(registry)
+        from .pivot_image import register_pivot_image_skill
+
+        register_pivot_image_skill(registry)
+    except Exception:
+        logger.exception("图片技能注册失败，图片能力降级")
+
+    if music_route is not None:
+        music_route.register_music_skill(registry)
+    _register_tts_with_group_grants(registry, checker)
+
+    if runtime.stats_store is not None and stats_route is not None:
+        from agentcore import groupstats
+
+        from .acl import ALLOWED_GROUPS as _ACL_GROUPS
+
+        stats_route.register_group_review_skill(
+            registry, runtime.stats_store, runtime.llm
+        )
+        weekly = groupstats.weekly_groups()
+        bad = weekly - _ACL_GROUPS if _ACL_GROUPS else weekly
+        if bad:
+            logger.warning(
+                "群统计周报白名单含不在 ALLOWED_GROUPS 的群：%s——这些群不会"
+                "收到周报（推送白名单是 ALLOWED_GROUPS 的子集才有效）",
+                sorted(bad),
+            )
+
+
+async def _qq_register_jobs(runtime) -> None:
+    scheduler = runtime.scheduler
+    memory = runtime.memory
+    sink = _register_reminder_jobs(scheduler, runtime.skill_registry, memory)
+    runtime.sink = sink
+    _register_groupstats_jobs(
+        scheduler, runtime.stats_collector, stats_route, runtime.group_archive_buffer
+    )
+    runtime.push = await _build_push(
+        memory,
+        sink,
+        runtime.llm,
+        scheduler,
+        runtime.config,
+        driver=runtime.driver,
+        notify=runtime.notify_superusers,
+    )
+    runtime.nudge = await _build_nudge(
+        memory,
+        sink,
+        runtime.engine,
+        scheduler,
+        runtime.config,
+        driver=runtime.driver,
+        notify=runtime.notify_superusers,
+    )
+    _build_cron_jobs(runtime.engine, sink, scheduler)
+    backup_cfg = runtime.config.get("backup", {}) or {}
+    _register_backup_jobs(scheduler, runtime.archive, backup_cfg)
+    if matcher is not None:
+        matcher.engine = runtime.engine
+
+
+def _qq_embedding_progress(done: int, total: int) -> None:
+    if admin is not None:
+        admin.note_embedding_progress(done, total)
+
+
+def _register_qq_extension() -> None:
+    from plugins.agent_runtime.extensions import PlatformExtension, register_extension
+
+    register_extension(
+        PlatformExtension(
+            name="qq",
+            order=10,
+            prepare=_qq_prepare,
+            register_skills=_qq_register_skills,
+            register_jobs=_qq_register_jobs,
+            mount_web=_qq_mount_web,
+            embedding_progress=_qq_embedding_progress,
+        )
+    )
+
+
+_register_qq_extension()

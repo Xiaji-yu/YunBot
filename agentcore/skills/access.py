@@ -27,6 +27,12 @@ import logging
 import os
 from dataclasses import dataclass
 
+from agentcore.platform_ids import (
+    CRON_MULTI_GROUP,
+    is_feishu_user_id,
+    load_feishu_allowed_groups,
+    platforms_match,
+)
 from agentcore.skills.levels import (
     DEFAULT_LEVEL,
     LEVELS,
@@ -42,16 +48,19 @@ SCENES = {"private", "group"}
 # 使用，普通用户不可见；group/user grant 即使存在也只能授权 public，且不能
 # 越过 superuser 身份门。
 PERMISSIONS = {"public", "private", "superuser", "restricted"}
-CRON_MULTI_GROUP = "__cron_multi_group__"
+# 保留模块级导出兼容旧调用方；规范值来源见 agentcore.platform_ids。
+_CRON_MULTI_GROUP = CRON_MULTI_GROUP
 
 
 def env_allowed_groups() -> set[str]:
-    """读取既有 ALLOWED_GROUPS（空集 = 没有任何群允许）。"""
-    return {
+    """QQ ALLOWED_GROUPS 与规范化飞书群 FEISHU_ALLOWED_GROUPS 的并集。"""
+    groups = {
         item.strip()
         for item in (os.getenv("ALLOWED_GROUPS") or "").split(",")
         if item.strip()
     }
+    groups |= load_feishu_allowed_groups()
+    return groups
 
 
 def _clean_superusers(values: set[str] | None) -> set[str]:
@@ -229,18 +238,21 @@ class AccessPolicy:
             # 只有可信权限身份可把它当作群上下文，避免伪用户绕过准入。
             group_allowed = is_superuser
         else:
-            group_allowed = str(group_id) in self.allowed_groups
-        # superuser 私聊不受群白名单限制；普通数字用户只在 ALLOWED_GROUPS
-        # 群内获得 low 只读 agent 准入。非数字伪身份（cron:j1 等）不能借
-        # 普通群成员路径获得技能；trusted cron 仍由 permission_user_id 显式
-        # 继承 owner 的 superuser 身份。
+            group_allowed = str(group_id) in self.allowed_groups and platforms_match(
+                identity, str(group_id)
+            )
+        # superuser 私聊不受群白名单限制；普通成员（QQ 数字身份或规范化
+        # feishu:<open_id>）只在与自己平台匹配的 ALLOWED_GROUPS 群内获得
+        # low 只读 agent 准入。cron 伪身份与未知前缀身份不能走普通成员路径。
         ordinary_group_allowed = (
             not is_superuser
             and scene == "group"
             and group_allowed
             and group_id != CRON_MULTI_GROUP
-            and identity.isascii()
-            and identity.isdigit()
+            and (
+                (identity.isascii() and identity.isdigit())
+                or is_feishu_user_id(identity)
+            )
         )
         # 非 trusted cron 仍需要 public low 只读工具（资讯摘要必须能 search）。
         # 目标组合不应改变工具面：私聊目标直接准入；群目标必须是真实白名单群

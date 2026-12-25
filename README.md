@@ -5,10 +5,10 @@
 ![Status](https://img.shields.io/badge/status-stable-green)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-**YunBot 是一款可部署在云服务器或自部署服务器上的 QQ 智能体**，围绕自然聊天、长期记忆与服务器运维构建。
+**YunBot 是一款可部署在云服务器或自部署服务器上的 QQ / 飞书智能体**，围绕自然聊天、长期记忆与服务器运维构建。
 名字里的 **Yun 取自“云”**：既强调云端部署，也强调你可以把它放在自己的服务器上自部署，数据与配置由自己掌握。
-它通过 OneBot v11 协议端接入 QQ，LLM 走 OpenAI 兼容接口（从 `.env` 读取，可同时配置多个 provider）；核心 `agentcore` 与平台解耦，
-插件层只做协议适配，可单测、可替换。
+它通过 OneBot v11 协议端接入 QQ，也可通过飞书长连接接入飞书；LLM 走 OpenAI 兼容接口（从 `.env` 读取，可同时配置多个 provider）；核心 `agentcore` 与平台解耦，
+插件层只做协议适配，可单测、可替换；同进程可同时启用 QQ 与飞书，共享同一套 Agent。
 
 **核心能力**
 
@@ -26,6 +26,7 @@
 | [docs/configuration.md](docs/configuration.md) | 配置项详解：LLM / OneBot 反向 WS / 数据库 / 成本预算 |
 | [docs/features-messaging.md](docs/features-messaging.md) | 消息路由与唤醒词、防抖合并、群聊上下文、图片识别与引用/转发解析、长回复分层投递 |
 | [docs/features-memory-and-kb.md](docs/features-memory-and-kb.md) | 长期记忆、历史裁剪与滚动摘要、对话时间线、公共知识库（RAG）、MediaWiki 直查 |
+| [docs/feishu.md](docs/feishu.md) | 飞书应用创建/权限/事件订阅、环境变量、白名单与超管语义、长连接排障与真机联调 |
 | [docs/features-community.md](docs/features-community.md) | 群发言榜与词云、群消息原文归档、定时提醒、定时内容推送、主动联系 |
 | [docs/features-skills.md](docs/features-skills.md) | 工具集（skills）、LLM 沙箱工作区、SSH 只读诊断、Home Assistant 标准内置组件、权限级别与管理员动作、run_shell、db_query、自定义 *.py 工具技能 |
 | [docs/features-mcp.md](docs/features-mcp.md) | 通用 MCP 客户端：HTTP/SSE/stdio、动态工具、资源/提示/补全、订阅、sampling/roots/elicitation、自然语言确认、Web 配置页 |
@@ -44,15 +45,14 @@
 ## 架构总览
 
 ```
-QQ ──► OneBot v11 协议端 ──► NoneBot2（事件/权限/路由）
-                              └─ qq_agent_adapter ──► agentcore
-                                                           │
-                              handle(request) → reply   +   sink(主动推送)
-                                                           │
-                              PostgreSQL(pgvector)：会话/消息/记忆向量/知识库/定时任务
+QQ ──► OneBot v11 协议端 ──► NoneBot2 ──► qq_agent_adapter ──┐
+                                                          ├─► agent_runtime ──► agentcore
+飞书 ──► 飞书长连接（独立线程） ─────────────────────────────┘                     │
+                                                                                 ▼
+                                              PostgreSQL(pgvector)：会话/消息/记忆向量/知识库/定时任务
 ```
 
-**设计原则**：`agentcore` 是纯 Python 包，不感知 QQ；NoneBot 只当消息通道。将来想拆独立 HTTP 服务，只换壳，不动核心。
+**设计原则**：`agentcore` 是纯 Python 包，不感知 QQ 或飞书；平台适配层只做协议转换，共享运行时只构建一份 engine / memory / scheduler / Web。将来想拆独立 HTTP 服务，只换壳，不动核心。
 
 ## 环境要求
 
@@ -61,6 +61,7 @@ QQ ──► OneBot v11 协议端 ──► NoneBot2（事件/权限/路由）
 - **ffmpeg（宿主机部署必需）**：点歌与 TTS 的 silk 语音编码要调它（`agentcore/music/silk.py` 探测 PATH）。**不装不会报错，但对应语音技能整体不注册**——属于静默降级，排查成本高。装：`apt install ffmpeg`（Debian/Ubuntu）。走 Docker 部署则镜像内已含，无需单独装
 - Docker & Docker Compose（可选，用于 PostgreSQL + pgvector）
 - OneBot v11 兼容协议端已运行，并配置为**反向 WebSocket**连到 NoneBot
+- 飞书为可选平台：创建自建应用并配齐 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 后启用长连接，详见 [docs/feishu.md](docs/feishu.md)
 
 ## 平台支持与移植边界
 
@@ -82,17 +83,41 @@ QQ ──► OneBot v11 协议端 ──► NoneBot2（事件/权限/路由）
 测试套件（含 PostgreSQL 契约）、静态检查与导入冒烟，并额外构建 ARM64 Docker 镜像验证
 `bot`、`pysilk`、`pg_dump` 和 `psql`。现有 QEMU 交叉构建工作流继续作为补充；**ARM32 暂不支持**。
 
-### 移植到其它聊天平台
+### 多平台运行形态与移植到其它聊天平台
 
-`agentcore/`（引擎 / 记忆 / RAG / 技能 / 预算 / 安全）是平台无关的纯 Python；平台耦合全部收敛在 `plugins/qq_agent_adapter/`（OneBot v11 适配）。移植步骤：
+`agentcore/`（引擎 / 记忆 / RAG / 技能 / 预算 / 安全）是平台无关的纯 Python。
+`plugins/agent_runtime/` 提供跨平台共享运行时：同一进程同时加载
+`plugins/qq_agent_adapter/`（OneBot v11）与 `plugins/feishu_agent_adapter/`（飞书
+自建应用长连接）时，**只构建一份** engine / memory / persona / KB / 技能注册表 /
+scheduler / LLM / Web 总览 / 健康检查；平台差异经扩展钩子注入（各自独立的身份
+空间、ACL、通知、防抖与传输线程）。飞书配置与真机清单见 [docs/feishu.md](docs/feishu.md)。
 
-1. 新写适配层替代 `plugins/qq_agent_adapter/`：入站消息 → payload（text / images / user_text / ping_only / sender_card…）→ `engine.run(context, …)`；出站复用 `agentcore` 的 sink / 节流 / 分层投递接口
-2. ACL 层当前假设用户 ID 是**纯数字**（`acl.py` 的 `isascii()+isdigit()` 校验，防全角数字穿透）——用户 ID 含字母的平台需同步放宽
-3. 群语义（唤醒词 / @bot / 群上下文 / 群文件上传 / 合并转发）是 OneBot 形态，需按目标平台重做；`agentcore` 的围栏 / 脱敏 / 工具循环可直接沿用
+移植到其它聊天平台时：
+
+1. 新写 `plugins/<platform>_agent_adapter/` 并注册 `PlatformExtension`：
+   `prepare`（只做本地模块装载/服务登记，不发网络请求）、`register_skills` /
+   `register_jobs`（平台专属技能与任务）、`mount_web`；共享核心由
+   `ensure_runtime(driver)` 幂等构建。
+2. 身份统一用 `agentcore/platform_ids.py` 的规范化规则（QQ 裸 ASCII 数字；
+   飞书 `feishu:<open_id>` / `feishu-group:<chat_id>`），在 `agentcore/skills`
+   的 AccessPolicy 中做跨平台配对校验；权限拒绝走共享 `acl_common.DENY_MESSAGE`
+   与平台 `acl.deny`，黑名单默认静默、superuser 豁免。
+3. 技能在注册/安装时声明 `platforms: frozenset[str] | None`（`None` 为通用中性；
+   依赖 OneBot/QQ 投递、文件/图片发送、语音、提醒/定时、群统计、文档读取的
+   技能标 `{"qq"}`）；引擎从每轮 `context["platform"]` 做 schema 过滤与 execute
+   硬拒绝。
+4. 入站层把平台事件归一化为统一 payload（`text` / `images` / `user_text` /
+   `ping_only` / `sender_card` / 规范化 `user_id`、`group_id`、`self_id`、
+   `platform`），复用共享 `Debouncer`、群上下文缓冲、不可信围栏与
+   `agentcore.outbox` 三态记账；出站保持纯文本并遵守「不确定绝不重发」。
 
 ### 部署假设（换环境前先读）
 
-- **一个进程服务一个 bot 账号**：`self_id` 取连接中的协议端；`/reboot` 重启影响全部会话；预算是按日全局账本。多开请多进程 + 各自 `.env` / 数据目录 / 端口
+- **一个进程可同时服务 QQ 与飞书（共享一套记忆/预算/调度）**：QQ `self_id`
+  取连接中的协议端；飞书使用独立 lark 线程/事件循环与长连接。两个平台共享
+  进程内运行时与预算/数据目录，但各自有独立适配层、身份空间、ACL 与通知；
+  `/reboot` 重启整个进程、影响全部已启用平台。若需多个 QQ bot 账号或多份互相
+  隔离的数据，请多进程 + 各自 `.env` / 数据目录 / 端口
 - **相对路径按 CWD 解析**：`config.yaml` 与 env 默认的 `data/*` 目录随启动目录落盘，部署请改绝对路径（`config.yaml` 头部有完整清单）
 - **默认时区 Asia/Shanghai**：提醒 / cron / 日键 / 每日上限都走 `agentcore.tz`；非中国部署设 `AGENT_SCHEDULER_TZ`（IANA 名或 `local`），显示层与日键同源
 - **`/reboot` 执行链**末端是「退出等 supervisor 拉起」：systemd / docker / supervisorctl 可用；裸 `nohup` 部署退到退出即死亡（「工具集」节的 `/reboot` 部署前提有时序警示）
@@ -152,7 +177,7 @@ python scripts/deploy.py all          # env → 预检 → 装依赖 → 起本�
 | `systemd [--install] [--user] [--run-as NAME]` | 生成常驻 unit（绝对路径 `WorkingDirectory`、`EnvironmentFile=.env`、`Restart=always` + `ProtectSystem=strict` 等硬化）；默认只预览，`--install` 才落盘（system 级需 sudo），**不 enable/start** |
 | `smoke` | `import bot` + `config.yaml` 解析 + 仓库不变量守卫测试 |
 
-**两条硬边界**：脚本不自动启动 bot、不写仓库外文件（`systemd --install` 是唯一例外且需显式 flag，system 级要求 root）；生成的 unit 内**零密钥**（全靠 `EnvironmentFile` 指向 `.env`）；全部子进程以 argv 列表起，不经过 shell。部署假设（单账户、CWD 相对路径、默认时区、reboot 执行链）见[平台支持与移植边界](#平台支持与移植边界)。
+**两条硬边界**：脚本不自动启动 bot、不写仓库外文件（`systemd --install` 是唯一例外且需显式 flag，system 级要求 root）；生成的 unit 内**零密钥**（全靠 `EnvironmentFile` 指向 `.env`）；全部子进程以 argv 列表起，不经过 shell。部署假设（同进程多平台、CWD 相对路径、默认时区、reboot 执行链）见[平台支持与移植边界](#平台支持与移植边界)。
 
 ## Docker 部署
 
@@ -221,8 +246,8 @@ B 步的 `os.execve` 只带启动时抓的出生环境快照，不会重读文�
 
 全部配置项、默认值与语义见 [docs/configuration.md](docs/configuration.md)；`.env.example` 是**全量事实源**（每个键一行注释，含「值内出现 `#` 需加引号」的写法约定）。启动只需 [`.env.minimal.example`](.env.minimal.example) 里的 6 个核心键（LLM 三件套、`SUPERUSERS`、`ALLOWED_GROUPS`、协议端 token），其余都有默认值。
 
-> **Web 写面覆盖全部配置**（2026-12-11 起）：`/agent-web` 的「设置」页可编辑 `.env` 的 225 个键与 `config.yaml` 的 36 个标量。
-> secret 键只写不回显（设置页不返回旧值，审计只记键名/动作，不记值或掩码）；73 个危险键（自锁 web / ACL / 数据库 / 结构路径 / 数据保留期等）
+> **Web 写面覆盖全部配置**（2026-12-11 起）：`/agent-web` 的「设置」页可编辑 `.env` 的 230 个键与 `config.yaml` 的 36 个标量。
+> secret 键只写不回显（设置页不返回旧值，审计只记键名/动作，不记值或掩码）；77 个危险键（自锁 web / ACL / 数据库 / 结构路径 / 数据保留期等）
 > 保存前先看影响说明，并有后端护栏（CIDR 必须含当前 IP、`DATABASE_URL` 先测连通、`SUPERUSERS` 拒 `*` 等）。
 > **把写面改坏（CIDR 不含自己、token 改错、`AGENT_WEB_WRITE=0`、DSN 写错）后只能经 SSH 改回 `.env` 并重启**，
 > 详见 [docs/operations.md](docs/operations.md) 的「Web 设置写面：自锁与 SSH 恢复」。
@@ -257,7 +282,7 @@ B 步的 `os.execve` 只带启动时抓的出生环境快照，不会重读文�
 | 记忆与知识库 | 长期事实（按会话作用域） / 会话导出（`/export`，superuser，Markdown 文件） / 历史裁剪与滚动摘要 / 对话时间线警示 / 公共知识库（摄取·蒸馏·检索） / MediaWiki 直查 |
 | 群组与社区 | 群发言榜与词云（opt-in） / 群消息原文归档（opt-in、仅 PG） / 定时提醒 / 定时内容推送 / 主动联系（沉默检测器，默认关闭） |
 | 工具、沙箱与权限 | skills 工具集 / 工作区与命令白名单 / SSH 只读诊断 / Home Assistant 标准内置组件（状态·历史·统计·控制） / 权限级别（low/medium/high）与管理员动作类 / run_shell / db_query / 自定义 *.py 工具技能（data/skills） / 通用 MCP 客户端（含 Web 配置页） |
-| 人格、语音与总览面 | 人格系统与 per-user 成长层 / 群人格（每群独立、群内共享） / 人格 Web 导入（`/agent-web`「人格」标签） / 点歌放歌 / TTS 文字转语音（`text_to_speech` + 0–100% 自动语音概率，`/tts on|off|N`，默认关闭，群独立白名单 + 私聊超管） / Web 总览与全部设置（`/agent-web`，含「模型」provider 管理 + Embedding/搜索配置标签 + 「语音」TTS 配置页 + 「记忆」星云视图 + 「定时」cron/提醒表单；设置写面覆盖全部 225 env + 36 yaml、secret 键只写不回显且审计不记值、危险键带护栏；移动端 ≤640px 横滑导航 / 表格卡片化 / 全屏弹窗） / 本机概览（戳一戳出图） |
+| 人格、语音与总览面 | 人格系统与 per-user 成长层 / 群人格（每群独立、群内共享） / 人格 Web 导入（`/agent-web`「人格」标签） / 点歌放歌 / TTS 文字转语音（`text_to_speech` + 0–100% 自动语音概率，`/tts on|off|N`，默认关闭，群独立白名单 + 私聊超管） / Web 总览与全部设置（`/agent-web`，含「模型」provider 管理 + Embedding/搜索配置标签 + 「语音」TTS 配置页 + 「记忆」星云视图 + 「定时」cron/提醒表单；设置写面覆盖全部 230 env + 36 yaml、secret 键只写不回显且审计不记值、危险键带护栏；移动端 ≤640px 横滑导航 / 表格卡片化 / 全屏弹窗） / 本机概览（戳一戳出图） |
 
 ## 运维速查
 

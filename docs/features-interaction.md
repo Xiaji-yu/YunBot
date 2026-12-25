@@ -161,7 +161,7 @@ Messages**），并可在 web「模型」标签或 QQ 命令里设主、排序�
 ```
 
 - **key 只写不回显**：`GET /api/settings` 的 provider 只含 `key_set`；编辑时留空 =
-  保持不变，`clear_key` 才清空。设置页的 secret 行（2026-12-11 起 21 个凭据键全部可见可写）
+  保持不变，`clear_key` 才清空。设置页的 secret 行（2026-12-11 起 22 个凭据键全部可见可写）
   沿用同一口径，审计只记 `key_set` / 键名 / 动作，不记值。
   **完整 endpoint 只在鉴权 web 设置面返回**；`model_status()`/current_model skill
   只含模型名与 endpoint host（AGENTS「响应体不得含 base_url」的例外边界）。
@@ -533,13 +533,13 @@ Web 导入条目）——
   未装配时，确认框会说「立即生效」而实际要等重启。属已知取舍（preview 是纯读
   路径，不为此起一次运行态探测），不是文案错误。
 - **全部设置的单一事实源**是 `plugins/qq_agent_adapter/settings_spec.py`：
-  `.env` 的 225 个键逐个带 `kind/group/label/description/live/writable/secret/risk/warning/cluster`，
+  `.env` 的 230 个键逐个带 `kind/group/label/description/live/writable/secret/risk/warning/cluster`，
   由 API 返回 schema 动态渲染（不再前后端各手抄一份白名单）
 - `config.yaml` 另有 36 个标量项（`agent` / `archive` / `backup` / `rag` / `push`），
   同样由 `config_yaml.py` 的 `YAML_SPECS` 驱动；`push.jobs` 这类列表只展示、不可逐键编辑
-- **2026-12-15 起 225 个 env 键 + 36 个 yaml 标量项全部可写**（历史 `writable=False` 标注保留为
+- **2026-12-15 起 230 个 env 键 + 36 个 yaml 标量项全部可写**（历史 `writable=False` 标注保留为
   痕迹，由模块末尾 `dataclasses.replace` 统一打开）；真正的闸门是护栏与写入前的影响说明（见下）
-- **凭据与端点/URL 类（21 个 secret）出键名、label、description 与"是否已设置"，`value` 恒为 `null`**
+- **凭据与端点/URL 类（22 个 secret）出键名、label、description 与"是否已设置"，`value` 恒为 `null`**
   （不回长度、末位或片段）：编辑用密码框 + 显示/隐藏切换，**留空 = 不修改现有值**，
   「清除此值」按钮二次确认后才写空串；确认弹窗对 secret 只显示"将覆盖 `<KEY>` 的现有值"，
   审计只记键名/secret 标记/动作，不记值。
@@ -586,7 +586,7 @@ QQ 侧同名 `/reboot`（superuser 直接执行，无二次确认；web 重启�
 
 - 开启条件**缺一不可**：`AGENT_WEB_ALLOW_CIDRS` 已配置 **且** `AGENT_WEB_WRITE=1`
   （改后重启生效）；任一缺失写路由整体不挂载
-- **225 个 `.env` 键 + 36 个 `config.yaml` 标量项全部可写**（2026-12-15），按簇渲染并支持
+- **230 个 `.env` 键 + 36 个 `config.yaml` 标量项全部可写**（2026-12-15），按簇渲染并支持
   键名/名称/说明搜索与「仅已设置 / 仅未设置」过滤；每项标「可写 / 待重启 / 危险 / 已迁移」，
   保存 boot 项后页面顶部出现「待重启才生效」提示条（列出键名 + 重启按钮）
 - **护栏（危险键的真正闸门）**：纯函数护栏在 `config_write.validate_value` /
@@ -606,7 +606,7 @@ QQ 侧同名 `/reboot`（superuser 直接执行，无二次确认；web 重启�
   | 结构路径（工作区、归档/备份/日志/预算账本/`AGENT_CONFIG` 等 20 键） | 必须绝对路径、不含 NUL、最近已存在祖先可创建；提示"改后需重启，原数据不会迁移" | 422 `guard_path_invalid` / `guard_path_parent_not_writable` |
   | 其余 secret | 非空校验；清除动作单独走「清除此值」，仅 `can_clear()` 键放行 | 422 `empty_value` / `guard_clear_not_allowed` |
 
-  危险键（73 个，`settings_spec._DANGER` 集中映射表）在行内显示危险徽标 + 一行影响说明，
+  危险键（77 个，`settings_spec._DANGER` 集中映射表）在行内显示危险徽标 + 一行影响说明，
   同一段文案随第一段 `confirm_token` 返回给确认弹窗。**自锁恢复路径只有 SSH**：
   把 CIDR 改到不含自己、token 改错、`AGENT_WEB_WRITE=0`、DSN 写错之后，
   只能登服务器改回 `.env` 再重启。
