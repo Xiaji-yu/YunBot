@@ -36,4 +36,3 @@
 - 修改文件 `ruff check` / `ruff format --check` 通过。
 - `pyright --pythonpath /home/xiaji/code/yunbot/.venv/bin/python`：`0 errors, 0 warnings, 0 informations`；独立 worktree 无 `.venv` 时会有 venv 提示，但类型检查结果有效。
 - 测试未连接生产库。
-
