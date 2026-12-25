@@ -5,10 +5,24 @@
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-26
+
+### 新增
+
+- **飞书群聊对齐 QQ**：飞书白名单群接入 `agentcore.groupstats` 数据管线，支持群内 `/发言榜`、`/词云`（无需 @ 机器人）与 `my_group_review` 个人点评；沿用窗口、冷却、数据门槛、周缓存、事实围栏与预算硬闸门，只评价当前会话用户。
+- **飞书图片渲染**：`render_text_image` / `render_pivot_image` 对飞书开放，文字卡与数据透视表走飞书图片出站通道；渲染失败降级文本，`uncertain` 不重发。QQ handler 保留，同名技能按平台分发。
+- **技能平台分发**：`SkillRegistry` 支持 `platforms` 与 `platform_handlers`，同名技能可显式跨平台合并；`merge_platforms` 对描述、schema、权限、只读标记、群成员可见性、级别与会话范围执行一致性校验，漂移时 fail-closed。
+
+### 变更
+
+- **群统计跨平台口径**：统计白名单默认取 `ALLOWED_GROUPS ∪ FEISHU_ALLOWED_GROUPS`，可用 `AGENT_GROUP_STATS_ALLOWED_GROUPS` 收窄；统计黑名单支持 QQ 号与 `feishu:<open_id>`，词云参数 QQ/飞书共用，自动周报推送仍仅 QQ。
+- **共享渲染闸门**：图片渲染并发与总超时闸门提取到 `agentcore.render.gate`，QQ 旧导入路径保持兼容；总超时覆盖排队，执行结束前不释放槽位。
+
 ### 修复
 
 - **非 trusted cron 工具面统一**：单群、单私聊、同群多目标、纯私聊多目标、群/私混合与多群目标均保留 public low 只读工具（如 `search_web` / `search_multi`），不再因目标组合退化成空工具列表；群目标同时允许显式 `group_member_allowed=True` 的 public low 工具（如 `render_text_image`）。非白名单群仍不可用，写/执行、medium/high、`permission=private/superuser/restricted` 与普通群聊 `sessions=private` 技能仍隐藏；cron 私聊目标的 handler 级别固定 low。
-- **群友个人点评恢复**：`my_group_review` 在 `ALLOWED_GROUPS` 白名单群内对普通数字成员可见并可调用，非白名单群与普通用户私聊仍不可见；schema 仍无 `user_id` 参数，只能评价当前会话用户自己，冷却、发言门槛、周缓存、卡片发送与不确定结果不重发边界不变。
+- **群友个人点评恢复**：`my_group_review` 在聊天白名单群内对普通成员可见并可调用，非白名单群与普通用户私聊仍不可见；schema 仍无 `user_id` 参数，只能评价当前会话用户自己，冷却、发言门槛、周缓存、卡片发送与不确定结果不重发边界不变。
+- **词云文本降级过滤**：飞书词云图片渲染失败后的文本 fallback 复用已过滤词表，不再显示高频虚词。
 
 ## [2.0.7] - 2026-12-25
 
