@@ -248,6 +248,7 @@ def register_pivot_image_skill(registry: SkillRegistry) -> None:
         },
         permission="public",
         platforms=frozenset({"qq"}),
+        merge_platforms=True,
         group_member_allowed=True,
     )
     async def render_pivot_image_skill(

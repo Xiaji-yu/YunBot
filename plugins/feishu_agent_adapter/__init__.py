@@ -157,6 +157,31 @@ def _feishu_prepare(runtime: Any) -> None:
     runtime.register_extra_closer("feishu", _close)
 
 
+def _register_feishu_skills(runtime: Any) -> None:
+    registry = getattr(runtime, "skill_registry", None)
+    if registry is None:
+        return
+    from .group_stats import register_review_skill
+    from .image_render import register_feishu_image_skills
+
+    controller = _controller
+
+    def _channel():
+        return (
+            controller.transport.channel
+            if controller is not None and controller.transport is not None
+            else None
+        )
+
+    register_review_skill(
+        registry,
+        getattr(runtime, "stats_store", None),
+        getattr(runtime, "llm", None),
+        _channel,
+    )
+    register_feishu_image_skills(registry, _channel)
+
+
 def _register_feishu_extension() -> None:
     from plugins.agent_runtime.extensions import PlatformExtension, register_extension
 
@@ -165,6 +190,7 @@ def _register_feishu_extension() -> None:
             name="feishu",
             order=20,
             prepare=_feishu_prepare,
+            register_skills=_register_feishu_skills,
         )
     )
 

@@ -46,6 +46,34 @@ class TestSkillRegistry:
         name = inspect.signature(SkillRegistry.execute).parameters["name"]
         assert name.kind is inspect.Parameter.POSITIONAL_ONLY
 
+    def test_platform_merge_rejects_metadata_drift(self, reg):
+        """L1（REVIEW-fe52b46..workdir）：跨平台合并不得静默采用首次权限/schema。"""
+
+        async def qq_handler():
+            return "qq"
+
+        async def feishu_handler():
+            return "feishu"
+
+        reg.register(
+            "shared",
+            "首次描述",
+            {"type": "object", "properties": {"a": {"type": "string"}}},
+            permission="public",
+            platforms=frozenset({"qq"}),
+            merge_platforms=True,
+        )(qq_handler)
+        with pytest.raises(ValueError, match="元数据不一致"):
+            reg.register(
+                "shared",
+                "二次描述",
+                {"type": "object", "properties": {"b": {"type": "string"}}},
+                permission="superuser",
+                platforms=frozenset({"feishu"}),
+                merge_platforms=True,
+            )(feishu_handler)
+        assert reg.skills["shared"].platforms == frozenset({"qq"})
+
     @pytest.mark.asyncio
     async def test_execute_unknown(self, reg):
         result = await reg.execute("unknown")

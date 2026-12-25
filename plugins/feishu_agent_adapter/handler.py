@@ -12,6 +12,7 @@ from typing import Any
 from plugins.agent_runtime.debounce import Debouncer
 
 from . import outbound
+from .group_stats import handle_command as handle_group_stats_command
 from .inbound import ParsedInbound, analyze_inbound, build_payload, record_group_context
 
 logger = logging.getLogger(__name__)
@@ -175,7 +176,7 @@ class FeishuMessageHandler:
         if parsed is None:
             return
         if parsed.group_id:
-            record_group_context(parsed)
+            await record_group_context(parsed)
             if not parsed.trigger:
                 return
         from . import acl as feishu_acl
@@ -186,6 +187,17 @@ class FeishuMessageHandler:
                 parsed.user_id,
                 parsed.group_id,
             )
+            return
+
+        if parsed.group_id and parsed.command:
+            store = getattr(self.runtime, "stats_store", None)
+            text = await handle_group_stats_command(
+                parsed,
+                channel=self._channel_obj(),
+                store=store,
+            )
+            if text:
+                await self._send_plain(parsed, text)
             return
 
         payload = await build_payload(
