@@ -6,8 +6,9 @@
 - superuser 私聊不受群白名单限制；群内必须在白名单群。
 - 普通数字用户在 ALLOWED_GROUPS 群内可进入 agent，默认仅获得 public、
   read_only 且 required<=low 的技能；私聊仍仅 superuser。代码注册时显式
-  声明 ``group_member_allowed=True`` 的 public low 工具是窄例外：只在白名单
-  群可见，不能进入私聊或 cron 哨兵，且不改变 ``read_only=False``（仍不可并行）。
+  声明 ``group_member_allowed=True`` 的 public low 工具是窄例外：在白名单
+  群及非 trusted 多目标 cron 哨兵可见，不能进入私聊，且不改变
+   ``read_only=False``（仍不可并行）。
 - 级别只调节 superuser 的能力上限：私聊与白名单群内按真实级别放行，
   包括 high 写/执行技能；low 档仍只开放只读面。普通群成员按 low 收窄，
   不能借全局级别或 grant/extra 获得写/执行能力。
@@ -121,12 +122,19 @@ class AccessContext:
                 and required == LEVELS["low"]
                 and (sessions != "private" or group_extra)
             )
-            # 代码显式登记的窄例外（当前为 render_text_image / render_pivot_image）：只限真实
-            # ALLOWED_GROUPS 群内普通数字成员，不能外溢到私聊/非白名单群/
-            # __cron_multi_group__ 哨兵；不伪装成 read_only，仍保持串行执行。
+            # 代码显式登记的窄例外（当前为 render_text_image / render_pivot_image）：
+            # 只限真实 ALLOWED_GROUPS 群内普通数字成员，或 cron_multi_public_allowed
+            # 已准入的 cron 哨兵；不能外溢到私聊/非白名单群。哨兵不是真实群号，
+            # 目标群已在 runner 处逐个校验。不伪装成 read_only，仍保持串行执行。
+            cron_multi_group_tool = (
+                self.scene == "group"
+                and self.group_id == CRON_MULTI_GROUP
+                and bool(self.identity_user_id)
+                and self.identity_user_id.startswith("cron:")
+            )
             explicit_group_tool = (
                 group_member_allowed
-                and self.group_allowed
+                and (self.group_allowed or cron_multi_group_tool)
                 and required == LEVELS["low"]
                 and sessions == "all"
             )

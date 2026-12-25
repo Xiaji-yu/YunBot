@@ -2053,11 +2053,20 @@ class TestMultiTarget:
         assert sentinel == "__cron_multi_group__"
         reg = SkillRegistry(PermissionChecker(superusers=set()))
 
-        for name in ("search_web", "search_multi", "render_text_image"):
+        for name in ("search_web", "search_multi"):
 
-            @reg.register(name, "公开技能", {"type": "object"}, read_only=True)
-            async def public_skill():
+            @reg.register(name, "公开只读技能", {"type": "object"}, read_only=True)
+            async def public_readonly_skill():
                 return "ok"
+
+        @reg.register(
+            "render_text_image",
+            "公开群成员工具",
+            {"type": "object"},
+            group_member_allowed=True,
+        )
+        async def render_text_image():
+            return "ok"
 
         @reg.register(
             "private_only", "私聊技能", {"type": "object"}, sessions="private"
@@ -2073,7 +2082,7 @@ class TestMultiTarget:
             "public_medium",
             "公开 medium 技能",
             {"type": "object"},
-            read_only=True,
+            group_member_allowed=True,
             min_level="medium",
         )
         async def public_medium():
