@@ -1,7 +1,7 @@
 # YunBot
 
 ![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue)
-![Version](https://img.shields.io/badge/version-2.1.0-blue)
+![Version](https://img.shields.io/badge/version-2.1.1-blue)
 ![Status](https://img.shields.io/badge/status-stable-green)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -246,7 +246,7 @@ B 步的 `os.execve` 只带启动时抓的出生环境快照，不会重读文�
 
 全部配置项、默认值与语义见 [docs/configuration.md](docs/configuration.md)；`.env.example` 是**全量事实源**（每个键一行注释，含「值内出现 `#` 需加引号」的写法约定）。启动只需 [`.env.minimal.example`](.env.minimal.example) 里的 6 个核心键（LLM 三件套、`SUPERUSERS`、`ALLOWED_GROUPS`、协议端 token），其余都有默认值。
 
-> **Web 写面覆盖全部配置**（2026-12-11 起）：`/agent-web` 的「设置」页可编辑 `.env` 的 230 个键与 `config.yaml` 的 36 个标量。
+> **Web 写面覆盖全部配置**（2026-12-11 起）：`/agent-web` 的「设置」页可编辑 `.env` 的 232 个键与 `config.yaml` 的 36 个标量。
 > secret 键只写不回显（设置页不返回旧值，审计只记键名/动作，不记值或掩码）；77 个危险键（自锁 web / ACL / 数据库 / 结构路径 / 数据保留期等）
 > 保存前先看影响说明，并有后端护栏（CIDR 必须含当前 IP、`DATABASE_URL` 先测连通、`SUPERUSERS` 拒 `*` 等）。
 > **把写面改坏（CIDR 不含自己、token 改错、`AGENT_WEB_WRITE=0`、DSN 写错）后只能经 SSH 改回 `.env` 并重启**，

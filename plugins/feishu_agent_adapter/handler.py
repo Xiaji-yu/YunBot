@@ -14,6 +14,8 @@ from plugins.agent_runtime.debounce import Debouncer
 from . import outbound
 from .group_stats import handle_command as handle_group_stats_command
 from .inbound import ParsedInbound, analyze_inbound, build_payload, record_group_context
+from .outbound_queue import OutboundQueue, OutboundQueueFull
+from .presence import Presence
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +94,8 @@ class FeishuMessageHandler:
         bot_open_id_getter: Callable[[], str | None] | None = None,
         debouncer: Debouncer | None = None,
         reply_anchor: bool = True,
+        outbound_queue: OutboundQueue | None = None,
+        presence: Presence | None = None,
     ):
         self.runtime = runtime
         self._engine_override = engine
@@ -100,6 +104,8 @@ class FeishuMessageHandler:
         self._transport = transport
         self._bot_open_id_getter = bot_open_id_getter
         self._reply_anchor = reply_anchor
+        self.outbound_queue = outbound_queue or OutboundQueue()
+        self.presence = presence or Presence(channel, channel_getter=channel_getter)
         self.debouncer = debouncer or Debouncer(
             _debounce_seconds(), _debounce_max_parts()
         )
@@ -195,6 +201,7 @@ class FeishuMessageHandler:
                 parsed,
                 channel=self._channel_obj(),
                 store=store,
+                outbound_queue=self.outbound_queue,
             )
             if text:
                 await self._send_plain(parsed, text)
@@ -213,28 +220,84 @@ class FeishuMessageHandler:
         ):
             await self._send_reply(payload, EMPTY_REPLY)
             return
-        debouncer = await self._ensure_debouncer()
         key = chat_key(parsed.user_id, parsed.group_id)
+        if not self.outbound_queue.has_capacity(key):
+            logger.warning("飞书会话出站队列已满，跳过引擎调用 chat=%s", key)
+            return
+        debouncer = await self._ensure_debouncer()
         await debouncer.push(key, payload, self._answer)
 
     # ---- 出站 ----
+    async def _send_once(
+        self,
+        *,
+        user_id: str | None,
+        group_id: str | None,
+        text: str,
+        reply_to: str | None,
+    ):
+        try:
+            return await outbound.send_text(
+                self._channel_obj(),
+                user_id=user_id,
+                group_id=group_id,
+                text=text,
+                reply_to=reply_to or None,
+            )
+        except asyncio.CancelledError:
+            # 停机 drain 超时：无法确认是否送达，记账 uncertain，绝不重发。
+            target, _, _ = outbound.target_for(user_id, group_id)
+            try:
+                outbound.outbox.record(
+                    target,
+                    outbound.outbox.OUTCOME_UNCERTAIN,
+                    detail="shutdown_cancelled",
+                )
+            except Exception:
+                logger.warning("飞书取消投递的 outbox 记账失败")
+            raise
+
     async def _send_plain(self, parsed: ParsedInbound, text: str):
-        return await outbound.send_text(
-            self._channel_obj(),
-            user_id=parsed.user_id,
-            group_id=parsed.group_id,
-            text=text,
-        )
+        key = chat_key(parsed.user_id, parsed.group_id)
+        try:
+            return await self.outbound_queue.submit(
+                key,
+                lambda: self._send_once(
+                    user_id=parsed.user_id,
+                    group_id=parsed.group_id,
+                    text=text,
+                    reply_to=None,
+                ),
+            )
+        except OutboundQueueFull:
+            logger.warning("飞书出站队列不可用，跳过发送 chat=%s", key)
+            return None
 
     async def _send_reply(self, payload: dict, text: str):
         reply_to = payload.get("message_id") if self._reply_anchor else None
-        outcome = await outbound.send_text(
-            self._channel_obj(),
-            user_id=payload.get("user_id"),
-            group_id=payload.get("group_id"),
-            text=text,
-            reply_to=reply_to or None,
-        )
+        key = chat_key(payload.get("user_id"), payload.get("group_id"))
+        try:
+            outcome = await self.outbound_queue.submit(
+                key,
+                lambda: self._send_once(
+                    user_id=payload.get("user_id"),
+                    group_id=payload.get("group_id"),
+                    text=text,
+                    reply_to=reply_to,
+                ),
+            )
+        except OutboundQueueFull:
+            logger.warning("飞书出站队列已满/关闭，跳过回复 chat=%s", key)
+            target, _, _ = outbound.target_for(
+                payload.get("user_id"), payload.get("group_id")
+            )
+            try:
+                outbound.outbox.record(
+                    target, outbound.outbox.OUTCOME_FAILED, detail="outbox_queue_full"
+                )
+            except Exception:
+                logger.warning("飞书队列拒绝的 outbox 记账失败")
+            return None
         logger.info(
             "飞书回复投递完成 outcome=%s chat=%s ref=%s",
             outcome.outcome,
@@ -278,6 +341,11 @@ class FeishuMessageHandler:
             return
         text, images, extraction_text = self._merge_parts(parts)
         payload = dict(parts[-1])
+        if not self.outbound_queue.has_capacity(
+            chat_key(payload.get("user_id"), payload.get("group_id"))
+        ):
+            logger.warning("飞书会话出站队列已满，跳过引擎调用")
+            return
         payload["text"] = text
         payload["images"] = images
         payload["extraction_text"] = extraction_text
@@ -311,6 +379,20 @@ class FeishuMessageHandler:
             len(images),
         )
 
+    async def close(self, timeout: float | None = 30.0) -> bool:
+        """停止引擎派发并 drain 表情清理/出站；超时取消且记账，不重发。"""
+        await self.debouncer.cancel_all()
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + max(0.0, timeout)
+
+        def remaining() -> float | None:
+            if deadline is None:
+                return None
+            return max(0.0, deadline - loop.time())
+
+        await self.presence.drain(timeout=remaining())
+        return await self.outbound_queue.close(timeout=remaining())
+
     async def _run_turn_locked(
         self, payload: dict, text: str, images: list[str], extraction_text: str
     ) -> str:
@@ -337,17 +419,19 @@ class FeishuMessageHandler:
         if engine is None:
             raise RuntimeError("feishu engine unavailable")
         timeout = _turn_timeout_seconds()
+        self.presence.anchor(payload.get("message_id"))
         try:
-            run = engine.run(
-                context,
-                text,
-                extra_images=images or None,
-                extraction_text=extraction_text,
-            )
-            if timeout > 0:
-                reply = await asyncio.wait_for(run, timeout=timeout)
-            else:
-                reply = await run
+            async with self.presence.mark():
+                run = engine.run(
+                    context,
+                    text,
+                    extra_images=images or None,
+                    extraction_text=extraction_text,
+                )
+                if timeout > 0:
+                    reply = await asyncio.wait_for(run, timeout=timeout)
+                else:
+                    reply = await run
         except TimeoutError:
             logger.error("飞书引擎回合超时（%.1fs）", timeout)
             reply = None

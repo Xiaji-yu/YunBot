@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 
 import pytest
@@ -408,10 +409,54 @@ async def test_feishu_platform_notifier_only_feishu_superusers_and_isolated(
     assert controller.transport.channel.sent
     assert controller.transport.channel.sent[0][0] == "ou_su"
     assert controller.transport.channel.sent[0][2].receive_id_type == "open_id"
+    records = []
+    monkeypatch.setattr(
+        "agentcore.outbox.record", lambda *a, **kw: records.append((a, kw))
+    )
+    from plugins.feishu_agent_adapter.outbound_queue import OutboundQueueFull
+
+    async def _queue_full(*args, **kwargs):
+        raise OutboundQueueFull("test full")
+
+    monkeypatch.setattr(controller.handler.outbound_queue, "submit", _queue_full)
+    await controller.notify_superusers("第二次通知")
+    assert records == [
+        (
+            ("feishu:ou_su", "failed"),
+            {"ref": "feishu:superusers", "detail": "outbox_queue_full"},
+        )
+    ]
     await controller.quiesce()
     assert controller.transport.quiesced is True
     await controller.close()
     assert controller.transport.stopped is True
+
+
+@pytest.mark.asyncio
+async def test_feishu_platform_close_stops_transport_when_handler_cancelled():
+    from types import SimpleNamespace
+
+    import plugins.feishu_agent_adapter as fs
+
+    class _Handler:
+        async def close(self, timeout=None):
+            await asyncio.Event().wait()
+
+    class _Transport:
+        async def stop(self):
+            self.stopped = True
+
+    transport = _Transport()
+    controller = fs.FeishuPlatform(SimpleNamespace(), SimpleNamespace(enabled=True))
+    controller.handler = _Handler()
+    controller.transport = transport
+    task = asyncio.create_task(controller.close())
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert transport.stopped is True
+    assert controller.available is False
 
 
 @pytest.mark.asyncio

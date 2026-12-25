@@ -9,6 +9,7 @@ from . import acl as feishu_acl  # noqa: F401 - compatibility export
 from .config import load_config, log_disabled_once
 from .handler import FeishuMessageHandler
 from .inbound import analyze_inbound  # noqa: F401 - stable module export
+from .outbound_queue import OutboundQueueFull
 from .transport import FeishuTransport
 
 logger = logging.getLogger(__name__)
@@ -104,12 +105,30 @@ class FeishuPlatform:
             try:
                 from . import outbound
 
-                await outbound.send_text(
-                    self.transport.channel,
-                    user_id=canonical,
-                    group_id=None,
-                    text=text,
+                queue = (
+                    self.handler.outbound_queue if self.handler is not None else None
                 )
+                if queue is None:
+                    return
+                await queue.submit(
+                    f"feishu:p:{canonical}",
+                    lambda user_id=canonical: outbound.send_text(
+                        self.transport.channel,
+                        user_id=user_id,
+                        group_id=None,
+                        text=text,
+                    ),
+                )
+            except OutboundQueueFull:
+                from agentcore import outbox
+
+                outbox.record(
+                    canonical,
+                    "failed",
+                    ref="feishu:superusers",
+                    detail="outbox_queue_full",
+                )
+                logger.warning("飞书超管通知出站队列已满/关闭，未发送")
             except Exception as exc:
                 logger.warning("飞书超管通知发送失败（%s）", type(exc).__name__)
 
@@ -118,10 +137,17 @@ class FeishuPlatform:
         if self.transport is not None:
             self.transport.quiesce()
 
-    async def close(self) -> None:
-        if self.transport is not None:
-            await self.transport.stop()
-        self.available = False
+    async def close(self, timeout: float | None = 30.0) -> None:
+        try:
+            if self.handler is not None:
+                await self.handler.close(timeout=timeout)
+        finally:
+            # handler drain 超时/取消也必须释放 channel、lark 线程与去重库。
+            try:
+                if self.transport is not None:
+                    await self.transport.stop()
+            finally:
+                self.available = False
 
 
 def _running_loop():
@@ -173,13 +199,19 @@ def _register_feishu_skills(runtime: Any) -> None:
             else None
         )
 
+    def _outbound_queue():
+        if controller is not None and controller.handler is not None:
+            return controller.handler.outbound_queue
+        return None
+
     register_review_skill(
         registry,
         getattr(runtime, "stats_store", None),
         getattr(runtime, "llm", None),
         _channel,
+        _outbound_queue,
     )
-    register_feishu_image_skills(registry, _channel)
+    register_feishu_image_skills(registry, _channel, _outbound_queue)
 
 
 def _register_feishu_extension() -> None:

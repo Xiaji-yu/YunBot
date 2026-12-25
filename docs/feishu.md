@@ -62,6 +62,11 @@ AGENT_GROUP_CONTEXT_TTL=900
 AGENT_TURN_TIMEOUT=180
 AGENT_DEBOUNCE=3
 
+# 出站可靠性加固（v2.1.1）：单会话在途+排队上限，超限不调用引擎
+FEISHU_OUTBOX_QUEUE_MAX_PENDING=64
+# 处理中消息表情；关闭后仅走纯文本回复
+FEISHU_PRESENCE=1
+
 # 群统计（opt-in）：与 QQ 共用同一套聚合/渲染管线
 AGENT_GROUP_STATS=1
 # 可选：只统计部分飞书群；留空 = 继承 FEISHU_ALLOWED_GROUPS
@@ -127,9 +132,32 @@ AGENT_GROUP_STATS_BLOCKED_USERS=
 - 防抖合并：短信/图片/最新消息元数据在共享 `Debouncer` 中合并；引擎在主事件
   循环执行，受 `AGENT_TURN_TIMEOUT` 总超时约束，异常/超时/空回复回退
   `[echo] ...`（与 QQ 约定一致）；日志不输出正文与凭据。
+- 同会话出站保序：`outbound_queue.py` 将普通回复、群命令、图片通道与超管通知
+  统一按会话串行发送，不同会话仍可并行。`FEISHU_OUTBOX_QUEUE_MAX_PENDING=64`
+  是该会话正在发送与排队的合计上限；已满时不调用引擎，拒绝的回复以
+  `failed/outbox_queue_full` 记账。引擎调用仍受既有并发上限约束，队列只保序、
+  不重排、不重发，等待队列的时间不额外计入引擎超时。取消排队中的调用方
+  只取消自身，不会连带取消同会话正在发送的前序回复；前序发送失败或被取消
+  也不会阻断同会话后续发送。
+- 跨重启事件去重：`seen.py` 以 `(app_id, event_type, event_id)` 为唯一键，
+  在 SDK 桥接之后、handler 之前 `claim`，正常返回（含 ACL 拒绝、群命令、入防抖
+  队列）后 `done`；只有副作用前的异常才 `release`，引擎失败/超时不自动重跑。
+  并发投递只允许一个 claim；记录 TTL 24 小时，磁盘最多保留 10,000 条，启动
+  及定期清理过期项。默认文件 `data/state/feishu_seen.sqlite3`（目录 `0700`、
+  文件 `0600`、WAL），只存事件标识、状态与时间，不存正文；损坏文件隔离到
+  `.corrupt-ns` 并告警。SQLite 打开或写入失败时当前事件丢弃、不调用引擎，
+  不影响 QQ。去重是幂等标记而非持久消息队列，崩溃前未完成的事件不补跑，
+  已合并但尚未处理的消息仍可能丢失。
+- 处理中表情：`FEISHU_PRESENCE=1`（默认）时，仅 ACL 通过且确要调用引擎的回合
+  对最终合并锚点添加 `TERMINATING` 消息表情，正常/异常/超时退出尽力移除；
+  取消时移除转有界后台任务，由停机 `drain` 等待，不延长回复总时限。添加与
+  移除各有 5 秒独立超时；接口缺失、拒绝或回执无 `reaction_id` 时降级，
+  不写 outbox、不重发。关闭开关后不调用表情接口。channel 通过启动时的
+  惰性 getter 解析，transport 就绪后即可添加表情。
 - 出站三态记录：`sent` / `failed` / `uncertain` 写入 `agentcore.outbox`（只记
   target/outcome/ref/无正文 detail）；单次发送外层 30 秒超时，超时按
   `uncertain` 处理且绝不重发，SDK 层强制 `RetryConfig(max_attempts=1)` 禁止自动重试。
+  停机队列 drain 超时时未完成发送记 `uncertain/shutdown_cancelled`，不重发。
 - 停机：共享生命周期先 scheduler drain，再 quiesce 飞书入站（保留出站通道），
   然后双平台 debounce flush、MCP/stats/archive/growth、memory 关闭，最后在
   extra_closers 阶段关闭 channel 与 lark 线程资源；两平台 shutdown 钩子共用
@@ -143,8 +171,8 @@ AGENT_GROUP_STATS_BLOCKED_USERS=
 - 不支持交互卡片回调、表情回应事件、合并转发展开、`@所有人` 触发。
 - 不安装 QQ `RoundContext`；QQ 专属命令/路由（`/reboot`、`/update` 等）仍只
   走 QQ 侧。
-- SDK 内置去重为进程内缓存；进程重启后飞书可能重投事件，重复回合属于已知
-  限制（后续可接持久化 dedup store）。
+- 通用流式卡片/交互审批/Pairing 不在当前范围（P4）；普通对话仍只发送纯文本，
+  处理中反馈用消息表情模拟，不是 Typing 消息类型。
 
 ## 5. 长连接排障
 
@@ -169,6 +197,13 @@ AGENT_GROUP_STATS_BLOCKED_USERS=
 - **发送失败**：查看日志 `飞书回复投递完成 outcome=...` 与
   `agentcore.outbox` 账本（`AGENT_OUTBOX_FILE`，默认
   `data/state/outbox.jsonl`）；`uncertain` 不会自动重发，需人工确认后处理。
+- **去重文件异常**：`data/state/feishu_seen.sqlite3` 损坏会隔离为
+  `.corrupt-ns`，开启后新事件重新 claim；SQLite 打开/写入失败时当前事件
+  静默丢弃并告警，应检查目录/文件权限与磁盘空间。不要删除正在使用的库来
+  “修复”重复消息；该文件仅含事件标识，可按备份策略清理。
+- **表情未显示/残留**：确认后台已授予消息 reaction 权限；回执缺
+  `reaction_id`、接口超时或 SDK 拒绝时本轮降级，主回复不受影响。取消路径
+  可能留下表情直到后台清理完成。
 
 ## 6. 真机联调清单（私密凭据 + 测试群）
 
@@ -186,8 +221,12 @@ AGENT_GROUP_STATS_BLOCKED_USERS=
    记录校验失败并降级文本，不崩溃。
 8. 引用一条消息再提问（包括引用机器人自己的消息、引用缺正文消息）：
    验证围栏、发送者/自身锚点与 300 字截断。
-9. 断开网络/重启机器人后恢复：观察重连日志；验证离线期间不重复发送回复。
+9. 断开网络/重启机器人后恢复：观察重连日志；重投同一事件时不应重复调用
+    引擎（可检查 `feishu_seen.sqlite3` 与回合日志）；离线期间不保证补发消息。
 10. 模拟发送超时/失败：检查 outbox 中 `uncertain` 记录且没有自动重发，确认
     群/私聊没有重复消息。
-11. 同时启用 QQ 与飞书：验证共享记忆/人格/知识库只初始化一次，QQ 原有命令、
+11. 长时间提问：处理中应出现/消失消息表情；设为 `FEISHU_PRESENCE=0` 后不应
+    有任何表情调用。测试环境让处理超过 `AGENT_TURN_TIMEOUT`，确认回退回复
+    与清理在时限内完成。
+12. 同时启用 QQ 与飞书：验证共享记忆/人格/知识库只初始化一次，QQ 原有命令、
     Web 总览与健康检查不回归。

@@ -20,6 +20,7 @@ from agentcore.render.text_card import (
 from agentcore.skills.registry import SkillRegistry
 
 from . import outbound
+from .outbound_queue import OutboundQueue, OutboundQueueFull
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,7 @@ MAX_FALLBACK_CHARS = 2000
 
 _IMAGE_OK = "IMAGE_OK:"
 _IMAGE_UNCERTAIN = "IMAGE_UNCERTAIN:"
+_IMAGE_REJECTED = "IMAGE_REJECTED:"
 
 _REASON_TEXT = {
     "empty": "内容为空",
@@ -60,6 +62,7 @@ async def _send(
     group_id: str | None,
     png: bytes,
     fallback_text: str,
+    outbound_queue: OutboundQueue | None = None,
 ) -> str:
     try:
         channel = channel_getter()
@@ -69,12 +72,28 @@ async def _send(
     if channel is None:
         return fallback_text
     try:
-        outcome = await outbound.send_image(
-            channel,
-            user_id=user_id,
-            group_id=group_id,
-            image=png,
-        )
+        if outbound_queue is None:
+            outcome = await outbound.send_image(
+                channel,
+                user_id=user_id,
+                group_id=group_id,
+                image=png,
+            )
+        else:
+            from .handler import chat_key
+
+            outcome = await outbound_queue.submit(
+                chat_key(user_id, group_id),
+                lambda: outbound.send_image(
+                    channel,
+                    user_id=user_id,
+                    group_id=group_id,
+                    image=png,
+                ),
+            )
+    except OutboundQueueFull:
+        logger.warning("飞书图片出站队列已满/关闭，跳过发送")
+        return f"{_IMAGE_REJECTED} 出站队列已满或已关闭，图片未发送（不重发）"
     except Exception:
         # 出站边界之外的未知异常同样不能假定未发送。
         logger.exception("飞书图片发送结果不确定（不重发）")
@@ -93,6 +112,7 @@ async def _render_text(
     user_id: str,
     group_id: str | None,
     channel_getter: Callable[[], Any],
+    outbound_queue: OutboundQueue | None = None,
 ) -> str:
     text = (content or "").strip()
     if not text:
@@ -135,6 +155,7 @@ async def _render_text(
         group_id=group_id,
         png=result.png,
         fallback_text=fallback,
+        outbound_queue=outbound_queue,
     )
     if sent.startswith(_IMAGE_OK):
         logger.info(
@@ -161,6 +182,7 @@ async def _render_pivot(
     user_id: str,
     group_id: str | None,
     channel_getter: Callable[[], Any],
+    outbound_queue: OutboundQueue | None = None,
 ) -> str:
     try:
         result = build_pivot(
@@ -207,6 +229,7 @@ async def _render_pivot(
                 group_id=group_id,
                 png=rendered.png,
                 fallback_text=fallback,
+                outbound_queue=outbound_queue,
             )
             if sent.startswith(_IMAGE_OK):
                 logger.info(
@@ -224,7 +247,9 @@ async def _render_pivot(
 
 
 def register_feishu_image_skills(
-    registry: SkillRegistry, channel_getter: Callable[[], Any]
+    registry: SkillRegistry,
+    channel_getter: Callable[[], Any],
+    outbound_queue: OutboundQueue | None = None,
 ) -> None:
     """注册飞书侧文字卡片与数据透视表图片 skill。"""
 
@@ -273,6 +298,7 @@ def register_feishu_image_skills(
             user_id=user_id,
             group_id=group_id or None,
             channel_getter=channel_getter,
+            outbound_queue=outbound_queue,
         )
 
     @registry.register(
@@ -387,4 +413,5 @@ def register_feishu_image_skills(
             user_id=user_id,
             group_id=group_id or None,
             channel_getter=channel_getter,
+            outbound_queue=outbound_queue,
         )

@@ -12,8 +12,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from plugins.feishu_agent_adapter import seen
 from plugins.feishu_agent_adapter.config import FeishuConfig
 from plugins.feishu_agent_adapter.transport import FeishuTransport, build_lark_options
+
+
+@pytest.fixture(autouse=True)
+def _isolated_seen_store(tmp_path, monkeypatch):
+    """真实 transport 默认去重库也必须隔离，重复本地运行不得互相抑制。"""
+    monkeypatch.setattr(seen, "DEFAULT_DB_PATH", tmp_path / "feishu_seen.sqlite3")
 
 
 def test_plugin_import_does_not_import_lark():

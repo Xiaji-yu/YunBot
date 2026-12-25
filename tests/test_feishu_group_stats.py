@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from types import SimpleNamespace
 
@@ -15,7 +16,7 @@ from agentcore.skills.permissions import PermissionChecker
 from agentcore.skills.registry import SkillRegistry
 from plugins.feishu_agent_adapter import group_stats as feishu_stats
 from plugins.feishu_agent_adapter import inbound as inbound_mod
-from plugins.feishu_agent_adapter.handler import FeishuMessageHandler
+from plugins.feishu_agent_adapter.handler import FeishuMessageHandler, chat_key
 
 
 class _FakeChannel:
@@ -178,6 +179,37 @@ async def test_handler_sends_rank_image_without_at(store):
     runtime = SimpleNamespace(stats_store=store, engine=None)
     handler = FeishuMessageHandler(runtime, channel=channel)
     await handler.handle_message(_inbound("/发言榜"))
+    assert len(channel.sent) == 1
+    assert getattr(channel.sent[0][1], "kind", "") == "image"
+
+
+@pytest.mark.asyncio
+async def test_handler_rank_image_waits_behind_same_chat_queue(store):
+    await _seed_rank(store)
+    channel = _FakeChannel()
+    runtime = SimpleNamespace(stats_store=store, engine=None)
+    handler = FeishuMessageHandler(runtime, channel=channel)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocking_text():
+        started.set()
+        await release.wait()
+        return None
+
+    queue = handler.outbound_queue
+    blocker = asyncio.create_task(
+        queue.submit(chat_key("feishu:ou_member", "feishu-group:oc_ok"), blocking_text)
+    )
+    await started.wait()
+    task = asyncio.create_task(handler.handle_message(_inbound("/发言榜")))
+    try:
+        await asyncio.sleep(0.02)
+        assert channel.sent == []
+    finally:
+        release.set()
+        await blocker
+        await task
     assert len(channel.sent) == 1
     assert getattr(channel.sent[0][1], "kind", "") == "image"
 

@@ -280,6 +280,137 @@ async def test_group_context_recorded_before_acl_and_trigger_rules(
     assert "大家下午好" not in caplog.text
 
 
+def _reaction_channel(monkeypatch, channel, *, remove_gate=None):
+    adds: list[tuple[str, str]] = []
+    removes: list[tuple[str, str]] = []
+
+    async def add_reaction(message_id, emoji_type):
+        adds.append((message_id, emoji_type))
+        return SimpleNamespace(
+            success=True, raw={"code": 0, "data": {"reaction_id": f"r_{len(adds)}"}}
+        )
+
+    async def remove_reaction(message_id, reaction_id):
+        removes.append((message_id, reaction_id))
+        if remove_gate is not None:
+            await remove_gate.wait()
+
+    monkeypatch.setattr(channel, "add_reaction", add_reaction, raising=False)
+    monkeypatch.setattr(channel, "remove_reaction", remove_reaction, raising=False)
+    return adds, removes
+
+
+@pytest.mark.asyncio
+async def test_presence_uses_final_merged_anchor_and_acl_gates(feishu_env, monkeypatch):
+    monkeypatch.setenv("FEISHU_PRESENCE", "1")
+    monkeypatch.setenv("AGENT_GROUP_CONTEXT", "0")
+    monkeypatch.setenv("AGENT_DEBOUNCE", "0.02")
+    channel = _FakeChannel()
+    adds, removes = _reaction_channel(monkeypatch, channel)
+    engine = _FakeEngine()
+    handler = _make_handler(monkeypatch, engine, channel)
+
+    await handler.handle_message(
+        _inbound(
+            "@_user_1 你好",
+            user="ou_member",
+            chat="oc_ok",
+            chat_type="group",
+            mentions=[_mention("@_user_1", "ou_bot", is_bot=True)],
+        )
+    )
+    await handler.handle_message(
+        _inbound(
+            "@_user_1 世界",
+            user="ou_member",
+            chat="oc_ok",
+            chat_type="group",
+            mentions=[_mention("@_user_1", "ou_bot", is_bot=True)],
+            msg_id="m2",
+        )
+    )
+    for _ in range(100):
+        if channel.sent:
+            break
+        await asyncio.sleep(0.005)
+    assert adds == [("m2", "TERMINATING")]
+    assert removes == [("m2", "r_1")]
+    assert engine.calls[0]["text"] == "你好\n世界"
+
+    # ACL 拒绝、非触发群消息、空消息均不占用处理中表情。
+    monkeypatch.setenv("AGENT_DEBOUNCE", "0")
+    await handler.handle_message(_inbound("被拒绝", user="ou_bad", chat="oc_ok"))
+    await handler.handle_message(
+        _inbound("闲聊", user="ou_member", chat="oc_ok", chat_type="group")
+    )
+    await handler.handle_message(_inbound("   ", chat="p_empty"))
+    assert adds == [("m2", "TERMINATING")]
+
+
+@pytest.mark.asyncio
+async def test_presence_resolves_channel_from_production_getter(
+    feishu_env, monkeypatch
+):
+    monkeypatch.setenv("FEISHU_PRESENCE", "1")
+    monkeypatch.setenv("AGENT_DEBOUNCE", "0")
+    channel = _FakeChannel()
+    adds, removes = _reaction_channel(monkeypatch, channel)
+    handler = _make_handler(
+        monkeypatch, _FakeEngine(), None, channel_getter=lambda: channel
+    )
+    await handler.handle_message(_inbound(user="ou_su"))
+    assert adds == [("m1", "TERMINATING")]
+    assert removes == [("m1", "r_1")]
+
+
+@pytest.mark.asyncio
+async def test_presence_disabled_makes_no_reaction_calls(feishu_env, monkeypatch):
+    monkeypatch.setenv("FEISHU_PRESENCE", "0")
+    monkeypatch.setenv("AGENT_DEBOUNCE", "0")
+    channel = _FakeChannel()
+    adds, removes = _reaction_channel(monkeypatch, channel)
+    handler = _make_handler(monkeypatch, _FakeEngine(), channel)
+    await handler.handle_message(_inbound())
+    assert channel.sent
+    assert adds == removes == []
+
+
+@pytest.mark.asyncio
+async def test_presence_cleanup_does_not_extend_turn_timeout_and_close_drains(
+    feishu_env, monkeypatch
+):
+    monkeypatch.setenv("FEISHU_PRESENCE", "1")
+    monkeypatch.setenv("AGENT_DEBOUNCE", "0")
+    monkeypatch.setenv("AGENT_TURN_TIMEOUT", "0.1")
+    channel = _FakeChannel()
+    remove_gate = asyncio.Event()
+    adds, removes = _reaction_channel(monkeypatch, channel, remove_gate=remove_gate)
+
+    class SlowEngine:
+        entered = False
+
+        async def run(self, *args, **kwargs):
+            self.entered = True
+            await asyncio.sleep(10)
+
+    engine = SlowEngine()
+    handler = _make_handler(monkeypatch, engine, channel)
+    # 生产环境 transport 启动时已导入 SDK；此处预热，避免把首次同步导入
+    # lark_oapi.channel 的耗时误算成表情清理延长了回合时限。
+    import lark_oapi.channel  # noqa: F401
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    await asyncio.wait_for(handler.handle_message(_inbound(user="ou_su")), timeout=0.5)
+    assert loop.time() - started < 0.3
+    assert adds == [("m1", "TERMINATING")]
+    assert removes == [("m1", "r_1")]  # 已发起，不必等 SDK 返回
+    assert channel.sent and "[echo] 你好" in channel.sent[-1][1].text
+
+    remove_gate.set()
+    assert await handler.close(timeout=1)
+
+
 @pytest.mark.asyncio
 async def test_group_empty_ping_and_private_empty_reply(feishu_env, monkeypatch):
     channel = _FakeChannel()
