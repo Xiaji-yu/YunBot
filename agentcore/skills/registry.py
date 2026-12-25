@@ -203,13 +203,19 @@ class SkillRegistry:
         级别。superuser 在白名单群按真实级别运行；普通群成员固定 low，
         不能借全局 medium/high 获得写/执行能力。
         """
-        if group_id is None:
-            return None
         policy = getattr(self.permission_checker, "policy", None) or AccessPolicy()
         context = policy.evaluate(user_id, group_id, permission_user_id=perm_user_id)
-        if not context.is_superuser:
+        if not context.is_superuser and (
+            group_id is not None
+            or (
+                context.identity_allowed
+                and context.identity_user_id.startswith("cron:")
+            )
+        ):
+            # 群聊普通成员与新增准入的非 trusted cron 私聊目标都固定 low，
+            # 不能借全局 medium/high 让 handler 的 at_least 检查看到更高档。
             return "low"
-        return context.level
+        return None if group_id is None else context.level
 
     async def execute(
         self,

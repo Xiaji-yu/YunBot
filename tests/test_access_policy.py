@@ -68,11 +68,45 @@ class TestIdentitySceneTruthTable:
         assert ctx.is_superuser is False
         assert ctx.identity_allowed is True
 
-    @pytest.mark.parametrize("user_id", ["", "cron:j1", "cron:j2", "１２３"])
+    @pytest.mark.parametrize("user_id", ["", "not-numeric", "１２３"])
     def test_non_numeric_identity_cannot_use_ordinary_group_path(self, user_id):
         ctx = _policy("high").evaluate(user_id, "123")
         assert ctx.identity_allowed is False
         assert ctx.allows_skill(permission="public", read_only=True) is False
+
+    @pytest.mark.parametrize("level", ["low", "medium", "high"])
+    def test_non_trusted_cron_keeps_public_low_readonly_across_targets(self, level):
+        policy = _policy(level)
+        for group_id in ("123", "__cron_multi_group__", None):
+            ctx = policy.evaluate("cron:j1", group_id)
+            assert ctx.identity_allowed is True
+            assert (
+                _allows(
+                    policy, "cron:j1", group_id, permission="public", read_only=True
+                )
+                is True
+            )
+            denied = [
+                {"permission": "private"},
+                {"permission": "superuser"},
+                {"permission": "restricted"},
+                {"min_level": "medium"},
+                {"read_only": False},
+            ]
+            if group_id is not None:
+                denied.append({"sessions": "private"})
+            for kwargs in denied:
+                assert _allows(policy, "cron:j1", group_id, **kwargs) is False, (
+                    group_id,
+                    kwargs,
+                )
+
+    def test_non_trusted_cron_still_requires_allowed_real_group(self):
+        policy = _policy("high")
+        assert policy.evaluate("cron:j1", "456").identity_allowed is False
+        assert (
+            policy.evaluate("cron:j1", "__cron_multi_group__").identity_allowed is True
+        )
 
     @pytest.mark.parametrize("level", ["low", "medium", "high"])
     def test_ordinary_group_member_only_gets_public_low_readonly(self, level):
@@ -115,6 +149,9 @@ class TestIdentitySceneTruthTable:
             )
             is True
         )
+        assert _allows(policy, "cron:j1", "123", group_member_allowed=True) is True
+        assert _allows(policy, "cron:j1", "456", group_member_allowed=True) is False
+        assert _allows(policy, "cron:j1", None, group_member_allowed=True) is False
         assert (
             _allows(
                 policy,
