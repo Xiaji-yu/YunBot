@@ -16,6 +16,57 @@ from tests.web_support import _clean_env as _clean_env
 from tests.web_support import _client_ip as _client_ip
 
 
+@pytest.mark.asyncio
+async def test_cancel_verify_keeps_locks_until_worker_exits(tmp_path):
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from plugins.qq_agent_adapter import web_routes_core as core
+
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def verify(_):
+        loop.call_soon_threadsafe(started.set)
+        release.wait(5)
+
+    lock = asyncio.Lock()
+    ctx = SimpleNamespace(
+        PREFIX="/x",
+        _backup_settings=lambda: {"dir": tmp_path},
+        _resolve_dir=Path,
+        _find_backup=lambda *_: tmp_path / "fake",
+        _verify_lock=lock,
+        _backup_job={"running": False},
+        _verify_backup_cached=verify,
+        BackupChangedError=ValueError,
+        _VERIFY_TIMEOUT=10,
+    )
+    app = FastAPI()
+    core.mount(app, lambda: None, ctx)
+    fn = next(r.endpoint for r in app.routes if r.path.endswith("/backup/verify"))
+    task = asyncio.create_task(
+        fn(SimpleNamespace(json=AsyncMock(return_value={"name": "fake"})))
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert lock.locked()
+        with pytest.raises(RuntimeError), core._backup_lock(tmp_path):
+            pytest.fail("file lock released early")
+    finally:
+        release.set()
+    await asyncio.wait_for(lock.acquire(), 2)
+    lock.release()
+    with core._backup_lock(tmp_path):
+        pass
+
+
 class TestBackupAPI:
     """备份面：只读列表 + 显式动作（校验/删除/下载/立即备份）。
 

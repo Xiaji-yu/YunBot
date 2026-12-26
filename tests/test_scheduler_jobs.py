@@ -2370,6 +2370,61 @@ class TestMultiTarget:
 
 
 class TestSchedulerAuditFixes:
+    @pytest.mark.asyncio
+    async def test_expiry_keeps_invalid_siblings(self, tmp_path):
+        p = tmp_path / "jobs.json"
+        raw = {"jobs": [_job_raw(deleteAfterRun=True, onceAtMs=1), {"id": "repair"}]}
+        p.write_text(json.dumps(raw))
+        await AgentTurnRunner(_FakeEngine(), _FakeSink(), jobs_path=p).tick()
+        assert json.loads(p.read_text()) == raw
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("outcome", ["sent", "uncertain"])
+    async def test_terminal_once_does_not_resend(self, tmp_path, monkeypatch, outcome):
+        from datetime import timedelta
+
+        from agentcore.scheduler import agent_turn
+
+        now = agent_turn.tz.now()
+        p = _write_jobs(
+            tmp_path, deleteAfterRun=True, onceAtMs=int(now.timestamp() * 1000)
+        )
+        sink = _FakeSink(outcome)
+        runner = AgentTurnRunner(
+            _FakeEngine(), sink, jobs_path=p, group_allowed=lambda _: True
+        )
+
+        def fail(*args):
+            raise OSError("disk full")
+
+        with monkeypatch.context() as m:
+            m.setattr(jobs_mod, "save", fail)
+            await runner.tick()
+        assert len(sink.sent) == 1 and jobs_mod.load(p)[0][0].enabled
+        monkeypatch.setattr(agent_turn.tz, "now", lambda: now + timedelta(minutes=6))
+        await runner.tick()
+        assert len(sink.sent) == 1
+        assert not jobs_mod.load(p)[0][0].enabled
+
+    @pytest.mark.asyncio
+    async def test_recreated_job_rejects_old_delivery_and_status(self, tmp_path):
+        p = _write_jobs(tmp_path)
+
+        class Engine:
+            async def run(self, *args, **kwargs):
+                next_ms = jobs_mod.load(p)[0][0].next_run_at_ms
+                jobs_mod.save([], p)
+                _write_jobs(tmp_path, name="replacement")
+                jobs_mod.set_next_run("j1", next_ms, p, strict=True)
+                return "old output"
+
+        sink = _FakeSink()
+        await AgentTurnRunner(
+            Engine(), sink, jobs_path=p, group_allowed=lambda _: True
+        ).tick()
+        assert not sink.sent
+        assert not jobs_mod.load(p)[0][0].last_status
+
     def test_delete_after_run_dirty_string_false_is_false(self):
         jobs, errors = jobs_mod.parse_jobs({"jobs": [_job_raw(deleteAfterRun="false")]})
         assert not errors and jobs[0].delete_after_run is False

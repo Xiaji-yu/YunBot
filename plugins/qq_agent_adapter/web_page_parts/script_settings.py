@@ -265,7 +265,7 @@ async function providerAct(ev, action, id) {
   const label = p ? (p.name + " / " + p.model) : id;
   const verb = action === "set_active" ? "切换中…" : action === "delete" ? "删除中…" : "保存中…";
   const done = setBusy(ev && ev.target && ev.target.closest("button"), verb);
-  const data = await providerPost({ action: action, id: id });
+  const data = await providerPost({ action: action, id: id, expected_rev: action === 'delete' ? p?.revision : undefined });
   done();
   if (!data || !data.ok) return;
   await load();
@@ -507,7 +507,7 @@ function providerEdit(id) {
     if (key) provider.api_key = key;
     if (temp !== "") provider.temperature = temp;
     if (maxTokens !== "") provider.max_tokens = maxTokens;
-    const data = await providerPost({ action: "save", provider: provider });
+    const data = await providerPost({ action: "save", provider: provider, expected_rev: id ? p.revision : undefined });
     if (data && data.ok) {
       closeModal();
       await load();
@@ -628,7 +628,7 @@ async function searchProviderAct(ev, action, id) {
   const p = ps.find(x => x.id === id);
   const label = p ? (p.name + " / " + p.format) : id;
   const done = setBusy(ev && ev.target && ev.target.closest("button"), action === "delete" ? "删除中…" : "保存中…");
-  const data = await searchProviderPost({ action: action, id: id });
+  const data = await searchProviderPost({ action: action, id: id, expected_rev: p?.revision });
   done();
   if (data && data.ok) {
     await load();
@@ -683,7 +683,7 @@ function searchProviderEdit(id) {
     const provider = { name: name, format: format, endpoint: endpoint, enabled: enabled };
     if (id) provider.id = id;
     if (key) provider.api_key = key;
-    const data = await searchProviderPost({ action: "save", provider: provider });
+    const data = await searchProviderPost({ action: "save", provider: provider, expected_rev: id ? p.revision : undefined });
     if (data && data.ok) {
       closeModal();
       await load();

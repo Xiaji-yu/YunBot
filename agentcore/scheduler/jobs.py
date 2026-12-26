@@ -622,6 +622,9 @@ def save(jobs: list[CronJob], path: Path | None = None) -> None:
         current = json.loads(p.read_text(encoding="utf-8"))
         if not isinstance(current, dict):
             raise JobsError("jobs_json_not_object")
+        _, errors = parse_jobs(current)
+        if errors:
+            raise JobsError("cron 配置存在无效条目，禁止覆盖，请先修复 jobs.json")
     except FileNotFoundError:
         current = {}
     except json.JSONDecodeError as e:

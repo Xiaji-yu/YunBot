@@ -131,6 +131,11 @@ def _apply_changes(
         and not new.once_at_ms
     ):
         raise jobs_mod.JobsError("一次性任务必须提供 once_at_ms")
+    if new.delete_after_run and _SCHEDULE_FIELDS.intersection(changes):
+        if not jobs_mod._cron_fires_at(new.cron, new.tz, new.once_at_ms):
+            raise jobs_mod.JobsError(
+                "一次性任务改期时请提供与 cron 和时区匹配的 once_at_ms"
+            )
 
     # 用权威解析器复核完整配置，避免各入口各自实现一套校验后逐渐漂移。
     raw = jobs_mod._dump_job(new, jobs_mod._now_ms())
@@ -148,7 +153,7 @@ def _apply_changes(
 
 
 def _public_fields(job: jobs_mod.CronJob) -> dict:
-    return {key: getattr(job, key) for key in _FIELDS}
+    return {**{key: getattr(job, key) for key in _FIELDS}, "revision": job.revision()}
 
 
 def _next_plan(

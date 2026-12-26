@@ -248,10 +248,12 @@ def mount(app, _auth, ctx) -> None:
             )
             try:
                 result = await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
-            except TimeoutError:
+            except (TimeoutError, asyncio.CancelledError) as exc:
 
                 def _finish(_task, cm=lock_cm):
                     try:
+                        if not _task.cancelled():
+                            _task.exception()
                         cm.__exit__(None, None, None)
                     finally:
                         try:
@@ -262,6 +264,8 @@ def mount(app, _auth, ctx) -> None:
                 task.add_done_callback(_finish)
                 release_sync = False
                 lock_cm = None
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
                 raise HTTPException(status_code=504, detail="verify_timeout") from None
         except ctx.BackupChangedError as e:
             raise HTTPException(status_code=409, detail="backup_changed") from e

@@ -23,7 +23,7 @@ from tests.web_support import _mount as _mount
 from tests.web_support import _totp as _totp
 
 
-@pytest.mark.parametrize("area", ["mcp", "cron"])
+@pytest.mark.parametrize("area", ["mcp", "cron", "providers"])
 def test_legacy_editor_contract(area):
     """REVIEW-web-overhaul M2/M3：执行旧页实际表单及请求函数。"""
     import shutil
@@ -49,7 +49,7 @@ const doPost=async (_,body)=>{
   return {status:200,data:{ok:true,detail:'连接正常',status:{connected:true}}};
 };
 let submit, html, values={mvName:'demo',mvId:'demo'};
-const document={getElementById:id=>({value:values[id]||'',checked:false}),querySelectorAll:()=>[]};
+const document={getElementById:id=>({value:values[id]||'',checked:false,addEventListener(){}}),querySelectorAll:()=>[]};
 const openModal=(_,body,fn)=>{submit=fn;html=body};
 const fetch=async url=>({ok:true,status:200,json:async()=>{
   const [kind,id]=url.split('/').slice(-2);
@@ -57,7 +57,20 @@ const fetch=async url=>({ok:true,status:200,json:async()=>{
     revision:'rev-'+id,schedule_kind:'once',once_at_ms:2000000000000,next_run:2000000000};
 }});
 (async()=>{
-if(process.argv[1]==='mcp'){
+if(process.argv[1]==='providers'){
+ const providerProtocols=()=>[], rev='a'.repeat(64);
+ const p={id:'base',name:'demo',revision:rev,protocol:'openai',format:'bocha'};
+ lastSettings.llm={providers:[p]};lastSettings.model_config={search:{providers:[p]}};
+ values={pvName:'demo',pvEndpoint:'https://example.org',pvModel:'demo',spName:'demo'};
+ for(const name of ['providerEdit','searchProviderEdit','providerAct','searchProviderAct']){
+   const start=page.indexOf((name.endsWith('Act')?'async ':'')+'function '+name+'(');
+   const fn=eval('('+page.slice(start,page.indexOf('\n}',start)+2)+')');
+   const providerPost=async b=>requests.push(b),searchProviderPost=providerPost;
+   if(name.endsWith('Act'))await fn(null,'delete','base');
+   else {fn('base');await submit()}
+ }
+ assert.deepEqual(requests.map(b=>b.expected_rev),Array(4).fill(rev));
+}else if(process.argv[1]==='mcp'){
   eval(page.slice(page.indexOf('async function mcpPost'), page.indexOf('\nbindMcpPanelActions();')));
   await mcpTest(null,'demo');await mcpAct(null,'delete','demo');mcpEdit('demo');
   lastSettings.mcp.servers=[];await submit();mcpEdit(null);await submit();

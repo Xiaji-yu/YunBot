@@ -360,6 +360,8 @@ class AgentTurnRunner:
                 loaded, _errs = jobs_mod.load(self._jobs_path)
                 for j in loaded:
                     if j.id == job.id:
+                        if j.generation != job.generation:
+                            return
                         schedule_changed = (
                             j.cron,
                             j.tz,
@@ -375,6 +377,9 @@ class AgentTurnRunner:
                             )
                             return
                         j.enabled = False
+                        break
+                else:
+                    return
                 jobs_mod.save(loaded, self._jobs_path)
             logger.info(
                 "cron job %s (%s) 为一次性任务（deleteAfterRun），已停用",
@@ -415,7 +420,7 @@ class AgentTurnRunner:
             )
             return None
         fresh = next((j for j in current if j.id == job.id), None)
-        if fresh is None or not fresh.enabled:
+        if fresh is None or not fresh.enabled or fresh.generation != job.generation:
             return None
         if fresh.last_status == "running":
             return None
@@ -470,7 +475,51 @@ class AgentTurnRunner:
         runnable: list[str] = []
 
         def summary(status: str) -> dict:
-            return {"runId": run_id, "status": status, "targets": target_states}
+            result = {"runId": run_id, "status": status, "targets": target_states}
+            if job.delete_after_run:
+                result["onceSchedule"] = [job.cron, job.tz, job.once_at_ms]
+            return result
+
+        def persist(
+            *, status: str, next_run_ms: int | None, strict: bool = False
+        ) -> None:
+            from agentcore.scheduler import jobs as jobs_mod
+
+            # 与编辑/删除共用写锁，旧执行不能在检查后把回执写给重建任务。
+            with jobs_mod.write_lock(self._jobs_path):
+                try:
+                    current, _ = jobs_mod.load(self._jobs_path)
+                except jobs_mod.JobsError:
+                    if strict:
+                        raise
+                    logger.warning("cron job %s 回写前读取失败", job.id, exc_info=True)
+                    return
+                hit = next((j for j in current if j.id == job.id), None)
+                # 直接构造且从未持久化的手动任务可运行引擎；发送仍须命中磁盘目标。
+                detached = not from_tick and not job.raw and not job.generation
+                if (hit is None and not detached) or (
+                    hit is not None and hit.generation != job.generation
+                ):
+                    if strict:
+                        raise jobs_mod.JobsError("任务已删除或重建")
+                    return
+                if (
+                    hit is not None
+                    and next_run_ms is not None
+                    and (
+                        _schedule_signature(hit) != _schedule_signature(job)
+                        or hit.next_run_at_ms != job.next_run_at_ms
+                    )
+                ):
+                    next_run_ms = None
+                update_state(
+                    job.id,
+                    status=status,
+                    next_run_ms=next_run_ms,
+                    last_run=summary(status),
+                    path=self._jobs_path,
+                    strict=strict,
+                )
 
         # ACL 先于预算：被白名单拒绝的目标不消耗打扰额度。部分目标不可投递
         # 时仍允许其余目标跑引擎，但会在 lastRun 中保留 blocked 原因。
@@ -509,12 +558,9 @@ class AgentTurnRunner:
             reservations[target] = budget_reserve
 
         if not runnable:
-            update_state(
-                job.id,
+            persist(
                 status="failed",
                 next_run_ms=self._next_after(job, "failed"),
-                last_run=summary("failed"),
-                path=self._jobs_path,
             )
             return "failed"
 
@@ -617,12 +663,9 @@ class AgentTurnRunner:
                     reserve.rollback()
             return "failed"
         try:
-            update_state(
-                job.id,
+            persist(
                 status="running",
                 next_run_ms=running_next,
-                last_run=summary("running"),
-                path=self._jobs_path,
                 strict=True,
             )
         except Exception:
@@ -645,7 +688,11 @@ class AgentTurnRunner:
                 with jobs_mod.write_lock(self._jobs_path):
                     current, _errs = jobs_mod.load(self._jobs_path)
                 hit = next((j for j in current if j.id == job.id), None)
-                if hit is None or target not in hit.delivery_targets():
+                if (
+                    hit is None
+                    or hit.generation != job.generation
+                    or target not in hit.delivery_targets()
+                ):
                     return False
                 if from_tick:
                     if not hit.enabled:
@@ -742,13 +789,7 @@ class AgentTurnRunner:
                 # 已送达后撤权不能掩盖真实成功；媒体确定失败仍走文本 sink，
                 # 保留文件内容预览等文本降级契约。
                 if settle_receipt(target, receipts.get(target, {})) is not None:
-                    update_state(
-                        job.id,
-                        status="running",
-                        next_run_ms=None,
-                        last_run=summary("running"),
-                        path=self._jobs_path,
-                    )
+                    persist(status="running", next_run_ms=None)
                     continue
 
                 # M2：文本也复读当前 targets；媒体在技能内部发送前同样过闸。
@@ -764,14 +805,7 @@ class AgentTurnRunner:
 
                 target_states[target] = {"status": "sending"}
                 try:
-                    update_state(
-                        job.id,
-                        status="running",
-                        next_run_ms=None,
-                        last_run=summary("running"),
-                        path=self._jobs_path,
-                        strict=True,
-                    )
+                    persist(status="running", next_run_ms=None, strict=True)
                 except Exception:
                     # 无法落盘 sending 时不发送；其余尚未尝试的目标保持
                     # not_attempted，重启后也不会自动续投。
@@ -848,13 +882,7 @@ class AgentTurnRunner:
 
                 # 每个目标的结果都落盘；失败只告警，不重发。重启时看到
                 # sending 会按 uncertain 处理，不会把未确认投递当成 sent。
-                update_state(
-                    job.id,
-                    status="running",
-                    next_run_ms=None,
-                    last_run=summary("running"),
-                    path=self._jobs_path,
-                )
+                persist(status="running", next_run_ms=None)
 
                 if delivery_cancelled:
                     for pending in runnable[index + 1 :]:
@@ -879,28 +907,7 @@ class AgentTurnRunner:
         else:
             status = "failed"
 
-        final_next = self._next_after(job, status)
-        try:
-            from agentcore.scheduler import jobs as jobs_mod
-
-            current, _ = jobs_mod.load(self._jobs_path)
-            current_hit = next((j for j in current if j.id == job.id), None)
-            if current_hit is not None and (
-                _schedule_signature(current_hit) != _schedule_signature(job)
-                or current_hit.next_run_at_ms != job.next_run_at_ms
-            ):
-                # 运行期间任务被改了周期/重新启用：旧执行只回写 last status，
-                # 下次时间保留配置更新刚写好的值。
-                final_next = None
-        except Exception:
-            logger.warning("cron job %s 结束时读取最新配置失败", job.id, exc_info=True)
-        update_state(
-            job.id,
-            status=status,
-            next_run_ms=final_next,
-            last_run=summary(status),
-            path=self._jobs_path,
-        )
+        persist(status=status, next_run_ms=self._next_after(job, status))
         if job.delete_after_run and status in {"ok", "uncertain", "partial"}:
             self._disable_once(job)
         if cancelled or delivery_cancelled:
@@ -932,7 +939,19 @@ class AgentTurnRunner:
             # 一次性任务带绝对时刻；停机跨年后不能按「月份+日期」每年补跑。
             # L10：失败重试的 next_run 可能晚于 once_at+5min，宽限基准取两者较晚者，
             # 否则重试排期会被误判成过期一次性任务直接停用。
-            once_anchor = max(job.once_at_ms, job.next_run_at_ms or 0)
+            if (
+                job.delete_after_run
+                and job.last_status in {"ok", "partial", "uncertain"}
+                and job.last_run.get("onceSchedule")
+                == [job.cron, job.tz, job.once_at_ms]
+            ):
+                self._disable_once(job)
+                continue
+            once_anchor = (
+                max(job.once_at_ms, job.next_run_at_ms or 0)
+                if job.last_status == "failed"
+                else job.once_at_ms
+            )
             if (
                 job.delete_after_run
                 and job.once_at_ms
