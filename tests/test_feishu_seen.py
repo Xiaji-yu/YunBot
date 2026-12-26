@@ -116,18 +116,18 @@ def test_concurrent_claims_from_separate_connections_have_one_winner(tmp_path):
     from plugins.feishu_agent_adapter.seen import SeenStore
 
     path = tmp_path / "seen.sqlite3"
-    barrier = threading.Barrier(8)
+    stores = [SeenStore("cli_a", db_path=path) for _ in range(8)]
+    barrier = threading.Barrier(len(stores))
 
-    def claim_once() -> bool:
-        store = SeenStore("cli_a", db_path=path)
+    def claim_once(store: SeenStore) -> bool:
         try:
-            barrier.wait(timeout=5)
+            barrier.wait(timeout=10)
             return store.claim("cli_a", "message", "om_multi_connection")
         finally:
             store.close()
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        results = list(pool.map(lambda _index: claim_once(), range(8)))
+    with ThreadPoolExecutor(max_workers=len(stores)) as pool:
+        results = list(pool.map(claim_once, stores))
     assert results.count(True) == 1
     assert _rows(path) == [("cli_a", "message", "om_multi_connection", "inflight")]
 
