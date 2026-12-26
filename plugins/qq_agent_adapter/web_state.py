@@ -30,5 +30,6 @@ _backup_job: dict[str, Any] = {
     "last_error": None,
 }
 _download_tickets: dict[str, dict[str, Any]] = {}
+_backup_verify_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
 
 _nebula_cache: dict[str, Any] = {"at": 0.0, "value": None}

@@ -4,6 +4,8 @@ import gzip
 import hashlib
 import os
 import time
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -26,7 +28,13 @@ class TestBackupAPI:
     DELETE = f"{web.PREFIX}/api/backup/delete"
     DOWNLOAD = f"{web.PREFIX}/api/backup/download"
 
-    def _mount_write(self, monkeypatch, tmp_path, write="1", cidrs="10.0.0.0/8"):
+    def _mount_write(
+        self,
+        monkeypatch,
+        tmp_path,
+        write: str | None = "1",
+        cidrs: str | None = "10.0.0.0/8",
+    ):
         import asyncio
 
         d = tmp_path / "backups"
@@ -80,6 +88,45 @@ class TestBackupAPI:
             }
 
         return fake
+
+    @staticmethod
+    def _download_id(url: str) -> str:
+        values = parse_qs(urlsplit(url).query).get("download_id", [])
+        assert len(values) == 1
+        return values[0]
+
+    @classmethod
+    def _download_cookie(cls, url: str) -> str:
+        return f"{web._DOWNLOAD_COOKIE}_{cls._download_id(url)}"
+
+    def _confirmed_download(self, c, name: str):
+        first = self._post(c, self.DOWNLOAD, {"name": name})
+        assert first.status_code == 200, first.text
+        assert first.json()["need_confirm"] is True
+        second = self._post(
+            c,
+            self.DOWNLOAD,
+            {
+                "name": name,
+                "confirm_token": first.json()["confirm_token"],
+                "confirm_nonce": first.json()["confirm_nonce"],
+            },
+        )
+        assert second.status_code == 200, second.text
+        return second
+
+    @staticmethod
+    def _replace_same_stat(path, data: bytes) -> None:
+        """原子替换同名文件，并保持 size/mtime，确保身份不只依赖文件名。"""
+        previous = path.stat()
+        assert len(data) == previous.st_size
+        replacement = path.with_name(f"{path.name}.replacement")
+        replacement.write_bytes(data)
+        os.utime(
+            replacement,
+            ns=(previous.st_atime_ns, previous.st_mtime_ns),
+        )
+        os.replace(replacement, path)
 
     def test_status_requires_auth_and_hides_paths(self, monkeypatch, tmp_path):
         c, d = self._mount_write(monkeypatch, tmp_path)
@@ -207,6 +254,37 @@ class TestBackupAPI:
         assert r.status_code == 200
         assert r.json()["ok"] is False
 
+    def test_verify_cache_invalidates_on_same_name_file_replacement(
+        self, monkeypatch, tmp_path
+    ):
+        c, d = self._mount_write(monkeypatch, tmp_path)
+        import agentcore.backup as backup_mod
+
+        original = backup_mod.verify_backup
+        calls = []
+
+        def counted(path):
+            calls.append(Path(path).name)
+            return original(path)
+
+        monkeypatch.setattr(backup_mod, "verify_backup", counted)
+        name = "agent-demo-2026-10-22.sql.gz"
+        first = self._post(c, self.VERIFY, {"name": name})
+        second = self._post(c, self.VERIFY, {"name": name})
+        assert first.json()["ok"] is True and second.json()["ok"] is True
+        assert calls == [name], "未变化的同一文件身份应命中校验缓存"
+
+        path = d / name
+        previous = path.stat()
+        self._replace_same_stat(path, b"x" * previous.st_size)
+        path.with_name(path.name + ".sha256").write_text(
+            hashlib.sha256(path.read_bytes()).hexdigest(), encoding="utf-8"
+        )
+        replaced = self._post(c, self.VERIFY, {"name": name})
+        assert replaced.status_code == 200
+        assert replaced.json()["ok"] is False
+        assert calls == [name, name], "同名同大小/mtime 替换必须重新校验"
+
     def test_download_two_step_headers_and_body(self, monkeypatch, tmp_path):
         c, d = self._mount_write(monkeypatch, tmp_path)
         name = "agent-demo-2026-10-22.sql.gz"
@@ -226,9 +304,17 @@ class TestBackupAPI:
         assert r2.status_code == 200, r2.text
         data = r2.json()
         assert data["ok"] is True and data["name"] == name
-        assert data["download_url"] == f"{web.PREFIX}/api/backup/download/file"
-        ticket = r2.cookies.get(web._DOWNLOAD_COOKIE)
-        assert ticket, "必须下发一次性下载票据 cookie"
+        assert data["download_url"].startswith(
+            f"{web.PREFIX}/api/backup/download/file?download_id="
+        )
+        assert data["expires_in"] == 90
+        cookie_name = self._download_cookie(data["download_url"])
+        ticket = r2.cookies.get(cookie_name)
+        assert ticket, "必须为每次下载下发独立 cookie 名的一次性票据"
+        assert ticket not in data["download_url"], "票据本体不得进入 URL"
+        set_cookie = r2.headers["set-cookie"]
+        assert "HttpOnly" in set_cookie and "SameSite=lax" in set_cookie
+        assert all(ticket not in str(event) for event in web._recent_events(50))
         # 第二段只回票据，文件由浏览器原生 GET 取（不再走 fetch+Blob）
         r3 = c.get(data["download_url"])
         assert r3.status_code == 200, r3.text
@@ -237,16 +323,38 @@ class TestBackupAPI:
         assert r3.headers["cache-control"] == "no-store"
         assert r3.content == (d / name).read_bytes()
         assert any(e["kind"] == "backup_download" for e in web._recent_events(50))
-        # 票据单次有效：把同一 ticket 重新塞回 cookie 再取一次，必须 403
-        c.cookies.set(web._DOWNLOAD_COOKIE, ticket)
+        # 票据单次有效：把同一 ticket 重新塞回对应 cookie 再取一次，必须 403
+        c.cookies.set(cookie_name, ticket)
         assert c.get(data["download_url"]).status_code == 403
 
     def test_download_file_requires_valid_ticket(self, monkeypatch, tmp_path):
         c, _ = self._mount_write(monkeypatch, tmp_path)
         url = f"{web.PREFIX}/api/backup/download/file"
-        assert c.get(url).status_code == 403
-        c.cookies.set(web._DOWNLOAD_COOKIE, "forged")
-        assert c.get(url).status_code == 403
+        download_id = "a" * 16
+        valid_query = f"{url}?download_id={download_id}"
+        missing = c.get(valid_query)
+        assert missing.status_code == 403
+        assert missing.json()["detail"] == "download_ticket_invalid"
+        c.cookies.set(web._download_cookie_name(download_id), "forged")
+        forged = c.get(valid_query)
+        assert forged.status_code == 403
+        assert forged.json()["detail"] == "download_ticket_invalid"
+
+    def test_download_file_rejects_invalid_query_shapes(self, monkeypatch, tmp_path):
+        c, _ = self._mount_write(monkeypatch, tmp_path)
+        url = f"{web.PREFIX}/api/backup/download/file"
+        download_id = "a" * 16
+        for query in (
+            "",
+            "?download_id=forged",
+            f"?download_id={download_id}&download_id={download_id}",
+            f"?download_id={download_id}&extra=1",
+            f"?extra={download_id}",
+            f"?download_id={download_id}&download_id=",
+        ):
+            response = c.get(f"{url}{query}")
+            assert response.status_code == 422, query
+            assert response.json()["detail"] == "invalid_download_id"
 
     def test_download_ticket_expires_and_binds_ip(self, monkeypatch, tmp_path):
         c, d = self._mount_write(monkeypatch, tmp_path)
@@ -261,15 +369,21 @@ class TestBackupAPI:
                 "confirm_nonce": r1.json()["confirm_nonce"],
             },
         )
-        ticket = r2.cookies.get(web._DOWNLOAD_COOKIE)
+        ticket = r2.cookies.get(self._download_cookie(r2.json()["download_url"]))
         assert ticket
         # 过期票据：改成 1 秒前过期，必须拒绝
         web._download_tickets[ticket]["exp"] = time.time() - 1
         assert c.get(r2.json()["download_url"]).status_code == 403
         # 换来源 IP 的票据：即便拿着合法 ticket 也不能下
         ticket2 = web._issue_download_ticket(name, "10.99.99.99")
-        c.cookies.set(web._DOWNLOAD_COOKIE, ticket2)
-        assert c.get(r2.json()["download_url"]).status_code == 403
+        download_id2 = web._download_tickets[ticket2]["id"]
+        c.cookies.set(web._download_cookie_name(download_id2), ticket2)
+        assert (
+            c.get(
+                f"{web.PREFIX}/api/backup/download/file?download_id={download_id2}"
+            ).status_code
+            == 403
+        )
 
     def test_download_ticket_ip_binding_has_negative_cases(self):
         """M13（REVIEW-4d5c1b8..63f9444）：IP 绑定必须逐个形态钉死。
@@ -307,10 +421,13 @@ class TestBackupAPI:
         name = "agent-demo-2026-10-22.sql.gz"
         r1 = self._post(c, self.DOWNLOAD, {"name": name})
         assert r1.status_code == 200
+        cfg = web._backup_settings()
+        path = web._find_backup(web._resolve_dir(cfg["dir"]), name)
+        assert path is not None
         token = web._confirm_token(
             r1.json()["confirm_nonce"],
             f"backup:download:{name}",
-            name,
+            web._backup_confirmation_value(cfg, path),
             ts=int(time.time()) - 240,
         )
         r2 = self._post(
@@ -351,6 +468,184 @@ class TestBackupAPI:
         assert r2.status_code == 200
         assert c.get(r2.json()["download_url"]).status_code == 200
         assert self._post(c, self.DOWNLOAD, body).status_code == 400
+
+    def test_download_rejects_same_name_replacement_since_confirm(
+        self, monkeypatch, tmp_path
+    ):
+        c, d = self._mount_write(monkeypatch, tmp_path)
+        name = "agent-demo-2026-10-22.sql.gz"
+        first = self._post(c, self.DOWNLOAD, {"name": name})
+        path = d / name
+        previous = path.stat()
+        self._replace_same_stat(path, b"x" * previous.st_size)
+        second = self._post(
+            c,
+            self.DOWNLOAD,
+            {
+                "name": name,
+                "confirm_token": first.json()["confirm_token"],
+                "confirm_nonce": first.json()["confirm_nonce"],
+            },
+        )
+        assert second.status_code == 400
+        assert second.json()["detail"] == "confirm_invalid_or_expired"
+        assert path.read_bytes() == b"x" * previous.st_size
+
+    def test_download_rejects_config_change_since_confirm(self, monkeypatch, tmp_path):
+        c, _ = self._mount_write(monkeypatch, tmp_path)
+        name = "agent-demo-2026-10-22.sql.gz"
+        first = self._post(c, self.DOWNLOAD, {"name": name})
+        monkeypatch.setenv("AGENT_BACKUP_KEEP", "8")
+        second = self._post(
+            c,
+            self.DOWNLOAD,
+            {
+                "name": name,
+                "confirm_token": first.json()["confirm_token"],
+                "confirm_nonce": first.json()["confirm_nonce"],
+            },
+        )
+        assert second.status_code == 400
+        assert second.json()["detail"] == "confirm_invalid_or_expired"
+
+    def test_download_ticket_rejects_replacement_after_issue(
+        self, monkeypatch, tmp_path
+    ):
+        c, d = self._mount_write(monkeypatch, tmp_path)
+        name = "agent-demo-2026-10-22.sql.gz"
+        issued = self._confirmed_download(c, name)
+        path = d / name
+        previous = path.stat()
+        self._replace_same_stat(path, b"x" * previous.st_size)
+        downloaded = c.get(issued.json()["download_url"])
+        assert downloaded.status_code == 409
+        assert downloaded.json()["detail"] == "backup_changed"
+
+    def test_download_tickets_are_isolated_across_tabs(self, monkeypatch, tmp_path):
+        c, d = self._mount_write(monkeypatch, tmp_path)
+        old = "agent-demo-2026-10-22.sql.gz"
+        latest = "agent-demo-2026-10-23.sql.gz"
+        first = self._confirmed_download(c, old)
+        second = self._confirmed_download(c, latest)
+        first_cookie = self._download_cookie(first.json()["download_url"])
+        second_cookie = self._download_cookie(second.json()["download_url"])
+        assert first_cookie != second_cookie
+        assert first.cookies.get(first_cookie)
+        assert second.cookies.get(second_cookie)
+
+        # 两个 cookie 同时在浏览器 jar 中时，URL 只能选中自己对应的票据。
+        first_download = c.get(first.json()["download_url"])
+        assert first_download.status_code == 200, first_download.text
+        assert first_download.content == (d / old).read_bytes()
+        second_download = c.get(second.json()["download_url"])
+        assert second_download.status_code == 200, second_download.text
+        assert second_download.content == (d / latest).read_bytes()
+
+    def test_download_url_rejects_mismatched_cookie(self, monkeypatch, tmp_path):
+        c, _ = self._mount_write(monkeypatch, tmp_path)
+        old = "agent-demo-2026-10-22.sql.gz"
+        latest = "agent-demo-2026-10-23.sql.gz"
+        first = self._confirmed_download(c, old)
+        second = self._confirmed_download(c, latest)
+        first_cookie = self._download_cookie(first.json()["download_url"])
+        second_cookie = self._download_cookie(second.json()["download_url"])
+        second_ticket = second.cookies.get(second_cookie)
+        assert second_ticket
+        c.cookies.set(second_cookie, second_ticket)
+        c.cookies.pop(first_cookie, None)
+        assert c.get(first.json()["download_url"]).status_code == 403
+        # 错误搭配没有消费第一张票，补回对应 cookie 仍可按其 URL 下载。
+        first_ticket = first.cookies.get(first_cookie)
+        assert first_ticket
+        c.cookies.set(first_cookie, first_ticket)
+        assert c.get(first.json()["download_url"]).status_code == 200
+
+    def test_delete_rejects_same_name_replacement_since_confirm(
+        self, monkeypatch, tmp_path
+    ):
+        c, d = self._mount_write(monkeypatch, tmp_path)
+        name = "agent-demo-2026-10-22.sql.gz"
+        first = self._post(c, self.DELETE, {"name": name})
+        path = d / name
+        previous = path.stat()
+        self._replace_same_stat(path, b"x" * previous.st_size)
+        second = self._post(
+            c,
+            self.DELETE,
+            {
+                "name": name,
+                "confirm_token": first.json()["confirm_token"],
+                "confirm_nonce": first.json()["confirm_nonce"],
+            },
+        )
+        assert second.status_code == 400
+        assert path.exists()
+
+    def test_delete_rejects_config_change_since_confirm(self, monkeypatch, tmp_path):
+        c, d = self._mount_write(monkeypatch, tmp_path)
+        name = "agent-demo-2026-10-22.sql.gz"
+        first = self._post(c, self.DELETE, {"name": name})
+        monkeypatch.setenv("AGENT_BACKUP_KEEP", "8")
+        second = self._post(
+            c,
+            self.DELETE,
+            {
+                "name": name,
+                "confirm_token": first.json()["confirm_token"],
+                "confirm_nonce": first.json()["confirm_nonce"],
+            },
+        )
+        assert second.status_code == 400
+        assert (d / name).exists()
+
+    def test_run_rejects_config_change_since_confirm(self, monkeypatch, tmp_path):
+        c, d = self._mount_write(monkeypatch, tmp_path)
+        import agentcore.backup as backup_mod
+
+        calls = []
+
+        async def fake(*args, **kwargs):
+            calls.append((args, kwargs))
+            return await self._fake_backup(d)(*args, **kwargs)
+
+        monkeypatch.setattr(backup_mod, "backup_database", fake)
+        first = self._post(c, self.RUN, {})
+        monkeypatch.setenv("AGENT_BACKUP_KEEP", "8")
+        second = self._post(
+            c,
+            self.RUN,
+            {
+                "confirm_token": first.json()["confirm_token"],
+                "confirm_nonce": first.json()["confirm_nonce"],
+            },
+        )
+        assert second.status_code == 400
+        assert calls == []
+
+    def test_expired_confirmation_is_rejected(self, monkeypatch, tmp_path):
+        c, d = self._mount_write(monkeypatch, tmp_path)
+        import agentcore.backup as backup_mod
+
+        calls = []
+
+        async def fake(*args, **kwargs):
+            calls.append((args, kwargs))
+            return await self._fake_backup(d)(*args, **kwargs)
+
+        monkeypatch.setattr(backup_mod, "backup_database", fake)
+        first = self._post(c, self.RUN, {})
+        monkeypatch.setattr(web, "_WRITE_WINDOW", -1)
+        second = self._post(
+            c,
+            self.RUN,
+            {
+                "confirm_token": first.json()["confirm_token"],
+                "confirm_nonce": first.json()["confirm_nonce"],
+            },
+        )
+        assert second.status_code == 400
+        assert second.json()["detail"] == "confirm_invalid_or_expired"
+        assert calls == []
 
     def test_page_has_backup_ui(self):
         for marker in (

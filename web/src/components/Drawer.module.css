@@ -1,0 +1,83 @@
+.layer {
+  position: fixed;
+  z-index: 80;
+  inset: 0;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgb(24 32 29 / 0.38);
+  cursor: pointer;
+  animation: backdrop-in 0.18s var(--ease);
+}
+
+@keyframes backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.panel {
+  position: relative;
+  display: flex;
+  width: min(340px, calc(100vw - 40px));
+  max-width: 100%;
+  flex-direction: column;
+  border-left: 1px solid var(--ink);
+  background: var(--paper);
+  box-shadow: var(--shadow-panel);
+  animation: slide-in 0.2s var(--ease);
+}
+
+.wide {
+  width: min(620px, calc(100vw - 40px));
+}
+
+.header {
+  display: flex;
+  min-height: 76px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border-bottom: 1px solid var(--line);
+  padding: 12px 16px 12px 20px;
+}
+
+.header h2 {
+  margin-top: 2px;
+  font-size: 20px;
+  line-height: 1.2;
+}
+
+.close {
+  width: 44px;
+  height: 44px;
+  flex: 0 0 44px;
+  border: 1px solid var(--line-soft);
+  background: transparent;
+  font-size: 24px;
+  line-height: 1;
+}
+
+.body {
+  min-height: 0;
+  flex: 1;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 16px;
+}
+
+@keyframes slide-in {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}

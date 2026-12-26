@@ -81,6 +81,7 @@ function nudgeFmtTs(ts) {
 // ---------- 定时 ----------
 let lastCron = null;
 let cronCurrentId = "";
+let cronOriginal = null, cronRequest = 0;
 let cronCurrentDelete = false;
 
 const CRON_FREQS = [
@@ -123,7 +124,7 @@ function cronJobRow(j) {
     '<button class="btn" data-id="' + esc(j.id) + '" onclick="cronToggle(this.dataset.id,' +
       (j.enabled ? "false" : "true") + ')"><span>' + (j.enabled ? "停用" : "启用") + "</span></button>" +
     '<button class="btn" data-id="' + esc(j.id) + '" onclick="cronRun(this.dataset.id)"><span>试跑</span></button>' +
-    '<button class="btn" data-id="' + esc(j.id) + '" onclick="openCronForm(this.dataset.id)"><span>编辑</span></button>' +
+    '<button class="btn" data-kind="agent_turn" data-id="' + esc(j.id) + '" onclick="openCronForm(this.dataset.id,this.dataset.kind)"><span>编辑</span></button>' +
     '<button class="btn" data-id="' + esc(j.id) + '" onclick="cronDelete(\'agent_turn\',this.dataset.id)"><span>删除</span></button>' +
     "</div>";
 }
@@ -134,7 +135,7 @@ function cronRemRow(r) {
     '<span class="row__v"><span class="mono">' + esc(r.kind === "cron" ? r.cron : "一次性") +
     "</span> · " + esc(r.target) + " · 下次 " + esc(next) + "</span></div>" +
     '<div class="cnav" style="margin:-6px 0 12px">' +
-    '<button class="btn" data-id="' + esc(r.id) + '" onclick="openCronForm(this.dataset.id)"><span>编辑</span></button>' +
+    '<button class="btn" data-kind="reminder" data-id="' + esc(r.id) + '" onclick="openCronForm(this.dataset.id,this.dataset.kind)"><span>编辑</span></button>' +
     '<button class="btn" data-id="' + esc(r.id) + '" onclick="cronDelete(\'reminder\',this.dataset.id)"><span>取消</span></button>' +
     "</div>";
 }
@@ -237,7 +238,8 @@ function cronFormBody(f) {
       (f.enabled ? " checked" : "") + "> 保存后立即启用</label>");
 }
 
-function openCronForm(id) {
+async function openCronForm(id, kind) {
+  const request = ++cronRequest;
   const d = lastCron || {};
   const owner = d.default_owner || "";
   let f = {
@@ -247,34 +249,37 @@ function openCronForm(id) {
     enabled: true, delete_after_run: false,
   };
   if (id) {
-    let hit = (d.jobs || []).find(x => x.id === id);
-    if (hit) {
-      f = {
-        ...f, id: hit.id, kind: "agent_turn", name: hit.name, freq: "custom",
-        cron: hit.cron, message: hit.message, target: hit.to,
-        targets: hit.targets && hit.targets.length ? hit.targets : [hit.to],
-        trusted: !!hit.trusted, owner: hit.owner || owner,
-        enabled: !!hit.enabled, delete_after_run: !!hit.delete_after_run,
-      };
-    } else {
-      hit = (d.reminders || []).find(x => String(x.id) === String(id));
-      if (hit) {
-        const once = hit.kind !== "cron";
-        f = {
-          ...f, id: String(hit.id), kind: "reminder", name: "提醒",
-          freq: once ? "once" : "custom", cron: hit.cron || "",
-          message: hit.message, target: hit.target, targets: [hit.target], trusted: false,
-          owner: owner, enabled: true, delete_after_run: once,
-        };
-        if (once && hit.next_run) {
-          const dt = new Date(hit.next_run * 1000);
-          const p = n => String(n).padStart(2, "0");
-          f.date = dt.getFullYear() + "-" + p(dt.getMonth() + 1) + "-" + p(dt.getDate());
-          f.time = p(dt.getHours()) + ":" + p(dt.getMinutes());
-        }
+    const session = tok();
+    try {
+      const res = await fetch('api/cron/detail/' + kind + '/' + encodeURIComponent(id), {
+        headers: {Authorization: 'Bearer ' + session}, cache: 'no-store',
+      });
+      const hit = await res.json();
+      if (request !== cronRequest || view !== 'cron' || tok() !== session) return;
+      if (!res.ok || hit.kind !== kind || String(hit.id) !== String(id) || !hit.revision || !hit.tz) {
+        throw new Error('invalid detail');
       }
+      f = {
+        ...f, ...hit, id: String(hit.id), name: hit.name || '提醒', freq: 'custom',
+        targets: hit.targets?.length ? hit.targets : [hit.target || hit.to],
+      };
+      if (kind === 'reminder' && hit.schedule_kind === 'once') {
+        f.freq = 'once';
+        f.delete_after_run = true;
+        const parts = new Intl.DateTimeFormat('en-GB', {
+          timeZone: hit.tz, year:'numeric', month:'2-digit', day:'2-digit',
+          hour:'2-digit', minute:'2-digit', hourCycle:'h23',
+        }).formatToParts(new Date(hit.once_at_ms));
+        const p = Object.fromEntries(parts.map(x => [x.type,x.value]));
+        f.date = p.year + '-' + p.month + '-' + p.day;
+        f.time = p.hour + ':' + p.minute;
+      }
+    } catch (_) {
+      if (request === cronRequest && view === 'cron' && tok() === session) toast('读取任务详情失败，请刷新重试', 'err');
+      return;
     }
   }
+  cronOriginal = id ? f : null;
   cronCurrentId = f.id;
   cronCurrentDelete = !!f.delete_after_run;
   openModal(id ? "编辑定时任务" : "新建定时任务", cronFormBody(f), cronSubmit);
@@ -317,6 +322,10 @@ function cronCollect() {
   }
   return {
     id: cronCurrentId || "",
+    ...(cronOriginal ? {revision: cronOriginal.revision, tz: cronOriginal.tz} : {}),
+    ...(cronOriginal?.once_at_ms && (val('crFreq') === 'custom' ||
+      (val('crFreq') === 'once' && val('crDate') === cronOriginal.date && val('crTime') === cronOriginal.time))
+      ? {once_at_ms: cronOriginal.once_at_ms} : {}),
     kind: val("crKind"),
     name: name,
     freq: val("crFreq"),

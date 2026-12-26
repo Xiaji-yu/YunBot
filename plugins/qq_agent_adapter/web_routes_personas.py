@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import time
 from pathlib import Path
 
 from agentcore.personas.backup import (
@@ -21,6 +22,13 @@ from plugins.qq_agent_adapter.web_common import (
     HTTPException,
     JSONResponse,
     Request,
+)
+from plugins.qq_agent_adapter.web_personas import (
+    observed_persona_confirm_base,
+    persona_confirm_value,
+    persona_revision,
+    persona_state_text,
+    remember_persona_confirm_base,
 )
 
 
@@ -54,7 +62,9 @@ def mount(app, _auth, ctx) -> None:
             file_text = render_persona_md(name, description, body, default)
         except ValueError as e:
             raise HTTPException(status_code=422, detail=str(e)) from e
+        pm.refresh()
         existing = pm.get(name)
+        base_text = persona_state_text(pm, name)
         confirm_key = f"persona:save:{name}"
         preview = {
             "name": name,
@@ -62,26 +72,52 @@ def mount(app, _auth, ctx) -> None:
             "default": default,
             "body_len": len(body),
             "overwrite": existing is not None,
+            "revision": persona_revision(existing),
         }
         token = str(payload.get("confirm_token") or "")
         nonce = str(payload.get("confirm_nonce") or "")
         if not token or not nonce:
             nonce = secrets.token_hex(8)
+            remember_persona_confirm_base(
+                ctx._confirm_bases,
+                nonce,
+                confirm_key,
+                base_text,
+                int(time.time()),
+            )
             return JSONResponse(
                 {
                     "need_confirm": True,
-                    "confirm_token": ctx._confirm_token(nonce, confirm_key, file_text),
+                    "confirm_token": ctx._confirm_token(
+                        nonce,
+                        confirm_key,
+                        persona_confirm_value(base_text, file_text),
+                    ),
                     "confirm_nonce": nonce,
                     "expires_in": ctx._WRITE_WINDOW,
                     "action": "save",
                     "preview": preview,
                 }
             )
-        err = ctx._consume_confirm(nonce, token, confirm_key, file_text)
+        observed_base = observed_persona_confirm_base(
+            ctx._confirm_bases, nonce, confirm_key, base_text
+        )
+        err = ctx._consume_confirm(
+            nonce,
+            token,
+            confirm_key,
+            persona_confirm_value(observed_base, file_text),
+        )
         if err:
             raise HTTPException(status_code=400, detail=err)
+        ctx._confirm_bases.pop(nonce, None)
+        if observed_base != base_text:
+            raise HTTPException(status_code=409, detail="stale_revision")
         backup = None
         async with ctx._write_lock:  # 单进程写者串行化（备份 + 落盘一体）
+            if persona_state_text(pm, name) != base_text:
+                raise HTTPException(status_code=409, detail="stale_revision")
+            existing = pm.get(name)
             try:
                 if existing is not None:
                     # 改前备份：覆盖是唯一会丢旧内容的动作（写面纪律）。
@@ -141,37 +177,68 @@ def mount(app, _auth, ctx) -> None:
         name = str(payload.get("name") or "").strip()
         if not name:
             raise HTTPException(status_code=422, detail="name_required")
+        token = str(payload.get("confirm_token") or "")
+        nonce = str(payload.get("confirm_nonce") or "")
+        pm.refresh()
         target = pm.get(name)
         if target is None:
+            if token and nonce:
+                raise HTTPException(status_code=409, detail="stale_revision")
             raise HTTPException(status_code=404, detail="persona_not_found")
         # 删默认人格会让「未选人格的用户」失去兜底：拒删，先把别的
         # persona 设为 default 再删（或走 SSH）。**判定必须与
         # PersonaManager.default() 同源**——PERSONAS_DEFAULT 指定的默认人格
         # 其 md 标志可能不是 default，只查 target.default 会漏判（删掉后
         # 未选人格的用户静默失去兜底；f76cadf 同款问题在 main 实锤）
-        current_default = pm.default()
-        if current_default is not None and current_default.name == target.name:
-            raise HTTPException(status_code=409, detail="persona_default")
+        base_text = persona_state_text(pm, name)
         confirm_key = f"persona:delete:{name}"
-        preview = {"name": name}
-        token = str(payload.get("confirm_token") or "")
-        nonce = str(payload.get("confirm_nonce") or "")
+        preview = {"name": name, "revision": persona_revision(target)}
         if not token or not nonce:
+            current_default = pm.default()
+            if current_default is not None and current_default.name == target.name:
+                raise HTTPException(status_code=409, detail="persona_default")
             nonce = secrets.token_hex(8)
+            remember_persona_confirm_base(
+                ctx._confirm_bases,
+                nonce,
+                confirm_key,
+                base_text,
+                int(time.time()),
+            )
             return JSONResponse(
                 {
                     "need_confirm": True,
-                    "confirm_token": ctx._confirm_token(nonce, confirm_key, name),
+                    "confirm_token": ctx._confirm_token(
+                        nonce,
+                        confirm_key,
+                        persona_confirm_value(base_text, name),
+                    ),
                     "confirm_nonce": nonce,
                     "expires_in": ctx._WRITE_WINDOW,
                     "action": "delete",
                     "preview": preview,
                 }
             )
-        err = ctx._consume_confirm(nonce, token, confirm_key, name)
+        observed_base = observed_persona_confirm_base(
+            ctx._confirm_bases, nonce, confirm_key, base_text
+        )
+        err = ctx._consume_confirm(
+            nonce,
+            token,
+            confirm_key,
+            persona_confirm_value(observed_base, name),
+        )
         if err:
             raise HTTPException(status_code=400, detail=err)
+        ctx._confirm_bases.pop(nonce, None)
+        if observed_base != base_text:
+            raise HTTPException(status_code=409, detail="stale_revision")
         async with ctx._write_lock:
+            if persona_state_text(pm, name) != base_text:
+                raise HTTPException(status_code=409, detail="stale_revision")
+            current_default = pm.default()
+            if current_default is not None and current_default.name == target.name:
+                raise HTTPException(status_code=409, detail="persona_default")
             try:
                 ok = pm.delete(name)
             except ValueError as e:
@@ -211,25 +278,48 @@ def mount(app, _auth, ctx) -> None:
         # 群号必须是 ASCII 数字：全角数字 isdigit() 也会 True（历史坑）
         if not (group_id.isascii() and group_id.isdigit()):
             raise HTTPException(status_code=422, detail="invalid_group_id")
+        token = str(payload.get("confirm_token") or "")
+        nonce = str(payload.get("confirm_nonce") or "")
         if action == "save":
             persona_name = str(payload.get("persona") or "").strip()
+            pm.refresh()
             persona = pm.get(persona_name) if persona_name else None
             if persona is None:
+                if token and nonce:
+                    raise HTTPException(status_code=409, detail="stale_revision")
                 raise HTTPException(status_code=422, detail="persona_not_found")
             confirm_key = f"persona:group:{group_id}"
-            value_text = f"{group_id}:{persona.name}"
             preview = {"group_id": group_id, "persona": persona.name}
+            next_text = f"save:{group_id}:{persona.name}"
         elif action == "delete":
+            persona_name = ""
             confirm_key = f"persona:group:{group_id}"
-            value_text = f"delete:{group_id}"
             preview = {"group_id": group_id}
+            next_text = f"delete:{group_id}"
         else:
             raise HTTPException(status_code=422, detail="unknown_action")
 
-        token = str(payload.get("confirm_token") or "")
-        nonce = str(payload.get("confirm_nonce") or "")
+        async def _base_snapshot() -> str:
+            current_group = await mem.get_group_persona(group_id)
+            pm.refresh()
+            bound_name = persona_name if action == "save" else (current_group or "")
+            state = {
+                "group_persona": current_group,
+                "persona": persona_state_text(pm, bound_name),
+            }
+            return json.dumps(state, ensure_ascii=False, sort_keys=True)
+
+        base_text = await _base_snapshot()
+        value_text = persona_confirm_value(base_text, next_text)
         if not token or not nonce:
             nonce = secrets.token_hex(8)
+            remember_persona_confirm_base(
+                ctx._confirm_bases,
+                nonce,
+                confirm_key,
+                base_text,
+                int(time.time()),
+            )
             return JSONResponse(
                 {
                     "need_confirm": True,
@@ -240,15 +330,24 @@ def mount(app, _auth, ctx) -> None:
                     "preview": preview,
                 }
             )
+        observed_base = observed_persona_confirm_base(
+            ctx._confirm_bases, nonce, confirm_key, base_text
+        )
+        observed_value = persona_confirm_value(observed_base, next_text)
         err = ctx._consume_confirm(
             nonce,
             token,
             confirm_key,
-            value_text,
+            observed_value,
         )
         if err:
             raise HTTPException(status_code=400, detail=err)
+        ctx._confirm_bases.pop(nonce, None)
+        if observed_base != base_text:
+            raise HTTPException(status_code=409, detail="stale_revision")
         async with ctx._write_lock:
+            if await _base_snapshot() != base_text:
+                raise HTTPException(status_code=409, detail="stale_revision")
             if action == "save":
                 await mem.set_group_persona(group_id, preview["persona"])
             else:

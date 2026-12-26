@@ -82,6 +82,7 @@ from agentcore.scheduler.nudge_config import (
     DEFAULT_NICKNAME,
     OWNER,
     NudgeConfig,
+    config_revision,
     default_config,
     load_nudge_config,
     save_nudge_config,
@@ -109,6 +110,10 @@ logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # 服务
+
+
+class NudgeRunConflict(ValueError):
+    """确认后目标/配置已变化；调用方应返回 409 且不得发送。"""
 
 
 class NudgeService:
@@ -1364,20 +1369,38 @@ class NudgeService:
             await self._save(str(row["id"]), state, row.get("next_run"))
         return len(rows)
 
-    async def run_now(self, kind: str = "normal") -> str:
+    async def run_now(
+        self,
+        kind: str = "normal",
+        *,
+        target: str | None = None,
+        revision: str | None = None,
+    ) -> str:
         """立即触发一次（``/nudge run``，调试用）；返回结果串。
 
         与 tick 共用同一把锁：手动试发若和定时任务同时读同一行 state，会各发
-        一条（调度器的 ``max_instances=1`` 只管定时任务本身）。
+        一条（调度器的 ``max_instances=1`` 只管定时任务本身）。Web 确认可额外
+        绑定目标与配置 revision，在锁内复核，避免确认 A 被送到新目标 B。
         """
         async with self._lock_obj():
-            return await self._run_now(kind)
+            return await self._run_now(kind, target=target, revision=revision)
 
-    async def _run_now(self, kind: str = "normal") -> str:
+    async def _run_now(
+        self,
+        kind: str = "normal",
+        *,
+        target: str | None = None,
+        revision: str | None = None,
+    ) -> str:
         cfg = self._cfg()
+        if revision is not None and config_revision(cfg) != revision:
+            raise NudgeRunConflict("stale_revision")
+        current_target = cfg.targets[0] if cfg.targets else ""
+        if target is not None and current_target != target:
+            raise NudgeRunConflict("target_changed")
         if not cfg.targets:
             return "没有配置目标（data/nudge.json 的 targets）"
-        target = cfg.targets[0]
+        target = current_target
         rows = await self._nudge_rows(include_disabled=True)
         row = self._row_for(rows, target)
         if row is None:

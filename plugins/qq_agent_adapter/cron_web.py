@@ -12,8 +12,11 @@ cron 的星期字段按 **APScheduler** 口径：0=周一 … 6=周日（不是�
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import json
 import logging
 import re
+import uuid
 from typing import Any
 
 from agentcore import tz
@@ -58,6 +61,67 @@ class CronWebError(ValueError):
     """表单/落盘校验错误；消息可直接展示给管理员。"""
 
 
+# Web 试跑的进程内 in-flight 守卫。键包含 jobs.json 路径，避免测试/多部署目录
+# 互相阻塞；值是对应 run_id，完成后由 task callback 摘除。
+_INFLIGHT: dict[str, str] = {}
+
+
+def _run_key(job_id: str) -> str:
+    from agentcore.scheduler import jobs as jobs_mod
+
+    return f"{jobs_mod.jobs_path().resolve()}:{job_id}"
+
+
+def reminder_revision(row: dict) -> str:
+    """提醒配置、排期与 params 的稳定指纹。"""
+    fields = (
+        "id",
+        "kind",
+        "target",
+        "message",
+        "user_id",
+        "cron",
+        "next_run",
+        "enabled",
+        "action",
+        "params",
+        "created_at",
+    )
+    raw = json.dumps(
+        {key: row.get(key) for key in fields},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def find_agent_turn(job_id: str):
+    """读取单条 agent_turn；不存在返回 None。"""
+    from agentcore.scheduler import jobs as jobs_mod
+
+    try:
+        jobs, _ = jobs_mod.load()
+    except jobs_mod.JobsError as e:
+        raise CronWebError(f"cron 配置读取失败：{e}") from e
+    return next((job for job in jobs if job.id == job_id), None)
+
+
+async def find_reminder(store, reminder_id: str) -> dict | None:
+    """读取单条提醒（含已停用）；不存在返回 None。"""
+    rows = await store.schedule_list(None, include_disabled=True)
+    return next(
+        (
+            row
+            for row in rows
+            if str(row.get("id")) == str(reminder_id)
+            and (row.get("action") or "remind") == "remind"
+        ),
+        None,
+    )
+
+
 def _parse_hhmm(text: Any) -> tuple[int, int]:
     m = _HHMM_RE.match(str(text or "").strip())
     if not m:
@@ -83,6 +147,44 @@ def validate_targets(value: Any) -> list[str]:
     return targets
 
 
+def _resolve_tz(payload: dict) -> tuple[str, dt.tzinfo]:
+    """解析前端回传的 IANA 时区；缺省沿用进程调度时区。"""
+    raw = str(payload.get("tz") or "").strip()
+    if not raw:
+        zone = tz.zoneinfo()
+        return str(zone), zone
+    from zoneinfo import ZoneInfo
+
+    try:
+        return raw, ZoneInfo(raw)
+    except Exception as e:
+        raise CronWebError("tz 应为有效 IANA 时区") from e
+
+
+def _parse_once_at_ms(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise CronWebError("once_at_ms 必须是毫秒时间戳")
+    try:
+        out = int(value)
+    except (TypeError, ValueError) as e:
+        raise CronWebError("once_at_ms 必须是毫秒时间戳") from e
+    if out < 0:
+        raise CronWebError("once_at_ms 不能为负数")
+    return out
+
+
+def _contains_redacted(value: Any) -> bool:
+    if isinstance(value, str):
+        return "[redacted]" in value
+    if isinstance(value, dict):
+        return any(_contains_redacted(item) for item in value.values())
+    if isinstance(value, list | tuple):
+        return any(_contains_redacted(item) for item in value)
+    return False
+
+
 def _next_fire(cron: str, now: dt.datetime) -> dt.datetime:
     from apscheduler.triggers.cron import CronTrigger
 
@@ -96,12 +198,15 @@ def _next_fire(cron: str, now: dt.datetime) -> dt.datetime:
     return nxt
 
 
-def build_schedule(payload: dict, now: dt.datetime | None = None) -> dict:
+def build_schedule(
+    payload: dict, now: dt.datetime | None = None, *, allow_past_once: bool = False
+) -> dict:
     """把表单频率翻译成 (cron 表达式, 是否一次性, 下次触发时间)。"""
     freq = str(payload.get("freq") or "").strip().lower()
     if freq not in FREQS:
         raise CronWebError("频率不合法")
-    now = now or tz.now()
+    tz_name, zone = _resolve_tz(payload)
+    now = now.astimezone(zone) if now is not None else tz.now().astimezone(zone)
     if freq == "custom":
         cron = str(payload.get("cron") or "").strip()
         if not cron:
@@ -110,6 +215,7 @@ def build_schedule(payload: dict, now: dt.datetime | None = None) -> dict:
             "cron": cron,
             "delete_after_run": bool(payload.get("delete_after_run")),
             "next_run": _next_fire(cron, now),
+            "tz": tz_name,
         }
     hour, minute = _parse_hhmm(payload.get("time"))
     delete_after_run = False
@@ -121,10 +227,14 @@ def build_schedule(payload: dict, now: dt.datetime | None = None) -> dict:
         except ValueError as e:
             raise CronWebError("一次性任务需要 YYYY-MM-DD 格式的日期") from e
         fire_at = dt.datetime.combine(day, dt.time(hour, minute), tzinfo=now.tzinfo)
-        if fire_at <= now:
+        if fire_at <= now and not allow_past_once:
             raise CronWebError("一次性任务的时间必须晚于当前时间")
-        cron = f"{minute} {hour} {day.day} {day.month} *"
-        delete_after_run = True
+        return {
+            "cron": f"{minute} {hour} {day.day} {day.month} *",
+            "delete_after_run": True,
+            "next_run": fire_at,
+            "tz": tz_name,
+        }
     elif freq == "daily":
         cron = f"{minute} {hour} * * *"
     elif freq == "weekly":
@@ -162,6 +272,7 @@ def build_schedule(payload: dict, now: dt.datetime | None = None) -> dict:
         "cron": cron,
         "delete_after_run": delete_after_run,
         "next_run": _next_fire(cron, now),
+        "tz": tz_name,
     }
 
 
@@ -191,6 +302,7 @@ def normalize_payload(payload: dict, superusers: set[str]) -> dict:
     kind = str(payload.get("kind") or "agent_turn").strip()
     if kind not in KINDS:
         raise CronWebError("任务类型不合法")
+    freq = str(payload.get("freq") or "").strip().lower()
 
     name = str(payload.get("name") or "").strip()
     if not 1 <= len(name) <= 40:
@@ -202,6 +314,14 @@ def normalize_payload(payload: dict, superusers: set[str]) -> dict:
         raise CronWebError("任务内容不能为空")
     if len(message) > limit:
         raise CronWebError(f"任务内容最多 {limit} 字")
+
+    params = payload.get("params") if kind == "reminder" else {}
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        raise CronWebError("params 必须是对象")
+    if _contains_redacted(params):
+        raise CronWebError("params 含脱敏占位符，请刷新后重试")
 
     raw_targets = payload.get("targets")
     if raw_targets is not None:
@@ -227,7 +347,37 @@ def normalize_payload(payload: dict, superusers: set[str]) -> dict:
     if kind == "reminder" and not owner:
         raise CronWebError("提醒需要一个归属管理员（SUPERUSERS 为空）")
 
-    schedule = build_schedule(payload)
+    tz_name, zone = _resolve_tz(payload)
+    requested_once = _parse_once_at_ms(payload.get("once_at_ms"))
+    is_edit = bool(str(payload.get("id") or "").strip())
+    preserve_once = bool(
+        is_edit
+        and requested_once
+        and freq in {"once", "custom"}
+        and (freq == "once" or payload.get("delete_after_run"))
+    )
+    schedule = build_schedule(payload, allow_past_once=preserve_once)
+    delete_after_run = bool(schedule["delete_after_run"])
+    if delete_after_run:
+        if requested_once is not None:
+            if requested_once <= 0:
+                raise CronWebError("一次性任务必须提供有效的 once_at_ms")
+            next_run = dt.datetime.fromtimestamp(requested_once / 1000, zone)
+            if freq == "once":
+                expected_cron = f"{next_run.minute} {next_run.hour} {next_run.day} {next_run.month} *"
+                if (
+                    schedule["cron"] != expected_cron
+                    or schedule["next_run"].year != next_run.year
+                ):
+                    raise CronWebError("once_at_ms 与日期/时间不一致")
+        elif is_edit and freq == "custom":
+            raise CronWebError("一次性任务必须提供 once_at_ms")
+        else:
+            next_run = schedule["next_run"]
+        once_at_ms = int(next_run.timestamp() * 1000)
+    else:
+        next_run = schedule["next_run"]
+        once_at_ms = 0
     enabled = payload.get("enabled")
     # 提醒是固定文本、不走 LLM：只支持启用态，trusted 没有执行语义。
     if kind == "reminder":
@@ -246,12 +396,19 @@ def normalize_payload(payload: dict, superusers: set[str]) -> dict:
 
     return {
         "id": str(payload.get("id") or "").strip(),
+        "revision": str(
+            payload.get("revision") or payload.get("base_revision") or ""
+        ).strip(),
         "kind": kind,
         "name": name,
         "message": message,
         "target": target,
         "targets": targets,
-        "freq": str(payload.get("freq") or "").strip().lower(),
+        "params": params,
+        "preserve_params": kind == "reminder"
+        and is_edit
+        and payload.get("params") is None,
+        "freq": freq,
         "time": str(payload.get("time") or "").strip(),
         "date": str(payload.get("date") or "").strip(),
         "weekdays": list(payload.get("weekdays") or []),
@@ -260,21 +417,104 @@ def normalize_payload(payload: dict, superusers: set[str]) -> dict:
         "owner": owner,
         "enabled": enabled,
         "cron": schedule["cron"],
-        "delete_after_run": schedule["delete_after_run"],
+        "tz": tz_name,
+        "delete_after_run": delete_after_run,
         # JSON 里不塞 datetime（前端/confirm 绑定都要可序列化）
-        "next_run_ts": schedule["next_run"].timestamp(),
-        "once_at_ms": int(schedule["next_run"].timestamp() * 1000)
-        if schedule["delete_after_run"]
-        else 0,
-        "next_run_text": tz.fmt_ts(schedule["next_run"].timestamp(), "%m-%d %H:%M"),
+        "next_run_ts": next_run.timestamp(),
+        "once_at_ms": once_at_ms,
+        "next_run_text": next_run.strftime("%m-%d %H:%M"),
     }
 
 
 # ---------------------------------------------------------------- 读取
 
 
+def _safe_params(value):
+    """递归复制提醒 params，并脱敏凭据类键；其余 JSON 内容原样返回。"""
+    if isinstance(value, dict):
+        out = {}
+        for raw_key, item in value.items():
+            key = str(raw_key)
+            normalized = key.lower().replace("-", "_")
+            if normalized in {"key", "auth", "bearer", "session"} or any(
+                part in normalized
+                for part in (
+                    "api_key",
+                    "apikey",
+                    "token",
+                    "secret",
+                    "password",
+                    "passwd",
+                    "authorization",
+                    "cookie",
+                    "credential",
+                    "private_key",
+                    "access_key",
+                    "database_url",
+                    "dsn",
+                )
+            ):
+                out[key] = "[redacted]"
+            else:
+                out[key] = _safe_params(item)
+        return out
+    if isinstance(value, list | tuple):
+        return [_safe_params(item) for item in value]
+    if value is None or isinstance(value, str | int | float | bool):
+        return value
+    return str(value)
+
+
+def agent_turn_detail(job_id: str) -> dict:
+    """鉴权面编辑详情：完整正文 + 安全元数据，不暴露 jobs.json raw。"""
+    hit = find_agent_turn(job_id)
+    if hit is None:
+        raise CronWebError("job_not_found")
+    detail = hit.public()
+    detail.update(
+        {
+            "kind": "agent_turn",
+            "target": hit.to,
+            "tz": hit.tz or str(tz.zoneinfo()),
+            "message": hit.message,
+        }
+    )
+    return detail
+
+
+async def reminder_detail(store, reminder_id: str) -> dict:
+    """鉴权面提醒编辑详情：完整正文与脱敏 params。"""
+    row = await find_reminder(store, reminder_id)
+    if row is None:
+        raise CronWebError("reminder_not_found")
+    next_run = row.get("next_run")
+    schedule_kind = str(row.get("kind") or "once")
+    target = str(row.get("target") or "")
+    return {
+        "id": row.get("id"),
+        "kind": "reminder",
+        "schedule_kind": schedule_kind,
+        "name": "提醒",
+        "message": row.get("message") or "",
+        "params": _safe_params(row.get("params") or {}),
+        "target": target,
+        "targets": [target],
+        "owner": row.get("user_id") or "",
+        "cron": row.get("cron") or "",
+        "enabled": bool(row.get("enabled")),
+        "next_run": next_run,
+        "once_at_ms": int(float(next_run) * 1000)
+        if schedule_kind != "cron" and next_run
+        else 0,
+        "tz": str(tz.zoneinfo()),
+        "delete_after_run": schedule_kind != "cron",
+        "trusted": False,
+        "revision": reminder_revision(row),
+    }
+
+
 async def list_all(store=None) -> dict:
-    """jobs.json + 提醒列表；jobs 带 message 全文（编辑回填，鉴权面已登录）。"""
+    """jobs.json + 提醒列表；只回安全元数据，不回任务正文或存储私有字段。"""
     from agentcore.scheduler import jobs as jobs_mod
 
     try:
@@ -282,17 +522,38 @@ async def list_all(store=None) -> dict:
     except jobs_mod.JobsError as e:
         raise CronWebError(f"cron 配置读取失败：{e}") from e
 
+    effective_tz = str(tz.zoneinfo())
     out_jobs = []
     for j in jobs:
         d = j.public()
-        d["message"] = j.message
+        d["tz"] = j.tz or effective_tz
         out_jobs.append(d)
 
     reminders: list[dict] = []
     if store is not None:
         try:
             rows = await store.schedule_list(None, include_disabled=False)
-            reminders = [r for r in rows if (r.get("action") or "remind") == "remind"]
+            for row in rows:
+                if (row.get("action") or "remind") != "remind":
+                    continue
+                next_run = row.get("next_run")
+                once = str(row.get("kind") or "") != "cron"
+                reminders.append(
+                    {
+                        "id": row.get("id"),
+                        "kind": row.get("kind"),
+                        "cron": row.get("cron") or "",
+                        "target": row.get("target") or "",
+                        "owner": row.get("user_id") or "",
+                        "enabled": bool(row.get("enabled")),
+                        "next_run": next_run,
+                        "once_at_ms": int(float(next_run) * 1000)
+                        if once and next_run
+                        else 0,
+                        "tz": effective_tz,
+                        "revision": reminder_revision(row),
+                    }
+                )
         except Exception:
             logger.warning("读取提醒列表失败", exc_info=True)
     return {"jobs": out_jobs, "reminders": reminders, "errors": errors}
@@ -311,14 +572,39 @@ def _unique_id(jobs: list, base: str) -> str:
     return f"{base}-{n}"
 
 
-def save_agent_turn(item: dict) -> str:
+def _check_item_revision(item: dict, expected_revision: str | None) -> None:
+    supplied = str(item.get("revision") or "")
+    if expected_revision is not None and supplied and supplied != expected_revision:
+        raise CronWebError("stale_revision")
+
+
+def save_agent_turn(item: dict, *, expected_revision: str | None = None) -> str:
     from agentcore.scheduler import jobs as jobs_mod
+
+    _check_item_revision(item, expected_revision)
+    tz_name, zone = _resolve_tz(item)
+    delete_after_run = bool(item.get("delete_after_run"))
+    once_at_ms = _parse_once_at_ms(item.get("once_at_ms")) or 0
+    if delete_after_run and once_at_ms <= 0:
+        raise CronWebError("一次性任务必须提供有效的 once_at_ms")
+    if not delete_after_run:
+        once_at_ms = 0
+    elif int(item["next_run_ts"] * 1000) != once_at_ms:
+        raise CronWebError("once_at_ms 与下次执行时间不一致")
+    elif item.get("enabled") and once_at_ms <= int(
+        tz.now().astimezone(zone).timestamp() * 1000
+    ):
+        raise CronWebError("一次性任务的时间必须晚于当前时间")
 
     path = jobs_mod.jobs_path()
     with jobs_mod.write_lock(path):
         jobs, _ = jobs_mod.load(path)
         jid = item.get("id") or ""
         hit = next((j for j in jobs if j.id == jid), None) if jid else None
+        if expected_revision is not None:
+            current_revision = hit.revision() if hit is not None else ""
+            if current_revision != expected_revision:
+                raise CronWebError("stale_revision")
         if hit is None:
             if jid:
                 raise CronWebError("任务不存在（可能已被删除），请刷新后重试")
@@ -332,12 +618,12 @@ def save_agent_turn(item: dict) -> str:
                 to=item["target"],
                 targets=item["targets"] if len(item["targets"]) > 1 else [],
                 channel="onebot",
-                tz=str(tz.zoneinfo()),
-                delete_after_run=item["delete_after_run"],
+                tz=tz_name,
+                delete_after_run=delete_after_run,
                 created_at_ms=0,
                 owner=item["owner"],
                 trusted=item["trusted"],
-                once_at_ms=item.get("once_at_ms", 0),
+                once_at_ms=once_at_ms,
             )
             jobs.append(hit)
         else:
@@ -347,11 +633,11 @@ def save_agent_turn(item: dict) -> str:
             hit.message = item["message"]
             hit.to = item["target"]
             hit.targets = item["targets"] if len(item["targets"]) > 1 else []
-            hit.tz = str(tz.zoneinfo())
-            hit.delete_after_run = item["delete_after_run"]
+            hit.tz = tz_name
+            hit.delete_after_run = delete_after_run
             hit.owner = item["owner"]
             hit.trusted = item["trusted"]
-            hit.once_at_ms = item.get("once_at_ms", 0)
+            hit.once_at_ms = once_at_ms
         jobs_mod.save(jobs, path)
         # 显式写下次时间：否则 sidecar 里没有该 id 时 nextRunAtMs=0，tick 会把
         # "从未跑过"当"立即跑一次"（现有 /cron add 的已知行为；Web 表单不该
@@ -360,57 +646,108 @@ def save_agent_turn(item: dict) -> str:
     return jid
 
 
-async def save_reminder(item: dict, store) -> str:
-    # M9（REVIEW-e079b8d..3a3ce4a）：提醒没有 update 接口，编辑曾按
-    # 「先取消旧再建新」——cancel 成功而 add 失败（store 异常/条数上限/DB
-    # 抖动）时旧提醒已删、新提醒未建，单条提醒静默丢失。改为**先建后删**：
-    # 失败残留的是旧提醒（可重试），不会丢用户数据。
-    new_id = await store.schedule_add(
-        kind="once" if item["freq"] == "once" else "cron",
-        target=item["target"],
-        message=item["message"],
-        user_id=item["owner"],
-        cron="" if item["freq"] == "once" else item["cron"],
-        next_run=item["next_run_ts"],
-        action="remind",
-    )
-    if item.get("id") and item["id"] != new_id:
+async def save_reminder(
+    item: dict, store, *, expected_revision: str | None = None
+) -> str:
+    from agentcore.memory.store import ScheduleConflict
+
+    params = item.get("params")
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        raise CronWebError("params 必须是对象")
+    if _contains_redacted(params):
+        raise CronWebError("params 含脱敏占位符，请刷新后重试")
+    _check_item_revision(item, expected_revision)
+    current = None
+    if item.get("id"):
+        current = await find_reminder(store, str(item["id"]))
+        if current is None or not current.get("enabled", True):
+            raise CronWebError("stale_revision")
+        if (
+            expected_revision is not None
+            and reminder_revision(current) != expected_revision
+        ):
+            raise CronWebError("stale_revision")
+        if item.get("preserve_params", "params" not in item):
+            params = current.get("params") or {}
+    # Web 确认路径必须原子替换，禁止降级为先建后删。
+    atomic = current is not None and expected_revision is not None
+    try:
+        new_id = await store.schedule_add(
+            kind="once" if item["freq"] == "once" else "cron",
+            target=item["target"],
+            message=item["message"],
+            user_id=item["owner"],
+            cron="" if item["freq"] == "once" else item["cron"],
+            next_run=item["next_run_ts"],
+            action="remind",
+            params=params,
+            **({"replace_expected": current} if atomic else {}),
+        )
+    except ScheduleConflict as exc:
+        raise CronWebError("stale_revision") from exc
+    if not atomic and item.get("id") and item["id"] != new_id:
         try:
-            await store.schedule_cancel(item["id"], user_id=None)
+            if not await store.schedule_cancel(item["id"], user_id=None):
+                raise CronWebError("stale_revision")
         except Exception:
             # add 已成功：必须补偿停用新行，避免端点报错后两条提醒都生效。
             # 补偿也失败时保留原始异常，由上层记录失败审计与可读错误。
             try:
-                await store.schedule_cancel(new_id, user_id=None)
+                if not await store.schedule_cancel(new_id, user_id=None):
+                    logger.error("提醒编辑补偿未生效：new_id=%s", new_id)
             except Exception:
                 logger.exception("提醒编辑补偿停用失败：new_id=%s", new_id)
             raise
     return new_id
 
 
-def toggle_agent_turn(job_id: str, enabled: bool) -> None:
+def toggle_agent_turn(
+    job_id: str, enabled: bool, *, expected_revision: str | None = None
+) -> None:
     from agentcore.scheduler import jobs as jobs_mod
 
     try:
-        jobs_mod.set_enabled(job_id, enabled)
+        jobs_mod.set_enabled(job_id, enabled, expected_revision=expected_revision)
     except jobs_mod.JobsError as e:
         raise CronWebError(str(e)) from e
 
 
-def delete_agent_turn(job_id: str) -> None:
+def delete_agent_turn(job_id: str, *, expected_revision: str | None = None) -> None:
     from agentcore.scheduler import jobs as jobs_mod
 
     path = jobs_mod.jobs_path()
     with jobs_mod.write_lock(path):
         jobs, _ = jobs_mod.load(path)
+        hit = next((j for j in jobs if j.id == job_id), None)
+        if expected_revision is not None:
+            current_revision = hit.revision() if hit is not None else ""
+            if current_revision != expected_revision:
+                raise CronWebError("stale_revision")
         kept = [j for j in jobs if j.id != job_id]
         if len(kept) == len(jobs):
             raise CronWebError("任务不存在（可能已被删除）")
         jobs_mod.save(kept, path)
 
 
-def run_agent_turn(job_id: str) -> str:
-    """立即试跑一次（结果仍投递到任务自己的路由）。"""
+async def delete_reminder(
+    reminder_id: str, store, *, expected_revision: str | None = None
+) -> None:
+    if expected_revision is not None:
+        current = await find_reminder(store, reminder_id)
+        current_revision = reminder_revision(current) if current is not None else ""
+        if current_revision != expected_revision:
+            raise CronWebError("stale_revision")
+    ok = await store.schedule_cancel(reminder_id, user_id=None)
+    if not ok:
+        raise CronWebError("提醒不存在（可能已被删除）")
+
+
+def start_agent_turn_run(
+    job_id: str, *, expected_revision: str | None = None
+) -> dict[str, str]:
+    """校验并启动一次试跑，返回消息与供前端对账的 run_id。"""
     import asyncio
 
     from agentcore.scheduler import cron_admin
@@ -419,22 +756,49 @@ def run_agent_turn(job_id: str) -> str:
     runner = cron_admin._RUNNER_REF[0]
     if runner is None:
         raise CronWebError("试跑器未接线（bot 尚未完成启动）")
-    jobs, _ = jobs_mod.load()
-    hit = next((j for j in jobs if j.id == job_id), None)
-    if hit is None:
-        raise CronWebError("任务不存在（可能已被删除）")
-    if hit.last_status == "partial":
-        raise CronWebError(
-            "该任务上次仅部分目标投递成功，不能整轮重跑（会重复给已成功目标发内容）；"
-            "请检查 lastRun 后重新配置或新建任务"
-        )
-    # L3（REVIEW-e079b8d..3a3ce4a）：事件循环只持 task 弱引用，长跑 run_job
-    # 有被 GC 中途取消的文档化风险——保存引用，完成即摘（/cron run 试跑同型）。
-    from agentcore.scheduler.cron_admin import _BG_TASKS
+    path = jobs_mod.jobs_path()
+    with jobs_mod.write_lock(path):
+        jobs, _ = jobs_mod.load(path)
+        hit = next((j for j in jobs if j.id == job_id), None)
+        if expected_revision is not None:
+            current_revision = hit.revision() if hit is not None else ""
+            if current_revision != expected_revision:
+                raise CronWebError("stale_revision")
+        if hit is None:
+            raise CronWebError("任务不存在（可能已被删除）")
+        if hit.last_status == "partial":
+            raise CronWebError(
+                "该任务上次仅部分目标投递成功，不能整轮重跑（会重复给已成功目标发内容）；"
+                "请检查 lastRun 后重新配置或新建任务"
+            )
+        key = _run_key(job_id)
+        if key in _INFLIGHT or hit.last_status == "running":
+            raise CronWebError("job_running")
+        run_id = uuid.uuid4().hex
+        _INFLIGHT[key] = run_id
+        # L3（REVIEW-e079b8d..3a3ce4a）：事件循环只持 task 弱引用，长跑 run_job
+        # 有被 GC 中途取消的文档化风险——保存引用，完成即摘（/cron run 试跑同型）。
+        from agentcore.scheduler.cron_admin import _BG_TASKS
 
-    task = asyncio.get_running_loop().create_task(runner.run_job(hit))
-    _BG_TASKS.add(task)
-    task.add_done_callback(_BG_TASKS.discard)
+        try:
+            task = asyncio.get_running_loop().create_task(
+                runner.run_job(hit, run_id=run_id)
+            )
+        except Exception:
+            _INFLIGHT.pop(key, None)
+            raise
+        _BG_TASKS.add(task)
+
+        def _done(done) -> None:
+            _BG_TASKS.discard(done)
+            if _INFLIGHT.get(key) == run_id:
+                _INFLIGHT.pop(key, None)
+            if not done.cancelled():
+                exc = done.exception()
+                if exc is not None:
+                    logger.error("cron web run %s failed: %s", run_id, exc)
+
+        task.add_done_callback(_done)
     hints = []
     if hit.delete_after_run:
         hints.append("一次性任务，成功投递后停用（不删除）")
@@ -447,4 +811,9 @@ def run_agent_turn(job_id: str) -> str:
     msg = f"试跑已发起：{job_id}"
     if hints:
         msg += "（" + "；".join(hints) + "）"
-    return msg
+    return {"message": msg, "run_id": run_id}
+
+
+def run_agent_turn(job_id: str, *, expected_revision: str | None = None) -> str:
+    """兼容旧 Python 调用方：只返回试跑消息。"""
+    return start_agent_turn_run(job_id, expected_revision=expected_revision)["message"]

@@ -18,7 +18,7 @@
 4. 可选 ``AGENT_WEB_ALLOW_CIDRS`` 源 IP 白名单（直连场景；登录同样受其
    约束）。反代部署下 ``request.client.host`` 是反代地址，那种场景应在
    反代层做 IP 限制。
-5. 路由统一挂在 ``/agent-web`` 前缀，避开 OneBot 反向 WS 的路径。
+5. ``/`` 跳转到 ``/agent-beta``；旧版 ``/agent-web/`` 与新版共用 ``/agent-web/api/*``。
 6. **写入**：仅 ``AGENT_WEB_ALLOW_CIDRS`` 已配置 **且** ``AGENT_WEB_WRITE=1``
    时挂载（更严的 fail-closed）。写操作不再逐个收 2FA（2026-10-31 管理员
    定夺前移到登录），但仍保留两段确认：challenge（HMAC 绑定 nonce|key|
@@ -59,7 +59,22 @@ from plugins.qq_agent_adapter.web_backup import (
     _DOWNLOAD_TICKET_TTL as _DOWNLOAD_TICKET_TTL,
 )
 from plugins.qq_agent_adapter.web_backup import (
+    BackupChangedError as BackupChangedError,
+)
+from plugins.qq_agent_adapter.web_backup import (
+    _backup_config_identity as _backup_config_identity,
+)
+from plugins.qq_agent_adapter.web_backup import (
+    _backup_confirmation_value as _backup_confirmation_value,
+)
+from plugins.qq_agent_adapter.web_backup import (
+    _backup_file_identity as _backup_file_identity,
+)
+from plugins.qq_agent_adapter.web_backup import (
     _backup_items as _backup_items,
+)
+from plugins.qq_agent_adapter.web_backup import (
+    _backup_run_confirmation_value as _backup_run_confirmation_value,
 )
 from plugins.qq_agent_adapter.web_backup import (
     _backup_settings as _backup_settings,
@@ -68,10 +83,25 @@ from plugins.qq_agent_adapter.web_backup import (
     _consume_download_ticket as _consume_download_ticket,
 )
 from plugins.qq_agent_adapter.web_backup import (
+    _download_cookie_name as _download_cookie_name,
+)
+from plugins.qq_agent_adapter.web_backup import (
+    _download_ticket_id as _download_ticket_id,
+)
+from plugins.qq_agent_adapter.web_backup import (
     _find_backup as _find_backup,
 )
 from plugins.qq_agent_adapter.web_backup import (
     _issue_download_ticket as _issue_download_ticket,
+)
+from plugins.qq_agent_adapter.web_backup import (
+    _take_download_ticket as _take_download_ticket,
+)
+from plugins.qq_agent_adapter.web_backup import (
+    _valid_download_id as _valid_download_id,
+)
+from plugins.qq_agent_adapter.web_backup import (
+    _verify_backup_cached as _verify_backup_cached,
 )
 from plugins.qq_agent_adapter.web_backup import (
     build_backup as build_backup,
@@ -166,6 +196,7 @@ from plugins.qq_agent_adapter.web_overview import (
     build_overview as _build_overview,
 )
 from plugins.qq_agent_adapter.web_page import _PAGE as _PAGE
+from plugins.qq_agent_adapter.web_page_beta import _BETA_PAGE as _BETA_PAGE
 from plugins.qq_agent_adapter.web_settings import (
     _AGENT_CFG_KEYS as _AGENT_CFG_KEYS,
 )
@@ -772,7 +803,7 @@ def mount_web(app=None) -> bool:
             _mount_persona_write_routes(app, _auth)
             _mount_reboot_routes(app, _auth)
 
-        logger.info("web 总览已挂载：%s/（token 已配置）", PREFIX)
+        logger.info("Web 已挂载：/agent-beta（默认）、%s/（旧版）", PREFIX)
         return True
     except Exception:
         logger.exception("web 总览挂载失败（不影响 bot 运行）")

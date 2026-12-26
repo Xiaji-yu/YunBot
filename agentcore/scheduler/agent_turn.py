@@ -385,16 +385,18 @@ class AgentTurnRunner:
                 exc_info=True,
             )
 
-    async def run_job(self, job: CronJob) -> str:
+    async def run_job(self, job: CronJob, *, run_id: str | None = None) -> str:
         """执行一条 job（与 tick / 手动试跑互斥）。
 
-        返回 ``ok`` / ``failed`` / ``uncertain`` / ``partial``；多目标任务只跑
-        一次引擎，再逐目标独立投递，任何目标失败都不会重跑整个任务。
+        ``run_id`` 可由 Web 试跑预生成，用于确认回执与 sidecar ``lastRun`` 对账；
+        省略时保持原行为自动生成。返回 ``ok`` / ``failed`` / ``uncertain`` /
+        ``partial``；多目标任务只跑一次引擎，再逐目标独立投递，任何目标失败都
+        不会重跑整个任务。
         """
         async with self._run_lock:
-            return await self._run_job_locked(job)
+            return await self._run_job_locked(job, run_id=run_id)
 
-    async def _run_job_locked(self, job: CronJob) -> str:
+    async def _run_job_locked(self, job: CronJob, *, run_id: str | None = None) -> str:
         # 永触发表达式（`0 0 30 2 *`）：from_crontab 能解析，get_next_fire_time
         # 却永远 None，_next_run_ms 因此返 _NEVER_FIRE。装载期已在
         # jobs._validate_job 拒掉这类 job；这里是第二道闸——run_job 是执行一条
@@ -406,7 +408,7 @@ class AgentTurnRunner:
 
         targets = job.delivery_targets()
         multi_target = len(targets) > 1
-        run_id = uuid.uuid4().hex
+        run_id = run_id or uuid.uuid4().hex
         target_states = {target: {"status": "pending"} for target in targets}
         reservations: dict[str, Any] = {}
         runnable: list[str] = []

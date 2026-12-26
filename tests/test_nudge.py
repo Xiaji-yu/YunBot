@@ -914,6 +914,30 @@ class TestManagement:
         assert "安静" in engine.calls[0]["instruction"]
 
     @pytest.mark.asyncio
+    async def test_run_now_rejects_stale_revision_without_sending(self, store):
+        from agentcore.scheduler.nudge import NudgeRunConflict
+
+        svc, sink, _engine = await _service(store)
+        with pytest.raises(NudgeRunConflict, match="stale_revision"):
+            await svc.run_now("normal", target=TARGET, revision="stale")
+        assert sink.sent == []
+
+    @pytest.mark.asyncio
+    async def test_run_now_rejects_changed_target_without_sending(self, store):
+        from agentcore.scheduler.nudge import NudgeRunConflict
+        from agentcore.scheduler.nudge_config import config_revision
+
+        svc, sink, _engine = await _service(store)
+        svc._config.targets = ["private:3333333333"]
+        with pytest.raises(NudgeRunConflict, match="target_changed"):
+            await svc.run_now(
+                "normal",
+                target=TARGET,
+                revision=config_revision(svc._config),
+            )
+        assert sink.sent == []
+
+    @pytest.mark.asyncio
     async def test_seed_used_when_file_is_corrupt(self, store, tmp_path):
         """文件损坏时回落 config.yaml 的 nudge 段——热读路径也必须带上 seed。
 

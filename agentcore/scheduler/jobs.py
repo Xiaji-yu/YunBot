@@ -40,6 +40,7 @@ agent_turn 间接表达它们只会更脆（多一层 LLM 依赖，失败时连�
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import logging
 import os
@@ -119,8 +120,22 @@ class CronJob:
         # 等脏字符串在 CronJob 外被 bool() 成放权声明。
         self.trusted = env_flag("cron.trusted", self.trusted, False)
 
+    def revision(self) -> str:
+        """当前配置版本的稳定指纹；运行态变化不会使确认失效。
+
+        ``createdAtMs`` 参与指纹，因此删除后用同一 id 重建即使配置完全相同，
+        也不会复用旧确认。``updatedAtMs`` 不参与：保存别的任务会把所有任务的
+        该字段重写，不应借此让无关确认失效。
+        """
+        raw = _dump_job(self, 0)
+        raw.pop("updatedAtMs", None)
+        text = json.dumps(
+            raw, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
     def public(self) -> dict:
-        """对外形态：不含 message 全文（可能很长），只给长度与前 80 字。"""
+        """对外安全形态：不含任务正文，只给元数据与 body-free 运行摘要。"""
         return {
             "id": self.id,
             "name": self.name,
@@ -132,8 +147,10 @@ class CronJob:
             "targets": self.delivery_targets(),
             "delete_after_run": self.delete_after_run,
             "trusted": self.trusted,
+            "owner": self.owner,
+            "once_at_ms": self.once_at_ms,
+            "revision": self.revision(),
             "message_len": len(self.message),
-            "message_head": self.message[:80],
             "last_run_at_ms": self.last_run_at_ms,
             "last_status": self.last_status,
             "last_run": self.last_run,
@@ -635,7 +652,13 @@ def _next_fire_ms(job: CronJob, now_ms: int) -> int:
     return int(nxt.timestamp() * 1000)
 
 
-def set_enabled(job_id: str, enabled: bool, path: Path | None = None) -> CronJob:
+def set_enabled(
+    job_id: str,
+    enabled: bool,
+    path: Path | None = None,
+    *,
+    expected_revision: str | None = None,
+) -> CronJob:
     """启停任务；启用时先写未来的 ``nextRunAtMs``，再落盘 ``enabled=true``。
 
     这样 ``/cron on``、Web 启用与后续 LLM 更新共用同一语义：启用不是“试跑”，
@@ -648,6 +671,8 @@ def set_enabled(job_id: str, enabled: bool, path: Path | None = None) -> CronJob
         hit = next((j for j in jobs if j.id == job_id), None)
         if hit is None:
             raise JobsError(f"没有 id 为 {job_id} 的任务")
+        if expected_revision is not None and hit.revision() != expected_revision:
+            raise JobsError("stale_revision")
         if enabled:
             next_ms = _next_fire_ms(hit, _now_ms())
             try:

@@ -19,8 +19,10 @@ from plugins.qq_agent_adapter.web_common import (
     HTTPException,
     JSONResponse,
     Query,
+    RedirectResponse,
     Request,
 )
+from plugins.qq_agent_adapter.web_personas import persona_revision
 
 
 def mount(app, _auth, ctx) -> None:
@@ -32,9 +34,23 @@ def mount(app, _auth, ctx) -> None:
     # **页面故意不挂 _auth**：它只是登录表单 + JS，本身零机密。若连页面也锁，
     # 未认证用户拿到的就是 401 JSON，永远看不到输入框（鸡生蛋，线上实测）。
     # 数据面（api/overview）仍然强制鉴权。
+    @app.get("/", response_class=RedirectResponse)
+    async def _root() -> RedirectResponse:
+        return RedirectResponse("/agent-beta", headers={"Cache-Control": "no-store"})
+
+    # 旧版使用相对地址 api/...，目录末尾必须带斜杠。
+    @app.get(ctx.PREFIX, response_class=RedirectResponse)
+    async def _legacy_redirect() -> RedirectResponse:
+        return RedirectResponse(f"{ctx.PREFIX}/")
+
     @app.get(f"{ctx.PREFIX}/", response_class=HTMLResponse)
     async def _page() -> HTMLResponse:
         return HTMLResponse(ctx._PAGE)
+
+    @app.get("/agent-beta", response_class=HTMLResponse)
+    @app.get("/agent-beta/{path:path}", response_class=HTMLResponse)
+    async def _beta_page() -> HTMLResponse:
+        return HTMLResponse(ctx._BETA_PAGE)
 
     # ---- 登录/登出：原始 web token 唯一能敲的门 ----
     # 无鉴权依赖（本来就用来换会话）；IP 白名单同样约束登录，否则白名单形同
@@ -169,10 +185,11 @@ def mount(app, _auth, ctx) -> None:
             raise HTTPException(status_code=404, detail="backup_not_found")
         if ctx._verify_lock.locked():
             raise HTTPException(status_code=409, detail="verify_running")
-        async with ctx._verify_lock:
-            from agentcore.backup import verify_backup
-
-            result = await asyncio.to_thread(verify_backup, path)
+        try:
+            async with ctx._verify_lock:
+                result = await asyncio.to_thread(ctx._verify_backup_cached, path)
+        except ctx.BackupChangedError as e:
+            raise HTTPException(status_code=409, detail="backup_changed") from e
         from agentcore.diagnostics import record as _record
 
         _record("backup_verify", name=name, ok=bool(result.get("ok")))
@@ -191,6 +208,7 @@ def mount(app, _auth, ctx) -> None:
         path = ctx._find_backup(ctx._resolve_dir(cfg["dir"]), name)
         if path is None:
             raise HTTPException(status_code=404, detail="backup_not_found")
+        confirm_value = ctx._backup_confirmation_value(cfg, path)
         token = str(payload.get("confirm_token") or "")
         nonce = str(payload.get("confirm_nonce") or "")
         if not token or not nonce:
@@ -200,7 +218,7 @@ def mount(app, _auth, ctx) -> None:
                 {
                     "need_confirm": True,
                     "confirm_token": ctx._confirm_token(
-                        nonce, f"backup:download:{name}", name
+                        nonce, f"backup:download:{name}", confirm_value
                     ),
                     "confirm_nonce": nonce,
                     "expires_in": ctx._WRITE_WINDOW,
@@ -213,7 +231,7 @@ def mount(app, _auth, ctx) -> None:
             nonce,
             token,
             f"backup:download:{name}",
-            name,
+            confirm_value,
         )
         if err:
             raise HTTPException(status_code=400, detail=err)
@@ -221,19 +239,32 @@ def mount(app, _auth, ctx) -> None:
         path = ctx._find_backup(ctx._resolve_dir(cfg["dir"]), name)
         if path is None:
             raise HTTPException(status_code=404, detail="backup_not_found")
+        if ctx._backup_confirmation_value(cfg, path) != confirm_value:
+            raise HTTPException(status_code=409, detail="backup_changed")
+        file_identity = ctx._backup_file_identity(path)
+        config_identity = ctx._backup_config_identity(cfg)
         # 不再在本响应里回文件体：发一次性票据，由浏览器原生 GET 下载。
-        ticket = ctx._issue_download_ticket(name, ctx._client_ip(request))
+        ticket = ctx._issue_download_ticket(
+            name,
+            ctx._client_ip(request),
+            file_identity=file_identity,
+            config_identity=config_identity,
+        )
+        download_id = ctx._download_ticket_id(ticket)
+        cookie_name = ctx._download_cookie_name(download_id)
         resp = JSONResponse(
             {
                 "ok": True,
                 "name": name,
                 "bytes": path.stat().st_size,
-                "download_url": f"{ctx.PREFIX}/api/backup/download/file",
+                "download_url": (
+                    f"{ctx.PREFIX}/api/backup/download/file?download_id={download_id}"
+                ),
                 "expires_in": ctx._DOWNLOAD_TICKET_TTL,
             }
         )
         resp.set_cookie(
-            ctx._DOWNLOAD_COOKIE,
+            cookie_name,
             ticket,
             max_age=ctx._DOWNLOAD_TICKET_TTL,
             httponly=True,
@@ -260,19 +291,48 @@ def mount(app, _auth, ctx) -> None:
                 detail="source ip not allowed",
                 headers=no_store,
             )
-        ticket = request.cookies.get(ctx._DOWNLOAD_COOKIE) or ""
-        name = ctx._consume_download_ticket(ticket, ip) if ticket else None
-        if not name:
+        query_items = list(request.query_params.multi_items())
+        if len(query_items) != 1:
+            raise HTTPException(
+                status_code=422,
+                detail="invalid_download_id",
+                headers=no_store,
+            )
+        query_key, download_id = query_items[0]
+        if query_key != "download_id" or not ctx._valid_download_id(download_id):
+            raise HTTPException(
+                status_code=422,
+                detail="invalid_download_id",
+                headers=no_store,
+            )
+        cookie_name = ctx._download_cookie_name(download_id)
+        ticket = request.cookies.get(cookie_name) or ""
+        item = ctx._take_download_ticket(ticket, ip, download_id) if ticket else None
+        if not item:
             raise HTTPException(
                 status_code=403,
                 detail="download_ticket_invalid",
                 headers=no_store,
             )
-        path = ctx._find_backup(ctx._resolve_dir(ctx._backup_settings()["dir"]), name)
+        name = str(item.get("name") or "")
+        cfg = ctx._backup_settings()
+        if item.get("config_identity") != ctx._backup_config_identity(cfg):
+            raise HTTPException(
+                status_code=409,
+                detail="backup_changed",
+                headers=no_store,
+            )
+        path = ctx._find_backup(ctx._resolve_dir(cfg["dir"]), name)
         if path is None:
             raise HTTPException(
                 status_code=404,
                 detail="backup_not_found",
+                headers=no_store,
+            )
+        if item.get("file_identity") != ctx._backup_file_identity(path):
+            raise HTTPException(
+                status_code=409,
+                detail="backup_changed",
                 headers=no_store,
             )
         from agentcore.diagnostics import record as _record
@@ -291,7 +351,7 @@ def mount(app, _auth, ctx) -> None:
             filename=name,
             headers={"Cache-Control": "no-store"},
         )
-        resp.delete_cookie(ctx._DOWNLOAD_COOKIE, path=f"{ctx.PREFIX}/api/backup")
+        resp.delete_cookie(cookie_name, path=f"{ctx.PREFIX}/api/backup")
         return resp
 
     @app.get(f"{ctx.PREFIX}/api/settings", dependencies=[Depends(_auth)])
@@ -361,6 +421,9 @@ def mount(app, _auth, ctx) -> None:
     async def _personas() -> JSONResponse:
         pm = ctx._persona_manager()
         mem = ctx._memory_store()
+        if pm is not None:
+            pm.refresh()
+        effective_default = pm.default() if pm is not None else None
         items = []
         for p in pm.list() if pm is not None else []:
             try:
@@ -372,6 +435,11 @@ def mount(app, _auth, ctx) -> None:
                     "name": p.name,
                     "description": p.description,
                     "default": p.default,
+                    "effective_default": (
+                        effective_default is not None
+                        and effective_default.name == p.name
+                    ),
+                    "revision": persona_revision(p),
                     "mtime": mtime,
                 }
             )
@@ -401,6 +469,10 @@ def mount(app, _auth, ctx) -> None:
                 "personas": items,
                 "dir": str(pm.dir) if pm is not None else None,
                 "write_enabled": ctx._write_enabled(),
+                "effective_default_known": pm is not None,
+                "effective_default": (
+                    effective_default.name if effective_default is not None else None
+                ),
                 "group_personas": groups,
                 "known_groups": sorted(known),
             }
@@ -412,14 +484,21 @@ def mount(app, _auth, ctx) -> None:
     async def _persona_detail(name: str) -> JSONResponse:
         pm = ctx._persona_manager()
         # get 内部过 _NAME_RE：非法名（含路径字符）直接 None → 404，不碰盘
+        if pm is not None:
+            pm.refresh()
         p = pm.get(name) if pm is not None else None
         if p is None:
             raise HTTPException(status_code=404, detail="persona_not_found")
+        effective_default = pm.default() if pm is not None else None
         return JSONResponse(
             {
                 "name": p.name,
                 "description": p.description,
                 "default": p.default,
+                "effective_default": (
+                    effective_default is not None and effective_default.name == p.name
+                ),
+                "revision": persona_revision(p),
                 "body": p.body,
             }
         )

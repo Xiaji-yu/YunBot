@@ -123,6 +123,10 @@ def _from_dt(value) -> float | None:
     return None
 
 
+class ScheduleConflict(Exception):
+    """被替换的计划已变更或失效。"""
+
+
 def _schedule_row(r) -> dict:
     return {
         "id": str(r["id"]),
@@ -576,8 +580,12 @@ class BaseMemoryStore(ABC):
         next_run: float | None = None,
         action: str = "remind",
         params: dict | None = None,
+        replace_expected: dict | None = None,
     ) -> str:
         """登记一条计划任务（kind='once' 一次性 / 'cron' 周期），返回 id。
+
+        replace_expected 为 schedule_list 返回的原行快照；原子停用旧行并新建，
+        快照不匹配或已停用时抛 ScheduleConflict，不创建新行。
 
         action 区分两类任务：``remind``（定时提醒，message 即最终文案）与
         ``push``（定时内容推送，message 只是模板兜底，正文由 PushService 生成）。
@@ -1601,7 +1609,17 @@ class InMemoryMemoryStore(BaseMemoryStore):
         next_run: float | None = None,
         action: str = "remind",
         params: dict | None = None,
+        replace_expected: dict | None = None,
     ) -> str:
+        old = None
+        if replace_expected is not None:
+            old = self.schedules.get(str(replace_expected["id"]))
+            if (
+                not old
+                or not old["enabled"]
+                or self._schedule_of(old) != replace_expected
+            ):
+                raise ScheduleConflict
         sid = str(self._next_schedule_id)
         self._next_schedule_id += 1
         self.schedules[sid] = {
@@ -1619,6 +1637,9 @@ class InMemoryMemoryStore(BaseMemoryStore):
             "action": action or "remind",
             "params": dict(params or {}),
         }
+        # 校验、插入、停用之间无 await；构造新行失败也保留旧行。
+        if old is not None:
+            old["enabled"] = False
         return sid
 
     async def schedule_list(
@@ -2809,9 +2830,10 @@ class PgMemoryStore(BaseMemoryStore):
         next_run: float | None = None,
         action: str = "remind",
         params: dict | None = None,
+        replace_expected: dict | None = None,
     ) -> str:
-        async with self._pool.acquire() as conn:
-            sid = await conn.fetchval(
+        async def insert(conn):
+            return await conn.fetchval(
                 "INSERT INTO schedules(kind, cron, action, params, target, message, user_id, next_run, enabled) "
                 "VALUES($1,$2,$3,$4::jsonb,$5,$6,$7,$8,TRUE) RETURNING id",
                 kind,
@@ -2823,7 +2845,23 @@ class PgMemoryStore(BaseMemoryStore):
                 user_id,
                 _to_dt(next_run),
             )
-        return str(sid)
+
+        async with self._pool.acquire() as conn:
+            if replace_expected is None:
+                return str(await insert(conn))
+            async with conn.transaction():
+                sid = int(replace_expected["id"])
+                row = await conn.fetchrow(
+                    "SELECT id, kind, target, message, user_id, cron, next_run, enabled, created_at, action, params "
+                    "FROM schedules WHERE id=$1 AND enabled=TRUE FOR UPDATE",
+                    sid,
+                )
+                if row is None or _schedule_row(row) != replace_expected:
+                    raise ScheduleConflict
+                await conn.execute(
+                    "UPDATE schedules SET enabled=FALSE WHERE id=$1", sid
+                )
+                return str(await insert(conn))
 
     async def schedule_list(
         self, user_id: str | None = None, include_disabled: bool = False

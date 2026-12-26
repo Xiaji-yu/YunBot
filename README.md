@@ -32,6 +32,8 @@
 | [docs/features-mcp.md](docs/features-mcp.md) | 通用 MCP 客户端：HTTP/SSE/stdio、动态工具、资源/提示/补全、订阅、sampling/roots/elicitation、自然语言确认、Web 配置页 |
 | [docs/features-interaction.md](docs/features-interaction.md) | 人格系统与成长层、点歌/放歌、TTS 文字转语音、Web 总览与全部设置、本机概览（戳一戳） |
 | [docs/plan-tts.md](docs/plan-tts.md) | TTS 云 MVP 实施记录、配置/权限/验收与本地模型备选 |
+| [docs/plan-web-refactor.md](docs/plan-web-refactor.md) | Web 控制台重构计划：双线 beta、信息架构、React/Vite 工程化、交互组件与分阶段验收 |
+| [docs/web-api-contract.md](docs/web-api-contract.md) | 现有 `/agent-web/api/*` 契约盘点：鉴权、请求/响应、写面门禁与页面映射 |
 | [docs/operations.md](docs/operations.md) | 日志归档与耗时排查（`LLM step` / `skill done` / `[reply]` 三层耗时）、记录保全（归档 + 备份 + 恢复）、性能/内存基线 |
 | [docs/restore-drill.md](docs/restore-drill.md) | 恢复演练标准流程：非空备份预检、真实灌入隔离库、行数/向量/迁移自愈判据、证据模板、失败清场与 cadence |
 | [docs/deploy-nas.md](docs/deploy-nas.md) | NAS 容器部署实操版（DX4600 实测：端口规划、一条命令自举、绿联 Docker UI 兼容、反向 WS 切换、验收清单） |
@@ -245,6 +247,8 @@ B 步的 `os.execve` 只带启动时抓的出生环境快照，不会重读文�
 ## 配置速查
 
 全部配置项、默认值与语义见 [docs/configuration.md](docs/configuration.md)；`.env.example` 是**全量事实源**（每个键一行注释，含「值内出现 `#` 需加引号」的写法约定）。启动只需 [`.env.minimal.example`](.env.minimal.example) 里的 6 个核心键（LLM 三件套、`SUPERUSERS`、`ALLOWED_GROUPS`、协议端 token），其余都有默认值。
+
+> **Web 双线并行**：共用 `PORT`（默认 `8080`）。访问 `/` 会跳转到新版 `/agent-beta`；旧版仍可从 `/agent-web` 进入。两版共用 `/agent-web/api/*`。详见 [docs/plan-web-refactor.md](docs/plan-web-refactor.md) 与 [docs/web-api-contract.md](docs/web-api-contract.md)。
 
 > **Web 写面覆盖全部配置**（2026-12-11 起）：`/agent-web` 的「设置」页可编辑 `.env` 的 232 个键与 `config.yaml` 的 36 个标量。
 > secret 键只写不回显（设置页不返回旧值，审计只记键名/动作，不记值或掩码）；77 个危险键（自锁 web / ACL / 数据库 / 结构路径 / 数据保留期等）

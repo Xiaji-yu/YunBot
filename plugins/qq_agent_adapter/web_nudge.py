@@ -88,6 +88,7 @@ def _nudge_config_payload(cfg) -> dict:
 async def build_nudge() -> dict:
     """主动联系页数据：配置 + 每目标状态 + 热点候选池 + 待问事件。"""
     from agentcore.scheduler.nudge import load_nudge_config
+    from agentcore.scheduler.nudge_config import config_revision
 
     svc = _nudge_service()
     try:
@@ -100,6 +101,7 @@ async def build_nudge() -> dict:
     return {
         "available": svc is not None,
         "config": _nudge_config_payload(cfg),
+        "revision": config_revision(cfg),
         "targets": rows,
         "hotspot": svc.hotspot_status() if svc is not None else {},
         "events": events,

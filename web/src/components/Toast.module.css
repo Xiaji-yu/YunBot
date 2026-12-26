@@ -1,0 +1,63 @@
+.viewport {
+  position: fixed;
+  z-index: 100;
+  right: max(16px, env(safe-area-inset-right));
+  bottom: max(16px, env(safe-area-inset-bottom));
+  display: flex;
+  width: min(380px, calc(100vw - 32px));
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.toast {
+  display: grid;
+  min-height: 52px;
+  grid-template-columns: 8px minmax(0, 1fr) 44px;
+  align-items: center;
+  gap: 10px;
+  border: 1px solid var(--line);
+  border-left-width: 4px;
+  border-radius: var(--radius-sm);
+  padding: 4px 4px 4px 12px;
+  background: var(--paper-raised);
+  box-shadow: var(--shadow-panel);
+  color: var(--ink);
+  font-size: 14px;
+  pointer-events: auto;
+}
+
+.marker {
+  width: 8px;
+  height: 8px;
+  background: currentColor;
+}
+
+.success {
+  border-left-color: var(--success);
+  color: var(--success);
+}
+
+.error {
+  border-left-color: var(--danger);
+  color: var(--danger);
+}
+
+.info {
+  border-left-color: var(--info);
+  color: var(--info);
+}
+
+.close {
+  width: 44px;
+  height: 44px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 22px;
+  line-height: 1;
+}
+
+.close:hover {
+  color: var(--ink);
+}

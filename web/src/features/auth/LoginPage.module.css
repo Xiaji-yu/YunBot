@@ -1,0 +1,271 @@
+.page {
+  display: grid;
+  min-height: 100dvh;
+  grid-template-columns: minmax(0, 1.05fr) minmax(420px, 0.95fr);
+  background: var(--paper);
+  color: var(--ink);
+}
+
+.intro {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 48px;
+  overflow: hidden;
+  border-right: 1px solid var(--ink);
+  padding: clamp(24px, 4vw, 56px);
+  background-color: var(--paper-sunken);
+  background-image:
+    linear-gradient(var(--line-soft) 1px, transparent 1px),
+    linear-gradient(90deg, var(--line-soft) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+.intro::after {
+  position: absolute;
+  right: -80px;
+  bottom: 12%;
+  width: 260px;
+  height: 260px;
+  transform: rotate(45deg);
+  border: 1px solid var(--line);
+  content: "";
+  pointer-events: none;
+}
+
+.introTop,
+.introBody,
+.specs {
+  position: relative;
+  z-index: 1;
+}
+
+.introTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.betaBadge {
+  border: 1px solid var(--accent);
+  padding: 5px 9px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.introBody {
+  max-width: 620px;
+}
+
+.kicker {
+  margin-bottom: 16px;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+}
+
+.intro h1 {
+  margin: 0;
+  font-size: clamp(36px, 5vw, 64px);
+  font-weight: 650;
+  letter-spacing: -0.045em;
+  line-height: 1.08;
+}
+
+.lede {
+  max-width: 540px;
+  margin: 24px 0 0;
+  color: var(--ink-soft);
+  font-size: 16px;
+  line-height: 1.8;
+}
+
+.specs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 0;
+  border-top: 1px solid var(--line);
+}
+
+.specs div {
+  min-width: 0;
+  border-right: 1px solid var(--line);
+  padding: 16px 16px 0 0;
+}
+
+.specs div + div {
+  padding-left: 16px;
+}
+
+.specs div:last-child {
+  border-right: 0;
+}
+
+.specs dt {
+  color: var(--muted);
+  font-size: 11px;
+  letter-spacing: 0.1em;
+}
+
+.specs dd {
+  margin: 6px 0 0;
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+
+.formPanel {
+  display: grid;
+  min-width: 0;
+  place-items: center;
+  padding: clamp(24px, 5vw, 72px);
+}
+
+.formWrap {
+  width: min(100%, 420px);
+}
+
+.formHeading {
+  margin-bottom: 28px;
+}
+
+.formHeading h2 {
+  margin: 8px 0 10px;
+  font-size: clamp(26px, 3vw, 34px);
+  letter-spacing: -0.03em;
+}
+
+.formHeading p {
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.6;
+}
+
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  margin-top: 24px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.field input {
+  width: 100%;
+  min-height: 48px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  background: var(--paper-raised);
+  color: var(--ink);
+  font: inherit;
+  font-weight: 400;
+}
+
+.field input:focus-visible {
+  border-color: var(--focus);
+  outline: 2px solid color-mix(in srgb, var(--focus) 30%, transparent);
+  outline-offset: 1px;
+}
+
+.field small {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.5;
+}
+
+.labelRow {
+  display: flex;
+  min-height: 44px;
+  align-items: center;
+  gap: 8px;
+}
+
+.labelRow em {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12px;
+  font-style: normal;
+  font-weight: 400;
+}
+
+.help {
+  display: grid;
+  width: 44px;
+  height: 44px;
+  flex: 0 0 44px;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.help:hover {
+  background: var(--paper-sunken);
+  color: var(--ink);
+}
+
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 28px;
+  border-top: 1px solid var(--line-soft);
+  padding-top: 18px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.footer a {
+  color: var(--accent);
+  font-weight: 650;
+}
+
+@media (max-width: 900px) {
+  .page {
+    grid-template-columns: 1fr;
+  }
+
+  .intro {
+    min-height: 280px;
+    border-right: 0;
+    border-bottom: 1px solid var(--ink);
+    padding: 24px;
+  }
+
+  .introBody {
+    margin: 24px 0;
+  }
+
+  .intro h1 {
+    font-size: clamp(32px, 8vw, 48px);
+  }
+
+  .lede {
+    margin-top: 16px;
+    font-size: 14px;
+  }
+
+  .specs {
+    display: none;
+  }
+
+  .formPanel {
+    padding: 32px 24px calc(40px + env(safe-area-inset-bottom));
+  }
+}

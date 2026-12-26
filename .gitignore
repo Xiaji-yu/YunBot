@@ -44,6 +44,7 @@ config/agent.env
 
 # Logs
 logs/
+!/web/src/features/logs/
 *.log
 npm-debug.log*
 yarn-debug.log*
@@ -56,9 +57,11 @@ yarn-error.log*
 htmlcov/
 .tox/
 
-# Node (if any scripts added later)
+# Node / Web beta
 node_modules/
-package-lock.json
+web/dist/
+web/playwright-report/
+web/test-results/
 yarn.lock
 
 # Database volumes / local data

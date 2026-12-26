@@ -1,0 +1,62 @@
+.header {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  border-bottom: 1px solid var(--ink);
+  padding-bottom: 12px;
+}
+
+.header::after {
+  position: absolute;
+  bottom: -1px;
+  left: 0;
+  width: min(180px, 36%);
+  height: 2px;
+  transform-origin: left center;
+  background: var(--accent);
+  content: "";
+  animation: header-line 0.42s var(--ease) both;
+}
+
+@keyframes header-line {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+.copy {
+  min-width: 0;
+}
+
+.copy h1 {
+  margin: 3px 0 4px;
+  font-size: clamp(22px, 2.6vw, 30px);
+  letter-spacing: -0.035em;
+  line-height: 1.15;
+}
+
+.copy p {
+  max-width: 780px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+@media (max-width: 720px) {
+  .header {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 16px;
+  }
+}

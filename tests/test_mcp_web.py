@@ -66,8 +66,27 @@ def _client(app):
     )
 
 
+def _expected_state(client, server_id):
+    response = client.get(f"{web.PREFIX}/api/settings")
+    assert response.status_code == 200, response.text
+    server = next(
+        (item for item in response.json()["mcp"]["servers"] if item["id"] == server_id),
+        None,
+    )
+    return {
+        "expected_exists": server is not None,
+        "expected_rev": server["revision"] if server else None,
+    }
+
+
+def _with_expected(client, payload):
+    server_id = payload.get("id") or payload.get("server", {}).get("id", "")
+    return {**payload, **_expected_state(client, server_id)}
+
+
 def _save_confirmed(client, payload):
     url = f"{web.PREFIX}/api/settings/mcp/servers"
+    payload = _with_expected(client, payload)
     first = client.post(url, json=payload)
     assert first.status_code == 200, first.text
     preview = first.json()
@@ -118,6 +137,9 @@ def test_settings_mcp_redacts_secrets(monkeypatch, tmp_path):
     server = response.json()["mcp"]["servers"][0]
     assert server["token_set"] is True
     assert server["endpoint"] == "https://example.com/mcp"
+    assert len(server["revision"]) == 64
+    again = client.get(f"{web.PREFIX}/api/settings")
+    assert again.json()["mcp"]["servers"][0]["revision"] == server["revision"]
     assert "top-secret" not in response.text
     assert "header-secret" not in response.text
 
@@ -164,7 +186,7 @@ def test_mcp_save_edit_delete_confirm_backup_and_audit(monkeypatch, tmp_path):
     changed_endpoint["url"] = "https://other.example/mcp"
     rejected = client.post(
         f"{web.PREFIX}/api/settings/mcp/servers",
-        json={"action": "save", "server": changed_endpoint},
+        json=_with_expected(client, {"action": "save", "server": changed_endpoint}),
     )
     assert rejected.status_code == 409
 
@@ -223,14 +245,17 @@ def test_mcp_test_requires_confirmation_before_probe_and_audits(monkeypatch):
     app = _mount(monkeypatch, write=True)
     client = _client(app)
     url = f"{web.PREFIX}/api/settings/mcp/servers"
-    payload = {
-        "action": "test",
-        "server": {
-            "id": "blog",
-            "transport": "http",
-            "url": "https://example.com/mcp",
+    payload = _with_expected(
+        client,
+        {
+            "action": "test",
+            "server": {
+                "id": "blog",
+                "transport": "http",
+                "url": "https://example.com/mcp",
+            },
         },
-    }
+    )
     first = client.post(url, json=payload)
     assert first.status_code == 200
     assert first.json()["need_confirm"] is True
@@ -298,12 +323,18 @@ def test_mcp_endpoint_change_rejects_empty_or_cleared_credentials(monkeypatch, c
         "url": "https://other.example/mcp",
         **clear,
     }
-    rejected = client.post(url, json={"action": "test", "server": changed})
+    rejected = client.post(
+        url, json=_with_expected(client, {"action": "test", "server": changed})
+    )
     assert rejected.status_code == 409
     assert "old-secret-value" not in rejected.text
     assert probes == []
     assert (
-        client.post(url, json={"action": "save", "server": changed}).status_code == 409
+        client.post(
+            url,
+            json=_with_expected(client, {"action": "save", "server": changed}),
+        ).status_code
+        == 409
     )
 
 
@@ -330,7 +361,9 @@ def test_mcp_endpoint_change_rejects_empty_authorization_header(monkeypatch):
         "url": "https://other.example/mcp",
         "headers": {"aUtHoRiZaTiOn": ""},
     }
-    rejected = client.post(url, json={"action": "test", "server": changed})
+    rejected = client.post(
+        url, json=_with_expected(client, {"action": "test", "server": changed})
+    )
     assert rejected.status_code == 409
     assert probes == []
 
@@ -364,16 +397,20 @@ def test_mcp_endpoint_change_accepts_new_non_authorization_credential(
         "headers": {header: "new-header-value"},
     }
     assert (
-        client.post(url, json={"action": "save", "server": changed}).status_code == 200
+        client.post(
+            url,
+            json=_with_expected(client, {"action": "save", "server": changed}),
+        ).status_code
+        == 200
     )
-    first = client.post(url, json={"action": "test", "server": changed})
+    payload = _with_expected(client, {"action": "test", "server": changed})
+    first = client.post(url, json=payload)
     assert first.status_code == 200 and first.json()["need_confirm"] is True
     assert probes == []
     confirmed = client.post(
         url,
         json={
-            "server": changed,
-            "action": "test",
+            **payload,
             "confirm_token": first.json()["confirm_token"],
             "confirm_nonce": first.json()["confirm_nonce"],
         },
@@ -389,20 +426,18 @@ def test_mcp_stdio_test_default_denied_and_opt_in_confirmed(monkeypatch):
     client = _client(app)
     url = f"{web.PREFIX}/api/settings/mcp/servers"
     server = {"id": "local", "transport": "stdio", "command": "no-such-command"}
-    denied = client.post(url, json={"action": "test", "server": server})
+    payload = _with_expected(client, {"action": "test", "server": server})
+    denied = client.post(url, json=payload)
     assert denied.status_code == 403
     assert probes == []
-    first = client.post(
-        url, json={"action": "test", "server": server, "allow_stdio_test": True}
-    )
+    payload["allow_stdio_test"] = True
+    first = client.post(url, json=payload)
     assert first.status_code == 200 and first.json()["need_confirm"] is True
     assert probes == []
     confirmed = client.post(
         url,
         json={
-            "server": server,
-            "action": "test",
-            "allow_stdio_test": True,
+            **payload,
             "confirm_token": first.json()["confirm_token"],
             "confirm_nonce": first.json()["confirm_nonce"],
         },
@@ -418,6 +453,8 @@ def test_mcp_save_rejects_stale_confirmation_after_concurrent_write(monkeypatch)
     url = f"{web.PREFIX}/api/settings/mcp/servers"
     first_payload = {
         "action": "save",
+        "expected_exists": False,
+        "expected_rev": None,
         "server": {
             "id": "a",
             "transport": "http",
@@ -448,6 +485,251 @@ def test_mcp_save_rejects_stale_confirmation_after_concurrent_write(monkeypatch)
     )
     assert stale.status_code == 409
     assert [s.name for s in load_config().servers] == ["fresh name"]
+
+
+def test_mcp_save_rejects_stale_revision_before_confirm(monkeypatch):
+    app = _mount(monkeypatch, write=True)
+    client = _client(app)
+    url = f"{web.PREFIX}/api/settings/mcp/servers"
+    server = {"id": "a", "url": "https://a.example/mcp", "name": "old"}
+    _save_confirmed(client, {"action": "save", "server": server})
+    stale = _with_expected(
+        client,
+        {"action": "save", "server": {**server, "name": "stale edit"}},
+    )
+    server["name"] = "fresh"
+    _save_confirmed(client, {"action": "save", "server": server})
+    rejected = client.post(url, json=stale)
+    assert rejected.status_code == 409
+    assert rejected.json()["detail"] == "mcp_stale_revision"
+    assert load_config().by_id("a").name == "fresh"
+
+
+@pytest.mark.parametrize("action", ["save", "delete", "test"])
+def test_mcp_expected_exists_mismatch_is_rejected(monkeypatch, action):
+    probes = _fake_probe(monkeypatch)
+    app = _mount(monkeypatch, write=True)
+    client = _client(app)
+    url = f"{web.PREFIX}/api/settings/mcp/servers"
+    server = {"id": "a", "url": "https://a.example/mcp"}
+    _save_confirmed(client, {"action": "save", "server": server})
+    payload = {"action": action, "expected_exists": False, "expected_rev": None}
+    if action == "save":
+        payload["server"] = server
+    else:
+        payload["id"] = "a"
+    rejected = client.post(url, json=payload)
+    assert rejected.status_code == 409
+    assert rejected.json()["detail"] == "mcp_expected_state_mismatch"
+    assert probes == []
+    assert load_config().by_id("a") is not None
+
+
+def test_mcp_create_cannot_claim_an_existing_revision(monkeypatch):
+    app = _mount(monkeypatch, write=True)
+    client = _client(app)
+    url = f"{web.PREFIX}/api/settings/mcp/servers"
+    _save_confirmed(
+        client,
+        {"action": "save", "server": {"id": "a", "url": "https://a.example/mcp"}},
+    )
+    expected = _expected_state(client, "a")
+    rejected = client.post(
+        url,
+        json={
+            "action": "save",
+            "expected_exists": True,
+            "expected_rev": expected["expected_rev"],
+            "server": {"id": "b", "url": "https://b.example/mcp", "name": "create"},
+        },
+    )
+    assert rejected.status_code == 409
+    assert rejected.json()["detail"] == "mcp_expected_state_mismatch"
+    assert load_config().by_id("a").name == "a"
+    assert load_config().by_id("b") is None
+
+
+@pytest.mark.parametrize("action", ["delete", "test"])
+def test_mcp_delete_and_test_reject_change_after_confirm(monkeypatch, action):
+    probes = _fake_probe(monkeypatch)
+    app = _mount(monkeypatch, write=True)
+    client = _client(app)
+    url = f"{web.PREFIX}/api/settings/mcp/servers"
+    server = {"id": "a", "url": "https://a.example/mcp", "name": "before"}
+    _save_confirmed(client, {"action": "save", "server": server})
+    payload = _with_expected(client, {"action": action, "id": "a"})
+    first = client.post(url, json=payload)
+    assert first.status_code == 200 and first.json()["need_confirm"] is True
+    server["name"] = "after"
+    _save_confirmed(client, {"action": "save", "server": server})
+    rejected = client.post(
+        url,
+        json={
+            **payload,
+            "confirm_token": first.json()["confirm_token"],
+            "confirm_nonce": first.json()["confirm_nonce"],
+        },
+    )
+    assert rejected.status_code == 409
+    assert rejected.json()["detail"] == "mcp_stale_revision"
+    assert load_config().by_id("a").name == "after"
+    assert probes == []
+
+
+def test_mcp_full_snapshot_can_toggle_enabled_with_revision(monkeypatch):
+    app = _mount(monkeypatch, write=True)
+    client = _client(app)
+    server = {"id": "a", "url": "https://a.example/mcp", "enabled": True}
+    _save_confirmed(client, {"action": "save", "server": server})
+    _save_confirmed(
+        client,
+        {"action": "save", "server": {**server, "enabled": False}},
+    )
+    assert load_config().by_id("a").enabled is False
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        {"token": "new-token"},
+        {"headers": {"Authorization": "new-header"}},
+    ],
+)
+def test_mcp_endpoint_change_requires_each_secret_channel(monkeypatch, replacement):
+    app = _mount(monkeypatch, write=True)
+    client = _client(app)
+    url = f"{web.PREFIX}/api/settings/mcp/servers"
+    _save_confirmed(
+        client,
+        {
+            "action": "save",
+            "server": {
+                "id": "blog",
+                "url": "https://example.com/mcp",
+                "token": "old-token",
+                "headers": {"Authorization": "old-header"},
+            },
+        },
+    )
+    changed = {
+        "id": "blog",
+        "url": "https://other.example/mcp",
+        **replacement,
+    }
+    for action in ("save", "test"):
+        rejected = client.post(
+            url,
+            json=_with_expected(client, {"action": action, "server": changed}),
+        )
+        assert rejected.status_code == 409
+        assert rejected.json()["detail"] == (
+            "mcp_credentials_required_for_endpoint_change"
+        )
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        {"token": "new-token", "clear_headers": True},
+        {"headers": {"Authorization": "new-header"}, "clear_token": True},
+        {"token": "new-token", "headers": {"Authorization": "new-header"}},
+        {"clear_token": True, "clear_headers": True},
+    ],
+)
+def test_mcp_endpoint_change_accepts_per_channel_replacement(monkeypatch, replacement):
+    app = _mount(monkeypatch, write=True)
+    client = _client(app)
+    _save_confirmed(
+        client,
+        {
+            "action": "save",
+            "server": {
+                "id": "blog",
+                "url": "https://example.com/mcp",
+                "token": "old-token",
+                "headers": {"Authorization": "old-header"},
+            },
+        },
+    )
+    server = {"id": "blog", "url": "https://other.example/mcp"}
+    clear = {}
+    for key, value in replacement.items():
+        if key in {"token", "headers", "env"}:
+            server[key] = value
+        else:
+            clear[key] = value
+    _save_confirmed(client, {"action": "save", "server": server, **clear})
+    saved = load_config().by_id("blog")
+    assert saved.token == replacement.get("token", "")
+    assert saved.headers == replacement.get("headers", {})
+
+
+def test_mcp_endpoint_change_rejects_partial_sensitive_header_replacement(monkeypatch):
+    app = _mount(monkeypatch, write=True)
+    client = _client(app)
+    url = f"{web.PREFIX}/api/settings/mcp/servers"
+    _save_confirmed(
+        client,
+        {
+            "action": "save",
+            "server": {
+                "id": "blog",
+                "url": "https://example.com/mcp",
+                "headers": {
+                    "Authorization": "old-auth",
+                    "X-API-Key": "old-api-key",
+                },
+            },
+        },
+    )
+    changed = {
+        "id": "blog",
+        "url": "https://other.example/mcp",
+        "headers": {"Authorization": "new-auth"},
+    }
+    rejected = client.post(
+        url, json=_with_expected(client, {"action": "save", "server": changed})
+    )
+    assert rejected.status_code == 409
+    assert load_config().by_id("blog").headers["X-API-Key"] == "old-api-key"
+
+
+def test_mcp_endpoint_change_checks_existing_env_channel(monkeypatch):
+    probes = _fake_probe(monkeypatch)
+    app = _mount(monkeypatch, write=True)
+    client = _client(app)
+    url = f"{web.PREFIX}/api/settings/mcp/servers"
+    _save_confirmed(
+        client,
+        {
+            "action": "save",
+            "server": {
+                "id": "local",
+                "transport": "stdio",
+                "command": "no-such-command",
+                "env": {"MCP_TOKEN": "old-env-secret"},
+            },
+        },
+    )
+    changed = {
+        "id": "local",
+        "transport": "http",
+        "url": "https://other.example/mcp",
+        "token": "new-token",
+    }
+    rejected = client.post(
+        url, json=_with_expected(client, {"action": "test", "server": changed})
+    )
+    assert rejected.status_code == 409
+    assert probes == []
+    accepted = client.post(
+        url,
+        json=_with_expected(
+            client,
+            {"action": "test", "server": changed, "clear_env": True},
+        ),
+    )
+    assert accepted.status_code == 200 and accepted.json()["need_confirm"] is True
 
 
 def test_mcp_backup_names_are_unique(monkeypatch, tmp_path):
@@ -502,18 +784,16 @@ if __name__ == "__main__":
     app = _mount(monkeypatch, write=True)
     client = _client(app)
     url = f"{web.PREFIX}/api/settings/mcp/servers"
-    denied = client.post(url, json={"action": "test", "id": "local"})
+    payload = _with_expected(client, {"action": "test", "id": "local"})
+    denied = client.post(url, json=payload)
     assert denied.status_code == 403
-    first = client.post(
-        url, json={"action": "test", "id": "local", "allow_stdio_test": True}
-    )
+    payload["allow_stdio_test"] = True
+    first = client.post(url, json=payload)
     assert first.status_code == 200 and first.json()["need_confirm"] is True
     response = client.post(
         url,
         json={
-            "action": "test",
-            "id": "local",
-            "allow_stdio_test": True,
+            **payload,
             "confirm_token": first.json()["confirm_token"],
             "confirm_nonce": first.json()["confirm_nonce"],
         },

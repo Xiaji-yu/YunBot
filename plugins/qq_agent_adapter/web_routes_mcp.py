@@ -78,16 +78,9 @@ def mount(app, _auth, ctx) -> None:
             validate_server,
         )
 
-        def _new_credentials(raw: dict) -> bool:
-            if isinstance(raw.get("token"), str) and raw["token"].strip():
-                return True
-            headers = raw.get("headers")
-            return isinstance(headers, dict) and any(
-                _is_sensitive_header(key) and isinstance(value, str) and value.strip()
-                for key, value in headers.items()
-            )
-
-        def _ensure_endpoint_credentials(raw: dict, existing, merged: dict) -> None:
+        def _ensure_endpoint_credentials(
+            raw: dict, existing, merged: dict, payload: dict
+        ) -> None:
             if existing is None:
                 return
             transport = str(merged.get("transport") or existing.transport)
@@ -96,18 +89,55 @@ def mount(app, _auth, ctx) -> None:
             ).strip()
             if transport not in {"http", "sse"} or endpoint == existing.url:
                 return
-            has_credentials = bool(str(existing.token or "").strip()) or any(
-                _is_sensitive_header(key) and str(value or "").strip()
+
+            def supplied_value(container: dict, key: str) -> str:
+                value = container.get(key)
+                return value.strip() if isinstance(value, str) else ""
+
+            # 逐通道 fail-closed：任一类旧 secret 都必须被该类的新值或显式
+            # clear_* 替换，不能用另一类的新 secret 掩护旧值去新端点。
+            if str(existing.token or "").strip():
+                if payload.get("clear_token") is not True and not supplied_value(
+                    raw, "token"
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="mcp_credentials_required_for_endpoint_change",
+                    )
+            sensitive_headers = {
+                key
                 for key, value in existing.headers.items()
-            )
-            # 空 Authorization / clear_token / clear_headers 都不是新凭据，
-            # 绝不能让旧 secret 跟到新端点。
-            explicit = _new_credentials(raw)
-            if has_credentials and not explicit:
-                raise HTTPException(
-                    status_code=409,
-                    detail="mcp_credentials_required_for_endpoint_change",
+                if _is_sensitive_header(key) and str(value or "").strip()
+            }
+            if sensitive_headers and payload.get("clear_headers") is not True:
+                headers = raw.get("headers")
+                supplied = (
+                    {str(key).lower(): value for key, value in headers.items()}
+                    if isinstance(headers, dict)
+                    else {}
                 )
+                if any(
+                    not (
+                        isinstance(supplied.get(key.lower()), str)
+                        and supplied[key.lower()].strip()
+                    )
+                    for key in sensitive_headers
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="mcp_credentials_required_for_endpoint_change",
+                    )
+            secret_env = {
+                key for key, value in existing.env.items() if str(value or "").strip()
+            }
+            if secret_env and payload.get("clear_env") is not True:
+                env = raw.get("env")
+                supplied = env if isinstance(env, dict) else {}
+                if any(not supplied_value(supplied, key) for key in secret_env):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="mcp_credentials_required_for_endpoint_change",
+                    )
 
         def _merge_secrets(raw: dict, existing) -> dict:
             merged = dict(raw)
@@ -115,8 +145,10 @@ def mount(app, _auth, ctx) -> None:
                 return merged
             token = merged.get("token")
             if token is None or (isinstance(token, str) and not token.strip()):
-                merged["token"] = "" if payload.get("clear_token") else existing.token
-            if payload.get("clear_headers"):
+                merged["token"] = (
+                    "" if payload.get("clear_token") is True else existing.token
+                )
+            if payload.get("clear_headers") is True:
                 merged["headers"] = {}
             elif "headers" not in merged:
                 merged["headers"] = dict(existing.headers)
@@ -127,7 +159,7 @@ def mount(app, _auth, ctx) -> None:
                     if value == "" and str(key).lower() in old_headers:
                         headers[key] = old_headers[str(key).lower()]
                 merged["headers"] = headers
-            if payload.get("clear_env"):
+            if payload.get("clear_env") is True:
                 merged["env"] = {}
             elif "env" not in merged:
                 merged["env"] = dict(existing.env)
@@ -160,17 +192,42 @@ def mount(app, _auth, ctx) -> None:
             if not isinstance(raw, dict):
                 raise HTTPException(status_code=422, detail="server_required")
             merged = _merge_secrets(raw, existing)
-            _ensure_endpoint_credentials(raw, existing, merged)
+            _ensure_endpoint_credentials(raw, existing, merged, payload)
             try:
                 return validate_server(merged)
             except MCPConfigError as e:
                 raise HTTPException(status_code=422, detail=str(e)) from e
 
-        def _config_fingerprint(server) -> str:
-            """内存中的完整配置指纹，只用于并发冲突比较，绝不写入响应/审计。"""
-            if server is None:
-                return ""
-            return json.dumps(server.to_dict(), sort_keys=True, ensure_ascii=False)
+        def _check_expected(payload: dict, existing) -> tuple[bool, str | None]:
+            """校验调用方基于的服务器快照，并返回确认绑定值。"""
+            if "expected_exists" not in payload or not isinstance(
+                payload["expected_exists"], bool
+            ):
+                raise HTTPException(
+                    status_code=422, detail="mcp_expected_exists_required"
+                )
+            if "expected_rev" not in payload:
+                raise HTTPException(status_code=422, detail="mcp_expected_rev_required")
+            expected_exists = payload["expected_exists"]
+            expected_rev = payload["expected_rev"]
+            if expected_exists:
+                if not isinstance(expected_rev, str) or not re.fullmatch(
+                    r"[0-9a-f]{64}", expected_rev
+                ):
+                    raise HTTPException(
+                        status_code=422, detail="mcp_expected_rev_invalid"
+                    )
+            elif expected_rev is not None:
+                raise HTTPException(
+                    status_code=422, detail="mcp_expected_rev_must_be_null"
+                )
+            if expected_exists != (existing is not None):
+                raise HTTPException(
+                    status_code=409, detail="mcp_expected_state_mismatch"
+                )
+            if expected_exists and expected_rev != existing.revision():
+                raise HTTPException(status_code=409, detail="mcp_stale_revision")
+            return expected_exists, expected_rev
 
         def _audit(key, preview, mode, nonce):
             from agentcore.diagnostics import record as _record
@@ -191,13 +248,18 @@ def mount(app, _auth, ctx) -> None:
             except MCPConfigError as e:
                 raise HTTPException(status_code=500, detail="mcp_config_invalid") from e
 
-            base_existing = None
             if action == "delete":
                 sid = str(payload.get("id") or "")
-                if cfg.by_id(sid) is None:
+                existing = cfg.by_id(sid)
+                expected_exists, expected_rev = _check_expected(payload, existing)
+                if existing is None:
                     raise HTTPException(status_code=404, detail="mcp_server_not_found")
                 server = None
-                value_text = f"delete:{sid}"
+                state_text = json.dumps(
+                    {"expected_exists": expected_exists, "expected_rev": expected_rev},
+                    sort_keys=True,
+                )
+                value_text = f"{state_text}|delete:{sid}"
                 confirm_key = "mcp:delete"
                 preview = {"id": sid}
             else:
@@ -205,6 +267,9 @@ def mount(app, _auth, ctx) -> None:
                 if not isinstance(raw, dict):
                     if action == "test":
                         existing = cfg.by_id(str(payload.get("id") or ""))
+                        expected_exists, expected_rev = _check_expected(
+                            payload, existing
+                        )
                         if existing is None:
                             raise HTTPException(
                                 status_code=404, detail="mcp_server_not_found"
@@ -214,9 +279,13 @@ def mount(app, _auth, ctx) -> None:
                         raise HTTPException(status_code=422, detail="server_required")
                 else:
                     existing = cfg.by_id(str(raw.get("id") or "").strip().lower())
-                    base_existing = existing
+                    expected_exists, expected_rev = _check_expected(payload, existing)
                     server = _prepare(raw, existing)
-                value_text = _confirm_value(server)
+                state_text = json.dumps(
+                    {"expected_exists": expected_exists, "expected_rev": expected_rev},
+                    sort_keys=True,
+                )
+                value_text = f"{state_text}|{_confirm_value(server)}"
                 confirm_key = f"mcp:{action}:{server.id}"
                 preview = server.admin_view()
                 if action == "test" and server.transport == "stdio":
@@ -230,16 +299,6 @@ def mount(app, _auth, ctx) -> None:
             nonce = str(payload.get("confirm_nonce") or "")
             if not token or not nonce:
                 nonce = secrets.token_hex(8)
-                now = int(time.time())
-                if action == "save":
-                    ctx._confirm_bases[nonce] = (
-                        now,
-                        _config_fingerprint(base_existing),
-                    )
-                for stale in [
-                    n for n, (t, _v) in ctx._confirm_bases.items() if t < now - 600
-                ]:
-                    del ctx._confirm_bases[stale]
                 return JSONResponse(
                     {
                         "need_confirm": True,
@@ -252,18 +311,9 @@ def mount(app, _auth, ctx) -> None:
                         "preview": preview,
                     }
                 )
-            err = None
-            if action == "save":
-                base = ctx._confirm_bases.get(nonce)
-                if base is not None and base[1] != _config_fingerprint(base_existing):
-                    ctx._confirm_bases.pop(nonce, None)
-                    err = "mcp_config_changed_since_confirm"
-            if err is None:
-                err = ctx._consume_confirm(nonce, token, confirm_key, value_text)
+            err = ctx._consume_confirm(nonce, token, confirm_key, value_text)
             if err:
-                status = 409 if err == "mcp_config_changed_since_confirm" else 400
-                raise HTTPException(status_code=status, detail=err)
-            ctx._confirm_bases.pop(nonce, None)
+                raise HTTPException(status_code=400, detail=err)
 
             if action == "test":
                 if (
@@ -307,17 +357,14 @@ def mount(app, _auth, ctx) -> None:
                 raise HTTPException(status_code=500, detail="mcp_config_invalid") from e
             if action == "save":
                 current_existing = cfg.by_id(server.id)
-                if _config_fingerprint(current_existing) != _config_fingerprint(
-                    base_existing
-                ):
-                    raise HTTPException(
-                        status_code=409, detail="mcp_config_changed_since_confirm"
-                    )
+                _check_expected(payload, current_existing)
                 server = _prepare(payload["server"], current_existing)
-                if _confirm_value(server) != value_text:
+                if f"{state_text}|{_confirm_value(server)}" != value_text:
                     raise HTTPException(
                         status_code=409, detail="mcp_config_changed_since_confirm"
                     )
+            else:
+                _check_expected(payload, cfg.by_id(sid))
             path = config_path()
             backup = None
             try:

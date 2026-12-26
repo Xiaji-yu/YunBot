@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import time
 
 from plugins.qq_agent_adapter.web_common import (
     Depends,
@@ -47,6 +48,62 @@ def mount(app, _auth, ctx) -> None:
         # challenge 绑定**规范化后**的完整字段：确认框看到的值 = 实际落盘值
         return json.dumps(item, ensure_ascii=False, sort_keys=True, default=str)
 
+    def _remember_revision(nonce: str, revision: str) -> None:
+        now = int(time.time())
+        ctx._confirm_bases[nonce] = (now, revision)
+        for stale in [
+            n for n, (at, _value) in ctx._confirm_bases.items() if at < now - 600
+        ]:
+            del ctx._confirm_bases[stale]
+
+    def _take_revision(nonce: str, token: str, key: str, bound: str) -> str:
+        base = ctx._confirm_bases.pop(nonce, None)
+        if base is None:
+            # 兼容旧错误码：无 challenge/篡改/重放仍返回原来的 400。有效令牌
+            # 但版本记忆丢失（例如进程重启）时 fail-closed，不允许绕过版本校验。
+            err = ctx._consume_confirm(nonce, token, key, bound)
+            if err:
+                raise HTTPException(status_code=400, detail=err)
+            raise HTTPException(status_code=409, detail="stale_revision")
+        return base[1]
+
+    def _check_revision_field(raw: dict, revision: str) -> None:
+        sources = [raw]
+        if isinstance(raw.get("payload"), dict):
+            sources.append(raw["payload"])
+        for source in sources:
+            supplied = source.get("revision", source.get("base_revision"))
+            if supplied is not None and str(supplied) != revision:
+                raise HTTPException(status_code=409, detail="stale_revision")
+
+    async def _current_revision(kind: str, job_id: str) -> str:
+        if kind == "agent_turn":
+            hit = ctx.cron_web.find_agent_turn(job_id)
+            return hit.revision() if hit is not None else ""
+        if kind == "reminder":
+            store = _store()
+            if store is None:
+                return "unavailable"
+            hit = await ctx.cron_web.find_reminder(store, job_id)
+            return ctx.cron_web.reminder_revision(hit) if hit is not None else ""
+        raise HTTPException(status_code=422, detail="任务类型不合法")
+
+    def _action_bound(
+        action: str, kind: str, job_id: str, enabled: bool, revision: str
+    ) -> str:
+        return json.dumps(
+            {
+                "action": action,
+                "kind": kind,
+                "id": job_id,
+                "enabled": enabled,
+                "revision": revision,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+
     @app.get(f"{ctx.PREFIX}/api/cron", dependencies=[Depends(_auth)])
     async def _cron_list() -> JSONResponse:
         try:
@@ -57,6 +114,26 @@ def mount(app, _auth, ctx) -> None:
         data["default_owner"] = su[0] if su else ""
         data["superusers"] = su
         return JSONResponse(data)
+
+    @app.get(
+        f"{ctx.PREFIX}/api/cron/detail/{{kind}}/{{job_id}}",
+        dependencies=[Depends(_auth)],
+    )
+    async def _cron_detail(kind: str, job_id: str) -> JSONResponse:
+        if kind not in {"agent_turn", "reminder"}:
+            raise HTTPException(status_code=422, detail="任务类型不合法")
+        try:
+            if kind == "agent_turn":
+                detail = ctx.cron_web.agent_turn_detail(job_id)
+            else:
+                store = _store()
+                if store is None:
+                    raise HTTPException(status_code=409, detail="提醒存储不可用")
+                detail = await ctx.cron_web.reminder_detail(store, job_id)
+        except ctx.cron_web.CronWebError as e:
+            status = 404 if str(e) in {"job_not_found", "reminder_not_found"} else 500
+            raise HTTPException(status_code=status, detail=str(e)) from e
+        return JSONResponse(detail)
 
     @app.post(f"{ctx.PREFIX}/api/cron/preview", dependencies=[Depends(_auth)])
     async def _cron_preview(request: Request) -> JSONResponse:
@@ -76,19 +153,21 @@ def mount(app, _auth, ctx) -> None:
                 )
             if not jid:
                 raise HTTPException(status_code=422, detail="missing_id")
-            bound = json.dumps(
-                {"action": action, "kind": kind, "id": jid, "enabled": enabled},
-                ensure_ascii=False,
-                sort_keys=True,
-                default=str,
-            )
+            revision = await _current_revision(kind, jid)
+            if not revision:
+                raise HTTPException(status_code=404, detail="job_not_found")
+            if revision == "unavailable":
+                raise HTTPException(status_code=409, detail="提醒存储不可用")
+            bound = _action_bound(action, kind, jid, enabled, revision)
             nonce = secrets.token_hex(8)
+            _remember_revision(nonce, revision)
             return JSONResponse(
                 {
                     "need_confirm": True,
                     "confirm_token": ctx._confirm_token(nonce, f"cron_{action}", bound),
                     "confirm_nonce": nonce,
                     "expires_in": ctx._WRITE_WINDOW,
+                    "revision": revision,
                     "preview": {
                         "name": jid,
                         "kind": kind,
@@ -101,6 +180,7 @@ def mount(app, _auth, ctx) -> None:
                         if action == "toggle"
                         else ("试跑（真实执行）" if action == "run" else "删除"),
                         "delete_after_run": False,
+                        "revision": revision,
                     },
                 }
             )
@@ -108,13 +188,21 @@ def mount(app, _auth, ctx) -> None:
             item = ctx.cron_web.normalize_payload(raw, _superusers())
         except ctx.cron_web.CronWebError as e:
             raise HTTPException(status_code=422, detail=str(e)) from e
+        revision = (
+            await _current_revision(item["kind"], item["id"]) if item["id"] else ""
+        )
+        if item["id"]:
+            _check_revision_field(raw, revision)
         nonce = secrets.token_hex(8)
+        _remember_revision(nonce, revision)
+        bound = _bound({**item, "revision": revision})
         return JSONResponse(
             {
                 "need_confirm": True,
-                "confirm_token": ctx._confirm_token(nonce, "cron_save", _bound(item)),
+                "confirm_token": ctx._confirm_token(nonce, "cron_save", bound),
                 "confirm_nonce": nonce,
                 "expires_in": ctx._WRITE_WINDOW,
+                "revision": revision,
                 "preview": {
                     "name": item["name"],
                     "kind": item["kind"],
@@ -125,6 +213,7 @@ def mount(app, _auth, ctx) -> None:
                     "enabled": item["enabled"],
                     "summary": ctx.cron_web.describe(item),
                     "delete_after_run": item["delete_after_run"],
+                    "revision": revision,
                 },
             }
         )
@@ -139,11 +228,20 @@ def mount(app, _auth, ctx) -> None:
             item = ctx.cron_web.normalize_payload(payload, _superusers())
         except ctx.cron_web.CronWebError as e:
             raise HTTPException(status_code=422, detail=str(e)) from e
+        nonce = str(raw.get("confirm_nonce") or "")
+        token = str(raw.get("confirm_token") or "")
+        revision = _take_revision(nonce, token, "cron_save", _bound(item))
+        _check_revision_field(raw, revision)
+        current_revision = (
+            await _current_revision(item["kind"], item["id"]) if item["id"] else ""
+        )
+        if current_revision != revision:
+            raise HTTPException(status_code=409, detail="stale_revision")
         err = ctx._consume_confirm(
-            str(raw.get("confirm_nonce") or ""),
-            str(raw.get("confirm_token") or ""),
+            nonce,
+            token,
             "cron_save",
-            _bound(item),
+            _bound({**item, "revision": revision}),
         )
         if err:
             raise HTTPException(status_code=400, detail=err)
@@ -154,9 +252,11 @@ def mount(app, _auth, ctx) -> None:
                 if _store() is None:
                     # L2：与 delete 端点同口径的 None 预检（修前 AttributeError → 500）
                     raise ctx.cron_web.CronWebError("提醒存储不可用")
-                target = await ctx.cron_web.save_reminder(item, _store())
+                target = await ctx.cron_web.save_reminder(
+                    item, _store(), expected_revision=revision
+                )
             else:
-                target = ctx.cron_web.save_agent_turn(item)
+                target = ctx.cron_web.save_agent_turn(item, expected_revision=revision)
         except ctx.cron_web.CronWebError as e:
             _record(
                 "cron_web_save_failed",
@@ -195,23 +295,28 @@ def mount(app, _auth, ctx) -> None:
         enabled = bool(raw.get("enabled"))
         if kind != "agent_turn":
             raise HTTPException(status_code=400, detail="reminder_toggle_unsupported")
+        nonce = str(raw.get("confirm_nonce") or "")
+        token = str(raw.get("confirm_token") or "")
+        revision = _take_revision(
+            nonce, token, "cron_toggle", _action_bound("toggle", kind, jid, enabled, "")
+        )
+        _check_revision_field(raw, revision)
+        current_revision = await _current_revision(kind, jid)
+        if current_revision != revision:
+            raise HTTPException(status_code=409, detail="stale_revision")
         err = ctx._consume_confirm(
-            str(raw.get("confirm_nonce") or ""),
-            str(raw.get("confirm_token") or ""),
+            nonce,
+            token,
             "cron_toggle",
-            json.dumps(
-                {"action": "toggle", "kind": kind, "id": jid, "enabled": enabled},
-                ensure_ascii=False,
-                sort_keys=True,
-                default=str,
-            ),
+            _action_bound("toggle", kind, jid, enabled, revision),
         )
         if err:
             raise HTTPException(status_code=400, detail=err)
         try:
-            ctx.cron_web.toggle_agent_turn(jid, enabled)
+            ctx.cron_web.toggle_agent_turn(jid, enabled, expected_revision=revision)
         except ctx.cron_web.CronWebError as e:
-            raise HTTPException(status_code=404, detail=str(e)) from e
+            status = 409 if str(e) == "stale_revision" else 404
+            raise HTTPException(status_code=status, detail=str(e)) from e
         from agentcore.diagnostics import record as _record
 
         _record("cron_web_toggled", id=jid, enabled=enabled)
@@ -222,16 +327,20 @@ def mount(app, _auth, ctx) -> None:
         raw = await _read_json(request)
         kind = str(raw.get("kind") or "agent_turn")
         jid = str(raw.get("id") or "")
+        nonce = str(raw.get("confirm_nonce") or "")
+        token = str(raw.get("confirm_token") or "")
+        revision = _take_revision(
+            nonce, token, "cron_delete", _action_bound("delete", kind, jid, False, "")
+        )
+        _check_revision_field(raw, revision)
+        current_revision = await _current_revision(kind, jid)
+        if current_revision != revision:
+            raise HTTPException(status_code=409, detail="stale_revision")
         err = ctx._consume_confirm(
-            str(raw.get("confirm_nonce") or ""),
-            str(raw.get("confirm_token") or ""),
+            nonce,
+            token,
             "cron_delete",
-            json.dumps(
-                {"action": "delete", "kind": kind, "id": jid, "enabled": False},
-                ensure_ascii=False,
-                sort_keys=True,
-                default=str,
-            ),
+            _action_bound("delete", kind, jid, False, revision),
         )
         if err:
             raise HTTPException(status_code=400, detail=err)
@@ -240,13 +349,14 @@ def mount(app, _auth, ctx) -> None:
                 store = _store()
                 if store is None:
                     raise ctx.cron_web.CronWebError("提醒存储不可用")
-                ok = await store.schedule_cancel(jid, user_id=None)
-                if not ok:
-                    raise ctx.cron_web.CronWebError("提醒不存在（可能已被删除）")
+                await ctx.cron_web.delete_reminder(
+                    jid, store, expected_revision=revision
+                )
             else:
-                ctx.cron_web.delete_agent_turn(jid)
+                ctx.cron_web.delete_agent_turn(jid, expected_revision=revision)
         except ctx.cron_web.CronWebError as e:
-            raise HTTPException(status_code=404, detail=str(e)) from e
+            status = 409 if str(e) == "stale_revision" else 404
+            raise HTTPException(status_code=status, detail=str(e)) from e
         from agentcore.diagnostics import record as _record
 
         _record("cron_web_deleted", job_kind=kind, id=jid)
@@ -256,24 +366,33 @@ def mount(app, _auth, ctx) -> None:
     async def _cron_run(request: Request) -> JSONResponse:
         raw = await _read_json(request)
         jid = str(raw.get("id") or "")
-        err = ctx._consume_confirm(
-            str(raw.get("confirm_nonce") or ""),
-            str(raw.get("confirm_token") or ""),
+        nonce = str(raw.get("confirm_nonce") or "")
+        token = str(raw.get("confirm_token") or "")
+        revision = _take_revision(
+            nonce,
+            token,
             "cron_run",
-            json.dumps(
-                {"action": "run", "kind": "agent_turn", "id": jid, "enabled": False},
-                ensure_ascii=False,
-                sort_keys=True,
-                default=str,
-            ),
+            _action_bound("run", "agent_turn", jid, False, ""),
+        )
+        _check_revision_field(raw, revision)
+        current_revision = await _current_revision("agent_turn", jid)
+        if current_revision != revision:
+            raise HTTPException(status_code=409, detail="stale_revision")
+        err = ctx._consume_confirm(
+            nonce,
+            token,
+            "cron_run",
+            _action_bound("run", "agent_turn", jid, False, revision),
         )
         if err:
             raise HTTPException(status_code=400, detail=err)
         try:
-            msg = ctx.cron_web.run_agent_turn(jid)
+            started = ctx.cron_web.start_agent_turn_run(jid, expected_revision=revision)
         except ctx.cron_web.CronWebError as e:
             raise HTTPException(status_code=409, detail=str(e)) from e
         from agentcore.diagnostics import record as _record
 
-        _record("cron_web_run", id=jid)
-        return JSONResponse({"ok": True, "message": msg})
+        _record("cron_web_run", id=jid, run_id=started["run_id"])
+        return JSONResponse(
+            {"ok": True, "message": started["message"], "run_id": started["run_id"]}
+        )

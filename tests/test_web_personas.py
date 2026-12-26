@@ -75,6 +75,38 @@ class TestPersonaWeb:
         # 非法名（路径字符/空格）走 get 的 _NAME_RE → 404，不碰盘
         assert c.get(f"{self.LIST}/detail/bad%20name").status_code == 404
 
+    def test_list_and_detail_expose_revision_and_effective_default(
+        self, monkeypatch, tmp_path
+    ):
+        pm = self._pm(monkeypatch, tmp_path)
+        pm.save("tester", description="测试人格", body="第一版")
+        pm.save("assistant", description="前端默认", body="前端默认正文", default=True)
+        pm.save("env_default", description="环境默认", body="默认正文")
+        monkeypatch.setenv("PERSONAS_DEFAULT", "env_default")
+        c, _ = self._mount(monkeypatch, tmp_path, write=None)
+
+        listing = c.get(self.LIST).json()
+        assert listing["effective_default_known"] is True
+        assert listing["effective_default"] == "env_default"
+        summaries = {item["name"]: item for item in listing["personas"]}
+        assert summaries["assistant"]["default"] is True
+        assert summaries["assistant"]["effective_default"] is False
+        assert summaries["tester"]["effective_default"] is False
+        assert summaries["env_default"]["effective_default"] is True
+        revision = summaries["tester"]["revision"]
+        assert isinstance(revision, str) and len(revision) == 64
+
+        detail = c.get(f"{self.LIST}/detail/tester").json()
+        assert detail["revision"] == revision
+        assert detail["effective_default"] is False
+        assert (
+            c.get(f"{self.LIST}/detail/env_default").json()["effective_default"] is True
+        )
+
+        pm.save("tester", description="测试人格", body="第二版")
+        changed = c.get(f"{self.LIST}/detail/tester").json()
+        assert changed["revision"] != revision
+
     def test_list_without_manager_degrades(self, monkeypatch, tmp_path):
         """driver 上没有 persona manager：空列表 + write_enabled，绝不 500。"""
         c, _ = self._mount(monkeypatch, tmp_path)
@@ -187,6 +219,72 @@ class TestPersonaWeb:
         )
         assert r2.status_code == 400
 
+    def test_save_rejects_content_change_since_confirm(self, monkeypatch, tmp_path):
+        pm = self._pm(monkeypatch, tmp_path)
+        pm.save("tester", description="测试人格", body="确认前版本")
+        c, _ = self._mount(monkeypatch, tmp_path)
+        body = {"name": "tester", "description": "测试人格", "body": "待写入版本"}
+        first = c.post(self.SAVE, json=body)
+        assert first.status_code == 200
+        pm.save("tester", description="测试人格", body="确认期间被其他请求修改")
+        second = c.post(
+            self.SAVE,
+            json={
+                **body,
+                "confirm_token": first.json()["confirm_token"],
+                "confirm_nonce": first.json()["confirm_nonce"],
+            },
+        )
+        assert second.status_code == 409
+        assert second.json()["detail"] == "stale_revision"
+        current = pm.get("tester")
+        assert current is not None
+        assert current.body == "确认期间被其他请求修改"
+
+    def test_save_rejects_effective_default_change_since_confirm(
+        self, monkeypatch, tmp_path
+    ):
+        pm = self._pm(monkeypatch, tmp_path)
+        pm.save("base", description="基础默认", body="基础", default=True)
+        pm.save("tester", description="测试人格", body="测试")
+        pm.save("other", description="其他", body="其他")
+        c, _ = self._mount(monkeypatch, tmp_path)
+        body = {"name": "tester", "description": "测试人格", "body": "待写入"}
+        first = c.post(self.SAVE, json=body)
+        assert first.status_code == 200
+        monkeypatch.setenv("PERSONAS_DEFAULT", "other")
+        second = c.post(
+            self.SAVE,
+            json={
+                **body,
+                "confirm_token": first.json()["confirm_token"],
+                "confirm_nonce": first.json()["confirm_nonce"],
+            },
+        )
+        assert second.status_code == 409
+        assert second.json()["detail"] == "stale_revision"
+        current = pm.get("tester")
+        assert current is not None
+        assert current.body == "测试"
+
+    def test_save_rejects_expired_confirmation(self, monkeypatch, tmp_path):
+        pm = self._pm(monkeypatch, tmp_path)
+        c, _ = self._mount(monkeypatch, tmp_path)
+        body = {"name": "tester", "body": "正文"}
+        first = c.post(self.SAVE, json=body)
+        monkeypatch.setattr(web, "_WRITE_WINDOW", -1)
+        second = c.post(
+            self.SAVE,
+            json={
+                **body,
+                "confirm_token": first.json()["confirm_token"],
+                "confirm_nonce": first.json()["confirm_nonce"],
+            },
+        )
+        assert second.status_code == 400
+        assert second.json()["detail"] == "confirm_invalid_or_expired"
+        assert pm.get("tester") is None
+
     def test_delete_two_phase(self, monkeypatch, tmp_path):
         pm = self._pm(monkeypatch, tmp_path)
         c, _ = self._mount(monkeypatch, tmp_path)
@@ -204,6 +302,65 @@ class TestPersonaWeb:
         assert r2.status_code == 200, r2.text
         assert not (pm.dir / "tester.md").exists()
         assert [p["name"] for p in c.get(self.LIST).json()["personas"]] == []
+
+    def test_delete_rejects_content_change_since_confirm(self, monkeypatch, tmp_path):
+        pm = self._pm(monkeypatch, tmp_path)
+        pm.save("tester", description="测试人格", body="确认前版本")
+        c, _ = self._mount(monkeypatch, tmp_path)
+        first = c.post(self.DELETE, json={"name": "tester"})
+        assert first.status_code == 200
+        pm.save("tester", description="测试人格", body="确认期间被修改")
+        second = c.post(
+            self.DELETE,
+            json={
+                "name": "tester",
+                "confirm_token": first.json()["confirm_token"],
+                "confirm_nonce": first.json()["confirm_nonce"],
+            },
+        )
+        assert second.status_code == 409
+        assert second.json()["detail"] == "stale_revision"
+        current = pm.get("tester")
+        assert current is not None
+        assert current.body == "确认期间被修改"
+
+    def test_delete_rejects_deleted_target_since_confirm(self, monkeypatch, tmp_path):
+        pm = self._pm(monkeypatch, tmp_path)
+        pm.save("tester", description="测试人格", body="测试")
+        c, _ = self._mount(monkeypatch, tmp_path)
+        first = c.post(self.DELETE, json={"name": "tester"})
+        assert first.status_code == 200
+        assert pm.delete("tester") is True
+        second = c.post(
+            self.DELETE,
+            json={
+                "name": "tester",
+                "confirm_token": first.json()["confirm_token"],
+                "confirm_nonce": first.json()["confirm_nonce"],
+            },
+        )
+        assert second.status_code == 409
+        assert second.json()["detail"] == "stale_revision"
+
+    def test_delete_rejects_becoming_default_since_confirm(self, monkeypatch, tmp_path):
+        pm = self._pm(monkeypatch, tmp_path)
+        pm.save("base", description="基础默认", body="基础", default=True)
+        pm.save("tester", description="测试人格", body="测试")
+        c, _ = self._mount(monkeypatch, tmp_path)
+        first = c.post(self.DELETE, json={"name": "tester"})
+        assert first.status_code == 200
+        monkeypatch.setenv("PERSONAS_DEFAULT", "tester")
+        second = c.post(
+            self.DELETE,
+            json={
+                "name": "tester",
+                "confirm_token": first.json()["confirm_token"],
+                "confirm_nonce": first.json()["confirm_nonce"],
+            },
+        )
+        assert second.status_code == 409
+        assert second.json()["detail"] == "stale_revision"
+        assert pm.get("tester") is not None
 
     def test_delete_default_rejected(self, monkeypatch, tmp_path):
         self._pm(monkeypatch, tmp_path)
@@ -266,7 +423,9 @@ class TestPersonaGroupWeb:
         pm.save("group_x", description="群人格")
         import nonebot
 
-        return pm, nonebot._driver._agent_memory
+        memory = getattr(getattr(nonebot, "_driver", None), "_agent_memory", None)
+        assert memory is not None
+        return pm, memory
 
     def _mount(self, monkeypatch, tmp_path, **kw):
         return _TestSettingsWrite()._mount_write(monkeypatch, tmp_path, **kw)
@@ -312,6 +471,71 @@ class TestPersonaGroupWeb:
         ev = [e for e in _recent() if e.get("mode") == "persona-group"]
         assert ev and ev[-1]["key"] == "persona:group:999"
         _clear()
+
+    def test_save_rejects_persona_change_since_confirm(self, monkeypatch, tmp_path):
+        import asyncio
+
+        pm, memory = self._setup(monkeypatch, tmp_path)
+        c, _ = self._mount(monkeypatch, tmp_path)
+        body = {"action": "save", "group_id": "999", "persona": "group_x"}
+        first = c.post(self.PATH, json=body)
+        assert first.status_code == 200
+        pm.save("group_x", description="群人格", body="确认期间被修改")
+        second = c.post(
+            self.PATH,
+            json={
+                **body,
+                "confirm_token": first.json()["confirm_token"],
+                "confirm_nonce": first.json()["confirm_nonce"],
+            },
+        )
+        assert second.status_code == 409
+        assert second.json()["detail"] == "stale_revision"
+        assert asyncio.run(memory.get_group_persona("999")) is None
+
+    def test_save_rejects_deleted_persona_since_confirm(self, monkeypatch, tmp_path):
+        import asyncio
+
+        pm, memory = self._setup(monkeypatch, tmp_path)
+        c, _ = self._mount(monkeypatch, tmp_path)
+        body = {"action": "save", "group_id": "999", "persona": "group_x"}
+        first = c.post(self.PATH, json=body)
+        assert first.status_code == 200
+        assert pm.delete("group_x") is True
+        second = c.post(
+            self.PATH,
+            json={
+                **body,
+                "confirm_token": first.json()["confirm_token"],
+                "confirm_nonce": first.json()["confirm_nonce"],
+            },
+        )
+        assert second.status_code == 409
+        assert second.json()["detail"] == "stale_revision"
+        assert asyncio.run(memory.get_group_persona("999")) is None
+
+    def test_delete_rejects_binding_change_since_confirm(self, monkeypatch, tmp_path):
+        import asyncio
+
+        pm, memory = self._setup(monkeypatch, tmp_path)
+        pm.save("other", description="其他人格")
+        asyncio.run(memory.set_group_persona("999", "group_x"))
+        c, _ = self._mount(monkeypatch, tmp_path)
+        body = {"action": "delete", "group_id": "999"}
+        first = c.post(self.PATH, json=body)
+        assert first.status_code == 200
+        asyncio.run(memory.set_group_persona("999", "other"))
+        second = c.post(
+            self.PATH,
+            json={
+                **body,
+                "confirm_token": first.json()["confirm_token"],
+                "confirm_nonce": first.json()["confirm_nonce"],
+            },
+        )
+        assert second.status_code == 409
+        assert second.json()["detail"] == "stale_revision"
+        assert asyncio.run(memory.get_group_persona("999")) == "other"
 
     def test_invalid_group_id(self, monkeypatch, tmp_path):
         self._setup(monkeypatch, tmp_path)

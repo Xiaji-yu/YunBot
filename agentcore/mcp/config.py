@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -89,10 +90,18 @@ class MCPServerConfig:
             )
         return data
 
+    def revision(self) -> str:
+        """完整配置的稳定摘要；供 Web 并发校验，不暴露凭据原文。"""
+        text = json.dumps(
+            self.to_dict(), sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        )
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
     def admin_view(self) -> dict[str, Any]:
         """Web 管理面视图：端点可编辑，但凭据值仍只报是否已设置。"""
         return {
             "id": self.id,
+            "revision": self.revision(),
             "name": self.name,
             "transport": self.transport,
             "enabled": self.enabled,

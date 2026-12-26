@@ -1,0 +1,295 @@
+import { useId, useState } from "react";
+import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
+import { Button } from "../components/Button";
+import { Drawer } from "../components/Drawer";
+import { Tooltip } from "../components/Tooltip";
+import { useToast } from "../components/Toast";
+import { useAuth } from "../features/auth/AuthProvider";
+import { useSettingsQuery } from "../features/settings/queries";
+import {
+  DEDICATED_SETTING_CLUSTERS,
+  MOBILE_PRIMARY,
+  NAV_GROUPS,
+  PAGE_META,
+  SETTING_CLUSTER_GROUPS,
+} from "./navigation";
+import styles from "./AppShell.module.css";
+
+function ConfigSettingsNav({ onNavigate }: { onNavigate?: () => void }) {
+  const location = useLocation();
+  const navId = useId();
+  const search = new URLSearchParams(location.search);
+  const activeCluster =
+    location.pathname === "/settings" ? search.get("cluster") ?? "" : "";
+  const activeHidden = Boolean(activeCluster) && DEDICATED_SETTING_CLUSTERS.has(activeCluster);
+  const activeGroup = activeHidden
+    ? ""
+    : SETTING_CLUSTER_GROUPS.find((group) => group.ids.includes(activeCluster))?.label ??
+      (activeCluster ? "其他" : "");
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>(() =>
+    activeGroup ? { [activeGroup]: true } : {},
+  );
+  const shouldLoad = Boolean(activeGroup) || Object.values(openGroups).some(Boolean);
+  const settings = useSettingsQuery(undefined, shouldLoad);
+  const loaded = Boolean(settings.data);
+  const clusters = settings.data?.clusters ?? [];
+  const visibleClusters = clusters.filter(
+    (cluster) => !DEDICATED_SETTING_CLUSTERS.has(cluster.id),
+  );
+  const groupedIds = new Set<string>();
+  const clusterGroups = SETTING_CLUSTER_GROUPS.map((group) => {
+    const entries = visibleClusters.filter((cluster) => group.ids.includes(cluster.id));
+    entries.forEach((cluster) => groupedIds.add(cluster.id));
+    return { label: group.label, entries };
+  });
+  const otherClusters = visibleClusters.filter((cluster) => !groupedIds.has(cluster.id));
+  if (otherClusters.length > 0) {
+    clusterGroups.push({ label: "其他", entries: otherClusters });
+  }
+  const displayGroups = loaded
+    ? clusterGroups.filter((group) => group.entries.length > 0)
+    : SETTING_CLUSTER_GROUPS.map((group) => ({
+        label: group.label,
+        entries: [] as typeof visibleClusters,
+      }));
+
+  function clusterHref(clusterId: string) {
+    const next = new URLSearchParams(search);
+    next.set("cluster", clusterId);
+    const query = next.toString();
+    return `/settings?${query}`;
+  }
+
+  function toggleGroup(label: string) {
+    setOpenGroups((previous) => ({ ...previous, [label]: !previous[label] }));
+  }
+
+  return (
+    <>
+      {displayGroups.map((group, index) => {
+        const open = Boolean(openGroups[group.label]);
+        const submenuId = `${navId}-${group.label}`;
+        return (
+          <div key={group.label} className={styles.navTree}>
+            <button
+              type="button"
+              className={`${styles.navItem} ${styles.navItemButton}`}
+              aria-expanded={open}
+              aria-controls={submenuId}
+              onClick={() => toggleGroup(group.label)}
+            >
+              <span className={styles.code} aria-hidden="true">
+                {String(index + 1).padStart(2, "0")}
+              </span>
+              <span>{group.label}</span>
+              <span
+                className={`${styles.navChevron} ${open ? styles.navChevronOpen : ""}`}
+                aria-hidden="true"
+              >
+                ›
+              </span>
+            </button>
+            {open ? (
+              <div id={submenuId} className={`${styles.navSub} ${styles.navSubOpen}`}>
+                <div className={styles.navSubInner}>
+                  {!loaded ? (
+                    <span className={styles.navHint}>
+                      {settings.isError ? "配置分组读取失败" : "读取功能簇…"}
+                    </span>
+                  ) : (
+                    group.entries.map((cluster) => (
+                      <Link
+                        key={cluster.id}
+                        to={clusterHref(cluster.id)}
+                        onClick={onNavigate}
+                        aria-label={cluster.title}
+                        aria-current={activeCluster === cluster.id ? "page" : undefined}
+                        className={`${styles.navClusterItem} ${
+                          activeCluster === cluster.id ? styles.active : ""
+                        }`}
+                      >
+                        <span>{cluster.title}</span>
+                        <small aria-hidden="true">{cluster.total}</small>
+                      </Link>
+                    ))
+                  )}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
+function NavGroups({ onNavigate }: { onNavigate?: () => void }) {
+  const location = useLocation();
+  return (
+    <nav className={styles.nav} aria-label="主导航">
+      {NAV_GROUPS.map((group) => (
+        <div key={group.label} className={styles.navGroup}>
+          <div className={styles.groupLabel}>{group.label}</div>
+          {group.items.map((item) => (
+            <NavLink
+              key={item.to}
+              to={item.to}
+              end={item.end}
+              aria-label={item.label}
+              onClick={onNavigate}
+              className={({ isActive }) =>
+                `${styles.navItem} ${isActive ? styles.active : ""}`
+              }
+            >
+              <span className={styles.code}>{item.code}</span>
+              <span>{item.label}</span>
+            </NavLink>
+          ))}
+          {group.label === "配置" ? (
+            <>
+              <div className={styles.navDivider} aria-hidden="true" />
+              <ConfigSettingsNav
+                key={`${location.pathname}${location.search}`}
+                onNavigate={onNavigate}
+              />
+            </>
+          ) : null}
+        </div>
+      ))}
+    </nav>
+  );
+}
+
+function MobilePrimary({
+  onNavigate,
+  onMore,
+}: {
+  onNavigate: () => void;
+  onMore: () => void;
+}) {
+  return (
+    <nav className={styles.bottomNav} aria-label="移动端主导航">
+      {MOBILE_PRIMARY.map((item) => (
+        <NavLink
+          key={item.to}
+          to={item.to}
+          end={item.end}
+          aria-label={item.label}
+          onClick={onNavigate}
+          className={({ isActive }) =>
+            `${styles.bottomItem} ${isActive ? styles.active : ""}`
+          }
+        >
+          <span className={styles.bottomCode} aria-hidden="true">{item.code}</span>
+          <span>{item.label}</span>
+        </NavLink>
+      ))}
+      <button type="button" className={styles.bottomItem} onClick={onMore}>
+        <span className={styles.bottomCode} aria-hidden="true">13</span>
+        <span>更多</span>
+      </button>
+    </nav>
+  );
+}
+
+export function AppShell() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const { logout } = useAuth();
+  const { toast } = useToast();
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const meta = PAGE_META.get(location.pathname);
+
+  async function onLogout() {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    try {
+      await logout();
+      toast("已退出登录。", "success");
+      navigate("/login", { replace: true });
+    } catch {
+      toast("退出失败，请检查连接后重试。", "error");
+    } finally {
+      setLoggingOut(false);
+    }
+  }
+
+  return (
+    <div className={styles.shell}>
+      <a className={styles.skipLink} href="#main-content">跳到主要内容</a>
+      <aside className={styles.sidebar}>
+        <div className={styles.brand}>
+          <span className={styles.brandMark} aria-hidden="true">Y</span>
+          <div>
+            <strong>YunBot</strong>
+            <span className="mono">CONTROL / BETA</span>
+          </div>
+        </div>
+        <div className={styles.sidebarScroll}>
+          <NavGroups />
+        </div>
+        <div className={styles.sidebarFooter}>
+          <span className={styles.statusDot} aria-hidden="true" />
+          <div>
+            <strong>安全会话已建立</strong>
+            <span>沿用旧版 API 鉴权契约</span>
+          </div>
+        </div>
+      </aside>
+
+      <div className={styles.workspace}>
+        <header className={styles.topbar}>
+          <div className={styles.topbarTitle}>
+            <button
+              type="button"
+              className={styles.menuButton}
+              aria-label="打开导航"
+              onClick={() => setDrawerOpen(true)}
+            >
+              ≡
+            </button>
+            <div>
+              <span className="mono">{meta?.code ?? "00"} / BETA</span>
+              <strong>{meta?.title ?? "控制台"}</strong>
+            </div>
+          </div>
+          <div className={styles.topbarActions}>
+            <Tooltip label="新版 beta 与旧版并行，不自动替换旧入口。">
+              <span className={styles.betaBadge}>新版 beta</span>
+            </Tooltip>
+            <a className={styles.oldLink} href="/agent-web/">返回旧版</a>
+            <Button variant="ghost" onClick={onLogout} disabled={loggingOut}>
+              {loggingOut ? "退出中…" : "退出登录"}
+            </Button>
+          </div>
+        </header>
+
+        <main id="main-content" className={styles.main} tabIndex={-1}>
+          <div key={location.pathname} className={styles.routeView}>
+            <Outlet />
+          </div>
+        </main>
+      </div>
+
+      <MobilePrimary
+        onNavigate={() => setDrawerOpen(false)}
+        onMore={() => setDrawerOpen(true)}
+      />
+
+      <Drawer
+        open={drawerOpen}
+        title="导航"
+        onClose={() => setDrawerOpen(false)}
+      >
+        <NavGroups onNavigate={() => setDrawerOpen(false)} />
+        <div className={styles.drawerFooter}>
+          <a href="/agent-web/" aria-label="返回旧版">← 返回旧版</a>
+          <Button variant="ghost" onClick={onLogout} disabled={loggingOut}>
+            退出登录
+          </Button>
+        </div>
+      </Drawer>
+    </div>
+  );
+}

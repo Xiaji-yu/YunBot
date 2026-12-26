@@ -561,6 +561,36 @@ async def test_known_group_ids_contract(store):
 
 
 @pytest.mark.asyncio
+async def test_schedule_atomic_replace(store):
+    # REVIEW-web-overhaul M4：两次编辑使用同一旧快照时只能有一次成功。
+    import asyncio
+
+    from agentcore.memory import store as stores
+
+    fields = dict(
+        kind="once", target="private:10000", user_id="10000", next_run=2000000000
+    )
+    await store.schedule_add(**fields, message="old")
+    (old,) = await store.schedule_list()
+    results = await asyncio.gather(
+        *(
+            store.schedule_add(**fields, message=m, replace_expected=old)
+            for m in ("a", "b")
+        ),
+        return_exceptions=True,
+    )
+    assert sum(isinstance(r, str) for r in results) == 1
+    assert sum(isinstance(r, stores.ScheduleConflict) for r in results) == 1
+    (active,) = await store.schedule_list()
+    assert active["message"] in ("a", "b")
+    with pytest.raises(stores.ScheduleConflict):
+        await store.schedule_add(
+            **fields, message="bad", replace_expected={**active, "message": "stale"}
+        )
+    assert await store.schedule_list() == [active]
+
+
+@pytest.mark.asyncio
 async def test_schedule_lifecycle_contract(store):
     a_late = await store.schedule_add(
         kind="once", target="group:1", message="晚", user_id="a", next_run=200.0

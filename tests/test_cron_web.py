@@ -67,6 +67,11 @@ class TestSchedule:
         s = cron_web.build_schedule(_base(freq="monthly", day=15), now=NOW)
         assert s["cron"] == "30 14 15 * *"
 
+    def test_once_preserves_year(self):
+        # REVIEW-web-overhaul M5
+        s = cron_web.build_schedule(_base(freq="once", date="2029-11-10"), now=NOW)
+        assert s["next_run"].year == 2029
+
     def test_once_future(self):
         s = cron_web.build_schedule(_base(freq="once", date="2026-11-10"), now=NOW)
         assert s["cron"] == "30 14 10 11 *"
@@ -81,6 +86,13 @@ class TestSchedule:
         s = cron_web.build_schedule(_base(freq="custom", cron="0 9 * * 6"), now=NOW)
         assert s["cron"] == "0 9 * * 6"
         assert s["next_run"].weekday() == 6  # 周日
+
+    def test_custom_schedule_uses_requested_timezone(self):
+        s = cron_web.build_schedule(
+            _base(freq="custom", cron="0 9 * * *", tz="America/New_York")
+        )
+        assert s["tz"] == "America/New_York"
+        assert str(s["next_run"].tzinfo) == "America/New_York"
 
     def test_bad_inputs_rejected(self):
         for bad in (
@@ -132,6 +144,43 @@ class TestNormalize:
             with pytest.raises(cron_web.CronWebError):
                 cron_web.normalize_payload(_base(owner=bad), {"10000"})
 
+    def test_custom_once_preserves_absolute_time_and_timezone(self):
+        from agentcore import tz
+
+        once_at_ms = int((tz.now() + dt.timedelta(days=1)).timestamp() * 1000)
+        item = cron_web.normalize_payload(
+            _base(
+                id="job-1",
+                freq="custom",
+                cron="0 9 * * *",
+                delete_after_run=True,
+                once_at_ms=once_at_ms,
+                tz="America/New_York",
+                owner="10000",
+            ),
+            {"10000"},
+        )
+        assert item["once_at_ms"] == once_at_ms
+        assert item["next_run_ts"] == pytest.approx(once_at_ms / 1000)
+        assert item["tz"] == "America/New_York"
+        assert item["owner"] == "10000"
+
+    def test_custom_once_edit_requires_absolute_time(self):
+        with pytest.raises(cron_web.CronWebError, match="once_at_ms"):
+            cron_web.normalize_payload(
+                _base(
+                    id="job-1",
+                    freq="custom",
+                    cron="0 9 * * *",
+                    delete_after_run=True,
+                ),
+                {"10000"},
+            )
+
+    def test_invalid_iana_timezone_rejected(self):
+        with pytest.raises(cron_web.CronWebError, match="IANA"):
+            cron_web.normalize_payload(_base(tz="Not/A_Zone"), {"10000"})
+
     @pytest.mark.asyncio
     async def test_run_agent_turn_saves_task_ref_and_hints(self, monkeypatch, tmp_path):
         """L3：试跑保存 task 引用（GC 取消风险）；once/trusted 提示文案。"""
@@ -156,7 +205,7 @@ class TestNormalize:
         calls: list[str] = []
 
         class _Runner:
-            async def run_job(self, hit):
+            async def run_job(self, hit, *, run_id=None):
                 calls.append(hit.id)
                 return "ok"
 
@@ -309,6 +358,39 @@ class TestPersistence:
         loaded, _ = jobs_mod.load()
         assert loaded[0].once_at_ms == item["once_at_ms"]
 
+    def test_once_timezone_owner_detail_roundtrip(self, cron_dir):
+        from agentcore import tz
+
+        once_at_ms = int((tz.now() + dt.timedelta(days=1)).timestamp() * 1000)
+        item = cron_web.normalize_payload(
+            _base(
+                freq="custom",
+                cron="0 9 * * *",
+                delete_after_run=True,
+                once_at_ms=once_at_ms,
+                tz="America/New_York",
+                owner="10000",
+                enabled=False,
+            ),
+            {"10000"},
+        )
+        jid = cron_web.save_agent_turn(item)
+        detail = cron_web.agent_turn_detail(jid)
+        assert detail["once_at_ms"] == once_at_ms
+        assert detail["tz"] == "America/New_York"
+        assert detail["owner"] == "10000"
+
+        edit = cron_web.normalize_payload({**detail, "freq": "custom"}, {"10000"})
+        assert (
+            cron_web.save_agent_turn(edit, expected_revision=detail["revision"]) == jid
+        )
+        after = cron_web.agent_turn_detail(jid)
+        assert after["once_at_ms"] == once_at_ms
+        assert after["tz"] == "America/New_York"
+        assert after["owner"] == "10000"
+        assert after["message"] == detail["message"]
+        assert after["revision"] == detail["revision"]
+
     def test_edit_keeps_id_and_updates_fields(self, cron_dir):
         from agentcore.scheduler import jobs as jobs_mod
 
@@ -406,12 +488,96 @@ class TestPersistence:
         )
 
         class _Runner:
-            async def run_job(self, hit):
+            async def run_job(self, hit, *, run_id=None):
                 raise AssertionError("partial 任务不应被整轮重跑")
 
         monkeypatch.setattr(cron_admin, "_RUNNER_REF", [_Runner()])
         with pytest.raises(cron_web.CronWebError, match="部分目标投递成功"):
             cron_web.run_agent_turn(jid)
+
+    @pytest.mark.asyncio
+    async def test_run_guard_rejects_second_confirmation_until_finished(
+        self, monkeypatch, cron_dir
+    ):
+        import asyncio
+
+        from agentcore.scheduler import cron_admin
+
+        jid = cron_web.save_agent_turn(cron_web.normalize_payload(_base(), {"10000"}))
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls = 0
+
+        class _Runner:
+            async def run_job(self, hit, *, run_id=None):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    started.set()
+                    await release.wait()
+                return "ok"
+
+        monkeypatch.setattr(cron_admin, "_RUNNER_REF", [_Runner()])
+        try:
+            first = cron_web.start_agent_turn_run(jid)
+            await asyncio.wait_for(started.wait(), timeout=1)
+            with pytest.raises(cron_web.CronWebError, match="job_running"):
+                cron_web.start_agent_turn_run(jid)
+            assert calls == 1
+
+            release.set()
+            for _ in range(20):
+                if not cron_web._INFLIGHT:
+                    break
+                await asyncio.sleep(0)
+            assert not cron_web._INFLIGHT
+            second = cron_web.start_agent_turn_run(jid)
+            assert second["run_id"] != first["run_id"]
+            for _ in range(20):
+                if not cron_web._INFLIGHT:
+                    break
+                await asyncio.sleep(0)
+            assert calls == 2
+        finally:
+            release.set()
+            monkeypatch.setattr(cron_admin, "_RUNNER_REF", [None])
+            await asyncio.sleep(0)
+
+    @pytest.mark.asyncio
+    async def test_web_run_id_is_written_to_last_run(self, monkeypatch, cron_dir):
+        import asyncio
+
+        from agentcore.scheduler import cron_admin
+        from agentcore.scheduler import jobs as jobs_mod
+        from agentcore.scheduler.agent_turn import AgentTurnRunner
+        from agentcore.scheduler.notify_budget import NotifyBudget
+
+        jid = cron_web.save_agent_turn(cron_web.normalize_payload(_base(), {"10000"}))
+
+        class _Engine:
+            async def run(self, context, message):
+                return "试跑正文"
+
+        class _Sink:
+            async def send_once(self, target, message, *, ref=""):
+                return "sent"
+
+        runner = AgentTurnRunner(_Engine(), _Sink(), jobs_path=jobs_mod.jobs_path())
+        runner._budget = NotifyBudget(cron_dir / "budget.json", daily_limit=8)
+        monkeypatch.setattr(cron_admin, "_RUNNER_REF", [runner])
+        try:
+            started = cron_web.start_agent_turn_run(jid)
+            for _ in range(100):
+                if not cron_web._INFLIGHT:
+                    break
+                await asyncio.sleep(0.01)
+            assert not cron_web._INFLIGHT
+            loaded, _ = jobs_mod.load()
+            assert loaded[0].last_run["runId"] == started["run_id"]
+            assert loaded[0].last_status == "ok"
+        finally:
+            monkeypatch.setattr(cron_admin, "_RUNNER_REF", [None])
+            await asyncio.sleep(0)
 
 
 class _FakeStore:
@@ -458,6 +624,22 @@ class _FakeStore:
 
 class TestReminder:
     @pytest.mark.asyncio
+    async def test_cancel_false_compensates(self, monkeypatch):
+        # REVIEW-web-overhaul M4
+        store = _FakeStore()
+        old = await store.schedule_add()
+
+        async def cancel(sid, user_id=None):
+            store.cancelled.append(sid)
+            return sid != old
+
+        monkeypatch.setattr(store, "schedule_cancel", cancel)
+        item = cron_web.normalize_payload(_base(id=old, kind="reminder"), {"10000"})
+        with pytest.raises(cron_web.CronWebError, match="stale_revision"):
+            await cron_web.save_reminder(item, store)
+        assert store.cancelled == [old, "r2"]
+
+    @pytest.mark.asyncio
     async def test_save_and_edit(self, cron_dir):
         store = _FakeStore()
         item = cron_web.normalize_payload(
@@ -468,6 +650,7 @@ class TestReminder:
         assert store.added[0]["kind"] == "cron"
         assert store.added[0]["action"] == "remind"
         assert store.added[0]["user_id"] == "10000"
+        assert store.added[0]["params"] == {}
 
         item2 = cron_web.normalize_payload(
             _base(id="r1", kind="reminder", message="喝水2", freq="daily"),
@@ -475,6 +658,41 @@ class TestReminder:
         )
         await cron_web.save_reminder(item2, store)
         assert store.cancelled == [("r1", None)]
+
+    @pytest.mark.asyncio
+    async def test_save_preserves_reminder_params(self, cron_dir):
+        store = _FakeStore()
+        params = {"note": "keep", "nested": {"count": 2}}
+        item = cron_web.normalize_payload(
+            _base(kind="reminder", params=params), {"10000"}
+        )
+        await cron_web.save_reminder(item, store)
+        assert store.added[0]["params"] == params
+
+    @pytest.mark.asyncio
+    async def test_redacted_params_rejected_before_add(self, cron_dir):
+        store = _FakeStore()
+        item = cron_web.normalize_payload(_base(kind="reminder"), {"10000"})
+        item["params"] = {"nested": ["[redacted]"]}
+        with pytest.raises(cron_web.CronWebError, match="脱敏占位符"):
+            await cron_web.save_reminder(item, store)
+        assert store.added == []
+
+    def test_reminder_revision_includes_params(self):
+        row = {
+            "id": "r1",
+            "kind": "cron",
+            "target": "private:10000",
+            "message": "喝水",
+            "user_id": "10000",
+            "cron": "0 9 * * *",
+            "next_run": 1,
+            "enabled": True,
+            "action": "remind",
+            "params": {"note": "a"},
+        }
+        changed = {**row, "params": {"note": "b"}}
+        assert cron_web.reminder_revision(row) != cron_web.reminder_revision(changed)
 
     @pytest.mark.asyncio
     async def test_edit_add_failure_keeps_old_reminder(self, cron_dir):

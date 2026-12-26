@@ -236,6 +236,8 @@ FAIL 不得归档。该脚本机械检查：索引覆盖与链接、产物位置
 | [REVIEW-tool-permissions.md](REVIEW-tool-permissions.md) | e01eefa · 工具权限专题 | 无 H；M×2（cron 目标组合工具面分裂、my_group_review 群友能力不符）；已由 FIX 记录复核关闭 |
 | [REVIEW-dae2db8..3be94e3.md](REVIEW-dae2db8..3be94e3.md) | dae2db8..3be94e3（2.0.6–2.0.7 增量） | 无 H/M；L×1（AC 文档 EOF 空行）；完整隔离副本 6265 passed，归档计数门禁通过 |
 | [REVIEW-fe52b46..workdir.md](REVIEW-fe52b46..workdir.md) | fe52b46..workdir（飞书群聊未提交改动） | 无 H；M×1（跨平台群统计文档失配）+ L×3；M1/L1/L2 已修复，L3 有意保留 |
+| [REVIEW-web-overhaul.md](REVIEW-web-overhaul.md) | bed3f3d7..workdir（Web 控制台专题） | H×1 提醒参数丢失；M×6 构建、旧版兼容、并发、改期与计数；阻断推送 |
+| [REVIEW-web-overhaul-ui-20261226.md](REVIEW-web-overhaul-ui-20261226.md) | bed3f3d7..workdir（Web 控制台 UI 复审） | 无新 H；M×2（隐藏设置簇不可达、导航验收文档失配）+ L×3；暂不具备 push 条件 |
 
 ### 9.1 修复记录索引
 
@@ -243,6 +245,8 @@ FAIL 不得归档。该脚本机械检查：索引覆盖与链接、产物位置
 
 | 修复记录 | 对应评审 | 结论/状态 |
 |---|---|---|
+| [FIX-web-overhaul-ui-20261226.md](FIX-web-overhaul-ui-20261226.md) | [REVIEW-web-overhaul-ui-20261226.md](REVIEW-web-overhaul-ui-20261226.md) | M1/M2、L1–L3：恢复隐藏配置簇入口、同步文档、分组状态与懒加载；前端 219 passed、E2E 36 passed |
+| [FIX-web-overhaul-20261226.md](FIX-web-overhaul-20261226.md) | [REVIEW-web-overhaul.md](REVIEW-web-overhaul.md) | H1、M1–M6：提醒参数与并发、构建、旧版兼容、改期及 CI 计数 |
 | [FIX-full-2.0.0.md](FIX-full-2.0.0.md) | [REVIEW-full-2.0.0.md](REVIEW-full-2.0.0.md) | H2/M15/L11 共 28 项全部处置；PG 198 passed（显式 scratch 容器隔离）；2.0.1 最终全量 5728 passed / 86.36%；真实 CI 状态见 GitHub |
 | [FIX-272c802..25cf3de.md](FIX-272c802..25cf3de.md) | [REVIEW-272c802..25cf3de.md](REVIEW-272c802..25cf3de.md) | M1–M3/L1 已处置；完整 pytest 5935 passed / 124 skipped / 1 xfailed；eval 20 PASS / 1 XFAIL |
 | [FIX-tool-permissions-20261225.md](FIX-tool-permissions-20261225.md) | [REVIEW-tool-permissions.md](REVIEW-tool-permissions.md) + [REVIEW-dae2db8..3be94e3.md](REVIEW-dae2db8..3be94e3.md) | M1/M2 由 b2726d3+5024857 修复并回归 304 passed；L1 EOF 空行已修 |

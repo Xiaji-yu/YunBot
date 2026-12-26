@@ -23,13 +23,68 @@ from tests.web_support import _mount as _mount
 from tests.web_support import _totp as _totp
 
 
+@pytest.mark.parametrize("area", ["mcp", "cron"])
+def test_legacy_editor_contract(area):
+    """REVIEW-web-overhaul M2/M3：执行旧页实际表单及请求函数。"""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node 不可用")
+    script = r"""
+const assert = require('node:assert/strict');
+const page = require('fs').readFileSync(0, 'utf8');
+const field = (_, value) => value, esc = String, tok = () => 'session';
+const lastSettings = {mcp:{servers:[{id:'demo', revision:'a'.repeat(64)}]}};
+const lastCron = {jobs:[{id:'j'}], reminders:[{id:'r'}]};
+const view='cron', CRON_FREQS=[], CRON_WEEK=[], requests=[];
+const setBusy=()=>()=>{}, toast=()=>{}, load=()=>{}, closeModal=()=>{};
+const doPost=async (_,body)=>{requests.push(body);return {status:200,data:{ok:true}}};
+let submit, html, values={mvName:'demo',mvId:'demo'};
+const document={getElementById:id=>({value:values[id]||'',checked:false}),querySelectorAll:()=>[]};
+const openModal=(_,body,fn)=>{submit=fn;html=body};
+const fetch=async url=>({ok:true,status:200,json:async()=>{
+  const [kind,id]=url.split('/').slice(-2);
+  return {id,kind,message:'body-'+id,owner:'10001',target:'private:10001',tz:'UTC',
+    revision:'rev-'+id,schedule_kind:'once',once_at_ms:2000000000000,next_run:2000000000};
+}});
+(async()=>{
+if(process.argv[1]==='mcp'){
+  eval(page.slice(page.indexOf('async function mcpPost'), page.indexOf('\nbindMcpPanelActions();')));
+  await mcpTest(null,'demo');await mcpAct(null,'delete','demo');mcpEdit('demo');
+  lastSettings.mcp.servers=[];await submit();mcpEdit(null);await submit();
+  assert.equal(requests.length,4);
+  for(const [i,b] of requests.entries()){
+    assert.equal(b.expected_exists,i<3);assert.equal(b.expected_rev,i<3?'a'.repeat(64):null);
+  }
+}else{
+  const cronKindChanged=()=>{},cronFreqChanged=()=>{},cronSubmit=()=>{};
+  eval(page.slice(page.indexOf('let cronCurrentId'),page.indexOf('const CRON_FREQS',page.indexOf('let cronCurrentId'))).split('function ')[0]+page.slice(page.indexOf('function cronFormBody'),page.indexOf('async function cronSubmit')));
+  for(const [id,kind] of [['j','agent_turn'],['r','reminder']]){
+    await openCronForm(id,kind);assert.ok(html.includes('body-'+id));
+    values={crName:'test',crKind:kind,crMessage:'edited',crTargets:'private:10001',crFreq:'once',crDate:'2033-05-18',crTime:'03:33'};
+    const p=cronCollect();assert.equal(p.revision,'rev-'+id);assert.equal(p.tz,'UTC');
+    if(id==='r')assert.equal(p.once_at_ms,2000000000000);
+  }
+}
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+    result = subprocess.run(
+        [node, "-e", script, area], input=web._PAGE, text=True, capture_output=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
 class TestFailClosed:
     def test_not_mounted_without_token(self, monkeypatch):
         """没配 token → 一个路由都不挂（默认部署零暴露）。"""
         app = FastAPI()
         assert web.mount_web(app) is False
         paths = {r.path for r in app.routes}
-        assert not any(p.startswith(web.PREFIX) for p in paths), paths
+        assert not any(
+            p == "/" or p.startswith((web.PREFIX, "/agent-beta")) for p in paths
+        ), paths
 
     def test_blank_token_counts_as_unset(self, monkeypatch):
         monkeypatch.setenv("AGENT_WEB_TOKEN", "   ")
@@ -54,7 +109,11 @@ class TestRouteInventory:
     """
 
     READ_ONLY = {
+        ("GET", "/"),
+        ("GET", "/agent-web"),
         ("GET", "/agent-web/"),
+        ("GET", "/agent-beta"),
+        ("GET", "/agent-beta/{path:path}"),
         ("POST", "/agent-web/api/login"),
         ("POST", "/agent-web/api/logout"),
         ("GET", "/agent-web/api/overview"),
@@ -90,6 +149,7 @@ class TestRouteInventory:
         ("POST", "/agent-web/api/reboot"),
         # 「定时」页（写面专属；GET 列表也只在写面开启时挂载）
         ("GET", "/agent-web/api/cron"),
+        ("GET", "/agent-web/api/cron/detail/{kind}/{job_id}"),
         ("POST", "/agent-web/api/cron/preview"),
         ("POST", "/agent-web/api/cron/save"),
         ("POST", "/agent-web/api/cron/toggle"),
@@ -103,7 +163,7 @@ class TestRouteInventory:
             (method, r.path)
             for r in app.routes
             for method in (r.methods or ())
-            if r.path.startswith(web.PREFIX)
+            if r.path == "/" or r.path.startswith((web.PREFIX, "/agent-beta"))
         }
 
     def _mount_app(self, monkeypatch, *, write: bool):
@@ -112,11 +172,14 @@ class TestRouteInventory:
             monkeypatch.setenv("AGENT_WEB_WRITE", "1")
         return _mount(monkeypatch, cidrs="10.0.0.0/8" if write else None)
 
-    # 唯一豁免：登录页本身只有表单和 JS，零机密；锁了它就没人能拿到输入框。
-    # /api/login 是豁免的另一面：它就是用来换会话的（token+2FA 全在里面），
-    # 失败锁定/TOTP 校验的回归见 TestLoginSession。豁免必须精确到这两条，
-    # 新增未鉴权路由一律算回归。
-    LOGIN_PAGE = ("GET", "/agent-web/")
+    # 公开的 HTML 和跳转均不含数据，API 只豁免登录与一次性下载票据。
+    PUBLIC_PAGES = {
+        ("GET", "/"),
+        ("GET", "/agent-web"),
+        ("GET", "/agent-web/"),
+        ("GET", "/agent-beta"),
+        ("GET", "/agent-beta/{path:path}"),
+    }
     LOGIN_API = ("POST", "/agent-web/api/login")
     # 备份下载文件流：浏览器原生导航带不上 Authorization 头，凭 POST 确认
     # 后下发的一次性 HttpOnly 票据（90s/单次/绑定文件名与 IP）+ CIDR 鉴权。
@@ -132,7 +195,9 @@ class TestRouteInventory:
         dupes: list[tuple[str, str]] = []
         unauthed: set[tuple[str, str]] = set()
         for route in app.routes:
-            if not route.path.startswith(web.PREFIX):
+            if route.path != "/" and not route.path.startswith(
+                (web.PREFIX, "/agent-beta")
+            ):
                 continue
             dependant = getattr(route, "dependant", None)
             deps = (
@@ -148,12 +213,7 @@ class TestRouteInventory:
                 if "_auth" not in deps:
                     unauthed.add(key)
         assert not dupes, f"路由被重复注册：{dupes}"
-        allowed = {cls.LOGIN_PAGE, cls.LOGIN_API, cls.TICKET_PAGE}
-        assert unauthed == allowed, (
-            f"未挂 _auth 的路由必须只有登录页 {cls.LOGIN_PAGE}、登录接口 "
-            f"{cls.LOGIN_API} 与下载票据面 {cls.TICKET_PAGE}，"
-            f"实际还有：{sorted(unauthed - allowed)}"
-        )
+        assert unauthed == cls.PUBLIC_PAGES | {cls.LOGIN_API, cls.TICKET_PAGE}
 
     def test_read_only_inventory(self, monkeypatch):
         app = self._mount_app(monkeypatch, write=False)
@@ -365,13 +425,50 @@ class TestAuth:
         （api/overview）仍然 401。这条用例钉住两侧，别再把页面锁回去。
         """
         app = _mount(monkeypatch)
-        r = TestClient(app).get(f"{web.PREFIX}/")
+        r = TestClient(app).get("/agent-web/")
         assert r.status_code == 200, "登录页必须可达，否则没人能输入 token"
         assert "<span>YunBot 总览</span>" in r.text
         # 页面本身不得内嵌 token
         assert "t0ken" not in r.text
         # 数据面没 token 照样拒
         assert TestClient(app).get(f"{web.PREFIX}/api/overview").status_code == 401
+
+    def test_single_port_entries(self, monkeypatch):
+        client = TestClient(_mount(monkeypatch), base_url="http://testserver:9090")
+        for source, target in [("/", "/agent-beta"), ("/agent-web", "/agent-web/")]:
+            redirect = client.get(source, follow_redirects=False)
+            assert redirect.status_code == 307
+            assert redirect.headers["location"] == target
+        legacy = client.get("/agent-web")
+        assert legacy.text == web._PAGE
+        assert (
+            str(legacy.url.join("api/login"))
+            == "http://testserver:9090/agent-web/api/login"
+        )
+        assert client.get("/agent-web/api/overview").status_code == 401
+        for path in (
+            "/agent-web/beta/",
+            "/api/overview",
+            "/agent-web/api/unknown",
+            "/overview",
+        ):
+            assert client.get(path).status_code == 404
+
+    def test_beta_page_is_public_and_self_contained(self, monkeypatch):
+        client = TestClient(_mount(monkeypatch))
+        for path in (
+            "/agent-beta",
+            "/agent-beta/",
+            "/agent-beta/settings/models?q=test",
+        ):
+            response = client.get(path, follow_redirects=False)
+            assert response.status_code == 200
+            assert response.text == web._BETA_PAGE
+        assert '<div id="root"></div>' in web._BETA_PAGE
+        assert not re.search(r"<script[^>]+src=", web._BETA_PAGE)
+        assert not re.search(r"<link[^>]+rel=[\"']stylesheet[\"']", web._BETA_PAGE)
+        assert not re.search(r"""(?:src|href)\s*=\s*["']https?://""", web._BETA_PAGE)
+        assert "t0ken" not in web._BETA_PAGE
 
 
 class TestLoginSession:

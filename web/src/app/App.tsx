@@ -1,0 +1,110 @@
+import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from "react-router-dom";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { ToastProvider } from "../components/Toast";
+import { AuthProvider, useAuth } from "../features/auth/AuthProvider";
+import { LoginPage } from "../features/auth/LoginPage";
+import { ModelsPage } from "../features/models/ModelsPage";
+import { OverviewPage } from "../features/overview/OverviewPage";
+import { SettingsPage } from "../features/settings/SettingsPage";
+import { SpeechPage } from "../features/speech/SpeechPage";
+import { McpPage } from "../features/mcp/McpPage";
+import { PersonaPage } from "../features/persona/PersonaPage";
+import { CronPage } from "../features/automation/cron/CronPage";
+import { NudgePage } from "../features/automation/nudge/NudgePage";
+import { MemoryPage } from "../features/memory/MemoryPage";
+import { GroupsPage } from "../features/groups/GroupsPage";
+import { BackupPage } from "../features/backup/BackupPage";
+import { LogsPage } from "../features/logs/LogsPage";
+import { consumeTokenFragment } from "../lib/session";
+import { AppShell } from "./AppShell";
+import { ErrorBoundary } from "./ErrorBoundary";
+import { NAV_GROUPS } from "./navigation";
+import { PlaceholderPage } from "./PlaceholderPage";
+import { queryClient } from "./queryClient";
+
+function RequireAuth() {
+  const { session } = useAuth();
+  const location = useLocation();
+  if (session) return <Outlet />;
+  return (
+    <Navigate
+      to="/login"
+      replace
+      state={{ from: `${location.pathname}${location.search}` }}
+    />
+  );
+}
+
+function pageFor(path: string) {
+  switch (path) {
+    case "/overview":
+      return <OverviewPage />;
+    case "/settings":
+      return <SettingsPage />;
+    case "/settings/models":
+      return <ModelsPage />;
+    case "/settings/speech":
+      return <SpeechPage />;
+    case "/settings/mcp":
+      return <McpPage />;
+    case "/settings/persona":
+      return <PersonaPage />;
+    case "/automation/cron":
+      return <CronPage />;
+    case "/automation/nudge":
+      return <NudgePage />;
+    case "/data/memory":
+      return <MemoryPage />;
+    case "/data/groups":
+      return <GroupsPage />;
+    case "/data/backup":
+      return <BackupPage />;
+    case "/system/logs":
+      return <LogsPage />;
+    default:
+      return <PlaceholderPage />;
+  }
+}
+
+export function AppRoutes() {
+  return (
+    <Routes>
+      <Route path="/login" element={<LoginPage />} />
+      <Route element={<RequireAuth />}>
+        <Route index element={<Navigate to="/overview" replace />} />
+        <Route element={<AppShell />}>
+          <Route path="settings" element={<SettingsPage />} />
+          {NAV_GROUPS.flatMap((group) =>
+            group.items.flatMap((item) =>
+              [item, ...(item.children ?? [])].map((route) => (
+                <Route
+                  key={route.to}
+                  path={route.to.slice(1)}
+                  element={pageFor(route.to)}
+                />
+              )),
+            ),
+          )}
+        </Route>
+        <Route path="*" element={<Navigate to="/overview" replace />} />
+      </Route>
+    </Routes>
+  );
+}
+
+export default function App() {
+  consumeTokenFragment();
+  return (
+    <ErrorBoundary>
+      <QueryClientProvider client={queryClient}>
+        <ToastProvider>
+          <BrowserRouter basename="/agent-beta">
+            <AuthProvider>
+              <AppRoutes />
+            </AuthProvider>
+          </BrowserRouter>
+        </ToastProvider>
+      </QueryClientProvider>
+    </ErrorBoundary>
+  );
+}

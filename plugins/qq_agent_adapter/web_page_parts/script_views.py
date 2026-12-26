@@ -142,22 +142,27 @@ async function mcpPost(body) {
   }
   return res.data;
 }
+function mcpExpected(id) {
+  const server = ((lastSettings.mcp || {}).servers || []).find(x => x.id === id);
+  return { expected_exists: !!id, expected_rev: id ? server?.revision : null };
+}
 async function mcpTest(ev, id) {
   const done = setBusy(ev && ev.target && ev.target.closest("button"), "测试中…");
-  const res = await doPost("api/settings/mcp/servers", { action: "test", id: id, allow_stdio_test: true });
+  const res = await doPost("api/settings/mcp/servers", { action: "test", id: id, allow_stdio_test: true, ...mcpExpected(id) });
   done();
   if (res.status !== 200) { toast("失败：" + (res.data.detail || JSON.stringify(res.data)), "err"); return; }
   toast(res.data.ok ? res.data.detail : (res.data.detail || "连接失败"), res.data.ok ? "ok" : "err");
 }
 async function mcpAct(ev, action, id) {
   const done = setBusy(ev && ev.target && ev.target.closest("button"), "删除中…");
-  const data = await mcpPost({ action: action, id: id });
+  const data = await mcpPost({ action: action, id: id, ...mcpExpected(id) });
   done();
   if (!data || !data.ok) return;
   await load();
   toast("已删除 MCP server：" + id + "（重启后生效）");
 }
 function mcpEdit(id) {
+  const expected = mcpExpected(id);
   const ps = ((lastSettings.mcp || {}).servers) || [];
   const p = ps.find(x => x.id === id) || {
     id: "", name: "", transport: "http", endpoint: "", token_set: false,
@@ -235,7 +240,7 @@ function mcpEdit(id) {
     if (env === undefined) return;
     if (headers !== null) server.headers = headers;
     if (env !== null) server.env = env;
-    const payload = { action: "save", server: server };
+    const payload = { action: "save", server: server, ...expected };
     if (document.getElementById("mvClearToken").checked) payload.clear_token = true;
     if (document.getElementById("mvClearHeaders").checked) payload.clear_headers = true;
     if (document.getElementById("mvClearEnv").checked) payload.clear_env = true;

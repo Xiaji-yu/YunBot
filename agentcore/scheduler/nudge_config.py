@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from agentcore.scheduler.events import DEFAULT_EVENT_WORDS
@@ -270,6 +271,14 @@ class NudgeConfig:
 
     def quiet_window(self) -> tuple[int, int]:
         return _minutes(self.quiet_start), _minutes(self.quiet_end)
+
+
+def config_revision(cfg: NudgeConfig) -> str:
+    """有效配置的稳定指纹，用于 Web 两段确认的乐观并发校验。"""
+    text = json.dumps(
+        asdict(cfg), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
 _KNOWN_KEYS = set(NudgeConfig().__dataclass_fields__)
