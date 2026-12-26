@@ -189,7 +189,9 @@ def _write_groups(
             0o600,
         )
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            os.fchmod(f.fileno(), 0o600)  # 已存在的旧块也先收权再写，避免 0644 窗口
+            fchmod = getattr(os, "fchmod", None)
+            if fchmod is not None:
+                fchmod(f.fileno(), 0o600)  # 已存在的旧块也先收权再写，避免 0644 窗口
             f.write(body)
         part_chunks = len(chunk_text(body, max_chars=max_chars, overlap=overlap))
         if part_chunks > limit:  # pragma: no cover - 防御性

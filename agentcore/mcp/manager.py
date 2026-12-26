@@ -787,9 +787,24 @@ class MCPManager:
 
     def summarize_arguments(self, arguments: dict[str, Any]) -> str:
         lines = []
+        sensitive_terms = (
+            "key",
+            "apikey",
+            "secret",
+            "token",
+            "password",
+            "passwd",
+            "auth",
+            "credential",
+            "cookie",
+            "signature",
+        )
         for key in sorted(arguments):
             value = arguments[key]
-            if key in {"content", "text", "body"} and isinstance(value, str):
+            normalized_key = re.sub(r"[^a-z0-9]", "", str(key).lower())
+            if any(term in normalized_key for term in sensitive_terms):
+                lines.append(f"{key}: <已隐藏>")
+            elif key in {"content", "text", "body"} and isinstance(value, str):
                 if len(value) <= 160:
                     lines.append(f"{key}: {value}")
                 else:
@@ -798,11 +813,6 @@ class MCPManager:
                 lines.append(f"{key}: <内联二进制/编码值>")
             elif key.endswith("_ref"):
                 lines.append(f"{key}: {value}")
-            elif any(
-                x in key.lower()
-                for x in ("token", "secret", "password", "authorization")
-            ):
-                lines.append(f"{key}: <已隐藏>")
             elif isinstance(value, str):
                 lines.append(f"{key}: {value[:160]}")
             else:
@@ -922,7 +932,8 @@ class MCPManager:
             logger.warning("MCP output dir chmod 0700 failed", exc_info=True)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.fchmod(fd, 0o600)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
             with os.fdopen(fd, "wb") as fh:
                 fh.write(data)
         except Exception:

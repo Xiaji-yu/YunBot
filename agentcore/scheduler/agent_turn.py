@@ -273,6 +273,9 @@ class AgentTurnRunner:
         # 双投递（nudge 同款教训：与 tick 共用同一把锁）。懒加载：构造可能
         # 发生在无事件循环处（与 nudge._lock_obj 同思路）。
         self._lock: asyncio.Lock | None = None
+        # 进程内 per-job 原子 admission：tick / Web 试跑 / QQ 试跑共用同一
+        # runner 实例，谁先登记谁执行，后来者直接跳过（不排队重复跑）。
+        self._running_jobs: dict[str, str] = {}
         # 打扰预算告警按 job+目标去重：同一个 job 每分钟触发时，同一条预算用尽
         # 也只该出现一次（与 _warn_once 同思路）。
         self._budget_warned: set[tuple[str, str, str]] = set()
@@ -385,16 +388,71 @@ class AgentTurnRunner:
                 exc_info=True,
             )
 
-    async def run_job(self, job: CronJob) -> str:
-        """执行一条 job（与 tick / 手动试跑互斥）。
+    def try_claim(self, job_id: str, token: str) -> bool:
+        """登记某 job 的执行权；已登记则返回 False（跨入口防重）。"""
+        existing = self._running_jobs.get(job_id)
+        if existing is not None:
+            return existing == token
+        self._running_jobs[job_id] = token
+        return True
 
-        返回 ``ok`` / ``failed`` / ``uncertain`` / ``partial``；多目标任务只跑
-        一次引擎，再逐目标独立投递，任何目标失败都不会重跑整个任务。
+    def release_claim(self, job_id: str, token: str) -> None:
+        if self._running_jobs.get(job_id) == token:
+            self._running_jobs.pop(job_id, None)
+
+    def is_running(self, job_id: str) -> bool:
+        return job_id in self._running_jobs
+
+    def _reload_tick_job(self, job: CronJob) -> CronJob | None:
+        """持锁后重读配置/状态：已删除、停用或时间已被推进则跳过旧快照。"""
+        from agentcore.scheduler import jobs as jobs_mod
+
+        try:
+            current, _ = jobs_mod.load(self._jobs_path)
+        except jobs_mod.JobsError:
+            logger.warning(
+                "cron job %s 执行前重读配置失败，跳过", job.id, exc_info=True
+            )
+            return None
+        fresh = next((j for j in current if j.id == job.id), None)
+        if fresh is None or not fresh.enabled:
+            return None
+        if fresh.last_status == "running":
+            return None
+        now_ms = int(tz.now().timestamp() * 1000)
+        if fresh.next_run_at_ms and fresh.next_run_at_ms > now_ms:
+            return None
+        return fresh
+
+    async def run_job(
+        self, job: CronJob, *, run_id: str | None = None, from_tick: bool = False
+    ) -> str:
+        """执行一条 job（与 tick / 手动试跑互斥且去重）。
+
+        ``run_id`` 可由 Web 试跑预生成，用于确认回执与 sidecar ``lastRun`` 对账；
+        省略时保持原行为自动生成。返回 ``ok`` / ``failed`` / ``uncertain`` /
+        ``partial``；已被其他入口占用时返回 ``skipped``。多目标任务只跑一次
+        引擎，再逐目标独立投递，任何目标失败都不会重跑整个任务。
         """
-        async with self._run_lock:
-            return await self._run_job_locked(job)
+        token = run_id or uuid.uuid4().hex
+        if not self.try_claim(job.id, token):
+            return "skipped"
+        try:
+            async with self._run_lock:
+                if from_tick:
+                    fresh = self._reload_tick_job(job)
+                    if fresh is None:
+                        return "skipped"
+                    job = fresh
+                return await self._run_job_locked(
+                    job, run_id=run_id, from_tick=from_tick
+                )
+        finally:
+            self.release_claim(job.id, token)
 
-    async def _run_job_locked(self, job: CronJob) -> str:
+    async def _run_job_locked(
+        self, job: CronJob, *, run_id: str | None = None, from_tick: bool = False
+    ) -> str:
         # 永触发表达式（`0 0 30 2 *`）：from_crontab 能解析，get_next_fire_time
         # 却永远 None，_next_run_ms 因此返 _NEVER_FIRE。装载期已在
         # jobs._validate_job 拒掉这类 job；这里是第二道闸——run_job 是执行一条
@@ -406,7 +464,7 @@ class AgentTurnRunner:
 
         targets = job.delivery_targets()
         multi_target = len(targets) > 1
-        run_id = uuid.uuid4().hex
+        run_id = run_id or uuid.uuid4().hex
         target_states = {target: {"status": "pending"} for target in targets}
         reservations: dict[str, Any] = {}
         runnable: list[str] = []
@@ -576,7 +634,11 @@ class AgentTurnRunner:
         job.next_run_at_ms = running_next
 
         def target_still_current(target: str) -> bool:
-            """M2：每次媒体/文本发送前重读配置；撤目标或读失败一律零投递。"""
+            """M2/M21：每次媒体/文本发送前重读配置；撤目标或读失败一律零投递。
+
+            tick 来源还要求任务仍启用、未被删除/改期（next_run 已被推进到
+            本轮排期）：阻塞执行期间停用或改期不得继续把旧结果发出去。
+            """
             from agentcore.scheduler import jobs as jobs_mod
 
             try:
@@ -585,6 +647,15 @@ class AgentTurnRunner:
                 hit = next((j for j in current if j.id == job.id), None)
                 if hit is None or target not in hit.delivery_targets():
                     return False
+                if from_tick:
+                    if not hit.enabled:
+                        return False
+                    if (
+                        job.next_run_at_ms
+                        and hit.next_run_at_ms
+                        and hit.next_run_at_ms != job.next_run_at_ms
+                    ):
+                        return False
                 return _target_allowed(target, self._group_allowed)
             except Exception:
                 logger.warning(
@@ -859,10 +930,13 @@ class AgentTurnRunner:
             if not job.enabled:
                 continue
             # 一次性任务带绝对时刻；停机跨年后不能按「月份+日期」每年补跑。
+            # L10：失败重试的 next_run 可能晚于 once_at+5min，宽限基准取两者较晚者，
+            # 否则重试排期会被误判成过期一次性任务直接停用。
+            once_anchor = max(job.once_at_ms, job.next_run_at_ms or 0)
             if (
                 job.delete_after_run
                 and job.once_at_ms
-                and now_ms > job.once_at_ms + _ONCE_GRACE_MS
+                and now_ms > once_anchor + _ONCE_GRACE_MS
             ):
                 self._disable_once(job)
                 continue
@@ -870,7 +944,7 @@ class AgentTurnRunner:
             # （next_run_at_ms == 0）立即跑一次——新 job 不该等到下个周期。
             if job.next_run_at_ms and job.next_run_at_ms > now_ms:
                 continue
-            await self.run_job(job)
+            await self.run_job(job, from_tick=True)
 
     def register(self, seconds: int = 60) -> bool:
         """把 tick 注册进 scheduler（interval）。"""

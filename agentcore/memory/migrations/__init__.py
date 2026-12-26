@@ -39,7 +39,10 @@ def _migration(version: str, name: str, *, destructive: bool = False) -> Migrati
     )
 
 
-MIGRATIONS: tuple[Migration, ...] = (_migration("0001", "baseline"),)
+MIGRATIONS: tuple[Migration, ...] = (
+    _migration("0001", "baseline"),
+    _migration("0002", "schedules_tz"),
+)
 
 
 def latest_version(migrations: tuple[Migration, ...] = MIGRATIONS) -> str | None:

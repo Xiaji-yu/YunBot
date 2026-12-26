@@ -109,6 +109,83 @@ class TestValidate:
             ps.validate_provider(bad)
 
 
+class TestValidationL14AndRevisionH4:
+    def _base(self, **kw):
+        data = {
+            "name": "x",
+            "protocol": "openai",
+            "endpoint": "https://api.example/v1",
+            "model": "m",
+        }
+        data.update(kw)
+        return data
+
+    @pytest.mark.parametrize(
+        "field,bad",
+        [
+            ("temperature", True),
+            ("temperature", False),
+            ("max_tokens", True),
+            ("max_tokens", False),
+            ("max_tokens", 1.5),
+            ("max_tokens", "1.5"),
+            ("max_tokens", "512.5"),
+            ("temperature", float("nan")),
+        ],
+    )
+    def test_rejects_bool_and_non_integer_numbers(self, field, bad):
+        with pytest.raises(ps.ProviderConfigError):
+            ps.validate_provider(self._base(**{field: bad}))
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            "https://user:pass@api.example/v1",
+            "https://user@api.example/v1",
+            "https://api.example/v1?x=1",
+            "https://api.example/v1#frag",
+        ],
+    )
+    def test_rejects_endpoint_userinfo_query_fragment(self, endpoint):
+        with pytest.raises(ps.ProviderConfigError, match="base_url"):
+            ps.validate_provider(self._base(endpoint=endpoint))
+
+    def test_nullable_fields_accept_null(self):
+        p = ps.validate_provider(self._base(temperature=None, max_tokens=None))
+        assert p.temperature is None and p.max_tokens is None
+
+    def test_revision_is_keyed_hmac_and_changes_with_secret(self, monkeypatch):
+        import hashlib
+        import json
+        from dataclasses import asdict
+
+        p = ps.validate_provider(self._base(api_key="k-secret"))
+        monkeypatch.setenv("AGENT_PROVIDER_REVISION_KEY", "secret-one")
+        r1 = p.revision()
+        assert len(r1) == 64 and all(c in "0123456789abcdef" for c in r1)
+        raw = json.dumps(
+            asdict(p), sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        )
+        plain = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        assert r1 != plain, "revision 不能用可离线字典验证的无密钥哈希"
+        monkeypatch.setenv("AGENT_PROVIDER_REVISION_KEY", "secret-two")
+        assert p.revision() != r1
+
+    def test_save_works_without_o_nofollow(self, tmp_path, monkeypatch):
+        import os
+
+        monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+        path = tmp_path / "p.json"
+        ps.save(
+            ps.ProviderConfig(
+                active="a",
+                providers=[ps.Provider("a", "A", "openai", "http://a", "m", "k")],
+            ),
+            path,
+        )
+        assert ps.load(path).by_id("a").model == "m"
+
+
 class TestMigration:
     def test_migrates_main_pool_and_fallback(self):
         cfg = ps.migrate_from_env(_env_cfg())

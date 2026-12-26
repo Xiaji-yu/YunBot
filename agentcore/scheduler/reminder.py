@@ -100,17 +100,27 @@ def _hour_minute(
     return hh, mm
 
 
-def next_cron_time(cron: str, after_ts: float | None = None) -> float | None:
+def next_cron_time(
+    cron: str, after_ts: float | None = None, *, tz_name: str | None = None
+) -> float | None:
     """用 apscheduler 计算 cron 的下次触发时间戳；表达式非法返回 None。
 
-    cron 语义用进程统一时区（agentcore.tz，``AGENT_SCHEDULER_TZ`` 可覆盖）：
-    此前取宿主机 TZ，UTC 容器上「每天9点」会拖到北京时间 17:00 才响。
+    cron 语义默认用进程统一时区（agentcore.tz，``AGENT_SCHEDULER_TZ`` 可覆盖）；
+    M14：提醒行持久化任务级 ``tz`` 时优先使用该时区，保证后续 tick 与首次/详情一致。
     """
     try:
         from apscheduler.triggers.cron import CronTrigger
     except Exception:  # pragma: no cover
         return None
     scheduler_tz = tz.zoneinfo()
+    if tz_name:
+        from zoneinfo import ZoneInfo
+
+        try:
+            scheduler_tz = ZoneInfo(str(tz_name))
+        except Exception:
+            logger.warning("invalid reminder tz: %r，回退进程时区", tz_name)
+            scheduler_tz = tz.zoneinfo()
     try:
         trigger = CronTrigger.from_crontab(cron, timezone=scheduler_tz)
     except Exception:
@@ -234,8 +244,16 @@ def parse_when(text: str, now: dt.datetime | None = None) -> dict:
             day = dt.date(now.year, int(md.group(1)), int(md.group(2)))
         except ValueError as e:
             return {"ok": False, "error": f"日期不合法：{e}"}
-        if day < now.date():  # 只写月日且已过 → 理解为明年
-            day = day.replace(year=now.year + 1)
+        if day < now.date():  # 只写月日且已过 → 理解为下一个合法年份
+            # L07：2 月 29 日跨年 replace(year+1) 会 ValueError；找下一个闰年。
+            for year in range(now.year + 1, now.year + 5):
+                try:
+                    day = dt.date(year, int(md.group(1)), int(md.group(2)))
+                    break
+                except ValueError:
+                    continue
+            else:
+                return {"ok": False, "error": f"日期不合法：{day.isoformat()}"}
 
     has_time = bool(_TIME_RE.search(raw))
     if day is not None:
@@ -340,7 +358,9 @@ class ReminderService:
         for row in due:
             next_run = None
             if row["kind"] == "cron" and row["cron"]:
-                next_run = next_cron_time(row["cron"], now)
+                next_run = next_cron_time(
+                    row["cron"], now, tz_name=row.get("tz") or None
+                )
             # 先占用本轮再发送：发送成功/结果不确定后若进程崩溃，下一 tick
             # 也不会把同一条提醒重发。一次性任务先停用，确定失败时再恢复。
             await self.store.schedule_mark_fired(row["id"], next_run)

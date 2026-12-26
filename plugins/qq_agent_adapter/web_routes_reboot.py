@@ -59,9 +59,11 @@ def mount(app, _auth, ctx) -> None:
             raise HTTPException(status_code=400, detail=err)
         from agentcore.diagnostics import record as _record
 
+        source_ip = ctx._login_client_ip(request)
         _record(
             "reboot_requested",
-            by=f"web:{request.client.host if request.client else ''}",
+            by=f"web:{source_ip}",
+            source_ip=source_ip,
             strategy=strategy,
             cmd=(argv or [])[:1],
             reason=reason[:80],

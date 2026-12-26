@@ -197,6 +197,33 @@ class TestLayout:
                     "长期事实/知识块应作为卫星落在簇核周围的轨道上"
                 )
 
+    def test_timeline_points_reference_their_session_cluster_and_are_distinct(self):
+        """M80：时间轨道点复用会话簇的全局下标，同会话多颗轨道点坐标必须唯一。"""
+        d = build_payload(inventory(), generated_at=1.0)
+        timeline = [p for p in d["points"] if p[3] == 4]
+        assert len(timeline) == 8, "两条会话分别产出 5 与 3 颗时间轨道点"
+        coords = {tuple(p[:3]) for p in timeline}
+        assert len(coords) == len(timeline), "同一会话的轨道点坐标必须互不相同"
+        expected_messages = {
+            "会话 #1": (1, 5),
+            "会话 #2": (2, 3),
+        }
+        by_cluster: dict[int, list[list]] = {}
+        for p in timeline:
+            cluster = d["clusters"][p[4]]
+            assert cluster["tier"] == 2, "时间轨道点应指向会话簇（全局 clusterIndex）"
+            sid, expected_count = expected_messages[cluster["label"]]
+            assert p[5] == sid
+            by_cluster.setdefault(p[4], []).append(p)
+        assert {
+            d["clusters"][cid]["label"]: len(pts) for cid, pts in by_cluster.items()
+        } == {
+            "会话 #1": 5,
+            "会话 #2": 3,
+        }
+        keys = {(p[3], p[4], p[5], p[0], p[1], p[2]) for p in timeline}
+        assert len(keys) == len(timeline)
+
     def test_coordinates_are_normalised(self):
         d = build_payload(inventory(), generated_at=1.0)
         for p in d["points"]:

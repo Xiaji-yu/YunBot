@@ -530,6 +530,28 @@ class TestProviderSwitch:
         assert "已恢复默认 provider：a" in result.message
 
     @pytest.mark.asyncio
+    async def test_reset_reloads_config_after_probe_await(self, monkeypatch):
+        client = self._client(monkeypatch)
+        from agentcore.llm import providers as ps
+
+        async def fake_probe(provider):
+            # 模拟探测 await 期间另一请求追加了新 provider 并改文件
+            cfg = ps.load()
+            cfg.providers.append(
+                ps.Provider("c", "C", "openai", "http://c", "m-c", "k-c")
+            )
+            ps.save(cfg)
+            return ""
+
+        monkeypatch.setattr(model_switch, "provider_probe_detail", fake_probe)
+        result = await model_switch.reset_active_model(by_uid="9001")
+        assert result.ok is True, result.message
+        saved = ps.load()
+        assert saved.by_id("c") is not None, "探测后的并发新增不得被旧列表覆盖"
+        assert saved.active == "a"
+        assert client.provider_status()["active_id"] == "a"
+
+    @pytest.mark.asyncio
     async def test_reset_save_failure_rolls_back_runtime(self, monkeypatch):
         client = self._client(monkeypatch)
         self._probe(monkeypatch)

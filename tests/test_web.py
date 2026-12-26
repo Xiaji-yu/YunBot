@@ -23,13 +23,189 @@ from tests.web_support import _mount as _mount
 from tests.web_support import _totp as _totp
 
 
+@pytest.mark.parametrize("area", ["mcp", "cron"])
+def test_legacy_editor_contract(area):
+    """REVIEW-web-overhaul M2/M3：执行旧页实际表单及请求函数。"""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node 不可用")
+    script = r"""
+const assert = require('node:assert/strict');
+const page = require('fs').readFileSync(0, 'utf8');
+const field = (_, value) => value, esc = String, tok = () => 'session';
+const lastSettings = {mcp:{servers:[{id:'demo', transport:'http', revision:'a'.repeat(64)}]}};
+const lastCron = {jobs:[{id:'j'}], reminders:[{id:'r'}]};
+const view='cron', CRON_FREQS=[], CRON_WEEK=[], requests=[];
+const setBusy=()=>()=>{}, toast=()=>{}, load=()=>{}, closeModal=()=>{};
+const confirmDialog=async()=>true;
+const doPost=async (_,body)=>{
+  requests.push(body);
+  if(body.action==='test' && !body.confirm_token){
+    return {status:200,data:{need_confirm:true,action:'test',confirm_token:'ct-demo',confirm_nonce:'cn-demo',expires_in:300,preview:{id:body.id}}};
+  }
+  return {status:200,data:{ok:true,detail:'连接正常',status:{connected:true}}};
+};
+let submit, html, values={mvName:'demo',mvId:'demo'};
+const document={getElementById:id=>({value:values[id]||'',checked:false}),querySelectorAll:()=>[]};
+const openModal=(_,body,fn)=>{submit=fn;html=body};
+const fetch=async url=>({ok:true,status:200,json:async()=>{
+  const [kind,id]=url.split('/').slice(-2);
+  return {id,kind,message:'body-'+id,owner:'10001',target:'private:10001',tz:'UTC',
+    revision:'rev-'+id,schedule_kind:'once',once_at_ms:2000000000000,next_run:2000000000};
+}});
+(async()=>{
+if(process.argv[1]==='mcp'){
+  eval(page.slice(page.indexOf('async function mcpPost'), page.indexOf('\nbindMcpPanelActions();')));
+  await mcpTest(null,'demo');await mcpAct(null,'delete','demo');mcpEdit('demo');
+  lastSettings.mcp.servers=[];await submit();mcpEdit(null);await submit();
+  assert.equal(requests.length,5);
+  assert.equal(requests[0].action,'test');
+  assert.equal(requests[0].allow_stdio_test,undefined);
+  assert.equal(requests[1].action,'test');
+  assert.equal(requests[1].confirm_token,'ct-demo');
+  assert.equal(requests[1].confirm_nonce,'cn-demo');
+  assert.equal(requests[1].expected_exists,true);
+  assert.equal(requests[1].expected_rev,'a'.repeat(64));
+  for(const [i,b] of requests.entries()){
+    const editIdx=i===3?true:i<3;
+    assert.equal(b.expected_exists,editIdx);assert.equal(b.expected_rev,editIdx?'a'.repeat(64):null);
+  }
+  // 旧版编辑保存应发送 url（而非仅 endpoint）
+  const saved = requests[3].server;
+  assert.equal(saved.url, ''); // mock 未提供 mvEndpoint 值；字段名必须是 url
+  assert.ok(Object.prototype.hasOwnProperty.call(saved,'url'));
+  assert.ok(!Object.prototype.hasOwnProperty.call(saved,'endpoint'));
+}else{
+  const cronKindChanged=()=>{},cronFreqChanged=()=>{},cronSubmit=()=>{};
+  eval(page.slice(page.indexOf('let cronCurrentId'),page.indexOf('const CRON_FREQS',page.indexOf('let cronCurrentId'))).split('function ')[0]+page.slice(page.indexOf('function cronFormBody'),page.indexOf('async function cronSubmit')));
+  for(const [id,kind] of [['j','agent_turn'],['r','reminder']]){
+    await openCronForm(id,kind);assert.ok(html.includes('body-'+id));
+    values={crName:'test',crKind:kind,crMessage:'edited',crTargets:'private:10001',crFreq:'once',crDate:'2033-05-18',crTime:'03:33'};
+    const p=cronCollect();assert.equal(p.revision,'rev-'+id);assert.equal(p.tz,'UTC');
+    if(id==='r')assert.equal(p.once_at_ms,2000000000000);
+  }
+}
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+    result = subprocess.run(
+        [node, "-e", script, area], input=web._PAGE, text=True, capture_output=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_legacy_mcp_stdio_test_requires_consent_and_replays_opt_in():
+    """旧版 stdio 测试必须先显式同意，并在两段确认的第二段保留 allow_stdio_test。"""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node 不可用")
+    script = r"""
+const assert = require('node:assert/strict');
+const page = require('fs').readFileSync(0, 'utf8');
+const esc = String, dialogs = [], requests = [], toasts = [];
+const lastSettings = {mcp:{servers:[{id:'local', transport:'stdio', command:'python', revision:'b'.repeat(64)}]}};
+const setBusy=()=>()=>{}, toast=(m,l)=>toasts.push([m,l]);
+const confirmDialog=async(title)=>{dialogs.push(title);return true;};
+const doPost=async (_,body)=>{
+  requests.push(body);
+  if(!body.confirm_token) return {status:200,data:{need_confirm:true,action:'test',confirm_token:'ct',confirm_nonce:'cn',expires_in:300,preview:{id:'local'}}};
+  return {status:200,data:{ok:true,detail:'连接正常',status:{connected:true}}};
+};
+(async()=>{
+  eval(page.slice(page.indexOf('async function mcpPost'), page.indexOf('\nbindMcpPanelActions();')));
+  await mcpTest(null,'local');
+  assert.equal(dialogs.length,2);
+  assert.ok(dialogs[0].includes('stdio'));
+  assert.equal(requests.length,2);
+  assert.equal(requests[0].allow_stdio_test,true);
+  assert.equal(requests[0].confirm_token,undefined);
+  assert.equal(requests[1].allow_stdio_test,true);
+  assert.equal(requests[1].confirm_token,'ct');
+  assert.equal(requests[1].confirm_nonce,'cn');
+  assert.equal(requests[1].expected_exists,true);
+  assert.equal(requests[1].expected_rev,'b'.repeat(64));
+  assert.equal(toasts.at(-1)[0],'连接正常');
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+    result = subprocess.run(
+        [node, "-e", script], input=web._PAGE, text=True, capture_output=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_legacy_persona_file_import_limits_bytes_and_rejects_invalid_utf8():
+    """旧版人格导入按字节限制读取，并严格 UTF-8 解码（非法字节不静默替换）。"""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node 不可用")
+    script = r"""
+const assert = require('node:assert/strict');
+const page = require('fs').readFileSync(0, 'utf8');
+const toasts = [];
+const toast = (message, tone) => toasts.push([message, tone]);
+const fields = { psName: { value: '' }, psDesc: { value: '' }, psBody: { value: '' } };
+const document = { getElementById: (id) => fields[id] };
+(async () => {
+  eval(page.slice(page.indexOf('const PERSONA_FILE_MAX_BYTES'), page.indexOf('async function personaSave')));
+  const valid = new TextEncoder().encode('---\nname: demo\ndescription: 说明\n---\n\n正文🙂');
+  let input = {
+    value: 'demo.md',
+    files: [{
+      name: 'demo.md',
+      size: valid.length,
+      arrayBuffer: async () => valid.buffer.slice(valid.byteOffset, valid.byteOffset + valid.byteLength),
+    }],
+  };
+  await personaFillFromFile(input);
+  assert.equal(fields.psName.value, 'demo');
+  assert.equal(fields.psDesc.value, '说明');
+  assert.ok(fields.psBody.value.includes('正文🙂'));
+
+  // 非法 UTF-8：必须拒绝，不写入替换字符
+  fields.psName.value = 'unchanged';
+  input = {
+    value: 'bad.md',
+    files: [{ name: 'bad.md', size: 2, arrayBuffer: async () => new Uint8Array([0xff, 0xfe]).buffer }],
+  };
+  await personaFillFromFile(input);
+  assert.equal(fields.psName.value, 'unchanged');
+  assert.ok(toasts.at(-1)[0].includes('UTF-8'));
+  assert.equal(input.value, '');
+
+  // 超限：读取前按字节拒绝，不调用 arrayBuffer
+  let read = false;
+  input = {
+    value: 'big.md',
+    files: [{ name: 'big.md', size: 1024 * 1024, arrayBuffer: async () => { read = true; return new ArrayBuffer(0); } }],
+  };
+  await personaFillFromFile(input);
+  assert.equal(read, false);
+  assert.ok(toasts.at(-1)[0].includes('过大'));
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+    result = subprocess.run(
+        [node, "-e", script], input=web._PAGE, text=True, capture_output=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
 class TestFailClosed:
     def test_not_mounted_without_token(self, monkeypatch):
         """没配 token → 一个路由都不挂（默认部署零暴露）。"""
         app = FastAPI()
         assert web.mount_web(app) is False
         paths = {r.path for r in app.routes}
-        assert not any(p.startswith(web.PREFIX) for p in paths), paths
+        assert not any(
+            p == "/" or p.startswith((web.PREFIX, "/agent-beta")) for p in paths
+        ), paths
 
     def test_blank_token_counts_as_unset(self, monkeypatch):
         monkeypatch.setenv("AGENT_WEB_TOKEN", "   ")
@@ -54,7 +230,11 @@ class TestRouteInventory:
     """
 
     READ_ONLY = {
+        ("GET", "/"),
+        ("GET", "/agent-web"),
         ("GET", "/agent-web/"),
+        ("GET", "/agent-beta"),
+        ("GET", "/agent-beta/{path:path}"),
         ("POST", "/agent-web/api/login"),
         ("POST", "/agent-web/api/logout"),
         ("GET", "/agent-web/api/overview"),
@@ -90,6 +270,7 @@ class TestRouteInventory:
         ("POST", "/agent-web/api/reboot"),
         # 「定时」页（写面专属；GET 列表也只在写面开启时挂载）
         ("GET", "/agent-web/api/cron"),
+        ("GET", "/agent-web/api/cron/detail/{kind}/{job_id}"),
         ("POST", "/agent-web/api/cron/preview"),
         ("POST", "/agent-web/api/cron/save"),
         ("POST", "/agent-web/api/cron/toggle"),
@@ -103,7 +284,7 @@ class TestRouteInventory:
             (method, r.path)
             for r in app.routes
             for method in (r.methods or ())
-            if r.path.startswith(web.PREFIX)
+            if r.path == "/" or r.path.startswith((web.PREFIX, "/agent-beta"))
         }
 
     def _mount_app(self, monkeypatch, *, write: bool):
@@ -112,11 +293,14 @@ class TestRouteInventory:
             monkeypatch.setenv("AGENT_WEB_WRITE", "1")
         return _mount(monkeypatch, cidrs="10.0.0.0/8" if write else None)
 
-    # 唯一豁免：登录页本身只有表单和 JS，零机密；锁了它就没人能拿到输入框。
-    # /api/login 是豁免的另一面：它就是用来换会话的（token+2FA 全在里面），
-    # 失败锁定/TOTP 校验的回归见 TestLoginSession。豁免必须精确到这两条，
-    # 新增未鉴权路由一律算回归。
-    LOGIN_PAGE = ("GET", "/agent-web/")
+    # 公开的 HTML 和跳转均不含数据，API 只豁免登录与一次性下载票据。
+    PUBLIC_PAGES = {
+        ("GET", "/"),
+        ("GET", "/agent-web"),
+        ("GET", "/agent-web/"),
+        ("GET", "/agent-beta"),
+        ("GET", "/agent-beta/{path:path}"),
+    }
     LOGIN_API = ("POST", "/agent-web/api/login")
     # 备份下载文件流：浏览器原生导航带不上 Authorization 头，凭 POST 确认
     # 后下发的一次性 HttpOnly 票据（90s/单次/绑定文件名与 IP）+ CIDR 鉴权。
@@ -132,7 +316,9 @@ class TestRouteInventory:
         dupes: list[tuple[str, str]] = []
         unauthed: set[tuple[str, str]] = set()
         for route in app.routes:
-            if not route.path.startswith(web.PREFIX):
+            if route.path != "/" and not route.path.startswith(
+                (web.PREFIX, "/agent-beta")
+            ):
                 continue
             dependant = getattr(route, "dependant", None)
             deps = (
@@ -148,12 +334,7 @@ class TestRouteInventory:
                 if "_auth" not in deps:
                     unauthed.add(key)
         assert not dupes, f"路由被重复注册：{dupes}"
-        allowed = {cls.LOGIN_PAGE, cls.LOGIN_API, cls.TICKET_PAGE}
-        assert unauthed == allowed, (
-            f"未挂 _auth 的路由必须只有登录页 {cls.LOGIN_PAGE}、登录接口 "
-            f"{cls.LOGIN_API} 与下载票据面 {cls.TICKET_PAGE}，"
-            f"实际还有：{sorted(unauthed - allowed)}"
-        )
+        assert unauthed == cls.PUBLIC_PAGES | {cls.LOGIN_API, cls.TICKET_PAGE}
 
     def test_read_only_inventory(self, monkeypatch):
         app = self._mount_app(monkeypatch, write=False)
@@ -365,13 +546,50 @@ class TestAuth:
         （api/overview）仍然 401。这条用例钉住两侧，别再把页面锁回去。
         """
         app = _mount(monkeypatch)
-        r = TestClient(app).get(f"{web.PREFIX}/")
+        r = TestClient(app).get("/agent-web/")
         assert r.status_code == 200, "登录页必须可达，否则没人能输入 token"
         assert "<span>YunBot 总览</span>" in r.text
         # 页面本身不得内嵌 token
         assert "t0ken" not in r.text
         # 数据面没 token 照样拒
         assert TestClient(app).get(f"{web.PREFIX}/api/overview").status_code == 401
+
+    def test_single_port_entries(self, monkeypatch):
+        client = TestClient(_mount(monkeypatch), base_url="http://testserver:9090")
+        for source, target in [("/", "/agent-beta"), ("/agent-web", "/agent-web/")]:
+            redirect = client.get(source, follow_redirects=False)
+            assert redirect.status_code == 307
+            assert redirect.headers["location"] == target
+        legacy = client.get("/agent-web")
+        assert legacy.text == web._PAGE
+        assert (
+            str(legacy.url.join("api/login"))
+            == "http://testserver:9090/agent-web/api/login"
+        )
+        assert client.get("/agent-web/api/overview").status_code == 401
+        for path in (
+            "/agent-web/beta/",
+            "/api/overview",
+            "/agent-web/api/unknown",
+            "/overview",
+        ):
+            assert client.get(path).status_code == 404
+
+    def test_beta_page_is_public_and_self_contained(self, monkeypatch):
+        client = TestClient(_mount(monkeypatch))
+        for path in (
+            "/agent-beta",
+            "/agent-beta/",
+            "/agent-beta/settings/models?q=test",
+        ):
+            response = client.get(path, follow_redirects=False)
+            assert response.status_code == 200
+            assert response.text == web._BETA_PAGE
+        assert '<div id="root"></div>' in web._BETA_PAGE
+        assert not re.search(r"<script[^>]+src=", web._BETA_PAGE)
+        assert not re.search(r"<link[^>]+rel=[\"']stylesheet[\"']", web._BETA_PAGE)
+        assert not re.search(r"""(?:src|href)\s*=\s*["']https?://""", web._BETA_PAGE)
+        assert "t0ken" not in web._BETA_PAGE
 
 
 class TestLoginSession:

@@ -153,7 +153,22 @@ class MessageArchive:
                                 "archive: skipping corrupt line in %s", path.name
                             )
                             continue
-                        if int(rec.get("id") or 0) > after_id:
+                        if not isinstance(rec, dict):
+                            logger.warning(
+                                "archive: skipping non-object record in %s", path.name
+                            )
+                            continue
+                        raw_id = rec.get("id")
+                        try:
+                            record_id = int(raw_id or 0)
+                        except (TypeError, ValueError):
+                            logger.warning(
+                                "archive: skipping record with bad id %r in %s",
+                                raw_id,
+                                path.name,
+                            )
+                            continue
+                        if record_id > after_id:
                             yield rec
             except OSError:
                 logger.exception("archive read failed: %s", path)
@@ -207,8 +222,16 @@ class MessageArchive:
                         if not line:
                             continue
                         rec = json.loads(line)
+                        if not isinstance(rec, dict):
+                            raise TypeError("record is not an object")
                         record_id = int(rec.get("id") or 0)
-                    except (AttributeError, UnicodeError, ValueError, TypeError):
+                    except (
+                        AttributeError,
+                        UnicodeError,
+                        ValueError,
+                        TypeError,
+                        RecursionError,
+                    ):
                         logger.warning(
                             "archive: skipping corrupt line in %s", path.name
                         )

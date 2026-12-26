@@ -11,6 +11,7 @@ secret 存独立 0600 文件（gitignore），首次自动生成；基于 RFC 42
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -62,10 +63,14 @@ def generate_secret() -> str:
 
 
 def load_or_create_secret() -> str:
-    """读 secret；不存在/损坏则生成并落盘 0600（幂等，首次自动生成）。
+    """读 secret；不存在才生成并落盘 0600（幂等，首次自动生成）。
 
-    落盘失败（只读目录等）仍返回内存 secret——本次进程可用，重启后重新生成
-    （旧码随之失效，属可接受降级：2FA 门禁宁可重置也不静默用固定值）。
+    M05/M54：
+    - 已存在但不是合法 TOTP JSON（无论坏 JSON、非对象、缺 secret、secret 非
+      base32）时 **fail-closed**：绝不覆盖原文件，改为返回进程内稳定内存
+      secret，保证 /2fa 与 Web 写面在同一进程内仍一致。
+    - 落盘用 ``getattr(os, "O_NOFOLLOW", 0)`` 兼容 Windows；落盘失败仍返回
+      内存 secret（本次进程可用，重启后重新生成）。
     """
     p = _secret_path()
     # H4（REVIEW-858afcc..909e19e）：secret 只能落在专用文件里。Web 曾允许
@@ -84,31 +89,62 @@ def load_or_create_secret() -> str:
             return _memory_secret(p)
     except OSError:
         pass
+
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        secret = str(data.get("secret") or "").strip()
-        if secret:
-            try:
-                base64.b32decode(secret + "=" * (-len(secret) % 8))
-            except ValueError:
-                # L2：JSON 合法但 secret 非 base32（手工损坏）——verify/current_code
-                # 会抛 binascii.Error，/2fa 与全部写路由 500 死锁。按损坏重生成。
-                logger.warning("2fa secret 非 base32，重新生成", exc_info=True)
-            else:
-                try:
-                    os.chmod(p, 0o600)
-                except OSError:
-                    logger.warning("2fa secret 权限收紧失败（%s）", p, exc_info=True)
-                return secret
+        raw_text = p.read_text(encoding="utf-8")
     except FileNotFoundError:
-        pass
-    except (OSError, json.JSONDecodeError, ValueError):
-        logger.warning("2fa secret 文件损坏，重新生成", exc_info=True)
+        return _create_secret_file(p)
+    except OSError:
+        logger.warning(
+            "2fa secret 文件不可读，fail-closed（不覆盖）：%s", p, exc_info=True
+        )
+        return _memory_secret(p)
+
+    secret: str | None = None
+    try:
+        data = json.loads(raw_text)
+    except (json.JSONDecodeError, ValueError):
+        logger.warning(
+            "2fa secret 文件损坏，fail-closed（不覆盖）：%s", p, exc_info=True
+        )
+        return _memory_secret(p)
+    if isinstance(data, dict) and isinstance(data.get("secret"), str):
+        candidate = data["secret"].strip()
+        if candidate:
+            try:
+                decoded = base64.b32decode(candidate + "=" * (-len(candidate) % 8))
+            except (ValueError, binascii.Error):
+                logger.warning(
+                    "2fa secret 非 base32，fail-closed（不覆盖）：%s", p, exc_info=True
+                )
+            else:
+                if decoded:
+                    secret = candidate
+    if secret is None:
+        # 合法 JSON 但不是 TOTP secret 文件（例如 llm-providers.json）：不得
+        # 覆盖原文件，按专用失败路径返回内存 secret。
+        logger.warning(
+            "2fa secret 文件不是合法 TOTP JSON，fail-closed（不覆盖）：%s", p
+        )
+        return _memory_secret(p)
+    try:
+        os.chmod(p, 0o600)
+    except OSError:
+        logger.warning("2fa secret 权限收紧失败（%s）", p, exc_info=True)
+    return secret
+
+
+def _create_secret_file(p: Path) -> str:
+    """文件不存在时生成新 secret 并原子落盘（失败仅内存生效）。"""
     secret = generate_secret()
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        fd = os.open(
+            tmp,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(json.dumps({"secret": secret}, ensure_ascii=False) + "\n")
             f.flush()

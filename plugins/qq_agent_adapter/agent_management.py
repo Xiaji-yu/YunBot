@@ -979,7 +979,7 @@ def _qzone_image_payloads(images) -> list[str] | None:
             if resolved.parent != media_dir.resolve():
                 return None
             # O_NOFOLLOW 关闭“检查后、打开前”被替换成符号链接的窗口。
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
             with os.fdopen(fd, "rb") as handle:
                 info = os.fstat(handle.fileno())
                 if not stat_module.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:

@@ -21,6 +21,12 @@ from plugins.qq_agent_adapter.web_common import (
 def mount(app, _auth, ctx) -> None:
     """设置写面：预览 / 写入（两段确认 + TOTP + 审计）。"""
 
+    def _masked_value(key: str, value: object, secret: bool) -> str:
+        # L03：LLM_MODEL 可携带 ``@端点``，与 URL 类同口径不回显端点。
+        if key == "LLM_MODEL" and not secret and value is not None:
+            value = ctx.cw.redact_model_spec(value)
+        return ctx.cw.masked(value, secret=secret)
+
     def _env_readonly_response(reason: str) -> JSONResponse:
         message = (
             "未找到 .env 文件，环境变量写面只读：请在 Compose environment 中修改"
@@ -45,10 +51,13 @@ def mount(app, _auth, ctx) -> None:
             payload = await request.json()
         except Exception as e:
             raise HTTPException(status_code=422, detail="invalid json") from e
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="not_an_object")
         key = str(payload.get("key") or "")
+        clear = payload.get("clear") is True
         try:
             scope, spec, _normalized, file_text = ctx._validate_write(
-                key, payload.get("value")
+                key, payload.get("value"), clear=clear
             )
         except ctx.cw.ValueValidationError as e:
             code = 409 if str(e).startswith("cluster_disabled:") else 422
@@ -72,14 +81,21 @@ def mount(app, _auth, ctx) -> None:
             old_file = cur
             current_runtime = None
         else:
+            secret = bool(getattr(spec, "secret", False))
             old_file = ctx._env_value_or_none(key)
-            if getattr(spec, "secret", False):
+            if secret:
                 # 凭据/URL 类只回 is_set，永不回值（REVIEW-1b16fa7..9c2d3c1
                 # H2：preview 曾是零 2FA 的凭据外带通道）
-                old_file = old_file is not None
-            current_runtime = (
-                old_file if getattr(spec, "secret", False) else os.getenv(key)
-            )
+                old_file = bool(old_file)
+                current_runtime = old_file
+            else:
+                if key == "LLM_MODEL":
+                    if old_file is not None:
+                        old_file = ctx.cw.redact_model_spec(old_file)
+                current_runtime = os.getenv(key)
+                if key == "LLM_MODEL" and current_runtime is not None:
+                    current_runtime = ctx.cw.redact_model_spec(current_runtime)
+        secret = bool(getattr(spec, "secret", False))
         return JSONResponse(
             {
                 "key": key,
@@ -88,9 +104,8 @@ def mount(app, _auth, ctx) -> None:
                 "kind": spec.kind,
                 "current_file": old_file,
                 "current_runtime": current_runtime,
-                "new_value": ctx.cw.masked(
-                    file_text, secret=getattr(spec, "secret", False)
-                ),
+                "new_value": _masked_value(key, file_text, secret),
+                "clear": clear,
                 "effective": "live" if spec.live else "boot",
             }
         )
@@ -101,6 +116,8 @@ def mount(app, _auth, ctx) -> None:
             payload = await request.json()
         except Exception as e:
             raise HTTPException(status_code=422, detail="invalid json") from e
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="not_an_object")
         key = str(payload.get("key") or "")
         clear = payload.get("clear") is True
         # 无 .env 只读预检：先于 _stale_revision / 连库护栏 / 签发确认码（2FA
@@ -137,6 +154,8 @@ def mount(app, _auth, ctx) -> None:
 
         token = str(payload.get("confirm_token") or "")
         nonce = str(payload.get("confirm_nonce") or "")
+        secret = bool(getattr(spec, "secret", False))
+        source_ip = ctx._login_client_ip(request)
         if not token or not nonce:
             # 第一段：校验通过，发确认码（绑定 nonce+key+新值+5 分钟窗口）
             nonce = secrets.token_hex(8)
@@ -156,13 +175,11 @@ def mount(app, _auth, ctx) -> None:
                     # 危险键的影响说明（确认框追加展示；空串 = 无）
                     "warning": ctx._write_warning(key, scope, spec, normalized),
                     "old": (
-                        ctx.cw.masked(cur_old, secret=getattr(spec, "secret", False))
+                        _masked_value(key, cur_old, secret)
                         if cur_old is not None
                         else None
                     ),
-                    "new": ctx.cw.masked(
-                        file_text, secret=getattr(spec, "secret", False)
-                    ),
+                    "new": _masked_value(key, file_text, secret),
                 }
             )
         err = ctx._consume_confirm(nonce, token, key, file_text)
@@ -238,7 +255,7 @@ def mount(app, _auth, ctx) -> None:
             effective = ctx.cw.apply_runtime(spec, normalized, file_text)
         from agentcore.diagnostics import record as _record
 
-        if getattr(spec, "secret", False):
+        if secret:
             # P3：凭据类只记 key / 动作，不记值（连掩码也不记——审计面板会被
             # 截图外传，"***" 之外的任何片段都是泄漏面）
             _record(
@@ -248,20 +265,21 @@ def mount(app, _auth, ctx) -> None:
                 action="clear" if clear else "set",
                 backup=backup.name,
                 effective=effective,
-                source_ip=request.client.host if request.client else "",
+                source_ip=source_ip,
                 confirm_nonce=nonce,
             )
         else:
             _record(
                 "config_write",
                 key=key,
-                old=ctx.cw.masked(old_value, secret=getattr(spec, "secret", False)),
-                new=ctx.cw.masked(file_text, secret=getattr(spec, "secret", False)),
+                old=_masked_value(key, old_value, secret),
+                new=_masked_value(key, file_text, secret),
                 backup=backup.name,
                 effective=effective,
                 # 定稿「审计 who/when/key/old→new」的 who：CIDR 是门禁不是
-                # 记录，同一 token 多人共持时靠它区分操作者（REVIEW M10）
-                source_ip=request.client.host if request.client else "",
+                # 记录，同一 token 多人共持时靠它区分操作者（REVIEW M10）；
+                # M08：反代下取真实客户端 IP，而不是反代 peer。
+                source_ip=source_ip,
                 confirm_nonce=nonce,
             )
         return JSONResponse(
@@ -269,8 +287,8 @@ def mount(app, _auth, ctx) -> None:
                 "ok": True,
                 "key": key,
                 "scope": scope,
-                "old": ctx.cw.masked(old_value, secret=getattr(spec, "secret", False)),
-                "new": ctx.cw.masked(file_text, secret=getattr(spec, "secret", False)),
+                "old": _masked_value(key, old_value, secret),
+                "new": _masked_value(key, file_text, secret),
                 "effective": effective,
                 "backup": backup.name,
                 # P5：把新版本号回给前端，省一次全量刷新
