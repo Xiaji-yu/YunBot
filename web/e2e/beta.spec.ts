@@ -513,6 +513,9 @@ test("settings restores its query and keeps search focus on mobile", async ({ pa
   const editor = page.getByRole("dialog", { name: "历史 Token 预算" });
   await expect(editor).toBeVisible();
   await expect(editor.getByText("来源", { exact: true })).toBeVisible();
+  await editor.evaluate((el) =>
+    Promise.all(el.getAnimations().map((animation) => animation.finished)),
+  );
   const box = await editor.boundingBox();
   expect(box).not.toBeNull();
   expect(box!.x).toBeLessThanOrEqual(1);
