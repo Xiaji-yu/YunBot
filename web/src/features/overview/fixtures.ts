@@ -38,7 +38,26 @@ export const overviewFixture: OverviewPayload = {
     cost_today: 0.1234,
     daily_tokens: 100_000,
     enforce: true,
-    history: null,
+    history: {
+      prompt: 120_000,
+      completion: 60_000,
+      embedding_tokens: 20_000,
+      chat_requests: 420,
+      embedding_requests: 70,
+      by_model: {
+        "primary-engine": { prompt: 100_000, completion: 50_000, requests: 350 },
+        "fallback-engine": { prompt: 20_000, completion: 10_000, requests: 70 },
+      },
+      by_route: {
+        chat: { prompt: 110_000, completion: 55_000, requests: 380 },
+        "kb:digest": { prompt: 10_000, completion: 5_000, requests: 40 },
+      },
+      cache_read_tokens: 10_000,
+      cache_write_tokens: 0,
+      cache_input_tokens: 0,
+      cache_reported_requests: 30,
+      total: 180_000,
+    },
     series: Array.from({ length: 15 }, (_, index) => {
       const total = (index + 1) * 1_000;
       return {
@@ -60,7 +79,13 @@ export const overviewFixture: OverviewPayload = {
   persona_default: "工程助理",
   kb: {
     stats: { chunks: 128, sources: 6 },
-    describe: "知识库已启用，向量检索在线。",
+    describe: {
+      enabled: true,
+      top_k: 4,
+      threshold: 0.7,
+      digest_cron: "0 4 * * *",
+      embedding: "on",
+    },
   },
   flags: { group_context: true, vision: false },
   pending: {

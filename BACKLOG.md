@@ -2,12 +2,9 @@
 
 > **基线**：`main @ ba0b33f`（A2 已提交）+ DDL 笔误修复；M0–M5 已落地；M6 仍为空壳；
 > **M7 已全部落地**（调度面五个 job + 成本预算 + 日志归档 + 定时内容推送）
-> **规模**：<!-- DOCS-STATS:BEGIN（机器生成勿手改：scripts/check_review_docs.py --write-stats 维护 / --check-stats 核对） -->测试 177 个文件（**6549 收集：6423 通过 + 125 跳过 + 1 xfailed + 0 xpassed**——`pytest -q` 实测 2026-12-26）<!-- DOCS-STATS:END -->；上一基线 2026-10-07 REVIEW-de09478..workdir 全量修复
-> （本机 Windows 同套件实测收集 3896 条：3700 通过 + 105 跳过 + 91 条 Windows 存量环境失败〔须 `PYTHONUTF8=1`
-> + O_NOFOLLOW/fcntl shim 才测得：`os.O_NOFOLLOW` 缺失、GBK locale 读 UTF-8、缺 docker/systemctl/cat/ps/df、
-> WinError1314、st_mode 无 POSIX 权限位、负时间戳 OSError〕；本机 105 条跳过里 28 条是 Windows 专属（POSIX
-> 权限位 / bash 子进程被沙箱拒 / 符号链接特权 / tzset / proc / fcntl / age），CI（Linux）上会跑并通过，故块内
-> 「通过」取 CI 等价口径 = 3896 − 77；`--write-stats` 在失败非 0 时拒写，本条按实测手工同步并注明口径）
+> **规模**：<!-- DOCS-STATS:BEGIN（机器生成勿手改：scripts/check_review_docs.py --write-stats 维护 / --check-stats 核对） -->测试 178 个文件（**6766 收集：6638 通过 + 127 跳过 + 1 xfailed + 0 xpassed**——`pytest -q` 实测 2026-12-27）<!-- DOCS-STATS:END -->；上一基线 2026-10-07 REVIEW-de09478..workdir 全量修复
+> （Windows 本地与 Linux CI 的环境差异只影响平台相关跳过/失败项（O_NOFOLLOW/fcntl/docker 等），
+> 不再维护过期的固定收集数；请以当前平台实测和 CI 输出为准。`--write-stats` 在失败非 0 时拒写。）
 > （CI 的 Test 步因 `TEST_DATABASE_URL` 存在会比本块多收 24 条——`tests/test_group_stats.py:520` 与
 > `tests/test_group_stats_review.py:234` 的 `any_store` fixture 形参来自 `_stores()`，有 PG 时多 yield 一个 `pg`
 > 参数；`run_pytest_summary()`（scripts/check_review_docs.py:121）显式剥离该 env，故本块按无 PG 口径记账）

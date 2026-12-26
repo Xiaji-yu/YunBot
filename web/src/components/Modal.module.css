@@ -84,4 +84,12 @@
   .body {
     padding: 18px;
   }
+
+  .header {
+    padding-top: max(18px, env(safe-area-inset-top));
+  }
+
+  .body {
+    padding-bottom: calc(18px + env(safe-area-inset-bottom));
+  }
 }

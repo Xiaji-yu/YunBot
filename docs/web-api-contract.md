@@ -1,6 +1,6 @@
 # React beta Web API 契约基线
 
-> 基线：`refactor/web-overhaul` @ `bed3f3d`（2026-12-26）。
+> 基线：`refactor/web-overhaul` 当前工作树（2026-12-27，含 H1-H5 与评审 M/L 修复；历史基线 `bed3f3d`）。
 > 置信度：**high（静态阅读）**。依据 `web.py`、`web_routes_*.py`、`web_page_parts/script_*.py` 及对应测试断言整理；**未执行测试、未启动服务、未执行任何生产请求**。本文不含真实凭据或用例隐私数据。
 
 ## 1. 范围与通用约定
@@ -12,10 +12,11 @@
   - `S`：`Authorization: Bearer <session>`，并受源 IP 白名单约束（若配置）。
   - `D`：唯一合法 `download_id` query + 一次性 HttpOnly cookie `agent_backup_dl_<download_id>` + 源 IP 白名单；不带 Bearer。
 - 挂载门禁：
-  - `AGENT_WEB_TOKEN` 未配置、空白或含非 ASCII 时整个 Web 面不挂载。
+  - `AGENT_WEB_TOKEN` 未配置、空白、含非 ASCII 或控制字符/空白时整个 Web 面不挂载；设置写面同样拒绝这类 token。
+  - 源 IP 白名单按真实客户端 IP 判定：可信代理（loopback 或 `AGENT_WEB_TRUSTED_PROXIES`）的 `X-Forwarded-For`/`X-Real-IP` 优先，登录、数据面、审计与 CIDR 护栏使用同一口径。
   - 写面仅在 `AGENT_WEB_ALLOW_CIDRS` 非空且 `AGENT_WEB_WRITE=1` 时挂载；否则写面端点为 404。
   - 写面开启时登录需要 TOTP；只读部署登录只需原始 token。
-- 常见错误：FastAPI 风格 `{ "detail": "..." }`；401 表示会话缺失/无效，403 表示 IP 或票据不允许，404 也表示写面未挂载或对象不存在。env 写面只读时 409 响应还可能带 `reason`、`scope`、`read_only`、`message`。
+- 常见错误：FastAPI 风格 `{ "detail": "..." }`；JSON 端点收到数组/`null`/非对象请求体返回 422 `not_an_object`。401 表示会话缺失/无效，403 表示 IP 或票据不允许，404 也表示写面未挂载或对象不存在。env 写面只读时 409 响应还可能带 `reason`、`scope`、`read_only`、`message`。
 - 两段确认：第一段返回 `need_confirm: true`、`confirm_token`、`confirm_nonce`、`expires_in: 300`；第二段重发同一语义请求并附带这两个确认字段。challenge 绑定操作、键/规范化值和时间，nonce 单次消费。**TOTP 只在登录时要求，写请求不再收 `totp_code`。**
 
 ## 2. 端点清单
@@ -36,7 +37,7 @@
 | GET `/agent-web/api/settings` | `S` | 无 | `generated_at`、`errors`、`write_enabled`、`env_write`、`settings`、`config`、`clusters`、`llm`、`runtime_flags`、`tts`、`budget`、`memory_summary`、`rag`、`backup_archive`、`model_config`、`mcp` | 否 | 否 |
 | GET `/agent-web/api/group-stats` | `S` | 无 | `enabled`、`window`、`groups`、`windows`、`generated_at`、可选 `error` | 否 | 否 |
 | GET `/agent-web/api/logs/files` | `S` | 无 | `generated_at`、`files[{name,size,mtime,current}]`、`errors` | 否 | 否 |
-| GET `/agent-web/api/logs` | `S` | query `file=agent.log`、`bytes?`、`after=0`、`level?`（逗号分隔）、`module?`、`grep?`（字面量，≤100 字） | `file`、`lines[{ts,level,logger,msg}]`、`errors`、`generated_at`；成功读取另有 `size/start_offset/end_offset/returned/reset/truncated` | 否 | 否 |
+| GET `/agent-web/api/logs` | `S` | query `file=agent.log`、`bytes?`、`after=0`、`level?`（逗号分隔）、`module?`、`grep?`（字面量，≤100 字）、`generation?`（文件代际，可由 `file_identity`/`identity` 别名传入） | `file`、`lines[{ts,level,logger,msg}]`、`errors`、`generated_at`、`generation`；成功读取另有 `size/start_offset/end_offset/returned/reset/truncated` | 否 | 否 |
 | GET `/agent-web/api/logs/download` | `S` | query `file=agent.log` | 文本文件流；文件名白名单，默认上限 200 MiB | 否 | 否 |
 | GET `/agent-web/api/personas` | `S` | 无 | `personas[{name,description,default,effective_default,revision,mtime}]`、`effective_default_known`、`effective_default`、`dir`、`write_enabled`、`group_personas[{group_id,persona}]`、`known_groups` | 否 | 否 |
 | GET `/agent-web/api/personas/detail/{name}` | `S` | path `name` | `name`、`description`、`default`、`effective_default`、`revision`、`body` | 否 | 否 |
@@ -69,7 +70,7 @@
 | POST `/agent-web/api/cron/delete` | `S` | JSON `{ kind: "agent_turn"\|"reminder", id, `revision?` 或 `base_revision?`, confirm_token, confirm_nonce }` | `ok` | 是（preview→delete） |
 | POST `/agent-web/api/cron/run` | `S` | JSON `{ id, `revision?` 或 `base_revision?`, confirm_token, confirm_nonce }` | `ok`、`message`、`run_id` | 是（preview→run） |
 
-补充：`/api/logs` 的 `bytes` 是尾部读取窗口大小，默认 64 KiB，钳制在 1–256 KiB；`after` 是字节游标，`reset=true` 时前端应整体替换而非追加。Cron 第二段的 `revision/base_revision` 也可放在 `payload` 内；版本变化返回 409 `stale_revision`，重复试跑返回 409 `job_running`。
+补充：`/api/logs` 的 `bytes` 是尾部读取窗口大小，默认 64 KiB，钳制在 1–256 KiB；`after` 是字节游标，增量读取应回传上次响应的 `generation`；文件轮转/截断或代际不一致时返回 `reset=true`，前端应整体替换而非追加。非法 `level` 返回 422。Cron 第二段的 `revision/base_revision` 也可放在 `payload` 内；版本变化返回 409 `stale_revision`，重复试跑返回 409 `job_running`。
 
 ## 3. 登录、登出与浏览器凭证行为
 
@@ -110,7 +111,7 @@
 - `llm.providers` 与搜索 `providers` 可回显完整 `endpoint`，但永不回显 key；分别只给 `key_set`。MCP 只回 `token_set`、`header_names`、`env_names`，不回凭据值；`admin_view` 的 `server` 带 `revision`。
 - Persona 的 `revision` 为文件内容摘要（不可读时 `null`）；`effective_default` 按运行时有效默认计算，`effective_default_known` 表示 manager 可用。save/delete/group 不需要 revision 输入；首段从目标与有效默认的当前状态生成 `base_text` 并绑定确认，第二段/写锁内状态变化返回 409 `stale_revision`。
 - Nudge 的 GET 顶层 `revision` 是当前配置指纹；save/run 首段绑定并回显 `target/revision`，第二段可带 `revision`，run 还可带 `target`。确认后目标或版本变化返回 409 `stale_revision`（显式 target 与绑定值不符为 `target_changed`）。
-- MCP save/delete/test 两段都必须重复 `expected_exists:boolean` 与 `expected_rev:string|null`：`true` 时后者必须为 64 位小写十六进制，`false` 时必须为 `null`。422 错误码：`mcp_expected_exists_required`、`mcp_expected_rev_required`、`mcp_expected_rev_invalid`、`mcp_expected_rev_must_be_null`；409：`mcp_expected_state_mismatch`、`mcp_stale_revision`。修改已有 endpoint 时，token、敏感 headers、env 每类旧通道都必须分别提供非空新值或显式 `clear_token/clear_headers/clear_env`，否则返回 409 `mcp_credentials_required_for_endpoint_change`。
+- MCP save/delete/test 两段都必须重复 `expected_exists:boolean` 与 `expected_rev:string|null`：`true` 时后者必须为 64 位小写十六进制，`false` 时必须为 `null`。422 错误码：`mcp_expected_exists_required`、`mcp_expected_rev_required`、`mcp_expected_rev_invalid`、`mcp_expected_rev_must_be_null`；409：`mcp_expected_state_mismatch`、`mcp_stale_revision`。修改已有 endpoint 时，token、所有旧非空 headers、env 每类旧通道都必须分别提供非空新值或显式 `clear_token/clear_headers/clear_env`，否则返回 409 `mcp_credentials_required_for_endpoint_change`。首次按 `expected_exists`/`expected_rev` 做并发编辑校验，版本变化返回 409 `mcp_stale_revision`。
 - `/api/cron` 的 `jobs/reminders` 只回安全元数据：不含 `message/message_head/params`（jobs 可带 `message_len`），均含 `owner/once_at_ms`、有效 IANA `tz` 与 `revision`。编辑正文走 `/api/cron/detail/{kind}/{job_id}`：agent_turn 返回完整 `message`、目标、配置与安全运行元数据；reminder 返回 `message/params` 等，params 的凭据键递归脱敏为 `[redacted]`，写回不能提交占位符。preview 顶层与 `preview.revision` 均绑定版本；第二段可带 `revision/base_revision`，版本变化返回 409 `stale_revision`，重复试跑返回 409 `job_running`。cron 星期按 APScheduler 口径：0=周一…6=周日。
 - `/api/memory/nebula` 只含计数与布局，不含正文、向量或 QQ 号；`points` 为 `[x,y,z,tier,clusterIndex,id]`。只有 item 详情返回单条正文，并做 kind 白名单与审计。
 - 日志正文是明确批准的未脱敏例外；群统计只含聚合数据，不含消息正文。

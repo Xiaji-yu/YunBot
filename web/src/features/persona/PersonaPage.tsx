@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Alert } from "../../components/Alert";
 import { Button } from "../../components/Button";
 import { ConfigLinks } from "../../components/ConfigLinks";
@@ -47,8 +47,25 @@ function withConfirmation(input: PersonaMutationInput, result: PersonaConfirmati
   return { kind: "group", payload: { ...input.payload, ...fields } };
 }
 
-function previewValue(value: unknown): string {
+const PREVIEW_LABELS: Record<string, string> = {
+  name: "名字",
+  description: "描述",
+  default: "设为默认",
+  body_len: "正文字数",
+  overwrite: "覆盖同名文件",
+  revision: "版本",
+  group_id: "群号",
+  persona: "人格",
+  action: "操作",
+};
+
+function previewLabel(key: string): string {
+  return PREVIEW_LABELS[key] ?? key;
+}
+
+function previewValue(key: string, value: unknown): string {
   if (value === null || value === undefined) return "—";
+  if (key === "overwrite") return value ? "是（先备份旧文件）" : "否";
   if (typeof value === "boolean") return value ? "是" : "否";
   if (Array.isArray(value)) return value.join(", ");
   if (typeof value === "object") return JSON.stringify(value);
@@ -82,11 +99,12 @@ export function PersonaPage() {
   const [confirmation, setConfirmation] = useState<ConfirmationState | null>(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const busyRef = useRef(false);
   const [groupId, setGroupId] = useState("");
   const [groupPersona, setGroupPersona] = useState("");
 
   function openEditor(name: string | null) {
-    if (busy) return;
+    if (busy || busyRef.current) return;
     setError("");
     setEditorSession((current) => current + 1);
     setEditorName(name);
@@ -101,7 +119,8 @@ export function PersonaPage() {
   }
 
   async function runAction(input: PersonaMutationInput, meta: ActionMeta) {
-    if (busy) return;
+    if (busy || busyRef.current) return;
+    busyRef.current = true;
     setBusy(meta.kind);
     setError("");
     try {
@@ -116,12 +135,14 @@ export function PersonaPage() {
       setError(message);
       toast(message, "error");
     } finally {
+      busyRef.current = false;
       setBusy("");
     }
   }
 
   async function confirmAction() {
-    if (!confirmation || busy) return;
+    if (!confirmation || busy || busyRef.current) return;
+    busyRef.current = true;
     setBusy("confirm");
     setError("");
     try {
@@ -137,6 +158,7 @@ export function PersonaPage() {
       toast(message, "error");
       setConfirmation(null);
     } finally {
+      busyRef.current = false;
       setBusy("");
     }
   }
@@ -207,8 +229,8 @@ export function PersonaPage() {
     });
   }
 
-  if (personas.isPending) return <LoadingPanel label="正在读取人格列表…" />;
-  if (personas.isError) {
+  if (personas.isPending && !personas.data) return <LoadingPanel label="正在读取人格列表…" />;
+  if (personas.isError && !personas.data) {
     return (
       <ErrorPanel
         title="人格列表读取失败"
@@ -255,6 +277,11 @@ export function PersonaPage() {
       {data.dir === null ? (
         <Alert tone="warning" title="人格目录不可用">
           人格管理器尚未初始化或目录不可用；当前空列表不代表已经删除任何人格。
+        </Alert>
+      ) : null}
+      {personas.isError ? (
+        <Alert tone="warning" title="自动刷新失败，当前显示上次成功读取的数据">
+          {personaErrorMessage(personas.error)}
         </Alert>
       ) : null}
       {error ? <Alert tone="danger" title="操作未完成">{error}</Alert> : null}
@@ -438,7 +465,7 @@ export function PersonaPage() {
           <>
             <dl className={styles.preview}>
               {Object.entries(confirmation.result.preview).map(([key, value]) => (
-                <div key={key}><dt>{key}</dt><dd>{previewValue(value)}</dd></div>
+                <div key={key}><dt>{previewLabel(key)}</dt><dd>{previewValue(key, value)}</dd></div>
               ))}
             </dl>
             <p className={styles.expiry}>确认凭证 {confirmation.result.expires_in} 秒内有效；nonce 单次消费。</p>

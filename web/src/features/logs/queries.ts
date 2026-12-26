@@ -116,6 +116,7 @@ export function useLogFeed(options: UseLogFeedOptions): LogFeedState {
     snapshot.key === requestKey ? snapshot : createInitialSnapshot(requestKey);
 
   const cursorRef = useRef(0);
+  const generationRef = useRef<string | undefined>(undefined);
   const inFlightRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const seqRef = useRef(0);
@@ -140,7 +141,15 @@ export function useLogFeed(options: UseLogFeedOptions): LogFeedState {
 
       try {
         const response = await getLogWindow(
-          { file, level, module, grep, bytes, after },
+          {
+            file,
+            level,
+            module,
+            grep,
+            bytes,
+            after,
+            generation: mode === "append" ? generationRef.current : undefined,
+          },
           controller.signal,
         );
         if (seq !== seqRef.current) return;
@@ -150,6 +159,13 @@ export function useLogFeed(options: UseLogFeedOptions): LogFeedState {
           typeof endOffset === "number" && Number.isFinite(endOffset);
         if (hasEndOffset) {
           cursorRef.current = endOffset;
+        }
+        const nextGeneration =
+          response.generation ?? response.file_identity ?? response.identity;
+        if (nextGeneration !== undefined) {
+          generationRef.current = nextGeneration;
+        } else if (mode === "replace" || response.reset) {
+          generationRef.current = undefined;
         }
         const incoming = withStableLineIds(
           Array.isArray(response.lines) ? response.lines : [],
@@ -177,6 +193,7 @@ export function useLogFeed(options: UseLogFeedOptions): LogFeedState {
               returned: response.returned,
               reset: response.reset,
               truncated: response.truncated,
+              generation: nextGeneration,
             },
             errors: hasEndOffset
               ? responseErrors
@@ -219,6 +236,7 @@ export function useLogFeed(options: UseLogFeedOptions): LogFeedState {
     abortRef.current = null;
     inFlightRef.current = false;
     cursorRef.current = 0;
+    generationRef.current = undefined;
     void Promise.resolve().then(() => {
       if (seq !== seqRef.current) return;
       return loadWindow(requestKey, 0, "replace");

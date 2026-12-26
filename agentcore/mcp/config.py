@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +23,70 @@ _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _TRANSPORTS = {"http", "sse", "stdio"}
 _MAX_HEADERS = 32
 _MAX_HEADER_CHARS = 8192
+_REVISION_KEY_ENV = "AGENT_MCP_REVISION_KEY"
+_REVISION_KEY: bytes | None = None
+
+SENSITIVE_HEADER_NAMES = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "api-key",
+        "apikey",
+        "cookie",
+        "set-cookie",
+        "x-auth-token",
+        "x-access-token",
+        "x-session-token",
+        "x-secret-key",
+        "x-amz-security-token",
+        "x-amz-signature",
+        "x-goog-api-key",
+        "x-api-token",
+        "x-token",
+        "x-auth",
+        "x-access-key",
+        "x-key",
+        "x-signature",
+        "x-functions-key",
+        "x-csrf-token",
+        "x-xsrf-token",
+        "authentication",
+    }
+)
+_SENSITIVE_HEADER_SUFFIXES = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "apikey",
+    "authorization",
+    "cookie",
+    "auth",
+    "key",
+    "signature",
+    "credential",
+)
+
+
+def is_sensitive_header(name: str) -> bool:
+    """敏感 header 判定：前后端共用同一集合与规范化后缀规则。"""
+    lowered = str(name or "").lower()
+    normalized = re.sub(r"[^a-z0-9]", "", lowered)
+    return lowered in SENSITIVE_HEADER_NAMES or normalized.endswith(
+        _SENSITIVE_HEADER_SUFFIXES
+    )
+
+
+def _revision_key() -> bytes:
+    """revision HMAC 密钥：只存在服务端进程内，或显式部署注入。"""
+    override = (os.getenv(_REVISION_KEY_ENV) or "").strip()
+    if override:
+        return override.encode("utf-8")
+    global _REVISION_KEY
+    if _REVISION_KEY is None:
+        _REVISION_KEY = secrets.token_bytes(32)
+    return _REVISION_KEY
 
 
 class MCPConfigError(ValueError):
@@ -91,11 +157,33 @@ class MCPServerConfig:
         return data
 
     def revision(self) -> str:
-        """完整配置的稳定摘要；供 Web 并发校验，不暴露凭据原文。"""
+        """完整配置的服务端 keyed HMAC；供并发校验，不泄露/不可离线猜凭据。"""
+        payload = {
+            "id": self.id,
+            "name": self.name,
+            "transport": self.transport,
+            "enabled": self.enabled,
+            "url": self.url,
+            "headers": dict(self.headers),
+            "token": self.token,
+            "command": self.command,
+            "args": list(self.args),
+            "env": dict(self.env),
+            "cwd": self.cwd,
+            "connect_timeout": self.connect_timeout,
+            "read_timeout": self.read_timeout,
+            "reconnect_initial": self.reconnect_initial,
+            "reconnect_max": self.reconnect_max,
+            "allowed_roots": list(self.allowed_roots),
+            "sampling_enabled": self.sampling_enabled,
+            "elicitation_enabled": self.elicitation_enabled,
+        }
         text = json.dumps(
-            self.to_dict(), sort_keys=True, ensure_ascii=False, separators=(",", ":")
+            payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
         )
-        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+        return hmac.new(
+            _revision_key(), text.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
 
     def admin_view(self) -> dict[str, Any]:
         """Web 管理面视图：端点可编辑，但凭据值仍只报是否已设置。"""
@@ -207,7 +295,9 @@ def _number(
     return result
 
 
-def _server_from_dict(raw: Any, *, index: int) -> MCPServerConfig:
+def _server_from_dict(
+    raw: Any, *, index: int, normalize_transport: bool = True
+) -> MCPServerConfig:
     if not isinstance(raw, dict):
         raise MCPConfigError(f"servers[{index}] 必须是对象")
     server_id = raw.get("id")
@@ -220,10 +310,16 @@ def _server_from_dict(raw: Any, *, index: int) -> MCPServerConfig:
     if transport not in _TRANSPORTS:
         raise MCPConfigError(f"server {server_id}: transport 必须是 http/sse/stdio")
 
-    url = raw.get("url") or ""
-    if not isinstance(url, str):
+    url_value = raw.get("url")
+    if url_value is None or (isinstance(url_value, str) and not url_value.strip()):
+        endpoint_value = raw.get("endpoint")
+        if endpoint_value is not None:
+            url_value = endpoint_value
+        elif url_value is None:
+            url_value = ""
+    if not isinstance(url_value, str):
         raise MCPConfigError(f"server {server_id}: url 必须是字符串")
-    url = url.strip()
+    url = url_value.strip()
     if transport in {"http", "sse"}:
         parsed = urlsplit(url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
@@ -260,6 +356,21 @@ def _server_from_dict(raw: Any, *, index: int) -> MCPServerConfig:
     ):
         raise MCPConfigError(f"server {server_id}: allowed_roots 必须是字符串数组")
 
+    if normalize_transport:
+        if transport in {"http", "sse"}:
+            # HTTP/SSE 只保留当前 transport 字段；stdio-only 字段不合并、不落盘。
+            command = ""
+            args_tuple: tuple[str, ...] = ()
+            env = {}
+            cwd = ""
+        else:
+            # stdio 只保留当前 transport 字段；HTTP-only 凭据不合并、不回显。
+            url = ""
+            headers = {}
+            token = ""
+            args_tuple = tuple(args_raw)
+    else:
+        args_tuple = tuple(args_raw)
     return MCPServerConfig(
         id=server_id,
         name=name.strip(),
@@ -271,7 +382,7 @@ def _server_from_dict(raw: Any, *, index: int) -> MCPServerConfig:
         headers=headers,
         token=token.strip(),
         command=command.strip(),
-        args=tuple(args_raw),
+        args=args_tuple,
         env=env,
         cwd=cwd.strip(),
         connect_timeout=_number(
@@ -321,7 +432,58 @@ def validate_server(raw: Any, *, index: int = 0) -> MCPServerConfig:
     return _server_from_dict(raw, index=index)
 
 
-def parse_config(data: Any) -> MCPConfig:
+def endpoint_change_missing_credentials(
+    existing: MCPServerConfig | None,
+    *,
+    target_transport: str,
+    target_url: str,
+    token_supplied: str | None = None,
+    headers_supplied: dict[str, Any] | None = None,
+    env_supplied: dict[str, Any] | None = None,
+    clear_token: bool = False,
+    clear_headers: bool = False,
+    clear_env: bool = False,
+) -> list[str]:
+    """换 HTTP/SSE 端点时逐通道核对旧非空凭据是否被显式重填或清除。
+
+    Web 与聊天内配置共用同一判据：token、**所有旧非空 header**、env 都必须
+    分别提供非空新值或显式 clear_*，避免旧 secret 被静默发往新端点。
+    返回缺失通道描述（不含任何凭据值），空列表 = 通过。
+    """
+    if existing is None:
+        return []
+    if target_transport not in {"http", "sse"}:
+        return []
+    if not target_url or target_url == existing.url:
+        return []
+    missing: list[str] = []
+    if str(existing.token or "").strip() and not clear_token:
+        if not (token_supplied or "").strip():
+            missing.append("token")
+    old_headers = [
+        str(key) for key, value in existing.headers.items() if str(value or "").strip()
+    ]
+    if old_headers and not clear_headers:
+        supplied = {
+            str(key).lower(): value for key, value in (headers_supplied or {}).items()
+        }
+        for key in old_headers:
+            value = supplied.get(key.lower())
+            if not isinstance(value, str) or not value.strip():
+                missing.append(f"header:{key}")
+    old_env = [
+        str(key) for key, value in existing.env.items() if str(value or "").strip()
+    ]
+    if old_env and not clear_env:
+        supplied_env = env_supplied if isinstance(env_supplied, dict) else {}
+        for key in old_env:
+            value = supplied_env.get(key)
+            if not isinstance(value, str) or not value.strip():
+                missing.append(f"env:{key}")
+    return missing
+
+
+def parse_config(data: Any, *, normalize_transport: bool = True) -> MCPConfig:
     if not isinstance(data, dict):
         raise MCPConfigError("配置顶层必须是对象")
     version = data.get("version", 1)
@@ -331,7 +493,8 @@ def parse_config(data: Any) -> MCPConfig:
     if not isinstance(raw_servers, list):
         raise MCPConfigError("servers 必须是数组")
     servers = tuple(
-        _server_from_dict(raw, index=i) for i, raw in enumerate(raw_servers)
+        _server_from_dict(raw, index=i, normalize_transport=normalize_transport)
+        for i, raw in enumerate(raw_servers)
     )
     ids = [s.id for s in servers]
     if len(ids) != len(set(ids)):
@@ -341,19 +504,46 @@ def parse_config(data: Any) -> MCPConfig:
 
 def load_config(path: str | Path | None = None) -> MCPConfig:
     p = Path(path) if path is not None else config_path()
-    if not p.exists():
-        return MCPConfig()
+    # 先检查 symlink 再看 exists：悬空 symlink 的 exists() 为 False，不能被当成缺失配置。
     if p.is_symlink():
         raise MCPConfigError("MCP 配置文件不得是符号链接")
+    if not p.exists():
+        return MCPConfig()
     try:
         os.chmod(p, 0o600)
     except OSError:
         logger.warning("MCP 配置 chmod 0600 失败", exc_info=True)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd: int | None = None
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        fd = os.open(p, flags)
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = None
+            data = json.load(fh)
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         raise MCPConfigError("MCP 配置读取失败或不是合法 JSON") from exc
-    return parse_config(data)
+    # 读取阶段保留旧文件里的历史字段供管理面提示/端点护栏检查；
+    # 真正写入/预览经由 validate_server 按目标 transport 归一化。
+    return parse_config(data, normalize_transport=False)
+
+
+def _chmod_fd_0600(fd: int, path: Path) -> None:
+    fchmod = getattr(os, "fchmod", None)
+    try:
+        if fchmod is not None:
+            fchmod(fd, 0o600)
+        else:
+            os.chmod(path, 0o600)
+    except (AttributeError, NotImplementedError, OSError):
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            logger.warning("MCP 配置 chmod 0600 失败", exc_info=True)
 
 
 def save_config(config: MCPConfig, path: str | Path | None = None) -> None:
@@ -366,13 +556,37 @@ def save_config(config: MCPConfig, path: str | Path | None = None) -> None:
     }
     fd, tmp_name = tempfile.mkstemp(prefix=f".{p.name}.", suffix=".part", dir=p.parent)
     tmp = Path(tmp_name)
+    fh = None
+    fd_open = True
     try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2)
-            fh.write("\n")
+        _chmod_fd_0600(fd, tmp)
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+        fd_open = False
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+        fh.close()
+        fh = None
         os.replace(tmp, p)
-        os.chmod(p, 0o600)
+        try:
+            os.chmod(p, 0o600)
+        except OSError:
+            logger.warning("MCP 配置 chmod 0600 失败", exc_info=True)
     except Exception:
-        tmp.unlink(missing_ok=True)
+        # 异常路径先关闭 fd/fh，再 unlink；Windows 上打开句柄未关时 unlink 会失败。
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+        elif fd_open:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise

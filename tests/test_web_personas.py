@@ -362,6 +362,119 @@ class TestPersonaWeb:
         assert second.json()["detail"] == "stale_revision"
         assert pm.get("tester") is not None
 
+    def test_delete_backs_up_file_and_audits(self, monkeypatch, tmp_path):
+        import stat as stat_mod
+
+        from agentcore.diagnostics import clear as _clear
+        from agentcore.diagnostics import recent as _recent
+
+        pm = self._pm(monkeypatch, tmp_path)
+        c, _ = self._mount(monkeypatch, tmp_path)
+        assert self._save(c, body="删除前正文").status_code == 200
+        _clear()
+        try:
+            r1 = c.post(self.DELETE, json={"name": "tester"})
+            assert r1.status_code == 200 and r1.json()["need_confirm"] is True
+            r2 = c.post(
+                self.DELETE,
+                json={
+                    "name": "tester",
+                    "confirm_token": r1.json()["confirm_token"],
+                    "confirm_nonce": r1.json()["confirm_nonce"],
+                },
+            )
+            assert r2.status_code == 200, r2.text
+            backup_name = r2.json()["backup"]
+            assert backup_name is not None
+            backup = tmp_path / "bk" / "personas" / backup_name
+            assert backup.is_file()
+            assert stat_mod.S_IMODE(backup.stat().st_mode) == 0o600
+            assert "删除前正文" in backup.read_text(encoding="utf-8")
+            assert not (pm.dir / "tester.md").exists()
+            ev = [e for e in _recent() if e.get("mode") == "persona-delete"]
+            assert ev and ev[-1]["backup"] == backup_name
+        finally:
+            _clear()
+
+    def test_wrong_name_file_delete_uses_actual_file(self, monkeypatch, tmp_path):
+        pm = self._pm(monkeypatch, tmp_path)
+        pm.dir.mkdir(parents=True, exist_ok=True)
+        (pm.dir / "custom.md").write_text(
+            "---\nname: foo\ndescription: 错名\n---\n旧正文", encoding="utf-8"
+        )
+        c, _ = self._mount(monkeypatch, tmp_path)
+        r1 = c.post(self.DELETE, json={"name": "foo"})
+        assert r1.status_code == 200, r1.text
+        r2 = c.post(
+            self.DELETE,
+            json={
+                "name": "foo",
+                "confirm_token": r1.json()["confirm_token"],
+                "confirm_nonce": r1.json()["confirm_nonce"],
+            },
+        )
+        assert r2.status_code == 200, r2.text
+        assert not (pm.dir / "custom.md").exists()
+        backup = tmp_path / "bk" / "personas" / r2.json()["backup"]
+        assert "旧正文" in backup.read_text(encoding="utf-8")
+
+    def test_duplicate_name_save_rejected(self, monkeypatch, tmp_path):
+        self._pm(monkeypatch, tmp_path)
+        dir_path = tmp_path / "personas"
+        dir_path.mkdir(parents=True, exist_ok=True)
+        (dir_path / "foo.md").write_text(
+            "---\nname: foo\n---\n当前正文", encoding="utf-8"
+        )
+        (dir_path / "z_old.md").write_text(
+            "---\nname: foo\n---\n旧正文", encoding="utf-8"
+        )
+        c, _ = self._mount(monkeypatch, tmp_path)
+        r = c.post(self.SAVE, json={"name": "foo", "body": "新正文"})
+        assert r.status_code == 409
+        assert r.json()["detail"] == "persona_name_conflict"
+        assert "当前正文" in (dir_path / "foo.md").read_text(encoding="utf-8")
+
+    def test_save_backs_up_corrupt_and_non_utf8_files(self, monkeypatch, tmp_path):
+        pm = self._pm(monkeypatch, tmp_path)
+        c, _ = self._mount(monkeypatch, tmp_path)
+        pm.dir.mkdir(parents=True, exist_ok=True)
+        corrupt = b"---\nname: broken\n"  # 无结束分隔线
+        non_utf8 = b"\xff\xfe\x00bad"
+        (pm.dir / "broken.md").write_bytes(corrupt)
+        (pm.dir / "binary.md").write_bytes(non_utf8)
+        for name, old in (("broken", corrupt), ("binary", non_utf8)):
+            r = self._save(c, name=name, body=f"{name}-新正文")
+            assert r.status_code == 200, r.text
+            assert r.json()["backup"] is not None
+            backup = tmp_path / "bk" / "personas" / r.json()["backup"]
+            assert backup.read_bytes() == old
+            assert f"{name}-新正文" in (pm.dir / f"{name}.md").read_text(
+                encoding="utf-8"
+            )
+
+    def test_delete_non_object_payload_422(self, monkeypatch, tmp_path):
+        self._pm(monkeypatch, tmp_path)
+        c, _ = self._mount(monkeypatch, tmp_path)
+        for payload in ([], "text"):
+            r = c.post(self.DELETE, json=payload)
+            assert r.status_code == 422
+            assert r.json()["detail"] == "not_an_object"
+        r_null = c.post(
+            self.DELETE,
+            content="null",
+            headers={"content-type": "application/json"},
+        )
+        assert r_null.status_code == 422
+        assert r_null.json()["detail"] == "not_an_object"
+
+    def test_save_non_object_payload_422(self, monkeypatch, tmp_path):
+        self._pm(monkeypatch, tmp_path)
+        c, _ = self._mount(monkeypatch, tmp_path)
+        for payload in ([], "text"):
+            r = c.post(self.SAVE, json=payload)
+            assert r.status_code == 422
+            assert r.json()["detail"] == "not_an_object"
+
     def test_delete_default_rejected(self, monkeypatch, tmp_path):
         self._pm(monkeypatch, tmp_path)
         c, _ = self._mount(monkeypatch, tmp_path)
@@ -555,6 +668,51 @@ class TestPersonaGroupWeb:
             json={"action": "save", "group_id": "999", "persona": "nope"},
         )
         assert r.status_code == 422 and r.json()["detail"] == "persona_not_found"
+
+    def test_group_cas_rejects_write_after_final_snapshot(self, monkeypatch, tmp_path):
+        import asyncio
+
+        pm, memory = self._setup(monkeypatch, tmp_path)
+        c, _ = self._mount(monkeypatch, tmp_path)
+        body = {"action": "save", "group_id": "999", "persona": "group_x"}
+        first = c.post(self.PATH, json=body)
+        assert first.status_code == 200
+        original_cas = memory.set_group_persona_cas
+
+        async def racing_cas(group_id, persona_name, expected):
+            # 模拟快照检查通过后、写入前另一写入者修改了绑定
+            memory.group_personas[str(group_id)] = "other"
+            return await original_cas(group_id, persona_name, expected)
+
+        monkeypatch.setattr(memory, "set_group_persona_cas", racing_cas)
+        second = c.post(
+            self.PATH,
+            json={
+                **body,
+                "confirm_token": first.json()["confirm_token"],
+                "confirm_nonce": first.json()["confirm_nonce"],
+            },
+        )
+        assert second.status_code == 409
+        assert second.json()["detail"] == "stale_revision"
+        assert asyncio.run(memory.get_group_persona("999")) == "other"
+
+    def test_group_store_cas_semantics(self):
+        import asyncio
+
+        from agentcore.memory.store import InMemoryMemoryStore
+
+        memory = InMemoryMemoryStore()
+
+        async def scenario():
+            assert await memory.set_group_persona_cas("g", "a", None) is True
+            assert await memory.set_group_persona_cas("g", "b", None) is False
+            assert await memory.set_group_persona_cas("g", "b", "a") is True
+            assert await memory.clear_group_persona_cas("g", "a") is False
+            assert await memory.clear_group_persona_cas("g", "b") is True
+            assert await memory.get_group_persona("g") is None
+
+        asyncio.run(scenario())
 
     def test_delete_two_phase_and_missing(self, monkeypatch, tmp_path):
         import asyncio

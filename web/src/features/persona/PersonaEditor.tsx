@@ -1,11 +1,13 @@
-import { useEffect, useId, useState, type FormEvent } from "react";
+import { useId, useState, type ChangeEvent, type FormEvent } from "react";
 import { Alert } from "../../components/Alert";
 import { Button } from "../../components/Button";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { Drawer } from "../../components/Drawer";
 import { EmptyPanel, ErrorPanel, LoadingPanel } from "../../components/StateViews";
 import { personaErrorMessage } from "./api";
+import { PersonaImportError, readPersonaFile } from "./frontmatter";
 import { usePersonaDetailQuery } from "./queries";
+import { useUnsavedChangesGuard } from "../../lib/navigationGuard";
 import type { PersonaDetail, PersonaSaveInput } from "./types";
 import styles from "./PersonaEditor.module.css";
 
@@ -53,14 +55,14 @@ export function PersonaEditor({
 
   if (name && (detail.isPending || detail.isFetching)) {
     return (
-      <Drawer open size="wide" eyebrow="PERSONA / EDIT" title="读取人格中" closeLabel="关闭人格编辑器" onClose={close}>
+      <Drawer open size="wide" eyebrow="PERSONA / EDIT" title="读取人格中" closeLabel="关闭人格编辑器" busy={busy} onClose={close}>
         <LoadingPanel label="正在读取人格正文…" />
       </Drawer>
     );
   }
-  if (name && detail.isError) {
+  if (name && detail.isError && !detail.data) {
     return (
-      <Drawer open size="wide" eyebrow="PERSONA / EDIT" title="人格读取失败" closeLabel="关闭人格编辑器" onClose={close}>
+      <Drawer open size="wide" eyebrow="PERSONA / EDIT" title="人格读取失败" closeLabel="关闭人格编辑器" busy={busy} onClose={close}>
         <ErrorPanel
           title="无法读取人格正文"
           message={personaErrorMessage(detail.error)}
@@ -71,7 +73,7 @@ export function PersonaEditor({
   }
   if (name && !detail.data) {
     return (
-      <Drawer open size="wide" eyebrow="PERSONA / EDIT" title="人格不可用" closeLabel="关闭人格编辑器" onClose={close}>
+      <Drawer open size="wide" eyebrow="PERSONA / EDIT" title="人格不可用" closeLabel="关闭人格编辑器" busy={busy} onClose={close}>
         <EmptyPanel title="人格详情不可用" message="读取失败或详情缺失；请刷新列表后重新选择。" />
       </Drawer>
     );
@@ -84,6 +86,7 @@ export function PersonaEditor({
       initial={name ? detail.data ?? null : null}
       busy={busy}
       error={error}
+      refreshWarning={name && detail.isError ? personaErrorMessage(detail.error) : ""}
       onClose={onClose}
       onSave={onSave}
     />
@@ -95,6 +98,7 @@ function PersonaEditorForm({
   initial,
   busy,
   error,
+  refreshWarning,
   onClose,
   onSave,
 }: {
@@ -102,29 +106,51 @@ function PersonaEditorForm({
   initial: PersonaDetail | null;
   busy: boolean;
   error: string;
+  refreshWarning: string;
   onClose: () => void;
   onSave: (input: PersonaSaveInput) => void;
 }) {
   const [baseline] = useState(() => toDraft(initial));
   const [draft, setDraft] = useState(() => toDraft(initial));
   const [validation, setValidation] = useState("");
+  const [importError, setImportError] = useState("");
+  const [importing, setImporting] = useState(false);
   const [discardOpen, setDiscardOpen] = useState(false);
   const titleId = useId();
   const dirty = JSON.stringify(draft) !== JSON.stringify(baseline);
 
-  useEffect(() => {
-    if (!dirty) return;
-    const onBeforeUnload = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-      event.returnValue = "";
-    };
-    window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [dirty]);
+  useUnsavedChangesGuard(dirty);
 
   function update<K extends keyof Draft>(key: K, value: Draft[K]) {
     setDraft((current) => ({ ...current, [key]: value }));
     setValidation("");
+    setImportError("");
+  }
+
+  async function handleImportFile(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setValidation("");
+    setImportError("");
+    setImporting(true);
+    try {
+      const imported = await readPersonaFile(file);
+      setDraft((current) => ({
+        name: name !== null ? current.name : imported.name,
+        description: imported.description,
+        body: imported.body,
+        default: imported.default,
+      }));
+    } catch (cause) {
+      const message =
+        cause instanceof PersonaImportError
+          ? cause.message
+          : "导入人格文件失败，请检查文件内容与编码。";
+      setImportError(message);
+    } finally {
+      setImporting(false);
+    }
   }
 
   function requestClose() {
@@ -135,7 +161,9 @@ function PersonaEditorForm({
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (busy || importing) return;
     setValidation("");
+    setImportError("");
     const personaName = draft.name.trim();
     const description = draft.description.trim();
     if (!/^[A-Za-z0-9_-]+$/.test(personaName)) {
@@ -158,7 +186,7 @@ function PersonaEditorForm({
     });
   }
 
-  const message = validation || error;
+  const message = importError || validation || error;
   const descriptionLength = charCount(draft.description);
   const bodyLength = charCount(draft.body);
 
@@ -170,18 +198,35 @@ function PersonaEditorForm({
         eyebrow="PERSONA / EDITOR"
         title={name ? `编辑人格 · ${name}` : "新增人格"}
         closeLabel="关闭人格编辑器"
+        busy={busy}
         onClose={requestClose}
       >
         <form className={styles.form} onSubmit={submit} aria-labelledby={titleId}>
           <h3 id={titleId} className={styles.visuallyHidden}>{name ? `编辑人格 ${name}` : "新增人格"}</h3>
           <div className={styles.notice}>
             <strong>{name ? "同名保存会覆盖旧文件" : "新人格将写入人格目录"}</strong>
-            <p>覆盖时后端先备份旧文件并写入审计，但没有 Web 恢复入口。正文只用于当前编辑与确认，不进入日志或浏览器存储。</p>
+            <p>覆盖或删除前后端会先生成 0600 备份并写入审计，但没有 Web 恢复入口。正文只用于当前编辑与确认，不进入日志或浏览器存储。</p>
           </div>
+          {refreshWarning ? (
+            <Alert tone="warning" title="自动刷新失败，当前显示上次成功读取的数据">
+              {refreshWarning}
+            </Alert>
+          ) : null}
           {message ? <Alert tone="danger" title="无法保存">{message}</Alert> : null}
 
-          <fieldset className={styles.fieldset} disabled={busy}>
+          <fieldset className={styles.fieldset} disabled={busy || importing}>
             <legend>人格内容</legend>
+            <div className={styles.field}>
+              <label htmlFor={`${titleId}-import`}>从旧版 .md 文件导入</label>
+              <input
+                id={`${titleId}-import`}
+                type="file"
+                accept=".md,.markdown,.txt,text/markdown,text/plain"
+                onChange={(event) => void handleImportFile(event)}
+                disabled={busy || importing}
+              />
+              <small>解析 frontmatter 预填名字/描述/正文/默认标记；最终仍通过两段确认保存。</small>
+            </div>
             <label className={styles.field}>
               <span>名字</span>
               <input
@@ -223,9 +268,9 @@ function PersonaEditorForm({
           </fieldset>
 
           <div className={styles.actions}>
-            <Button type="button" variant="ghost" onClick={requestClose} disabled={busy}>取消</Button>
-            <Button type="submit" variant="primary" disabled={busy || !dirty}>
-              {busy ? "正在保存…" : "检查并保存"}
+            <Button type="button" variant="ghost" onClick={requestClose} disabled={busy || importing}>取消</Button>
+            <Button type="submit" variant="primary" disabled={busy || importing || !dirty}>
+              {busy ? "正在保存…" : importing ? "正在读取文件…" : "检查并保存"}
             </Button>
           </div>
         </form>

@@ -1,0 +1,4 @@
+# 统一文本换行，避免 Windows 生成/写回产生 CRLF 漂移
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf

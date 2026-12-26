@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Alert } from "../../../components/Alert";
 import { Button } from "../../../components/Button";
 import { ConfirmDialog } from "../../../components/ConfirmDialog";
@@ -30,6 +30,7 @@ import type {
   CronConfirmInput,
   CronJobMetadata,
   CronKind,
+  CronListData,
   CronPayload,
   CronPreviewInput,
   CronPreviewResponse,
@@ -189,6 +190,33 @@ function previewRevision(response: CronPreviewResponse): string {
   return response.revision || response.preview.revision || "";
 }
 
+function reconcileLocalRunStatus(
+  prev: Record<string, LocalRunStatus>,
+  latest: CronListData,
+): Record<string, LocalRunStatus> {
+  const next = { ...prev };
+  let changed = false;
+  for (const [id, local] of Object.entries(prev)) {
+    const job = latest.jobs.find((item) => item.id === id);
+    if (!job) {
+      delete next[id];
+      changed = true;
+      continue;
+    }
+    const status = jobRunStatus(job);
+    if (status !== "running" && status !== "uncertain" && status !== "partial") {
+      // 服务端终态：本地 running/uncertain 覆盖状态必须清除（M30）。
+      delete next[id];
+      changed = true;
+    } else if (local === "running" && status !== "running") {
+      // 服务端已经推进到 partial/uncertain：改由服务端状态展示并阻止重跑。
+      delete next[id];
+      changed = true;
+    }
+  }
+  return changed ? next : prev;
+}
+
 export function CronPage() {
   const query = useCronQuery();
   const previewMutation = useCronPreviewMutation();
@@ -206,6 +234,7 @@ export function CronPage() {
   const runLockRef = useRef(false);
   const confirmLockRef = useRef(false);
   const detailLockRef = useRef(false);
+  const saveLockRef = useRef(false);
 
   function markLocalRun(id: string, status: LocalRunStatus) {
     setLocalRunStatus((prev) => ({ ...prev, [id]: status }));
@@ -215,24 +244,23 @@ export function CronPage() {
     const result = await query.refetch();
     const latest = result.data;
     if (!latest) return;
-    setLocalRunStatus((prev) => {
-      const next = { ...prev };
-      for (const [id, local] of Object.entries(prev)) {
-        const job = latest.jobs.find((item) => item.id === id);
-        if (!job) {
-          delete next[id];
-          continue;
-        }
-        const status = jobRunStatus(job);
-        if (status !== "running" && (local === "running" || status === "uncertain" || status === "partial")) {
-          delete next[id];
-        }
-      }
-      return next;
-    });
+    setLocalRunStatus((prev) => reconcileLocalRunStatus(prev, latest));
   }
 
+  useEffect(() => {
+    if (!query.data) return;
+    const timer = window.setTimeout(() => {
+      setLocalRunStatus((prev) => reconcileLocalRunStatus(prev, query.data));
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [query.data]);
+
   async function beginSave(payload: CronPayload) {
+    if (saveLockRef.current) {
+      setFormError("保存请求正在处理中，请等待当前确认完成。");
+      return;
+    }
+    saveLockRef.current = true;
     setFormError("");
     setError("");
     setBusy("save-preview");
@@ -265,6 +293,7 @@ export function CronPage() {
       setFormError(message);
       toast(message, "error");
     } finally {
+      saveLockRef.current = false;
       setBusy("");
     }
   }
@@ -305,7 +334,10 @@ export function CronPage() {
   }
 
   async function beginRun(job: CronJobMetadata) {
-    if (runLockRef.current || pending?.action === "run") return;
+    if (runLockRef.current || pending?.action === "run") {
+      setError("试跑请求正在处理中，请等待当前确认完成，不要重复发起。");
+      return;
+    }
     const blockedReason = runBlockedReason(job, localRunStatus[job.id]);
     if (blockedReason) {
       setError(blockedReason);
@@ -463,6 +495,7 @@ export function CronPage() {
       toast(message, "info");
     } catch (cause) {
       if (isStaleRevisionError(cause)) {
+        if (pending.action === "run") runLockRef.current = false;
         setPending(null);
         if (pending.action === "save") setEditor(null);
         setError(cronErrorMessage(cause));
@@ -505,8 +538,8 @@ export function CronPage() {
     setConfirmError("");
   }
 
-  if (query.isPending) return <LoadingPanel label="正在读取定时任务…" />;
-  if (query.isError) {
+  if (query.isPending && !query.data) return <LoadingPanel label="正在读取定时任务…" />;
+  if (!query.data && query.isError) {
     return (
       <ErrorPanel
         title="定时任务读取失败"
@@ -588,7 +621,7 @@ export function CronPage() {
   return (
     <div className={styles.page}>
       <PageHeader
-        code="04"
+        code="07"
         title="定时任务"
         description="管理自主任务与固定提醒；保存、启停、试跑、删除均走两段确认并留审计。"
         actions={
@@ -609,6 +642,11 @@ export function CronPage() {
         }
       />
 
+      {query.isError ? (
+        <Alert tone="warning" title="自动刷新失败">
+          当前显示上次成功读取的数据；正在编辑的草稿不会被清除，请稍后重试或点击「刷新任务」。
+        </Alert>
+      ) : null}
       {errors.length ? (
         <Alert tone="warning" title="部分任务配置读取不完整">
           {errors.join("；")}
@@ -624,7 +662,7 @@ export function CronPage() {
         任务保存本身不会发送消息；启用后到点自动执行/投递。试跑会真实执行并投递，返回“已发起”不代表已送达；部分成功时禁止整轮重跑，结果不确定时不会自动重发。
       </Alert>
       <Alert tone="info" title="时间口径">
-        时间按任务返回的 tz 展示；API 未返回 tz 时固定使用后端默认 {CRON_DEFAULT_TIME_ZONE}（UTC+8），不随浏览器本地时区变化。
+        时间按任务/预览返回的 tz 展示；新建任务默认时区来自后端 {data.default_tz || CRON_DEFAULT_TIME_ZONE}（API 未返回时回退浏览器本地时区）。
       </Alert>
 
       {total === 0 ? (
@@ -782,7 +820,8 @@ export function CronPage() {
                     <dl className={styles.facts}>
                       <div><dt>调度</dt><dd className="mono">{once ? "一次性" : reminder.cron || "—"}</dd></div>
                       <div><dt>推送目标</dt><dd>{reminder.target || "—"}</dd></div>
-                      <div><dt>下次发送</dt><dd>{formatCronSeconds(reminder.next_run)}</dd></div>
+                      <div><dt>下次发送</dt><dd>{formatCronSeconds(reminder.next_run, reminder.tz)}</dd></div>
+                      <div><dt>时区</dt><dd>{cronTimeZoneLabel(reminder.tz)}</dd></div>
                     </dl>
                     <p className={styles.message}>固定文本正文仅在编辑详情中加载。</p>
                   </div>
@@ -818,7 +857,7 @@ export function CronPage() {
           key={editor.key}
           data={data}
           editor={editor}
-          busy={busy === "save-preview"}
+          busy={busy === "save-preview" || busy === "confirm"}
           error={formError}
           onClose={() => {
             setEditor(null);
@@ -849,7 +888,7 @@ export function CronPage() {
                 <div><dt>版本</dt><dd className="mono">{pending.revision || "新任务"}</dd></div>
                 <div><dt>调度摘要</dt><dd>{preview.summary || "—"}</dd></div>
                 <div><dt>cron</dt><dd className="mono">{preview.cron || "—"}</dd></div>
-                <div><dt>下次运行</dt><dd>{preview.next_run_text ? `${preview.next_run_text}（后端 ${CRON_DEFAULT_TIME_ZONE}）` : "—"}</dd></div>
+                <div><dt>下次运行</dt><dd>{preview.next_run_text ? `${preview.next_run_text}（${preview.tz || pending.payload?.tz || data.default_tz || CRON_DEFAULT_TIME_ZONE}）` : "—"}</dd></div>
                 <div><dt>目标</dt><dd>{preview.target || "—"}</dd></div>
                 {pending.payload?.targets && pending.payload.targets.length > 1 ? (
                   <div><dt>全部目标</dt><dd>{pending.payload.targets.join("、")}</dd></div>

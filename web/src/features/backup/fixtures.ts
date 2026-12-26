@@ -4,14 +4,15 @@ import type {
   BackupItem,
   BackupResponse,
   BackupRunConfirmation,
+  BackupVerifyResult,
 } from "./types";
 
 export function createBackupItem(overrides: Partial<BackupItem> = {}): BackupItem {
   return {
-    name: "backup-2026-12-26T00-00-00Z.tar.gz",
+    name: "yunbot-2026-12-26.sql.gz",
     bytes: 1_048_576,
     mtime: 1_767_225_600,
-    kind: "archive",
+    kind: "pg_dump",
     age_h: 2,
     has_sha256: true,
     ...overrides,
@@ -21,7 +22,7 @@ export function createBackupItem(overrides: Partial<BackupItem> = {}): BackupIte
 export function createBackupFixture(overrides: Partial<BackupResponse> = {}): BackupResponse {
   const latest = createBackupItem();
   const older = createBackupItem({
-    name: "backup-2026-12-24T00-00-00Z.tar.gz",
+    name: "yunbot-2026-12-24.sql.gz",
     bytes: 524_288,
     mtime: 1_767_139_200,
     age_h: 50,
@@ -102,5 +103,18 @@ export function createBackupDownloadConfirmation(
     name: item.name,
     bytes: item.bytes,
     mtime: item.mtime,
+  };
+}
+
+export function createBackupVerifyResult(
+  overrides: Partial<BackupVerifyResult> = {},
+): BackupVerifyResult {
+  return {
+    name: "yunbot-2026-12-26.sql.gz",
+    ok: true,
+    kind: "pg_dump",
+    status: "ok",
+    checksum: "verified",
+    ...overrides,
   };
 }

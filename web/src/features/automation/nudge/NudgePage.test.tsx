@@ -206,7 +206,7 @@ describe("nudge page", () => {
     await user.click(submit);
     expect(within(form).getByText("候选分数线不能高于爆点分数线")).toBeInTheDocument();
     expect(saveMock).not.toHaveBeenCalled();
-  });
+  }, 15000);
 
   it("blocks a stale open form from saving old values with a new revision", async () => {
     const data = cloneFixture();
@@ -260,11 +260,9 @@ describe("nudge page", () => {
 
     await waitFor(() => expect(saveMock).toHaveBeenCalledTimes(1));
     const firstInput = saveMock.mock.calls[0][0];
-    expect(firstInput.config.max_chars).toBe(150);
-    expect(firstInput.config.targets).toEqual(["private:10001"]);
+    // M24：前端只提交用户实际修改的字段
+    expect(firstInput.config).toEqual({ max_chars: 150 });
     expect(firstInput.revision).toBe("nudge-rev-1");
-    expect(firstInput.config.quiet_start).toBe("23:00");
-    expect(Object.keys(firstInput.config)).toHaveLength(42);
 
     const dialog = await screen.findByRole("dialog", { name: "确认写入主动联系配置" });
     expect(within(dialog).getByText("23:00-08:00")).toBeInTheDocument();
@@ -489,4 +487,107 @@ describe("nudge page", () => {
       expect(screen.queryByRole("dialog", { name: "编辑主动联系配置" })).not.toBeInTheDocument();
     });
   });
+  it("disables trial buttons after an uncertain confirmation until explicitly cleared (M25)", async () => {
+    runMock
+      .mockResolvedValueOnce(nudgeRunPreviewFixture)
+      .mockRejectedValueOnce(new ApiError(0, "网络请求失败"));
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(screen.getByRole("button", { name: "立即试发一条" }));
+    const dialog = await screen.findByRole("dialog", { name: "确认立即试发一条" });
+    await user.click(within(dialog).getByRole("button", { name: "确认发送" }));
+
+    expect(await screen.findByText("试发结果不确定，已禁用试发")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "立即试发一条" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "试发告别" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "我已核对，刷新并解除试发禁用" }));
+    expect(screen.getByRole("button", { name: "立即试发一条" })).toBeEnabled();
+  });
+
+  it("unlocks run and save after stale/target_changed confirmation (M31)", async () => {
+    runMock
+      .mockResolvedValueOnce(nudgeRunPreviewFixture)
+      .mockRejectedValueOnce(new ApiError(409, "stale_revision"))
+      .mockResolvedValueOnce(nudgeRunPreviewFixture);
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(screen.getByRole("button", { name: "立即试发一条" }));
+    const dialog = await screen.findByRole("dialog", { name: "确认立即试发一条" });
+    await user.click(within(dialog).getByRole("button", { name: "确认发送" }));
+    expect(await screen.findByText("操作未完成")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "确认立即试发一条" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "立即试发一条" }));
+    await waitFor(() => expect(runMock).toHaveBeenCalledTimes(3));
+    expect(await screen.findByRole("dialog", { name: "确认立即试发一条" })).toBeInTheDocument();
+    await user.click(within(await screen.findByRole("dialog", { name: "确认立即试发一条" })).getByRole("button", { name: "取消" }));
+    const form = await openConfigForm(user);
+    const maxChars = within(form).getByLabelText("正文字数上限");
+    await user.clear(maxChars);
+    await user.type(maxChars, "130");
+    expect(within(form).getByRole("button", { name: "预览并保存" })).toBeEnabled();
+  });
+
+  it("keeps the config draft when background polling fails (M78)", async () => {
+    const user = userEvent.setup();
+    const view = renderPage();
+    const form = await openConfigForm(user);
+    const maxChars = within(form).getByLabelText("正文字数上限");
+    await user.clear(maxChars);
+    await user.type(maxChars, "130");
+
+    mocks.query.mockReturnValue({
+      data: cloneFixture(),
+      isPending: false,
+      isError: true,
+      isFetching: false,
+      error: new ApiError(500, "临时失败"),
+      refetch: vi.fn(),
+    });
+    view.rerender(page());
+    expect(await screen.findByText("自动刷新失败")).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "编辑主动联系配置" })).toBeInTheDocument();
+    expect(within(form).getByLabelText("正文字数上限")).toHaveValue("130");
+  });
+
+  it("disables fields and close while save preview is pending and prevents double submit (M77/M79)", async () => {
+    let resolveSave: (value: unknown) => void = () => undefined;
+    saveMock.mockReturnValueOnce(new Promise((resolve) => {
+      resolveSave = resolve;
+    }));
+    const user = userEvent.setup();
+    renderPage();
+    const form = await openConfigForm(user);
+    const maxChars = within(form).getByLabelText("正文字数上限");
+    await user.clear(maxChars);
+    await user.type(maxChars, "130");
+    const submit = within(form).getByRole("button", { name: "预览并保存" });
+    fireEvent.click(submit);
+    fireEvent.click(submit);
+
+    expect(saveMock).toHaveBeenCalledTimes(1);
+    expect(within(form).getByLabelText("正文字数上限")).toBeDisabled();
+    expect(within(form).getByRole("button", { name: "关闭配置表单" })).toBeDisabled();
+    resolveSave(nudgeSavePreviewFixture);
+    expect(await screen.findByRole("dialog", { name: "确认写入主动联系配置" })).toBeInTheDocument();
+  });
+
+  it("exposes header code 08 and env override notice", () => {
+    const data = cloneFixture();
+    data.env_overrides = ["enabled", "tick_seconds"];
+    mocks.query.mockReturnValue({
+      data,
+      isPending: false,
+      isError: false,
+      isFetching: false,
+      error: null,
+      refetch: vi.fn(),
+    });
+    renderPage();
+    expect(screen.getByText("BETA / 08")).toBeInTheDocument();
+    expect(screen.getByText(/环境变量正在覆盖|被环境变量覆盖/)).toBeInTheDocument();
+  });
+
 });

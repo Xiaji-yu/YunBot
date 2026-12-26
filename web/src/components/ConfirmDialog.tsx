@@ -12,6 +12,7 @@ export function ConfirmDialog({
   confirmLabel = "确认修改",
   tone = "primary",
   busy = false,
+  confirmDisabled = false,
   error = "",
   warning = "",
   onCancel,
@@ -24,6 +25,7 @@ export function ConfirmDialog({
   confirmLabel?: string;
   tone?: "primary" | "danger";
   busy?: boolean;
+  confirmDisabled?: boolean;
   error?: string;
   warning?: string;
   onCancel: () => void;
@@ -52,7 +54,7 @@ export function ConfirmDialog({
             type="button"
             variant={tone === "danger" ? "danger" : "primary"}
             onClick={onConfirm}
-            disabled={busy}
+            disabled={busy || confirmDisabled}
           >
             {busy ? <Spinner label="正在执行" /> : null}
             {busy ? "正在执行…" : confirmLabel}

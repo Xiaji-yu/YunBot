@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastProvider } from "../../../components/Toast";
 import { ApiError } from "../../../lib/api/client";
+import { CRON_DEFAULT_TIME_ZONE, cronDateTimeFromMs } from "./time";
 import { CronPage } from "./CronPage";
 import {
   cronAgentTurnDetailFixture,
@@ -359,9 +360,10 @@ describe("cron page", () => {
 
     expect(screen.getByRole("button", { name: "试跑 每日简报" })).toBeDisabled();
     expect(screen.getByText(/上次运行仍在进行/)).toBeInTheDocument();
+    const fallback = cronDateTimeFromMs(Date.UTC(2026, 11, 27, 1, 0, 0), null)!;
     expect(within(screen.getByRole("article", { name: "自主任务 每日简报" }))
-      .getByText("2026-12-27 09:00（Asia/Shanghai）")).toBeInTheDocument();
-    expect(screen.getByText("Asia/Shanghai（API 未返回）")).toBeInTheDocument();
+      .getByText(`${fallback.date} ${fallback.time}（${CRON_DEFAULT_TIME_ZONE}）`)).toBeInTheDocument();
+    expect(screen.getByText(`${CRON_DEFAULT_TIME_ZONE}（API 未返回，使用本地时区）`)).toBeInTheDocument();
 
     const summary = screen.getByRole("list", { name: "上次逐目标投递摘要" });
     expect(within(summary).getByText("private:1***1")).toBeInTheDocument();
@@ -484,6 +486,30 @@ describe("cron page", () => {
     });
   });
 
+  it("drops the old once_at_ms when editing a custom one-shot schedule", async () => {
+    const detail = cloneValue(cronAgentTurnDetailFixture);
+    detail.delete_after_run = true;
+    detail.once_at_ms = Date.UTC(2026, 11, 27, 1, 0, 0);
+    detailMock.mockResolvedValueOnce(detail);
+    previewMock.mockResolvedValueOnce(cronPreviewFixture);
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(screen.getByRole("button", { name: "编辑 每日简报" }));
+    const form = await screen.findByRole("dialog", { name: "编辑定时任务" });
+    fireEvent.change(within(form).getByLabelText("cron 表达式"), {
+      target: { value: "0 10 * * *" },
+    });
+    await user.click(within(form).getByRole("button", { name: "预览并保存" }));
+
+    await waitFor(() => expect(previewMock).toHaveBeenCalledTimes(1));
+    expect(previewMock.mock.calls[0][0]).not.toHaveProperty("once_at_ms");
+    expect(previewMock.mock.calls[0][0]).toMatchObject({
+      cron: "0 10 * * *",
+      delete_after_run: true,
+    });
+  });
+
   it("loads edit bodies from detail instead of list metadata", async () => {
     const user = userEvent.setup();
     renderPage();
@@ -497,11 +523,22 @@ describe("cron page", () => {
     expect(within(form).getByText(/revision job-rev-1/)).toBeInTheDocument();
   });
 
-  it("blocks saving a reminder whose detail params contain redacted credentials", async () => {
+  it("keeps redacted reminder params omitted by default and supports clear/replace", async () => {
     detailMock.mockResolvedValueOnce({
       ...cloneValue(cronReminderDetailFixture),
       params: { nested: { api_key: "[redacted]" } },
     });
+    const reminderPreview = {
+      ...cronPreviewFixture,
+      revision: "reminder-rev-1",
+      preview: {
+        ...cronPreviewFixture.preview,
+        kind: "reminder",
+        name: "提醒",
+        revision: "reminder-rev-1",
+      },
+    };
+    previewMock.mockResolvedValue(reminderPreview);
     const user = userEvent.setup();
     renderPage();
 
@@ -509,8 +546,31 @@ describe("cron page", () => {
     const form = await screen.findByRole("dialog", { name: "编辑定时任务" });
 
     expect(within(form).getByText("提醒参数含脱敏凭据")).toBeInTheDocument();
-    expect(within(form).getByText(/nested\.api_key/)).toBeInTheDocument();
-    expect(within(form).getByRole("button", { name: "无法安全保存" })).toBeDisabled();
+    expect(within(form).getAllByText(/nested\.api_key/).length).toBeGreaterThan(0);
+    expect(within(form).getByRole("button", { name: "预览并保存" })).toBeEnabled();
+
+    const mode = within(form).getByLabelText("提醒参数（params）");
+    expect(mode).toHaveValue("keep");
+    await user.click(within(form).getByRole("button", { name: "预览并保存" }));
+    await waitFor(() => expect(previewMock).toHaveBeenCalled());
+    expect(previewMock.mock.calls[0][0]).not.toHaveProperty("params");
+    let confirm = await screen.findByRole("dialog", { name: "确认保存定时任务" });
+    await user.click(within(confirm).getByRole("button", { name: "取消" }));
+
+    await user.selectOptions(mode, "clear");
+    await user.click(within(form).getByRole("button", { name: "预览并保存" }));
+    await waitFor(() => expect(previewMock).toHaveBeenCalledTimes(2));
+    expect(previewMock.mock.calls[1][0].params).toEqual({});
+    confirm = await screen.findByRole("dialog", { name: "确认保存定时任务" });
+    await user.click(within(confirm).getByRole("button", { name: "取消" }));
+
+    await user.selectOptions(mode, "replace");
+    fireEvent.change(within(form).getByLabelText("提醒参数 JSON"), {
+      target: { value: '{"note":"new"}' },
+    });
+    await user.click(within(form).getByRole("button", { name: "预览并保存" }));
+    await waitFor(() => expect(previewMock).toHaveBeenCalledTimes(3));
+    expect(previewMock.mock.calls[2][0].params).toEqual({ note: "new" });
   });
 
   it("closes stale confirmations and surfaces job_running without resending", async () => {
@@ -607,4 +667,158 @@ describe("cron page", () => {
       expect(screen.queryByRole("dialog", { name: "编辑定时任务" })).not.toBeInTheDocument();
     });
   });
+  it("clears local uncertain after a server refresh returns terminal status (M30)", async () => {
+    const data = cloneFixture();
+    data.jobs[0].last_status = "ok";
+    mocks.query.mockReturnValue({
+      data,
+      isPending: false,
+      isError: false,
+      isFetching: false,
+      error: null,
+      refetch: vi.fn(),
+    });
+    previewMock.mockResolvedValueOnce({
+      ...cronPreviewFixture,
+      preview: { ...cronPreviewFixture.preview, name: "daily-brief", summary: "试跑（真实执行）" },
+    });
+    confirmMock.mockRejectedValueOnce(new ApiError(0, "网络请求失败"));
+    const user = userEvent.setup();
+    const view = renderPage();
+
+    await user.click(screen.getByRole("button", { name: "试跑 每日简报" }));
+    const dialog = await screen.findByRole("dialog", { name: "确认试跑任务" });
+    await user.click(within(dialog).getByRole("button", { name: "确认试跑" }));
+    expect(await screen.findByText("试跑结果不确定")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "试跑 每日简报" })).toBeDisabled();
+
+    mocks.query.mockReturnValue({
+      data: cloneFixture(),
+      isPending: false,
+      isError: false,
+      isFetching: false,
+      error: null,
+      refetch: vi.fn(),
+    });
+    view.rerender(
+      <ToastProvider>
+        <CronPage />
+      </ToastProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "试跑 每日简报" })).toBeEnabled();
+    });
+  });
+
+  it("unlocks run after a stale confirmation so a fresh click works (M31)", async () => {
+    const previewResult = {
+      ...cronPreviewFixture,
+      preview: { ...cronPreviewFixture.preview, name: "daily-brief", summary: "试跑（真实执行）" },
+    };
+    previewMock
+      .mockResolvedValueOnce(previewResult)
+      .mockResolvedValueOnce(previewResult);
+    confirmMock.mockRejectedValueOnce(new ApiError(409, "stale_revision"));
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(screen.getByRole("button", { name: "试跑 每日简报" }));
+    const dialog = await screen.findByRole("dialog", { name: "确认试跑任务" });
+    await user.click(within(dialog).getByRole("button", { name: "确认试跑" }));
+    expect(await screen.findByText("操作未完成")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "确认试跑任务" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "试跑 每日简报" }));
+    await waitFor(() => expect(previewMock).toHaveBeenCalledTimes(2));
+    expect(await screen.findByRole("dialog", { name: "确认试跑任务" })).toBeInTheDocument();
+  });
+
+  it("keeps the editor draft when background polling fails (M78)", async () => {
+    const user = userEvent.setup();
+    const view = renderPage();
+    await user.click(screen.getByRole("button", { name: "编辑 每日简报" }));
+    const form = await screen.findByRole("dialog", { name: "编辑定时任务" });
+    const nameInput = within(form).getByLabelText("任务名称");
+    await user.type(nameInput, "（草稿）");
+
+    mocks.query.mockReturnValue({
+      data: cloneFixture(),
+      isPending: false,
+      isError: true,
+      isFetching: false,
+      error: new ApiError(500, "临时失败"),
+      refetch: vi.fn(),
+    });
+    view.rerender(
+      <ToastProvider>
+        <CronPage />
+      </ToastProvider>,
+    );
+    expect(await screen.findByText("自动刷新失败")).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "编辑定时任务" })).toBeInTheDocument();
+    expect(within(form).getByLabelText("任务名称")).toHaveValue("每日简报（草稿）");
+  });
+
+  it("disables form fields and prevents duplicate submission while preview is pending (M77/M79)", async () => {
+    let resolvePreview: (value: unknown) => void = () => undefined;
+    previewMock.mockReturnValueOnce(new Promise((resolve) => {
+      resolvePreview = resolve;
+    }));
+    confirmMock.mockResolvedValueOnce({ save: { ok: true, id: "daily-brief", kind: "agent_turn" } });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(screen.getByRole("button", { name: "新建任务" }));
+    const form = await screen.findByRole("dialog", { name: "新建定时任务" });
+    await user.type(within(form).getByLabelText("任务名称"), "晨间提醒");
+    await user.type(within(form).getByLabelText("任务内容"), "提醒我整理今天的待办");
+    const submit = within(form).getByRole("button", { name: "预览并保存" });
+    fireEvent.click(submit);
+    fireEvent.click(submit);
+
+    expect(previewMock).toHaveBeenCalledTimes(1);
+    expect(within(form).getByLabelText("任务名称")).toBeDisabled();
+    expect(within(form).getByRole("button", { name: "关闭任务表单" })).toBeDisabled();
+
+    resolvePreview(cronPreviewFixture);
+    expect(await screen.findByRole("dialog", { name: "确认保存定时任务" })).toBeInTheDocument();
+  });
+
+  it("formats reminder times using the reminder timezone (M32)", () => {
+    const data = cloneFixture();
+    data.reminders[0].tz = "America/New_York";
+    data.reminders[0].next_run = Date.UTC(2026, 11, 27, 14, 0, 0) / 1000;
+    mocks.query.mockReturnValue({
+      data,
+      isPending: false,
+      isError: false,
+      isFetching: false,
+      error: null,
+      refetch: vi.fn(),
+    });
+    renderPage();
+    expect(screen.getByText("2026-12-27 09:00（America/New_York）")).toBeInTheDocument();
+  });
+
+  it("uses preview tz in the confirmation and header code from navigation metadata", async () => {
+    previewMock.mockResolvedValueOnce({
+      ...cronPreviewFixture,
+      preview: {
+        ...cronPreviewFixture.preview,
+        tz: "America/New_York",
+        next_run_text: "12-27 09:00",
+      },
+    });
+    const user = userEvent.setup();
+    renderPage();
+    expect(screen.getByText("BETA / 07")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "新建任务" }));
+    const form = await screen.findByRole("dialog", { name: "新建定时任务" });
+    await user.type(within(form).getByLabelText("任务名称"), "晨间提醒");
+    await user.type(within(form).getByLabelText("任务内容"), "正文");
+    await user.click(within(form).getByRole("button", { name: "预览并保存" }));
+    const dialog = await screen.findByRole("dialog", { name: "确认保存定时任务" });
+    expect(within(dialog).getByText(/America\/New_York/)).toBeInTheDocument();
+  });
+
 });

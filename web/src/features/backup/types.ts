@@ -1,8 +1,12 @@
+export type BackupKind = "jsonl" | "pg_dump" | "pg_dump_encrypted";
+export type BackupVerifyStatus = "ok" | "corrupt" | "unreadable";
+export type BackupChecksumStatus = "verified" | "missing" | "mismatch" | "unreadable";
+
 export interface BackupItem {
   name: string;
   bytes: number;
   mtime: number;
-  kind: string;
+  kind: BackupKind;
   age_h: number;
   has_sha256: boolean;
   sha256?: string | null;
@@ -88,6 +92,9 @@ export interface BackupDownloadTicket {
 export interface BackupVerifyResult {
   name: string;
   ok: boolean;
-  checksum?: string;
+  kind?: BackupKind;
+  status?: BackupVerifyStatus;
+  checksum: BackupChecksumStatus;
   error?: string;
+  tables?: Record<string, number>;
 }

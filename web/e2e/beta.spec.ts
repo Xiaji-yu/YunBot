@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, devices, type Page, type Route } from "@playwright/test";
 import { cronListFixture } from "../src/features/automation/cron/fixtures";
 import { nudgeStateFixture } from "../src/features/automation/nudge/fixtures";
 import { createBackupFixture } from "../src/features/backup/fixtures";
@@ -17,108 +17,106 @@ const settings = mcpSettingsFixture({
   tts: speech.tts,
 });
 
+function methodNotAllowed(route: Route) {
+  return route.fulfill({
+    status: 405,
+    contentType: "application/json",
+    body: JSON.stringify({ detail: "method_not_allowed" }),
+  });
+}
+
+async function mockGetJson(page: Page, pattern: string | RegExp, payload: unknown) {
+  await page.route(pattern, async (route) => {
+    if (route.request().method() !== "GET") return methodNotAllowed(route);
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(payload),
+    });
+  });
+}
+
 test.beforeEach(async ({ page }) => {
-  await page.route("**/agent-web/api/overview", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify(overviewFixture),
-    });
-  });
-  await page.route("**/agent-web/api/settings", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify(settings),
-    });
-  });
-  await page.route("**/agent-web/api/personas/detail/*", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify(personaDetailFixture()),
-    });
-  });
-  await page.route("**/agent-web/api/personas", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify(personaListFixture()),
-    });
-  });
-  await page.route("**/agent-web/api/cron", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify(cronListFixture),
-    });
-  });
-  await page.route("**/agent-web/api/nudge", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify(nudgeStateFixture),
-    });
-  });
+  await mockGetJson(page, "**/agent-web/api/overview", overviewFixture);
+  await mockGetJson(page, "**/agent-web/api/settings", settings);
+  await mockGetJson(page, "**/agent-web/api/personas/detail/*", personaDetailFixture());
+  await mockGetJson(page, "**/agent-web/api/personas", personaListFixture());
+  await mockGetJson(page, "**/agent-web/api/cron", cronListFixture);
+  await mockGetJson(page, "**/agent-web/api/nudge", nudgeStateFixture);
   await page.route("**/agent-web/api/memory/nebula/item?*", async (route) => {
+    if (route.request().method() !== "GET") return methodNotAllowed(route);
+    const url = new URL(route.request().url());
+    const kind = url.searchParams.get("kind") ?? "fact";
+    const id = url.searchParams.get("id") ?? "101";
+    const payload =
+      kind === "kb"
+        ? { kind, id: Number(id), chunk: "fixture knowledge chunk", source_id: "1", created_at: 0 }
+        : kind === "session"
+          ? {
+              kind,
+              id,
+              scope: "private",
+              messages: 2,
+              summary: "fixture session summary",
+              recent: [
+                { role: "user", text: "fixture question", created_at: 1_764_000_000 },
+                { role: "assistant", text: "fixture answer", created_at: 1_764_000_010 },
+              ],
+            }
+          : kind === "user"
+            ? {
+                kind,
+                id,
+                persona: "fixture user persona",
+                persona_growth: "stable",
+                facts: 1,
+                sessions: 2,
+                messages: 4,
+                chat_count: 2,
+                user_label: "用户 #92994d68",
+              }
+            : {
+                kind: "fact",
+                id: Number(id),
+                content: "fixture memory fact",
+                source: "session:e2e",
+                created_at: 1_764_000_000,
+                user_label: "用户 #92994d68",
+              };
     await route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify({ content: "fixture memory", source: "e2e" }),
+      body: JSON.stringify(payload),
     });
   });
-  await page.route("**/agent-web/api/memory/nebula?*", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify(createNebulaFixture()),
-    });
+  await mockGetJson(page, "**/agent-web/api/memory/nebula?*", createNebulaFixture());
+  await mockGetJson(page, "**/agent-web/api/group-stats", groupStatsFixture);
+  await mockGetJson(page, "**/agent-web/api/backup", createBackupFixture());
+  await mockGetJson(page, "**/agent-web/api/logs/files", {
+    generated_at: 1_767_312_000,
+    files: [{ name: "agent.log", size: 42, mtime: 1_767_312_000, current: true }],
+    errors: [],
   });
-  await page.route("**/agent-web/api/group-stats", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify(groupStatsFixture),
-    });
-  });
-  await page.route("**/agent-web/api/backup", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify(createBackupFixture()),
-    });
-  });
-  await page.route("**/agent-web/api/logs/files", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        files: [{ name: "agent.log", size: 42, mtime: 1_767_312_000, current: true }],
-        errors: [],
-      }),
-    });
-  });
-  await page.route("**/agent-web/api/logs?*", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        file: "agent.log",
-        lines: [{ ts: "2026-12-26T00:00:00Z", level: "INFO", logger: "yunbot", msg: "beta ready" }],
-        errors: [],
-        size: 42,
-        start_offset: 0,
-        end_offset: 42,
-        returned: 1,
-        reset: false,
-        truncated: false,
-      }),
-    });
+  await mockGetJson(page, "**/agent-web/api/logs?*", {
+    file: "agent.log",
+    lines: [
+      { ts: "2026-12-26T00:00:00Z", level: "INFO", logger: "yunbot", msg: "beta ready" },
+      { ts: "2026-12-26T00:00:01Z", level: "WARNING", logger: "yunbot.agent", msg: "fixture warning" },
+    ],
+    errors: [],
+    generated_at: 1_767_312_000,
+    size: 42,
+    start_offset: 0,
+    end_offset: 42,
+    returned: 2,
+    reset: false,
+    truncated: false,
   });
 });
 
 test("login flow stores a session and opens the beta shell", async ({ page }) => {
   await page.route("**/agent-web/api/login", async (route) => {
+    expect(route.request().method()).toBe("POST");
     await route.fulfill({
       status: 200,
       contentType: "application/json",
@@ -128,10 +126,113 @@ test("login flow stores a session and opens the beta shell", async ({ page }) =>
   await page.goto(`${BASE}/login`);
   await page.getByLabel("访问 token").fill("e2e-token");
   await page.getByRole("button", { name: "登录控制台" }).click();
+  await expect(page.getByRole("progressbar", { name: "登录验证进度" })).toBeVisible();
+  await expect(page.getByText("正在验证秘钥").first()).toBeVisible();
   await expect(page).toHaveURL(new RegExp(`${BASE}/overview$`));
   await expect(page.getByRole("heading", { name: "运行总览" })).toBeVisible();
   const storage = await page.evaluate(() => sessionStorage.getItem("agent_web_token"));
   expect(storage).toBe("e2e-session");
+});
+
+test("login requires 2FA and retries with a TOTP code", async ({ page }) => {
+  let attempts = 0;
+  await page.route("**/agent-web/api/login", async (route) => {
+    expect(route.request().method()).toBe("POST");
+    attempts += 1;
+    const body = route.request().postDataJSON() as { totp_code?: string };
+    if (!body.totp_code) {
+      await route.fulfill({
+        status: 400,
+        contentType: "application/json",
+        body: JSON.stringify({ detail: "totp_required" }),
+      });
+      return;
+    }
+    if (body.totp_code !== "123456") {
+      await route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ detail: "totp_invalid" }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ session: "e2e-totp-session", expires_in: 7200 }),
+    });
+  });
+
+  await page.goto(`${BASE}/login`);
+  await page.getByLabel("访问 token").fill("e2e-token");
+  await page.getByRole("button", { name: "登录控制台" }).click();
+  await expect(page.getByRole("alert")).toContainText("需要 2FA 验证码");
+  await expect(page.getByLabel("访问 token")).toBeEnabled();
+  await page.getByLabel("2FA 验证码").fill("123456");
+  await page.getByRole("button", { name: "登录控制台" }).click();
+  await expect(page).toHaveURL(new RegExp(`${BASE}/overview$`), { timeout: 10_000 });
+  expect(attempts).toBe(2);
+  expect(await page.evaluate(() => sessionStorage.getItem("agent_web_token"))).toBe(
+    "e2e-totp-session",
+  );
+});
+
+test("401 session expiry returns to login and restores the deep link after login", async ({ page }) => {
+  await page.unroute("**/agent-web/api/memory/nebula?*");
+  await page.route("**/agent-web/api/memory/nebula?*", async (route) => {
+    if (route.request().method() !== "GET") return methodNotAllowed(route);
+    const authorization = route.request().headers().authorization ?? "";
+    if (authorization.includes("expired-session")) {
+      await route.fulfill({
+        status: 401,
+        contentType: "application/json",
+        body: JSON.stringify({ detail: "session_expired" }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(createNebulaFixture()),
+    });
+  });
+  await page.route("**/agent-web/api/login", async (route) => {
+    expect(route.request().method()).toBe("POST");
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ session: "restored-session", expires_in: 7200 }),
+    });
+  });
+  await page.addInitScript(() => sessionStorage.setItem("agent_web_token", "expired-session"));
+  await page.goto(`${BASE}/data/memory?kind=fact`);
+  await expect(page).toHaveURL(new RegExp(`${BASE}/login$`));
+  expect(await page.evaluate(() => sessionStorage.getItem("agent_web_token"))).toBeNull();
+
+  await page.getByLabel("访问 token").fill("e2e-token");
+  await page.getByRole("button", { name: "登录控制台" }).click();
+  await expect(page).toHaveURL(`${BASE}/data/memory?kind=fact`, { timeout: 10_000 });
+  await expect(page.getByRole("heading", { name: "记忆星云" })).toBeVisible();
+});
+
+test("logout revokes the session and returns to login", async ({ page }) => {
+  await page.route("**/agent-web/api/logout", async (route) => {
+    expect(route.request().method()).toBe("POST");
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ ok: true }),
+    });
+  });
+  await page.addInitScript(() => sessionStorage.setItem("agent_web_token", "e2e-session"));
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(`${BASE}/overview`);
+  await expect(page.getByRole("heading", { name: "运行总览" })).toBeVisible();
+  await page.getByRole("button", { name: "退出登录" }).click();
+  await expect(page).toHaveURL(new RegExp(`${BASE}/login$`));
+  await expect(page.getByRole("heading", { name: "登录 YunBot 控制台" })).toBeVisible();
+  expect(await page.evaluate(() => sessionStorage.getItem("agent_web_token"))).toBeNull();
+  await expect(page.locator('[data-toast-viewport] [role="status"]')).toContainText("已退出登录");
 });
 
 test("token fragment prefills the login form and is removed from history", async ({ page }) => {
@@ -145,10 +246,198 @@ test("token fragment prefills the login form and is removed from history", async
   expect(storedValues).not.toContain(fragmentValue);
 });
 
-for (const width of [360, 390]) {
+test("settings writes through two-step confirmation and guards dirty edits", async ({ page }) => {
+  const writes: Array<Record<string, unknown>> = [];
+  await page.route("**/agent-web/api/settings/write", async (route) => {
+    if (route.request().method() !== "POST") return methodNotAllowed(route);
+    const body = route.request().postDataJSON() as Record<string, unknown>;
+    writes.push(body);
+    if (!body.confirm_token) {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          need_confirm: true,
+          confirm_token: "e2e-setting-confirm-token",
+          confirm_nonce: "e2e-setting-confirm-nonce",
+          expires_in: 300,
+          key: body.key,
+          scope: "env",
+          effective: "live",
+          secret: false,
+          clear: false,
+          warning: "",
+          old: "8",
+          new: body.value,
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        ok: true,
+        key: body.key,
+        scope: "env",
+        old: "8",
+        new: body.value,
+        effective: "live",
+        backup: "before.env",
+        rev: "rev-agent-2",
+      }),
+    });
+  });
+
+  await page.addInitScript(() => sessionStorage.setItem("agent_web_token", "e2e-session"));
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(`${BASE}/settings`);
+  await page.getByRole("button", { name: /最大迭代次数/ }).click();
+  const editor = page.getByRole("dialog", { name: "最大迭代次数" });
+  await expect(editor).toBeVisible();
+  const input = editor.getByLabel("新值");
+  await input.fill("12");
+
+  await editor.getByRole("button", { name: "关闭设置编辑器" }).click();
+  const discard = page.getByRole("dialog", { name: "放弃未保存修改？" });
+  await expect(discard).toBeVisible();
+  await discard.getByRole("button", { name: "取消并关闭" }).click();
+  await expect(discard).toHaveCount(0);
+  await expect(editor.getByLabel("新值")).toHaveValue("12");
+
+  await editor.getByRole("button", { name: "保存修改" }).click();
+  const confirm = page.getByRole("dialog", { name: "确认写入配置" });
+  await expect(confirm).toBeVisible();
+  await confirm.getByRole("button", { name: "确认写入" }).click();
+  await expect(page.locator('[data-toast-viewport] [role="status"]')).toContainText(
+    "最大迭代次数 已保存并生效。",
+  );
+  await expect(editor).toHaveCount(0);
+  expect(writes).toHaveLength(2);
+  expect(writes[0]).toMatchObject({ key: "AGENT_MAX_ITERATIONS", value: "12", base_rev: "rev-agent-1" });
+  expect(writes[1]).toMatchObject({
+    key: "AGENT_MAX_ITERATIONS",
+    value: "12",
+    confirm_token: "e2e-setting-confirm-token",
+    confirm_nonce: "e2e-setting-confirm-nonce",
+  });
+});
+
+test("busy dialog keeps Escape and close controls disabled", async ({ page }) => {
+  let releaseFirst!: () => void;
+  let releaseSecond!: () => void;
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const secondGate = new Promise<void>((resolve) => {
+    releaseSecond = resolve;
+  });
+  let calls = 0;
+  await page.route("**/agent-web/api/settings/write", async (route) => {
+    if (route.request().method() !== "POST") return methodNotAllowed(route);
+    calls += 1;
+    const body = route.request().postDataJSON() as Record<string, unknown>;
+    if (!body.confirm_token) {
+      await firstGate;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          need_confirm: true,
+          confirm_token: "e2e-busy-token",
+          confirm_nonce: "e2e-busy-nonce",
+          expires_in: 300,
+          key: body.key,
+          scope: "env",
+          effective: "live",
+          secret: false,
+          clear: false,
+          warning: "",
+          old: "8",
+          new: body.value,
+        }),
+      });
+      return;
+    }
+    await secondGate;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        ok: true,
+        key: body.key,
+        scope: "env",
+        old: "8",
+        new: body.value,
+        effective: "live",
+        backup: "before.env",
+        rev: "rev-agent-2",
+      }),
+    });
+  });
+
+  await page.addInitScript(() => sessionStorage.setItem("agent_web_token", "e2e-session"));
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(`${BASE}/settings`);
+  await page.getByRole("button", { name: /最大迭代次数/ }).click();
+  const editor = page.getByRole("dialog", { name: "最大迭代次数" });
+  await editor.getByLabel("新值").fill("13");
+  await editor.getByRole("button", { name: "保存修改" }).click();
+
+  const closeEditor = editor.getByRole("button", { name: "关闭设置编辑器" });
+  await expect(closeEditor).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await expect(editor).toBeVisible();
+  expect(calls).toBe(1);
+
+  releaseFirst();
+  const confirm = page.getByRole("dialog", { name: "确认写入配置" });
+  await expect(confirm).toBeVisible();
+  await confirm.getByRole("button", { name: "确认写入" }).click();
+  await expect(confirm.getByRole("button", { name: "取消并关闭" })).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await expect(confirm).toBeVisible();
+  expect(calls).toBe(2);
+
+  releaseSecond();
+  await expect(confirm).toHaveCount(0);
+  await expect(editor).toHaveCount(0);
+});
+
+test("provider save failure shows a clickable error toast outside the inert root", async ({ page }) => {
+  await page.route("**/agent-web/api/settings/llm/providers", async (route) => {
+    if (route.request().method() !== "POST") return methodNotAllowed(route);
+    await route.fulfill({
+      status: 500,
+      contentType: "application/json",
+      body: JSON.stringify({ detail: "provider_save_failed" }),
+    });
+  });
+  await page.addInitScript(() => sessionStorage.setItem("agent_web_token", "e2e-session"));
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(`${BASE}/settings/models`);
+  await expect(page.getByRole("heading", { name: "模型与检索" })).toBeVisible();
+  const card = page.locator("article").filter({ hasText: "主力供应商" });
+  await card.getByRole("button", { name: "编辑" }).click();
+  const editor = page.getByRole("dialog", { name: "编辑 LLM Provider" });
+  await editor.getByLabel("名称").fill("主力供应商 E2E");
+  await editor.getByRole("button", { name: "检查并保存" }).click();
+
+  const toast = page.locator('[data-toast-viewport] [role="alert"]');
+  await expect(toast).toContainText("provider_save_failed");
+  expect(
+    await toast.evaluate((element) => element.closest("#root") === null),
+  ).toBe(true);
+  await expect(page.getByRole("button", { name: "关闭提示" })).toBeVisible();
+  await page.getByRole("button", { name: "关闭提示" }).click();
+  await expect(toast).toHaveCount(0);
+  await expect(editor).toBeVisible();
+});
+
+for (const width of [360, 390, 768]) {
   test(`shell has no horizontal page overflow at ${width}px`, async ({ page }) => {
     await page.addInitScript(() => sessionStorage.setItem("agent_web_token", "e2e-session"));
-    await page.setViewportSize({ width, height: 844 });
+    await page.setViewportSize({ width, height: width >= 700 ? 1024 : 844 });
     await page.goto(`${BASE}/settings/models`);
     await expect(page.getByRole("heading", { name: "模型与检索" })).toBeVisible();
     await expect(page.getByRole("region", { name: "当前模型状态" })).toBeVisible();
@@ -162,9 +451,16 @@ for (const width of [360, 390]) {
     const dialog = page.getByRole("dialog", { name: "导航" });
     await expect(dialog).toBeVisible();
     await expect(dialog.getByRole("link", { name: "模型与检索" })).toBeVisible();
+    await expect(dialog).toHaveCSS("transform", "none");
     const box = await dialog.boundingBox();
     expect(box).not.toBeNull();
-    expect(Math.round((box?.x ?? 0) + (box?.width ?? 0))).toBeGreaterThanOrEqual(width - 1);
+    expect(box!.x).toBeLessThanOrEqual(1);
+    if (width <= 600) {
+      expect(Math.abs(box!.width - width)).toBeLessThanOrEqual(1);
+      await expect(dialog).toHaveCSS("border-left-width", "0px");
+    } else {
+      expect(box!.width).toBeLessThan(width);
+    }
   });
 }
 
@@ -217,6 +513,21 @@ test("settings restores its query and keeps search focus on mobile", async ({ pa
   const editor = page.getByRole("dialog", { name: "历史 Token 预算" });
   await expect(editor).toBeVisible();
   await expect(editor.getByText("来源", { exact: true })).toBeVisible();
+  const box = await editor.boundingBox();
+  expect(box).not.toBeNull();
+  expect(box!.x).toBeLessThanOrEqual(1);
+  expect(Math.abs(box!.width - 390)).toBeLessThanOrEqual(1);
+  await expect(editor).toHaveCSS("border-left-width", "0px");
+});
+
+test("overview keeps routing details accessible from the compact summary", async ({ page }) => {
+  await page.addInitScript(() => sessionStorage.setItem("agent_web_token", "e2e-session"));
+  await page.goto(`${BASE}/overview`);
+  const model = page.getByRole("article", { name: "LLM 主备与线路" });
+  await expect(model.getByText("当前生效模型")).toBeVisible();
+  await expect(model.getByText("调用链")).toBeHidden();
+  await model.getByText("线路详情").click();
+  await expect(model.getByText("调用链")).toBeVisible();
 });
 
 test("overview switches the local trend range without refetching", async ({ page }) => {
@@ -245,15 +556,26 @@ test("overview switches the local trend range without refetching", async ({ page
   expect(sizes.scroll).toBeLessThanOrEqual(sizes.client);
 });
 
+test("route changes update the document title and move focus to main", async ({ page }) => {
+  await page.addInitScript(() => sessionStorage.setItem("agent_web_token", "e2e-session"));
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(`${BASE}/overview`);
+  await expect(page).toHaveTitle("工作台 · YunBot 控制台");
+  await page.getByRole("link", { name: "日志" }).click();
+  await expect(page).toHaveURL(new RegExp(`${BASE}/system/logs$`));
+  await expect(page).toHaveTitle("日志 · YunBot 控制台");
+  await expect(page.locator("#main-content")).toBeFocused();
+});
+
 const p3Pages = [
   { path: "/settings/speech", heading: "语音", content: "运行状态" },
   { path: "/settings/mcp", heading: "MCP", content: "Blog" },
   { path: "/settings/persona", heading: "人格", content: "assistant" },
   { path: "/automation/cron", heading: "定时任务", content: "每日简报" },
   { path: "/automation/nudge", heading: "主动联系", content: "private:10001" },
-  { path: "/data/memory", heading: "记忆星云", content: "项目事实" },
+  { path: "/data/memory", heading: "记忆星云", content: "查看事实 101" },
   { path: "/data/groups", heading: "群统计", content: "上周" },
-  { path: "/data/backup", heading: "备份与恢复", content: "backup-2026-12-26T00-00-00Z.tar.gz" },
+  { path: "/data/backup", heading: "备份与恢复", content: "yunbot-2026-12-26.sql.gz" },
   { path: "/system/logs", heading: "日志", content: "beta ready" },
 ];
 
@@ -265,7 +587,7 @@ for (const item of p3Pages) {
 
     await expect(page.getByRole("heading", { name: item.heading, exact: true })).toBeVisible();
     if (item.path === "/data/memory") {
-      await expect(page.getByRole("option", { name: item.content, exact: true })).toBeAttached();
+      await expect(page.getByRole("button", { name: item.content })).toBeVisible();
     } else {
       await expect(page.getByText(item.content, { exact: false }).first()).toBeVisible();
     }
@@ -274,6 +596,28 @@ for (const item of p3Pages) {
       client: document.documentElement.clientWidth,
     }));
     expect(sizes.scroll).toBeLessThanOrEqual(sizes.client);
+  });
+}
+
+for (const size of [
+  { width: 390, height: 844 },
+  { width: 768, height: 1024 },
+  { width: 1024, height: 768 },
+  { width: 844, height: 390 },
+]) {
+  test(`login page adapts at ${size.width}x${size.height}`, async ({ page }) => {
+    await page.setViewportSize(size);
+    await page.goto(`${BASE}/login`);
+    await expect(page.getByRole("heading", { name: "登录 YunBot 控制台" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "登录控制台" })).toBeVisible();
+    const sizes = await page.evaluate(() => ({
+      scroll: document.documentElement.scrollWidth,
+      client: document.documentElement.clientWidth,
+    }));
+    expect(sizes.scroll).toBeLessThanOrEqual(sizes.client);
+    if (size.height >= 390) {
+      await expect(page.getByLabel("访问 token")).toBeInViewport();
+    }
   });
 }
 
@@ -299,3 +643,168 @@ for (const width of [1280, 1440]) {
     expect(sizes.scroll).toBeLessThanOrEqual(sizes.client);
   });
 }
+
+test("tooltips bind descriptions to real triggers and stay inside the viewport", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(`${BASE}/login`);
+  const help = page.getByRole("button", { name: "2FA 帮助" });
+  await help.focus();
+  const tooltip = page.getByRole("tooltip");
+  await expect(tooltip).toBeVisible();
+  const describedBy = await help.getAttribute("aria-describedby");
+  expect(describedBy).toBeTruthy();
+  expect(await tooltip.getAttribute("id")).toBe(describedBy);
+  const tooltipBox = await tooltip.boundingBox();
+  expect(tooltipBox).not.toBeNull();
+  expect(tooltipBox!.x).toBeGreaterThanOrEqual(0);
+  expect(tooltipBox!.y).toBeGreaterThanOrEqual(0);
+  expect(tooltipBox!.x + tooltipBox!.width).toBeLessThanOrEqual(1280);
+  expect(tooltipBox!.y + tooltipBox!.height).toBeLessThanOrEqual(900);
+
+  await page.addInitScript(() => sessionStorage.setItem("agent_web_token", "e2e-session"));
+  await page.goto(`${BASE}/overview`);
+  const badge = page.getByRole("button", { name: "新版 beta" });
+  await badge.focus();
+  const badgeTooltip = page.getByRole("tooltip");
+  await expect(badgeTooltip).toBeVisible();
+  const badgeDescribedBy = await badge.getAttribute("aria-describedby");
+  expect(badgeDescribedBy).toBeTruthy();
+  expect(await badgeTooltip.getAttribute("id")).toBe(badgeDescribedBy);
+  const badgeBox = await badge.boundingBox();
+  const badgeTooltipBox = await badgeTooltip.boundingBox();
+  expect(badgeBox).not.toBeNull();
+  expect(badgeTooltipBox).not.toBeNull();
+  expect(badgeTooltipBox!.y).toBeGreaterThanOrEqual(badgeBox!.y + badgeBox!.height);
+  expect(badgeTooltipBox!.y + badgeTooltipBox!.height).toBeLessThanOrEqual(900);
+});
+
+test("mobile bottom navigation does not cover the last action or touch targets", async ({ page }) => {
+  await page.addInitScript(() => sessionStorage.setItem("agent_web_token", "e2e-session"));
+  await page.setViewportSize({ width: 390, height: 844 });
+  const nav = page.getByRole("navigation", { name: "移动端主导航" });
+  const checkClearAndHit = async (locator: ReturnType<Page["locator"]>) => {
+    await locator.scrollIntoViewIfNeeded();
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    await expect(locator).toBeVisible();
+    const box = await locator.boundingBox();
+    const navBox = await nav.boundingBox();
+    expect(box).not.toBeNull();
+    expect(navBox).not.toBeNull();
+    expect(box!.y + box!.height).toBeLessThanOrEqual(navBox!.y + 1);
+    const hitsSelf = await locator.evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+      const hit = document.elementFromPoint(
+        rect.left + rect.width / 2,
+        rect.top + rect.height / 2,
+      );
+      return hit === element || (hit !== null && element.contains(hit));
+    });
+    expect(hitsSelf).toBe(true);
+  };
+  const expectMinTouchLocator = async (
+    elements: ReturnType<Page["locator"]>,
+    minimum = 44,
+  ) => {
+    await expect(elements.first()).toBeVisible();
+    const count = await elements.count();
+    for (let index = 0; index < count; index += 1) {
+      const element = elements.nth(index);
+      if (!(await element.isVisible())) continue;
+      const box = await element.boundingBox();
+      expect(box).not.toBeNull();
+      expect(box!.height).toBeGreaterThanOrEqual(minimum - 0.5);
+      expect(box!.width).toBeGreaterThanOrEqual(minimum - 0.5);
+    }
+  };
+  const expectMinTouch = (selector: string, minimum = 44) =>
+    expectMinTouchLocator(page.locator(selector), minimum);
+
+  await page.goto(`${BASE}/data/memory`);
+  await expect(page.getByRole("heading", { name: "记忆星云" })).toBeVisible();
+  await expectMinTouch('[role="group"][aria-label="按记忆类型筛选"] button');
+  await expectMinTouch('input[type="search"], select');
+  const loadMore = page.getByRole("button", { name: /加载更多/ });
+  await checkClearAndHit(loadMore);
+  await loadMore.click();
+
+  await page.goto(`${BASE}/data/backup`);
+  await expect(page.getByRole("heading", { name: "备份与恢复" })).toBeVisible();
+  const restoreRisk = page.getByRole("button", { name: /查看恢复风险/ });
+  await checkClearAndHit(restoreRisk);
+  await restoreRisk.click();
+  await expect(page.getByRole("dialog", { name: "恢复风险确认" })).toBeVisible();
+  await page.getByRole("button", { name: "关闭恢复风险说明" }).click();
+
+  await page.goto(`${BASE}/data/groups`);
+  await expect(page.getByRole("heading", { name: "群统计" })).toBeVisible();
+  await expectMinTouch('[role="group"][aria-labelledby="window-filter-label"] button');
+  await expectMinTouch("#group-filter");
+
+  await page.goto(`${BASE}/system/logs`);
+  await expect(page.getByRole("heading", { name: "日志" })).toBeVisible();
+  await expectMinTouch("#log-file, #log-level, #log-bytes, #log-module, #log-grep");
+  await expectMinTouch('label[for="log-pin"]');
+
+  await page.goto(`${BASE}/automation/cron`);
+  await expect(page.getByRole("heading", { name: "定时任务" })).toBeVisible();
+  const cronLast = page.locator("main").getByRole("button").last();
+  await checkClearAndHit(cronLast);
+
+  await page.goto(`${BASE}/settings/models`);
+  await expect(page.getByRole("heading", { name: "模型与检索" })).toBeVisible();
+  await expectMinTouch('nav[aria-label="相关配置明细"] a');
+  await expectMinTouch("article button");
+  const modelsLast = page.locator("main").getByRole("button").last();
+  await checkClearAndHit(modelsLast);
+
+  await page.goto(`${BASE}/settings`);
+  await expect(page.getByRole("heading", { name: "设置详情" })).toBeVisible();
+  await expectMinTouch('input[type="search"]');
+  const settingsLast = page.locator("main").getByRole("button").last();
+  await checkClearAndHit(settingsLast);
+
+  await page.getByRole("button", { name: "打开导航" }).focus();
+  await page.getByRole("button", { name: "打开导航" }).click();
+  const drawer = page.getByRole("dialog", { name: "导航" });
+  await expect(drawer).toBeVisible();
+  await expectMinTouchLocator(drawer.locator("button, a"));
+  await page.keyboard.press("Escape");
+  await expect(drawer).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "打开导航" })).toBeFocused();
+});
+
+test.describe("mobile device", () => {
+  test.use({
+    viewport: { width: 390, height: 844 },
+    userAgent: devices["Pixel 7"].userAgent,
+    deviceScaleFactor: devices["Pixel 7"].deviceScaleFactor,
+    isMobile: true,
+    hasTouch: true,
+  });
+
+  test("drawer is full-screen, traps focus, and restores the opener", async ({ page }) => {
+    await page.addInitScript(() => sessionStorage.setItem("agent_web_token", "e2e-session"));
+    await page.goto(`${BASE}/overview`);
+    const menu = page.getByRole("button", { name: "打开导航" });
+    await menu.focus();
+    await menu.click();
+    const drawer = page.getByRole("dialog", { name: "导航" });
+    await expect(drawer).toBeVisible();
+    const box = await drawer.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.x).toBeLessThanOrEqual(1);
+    expect(Math.abs(box!.width - 390)).toBeLessThanOrEqual(1);
+    await expect(drawer).toHaveCSS("border-left-width", "0px");
+    for (let index = 0; index < 5; index += 1) {
+      await page.keyboard.press("Tab");
+      expect(await page.evaluate(() => {
+        const active = document.activeElement;
+        const dialog = document.querySelector('[role="dialog"]');
+        return Boolean(active && dialog && dialog.contains(active));
+      })).toBe(true);
+    }
+    await page.keyboard.press("Escape");
+    await expect(drawer).toHaveCount(0);
+    await expect(menu).toBeFocused();
+  });
+});

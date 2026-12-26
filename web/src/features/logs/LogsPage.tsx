@@ -4,7 +4,7 @@ import { Alert } from "../../components/Alert";
 import { Button } from "../../components/Button";
 import { PageHeader } from "../../components/PageHeader";
 import { EmptyPanel, ErrorPanel, LoadingPanel } from "../../components/StateViews";
-import { downloadLogFile } from "./api";
+import { downloadLogFile, saveLogFileToDisk, supportsLogFileStreaming } from "./api";
 import { useLogFeed, useLogFilesQuery } from "./queries";
 import {
   DEFAULT_LOG_BYTES,
@@ -228,20 +228,32 @@ export function LogsPage() {
     const controller = new AbortController();
     downloadAbortRef.current = controller;
     try {
-      const blob = await downloadLogFile(file, controller.signal);
-      const href = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = href;
-      anchor.download = file;
-      anchor.rel = "noopener";
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(href), 0);
-      if (controller.signal.aborted) return;
-      setDownloadNotice(`已开始下载 ${file}，请妥善保存。`);
+      if (supportsLogFileStreaming()) {
+        const savedName = await saveLogFileToDisk(file, controller.signal);
+        if (controller.signal.aborted) return;
+        setDownloadNotice(`已流式保存 ${savedName} 到所选位置，请妥善保存。`);
+      } else {
+        const blob = await downloadLogFile(file, controller.signal);
+        const href = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = href;
+        anchor.download = file;
+        anchor.rel = "noopener";
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        window.setTimeout(() => URL.revokeObjectURL(href), 0);
+        if (controller.signal.aborted) return;
+        setDownloadNotice(`已开始下载 ${file}，请妥善保存。`);
+      }
     } catch (caught) {
       if (controller.signal.aborted) return;
+      if (
+        (caught instanceof DOMException && caught.name === "AbortError") ||
+        (caught instanceof Error && caught.name === "AbortError")
+      ) {
+        return;
+      }
       setDownloadError(caught instanceof Error ? caught.message : "日志下载失败。");
     } finally {
       if (downloadAbortRef.current === controller) {
@@ -515,7 +527,7 @@ export function LogsPage() {
                   </div>
                   <div>
                     <dt>本次返回</dt>
-                    <dd>{feed.meta?.returned ?? renderedLines.length} 行</dd>
+                    <dd>{feed.meta?.returned ?? "—"} 行</dd>
                   </div>
                   <div>
                     <dt>已载入</dt>

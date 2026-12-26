@@ -221,11 +221,21 @@ export function NudgePage() {
   const [confirmError, setConfirmError] = useState("");
   const [notice, setNotice] = useState<Notice | null>(null);
   const [savedBackup, setSavedBackup] = useState<string | null | undefined>(undefined);
+  const [runUncertain, setRunUncertain] = useState(false);
   const runLockRef = useRef(false);
   const confirmLockRef = useRef(false);
+  const saveLockRef = useRef(false);
 
   async function beginSave(config: NudgeConfigPayload) {
-    if (runLockRef.current) return;
+    if (runLockRef.current) {
+      setFormError("试发请求正在处理中，请等待当前确认完成后再保存。");
+      return;
+    }
+    if (saveLockRef.current) {
+      setFormError("保存请求正在处理中，请等待当前确认完成。");
+      return;
+    }
+    saveLockRef.current = true;
     if (formRevision !== data.revision) {
       setFormError("配置版本已变化，请关闭并重新打开表单后再保存。");
       return;
@@ -255,12 +265,20 @@ export function NudgePage() {
       setFormError(message);
       toast(message, "error");
     } finally {
+      saveLockRef.current = false;
       setBusy("");
     }
   }
 
   async function beginRun(kind: NudgeRunKind) {
-    if (runLockRef.current || pending?.action === "run") return;
+    if (runUncertain) {
+      setError("上次试发结果不确定；为避免重复发送已禁用试发，请刷新核对目标状态后显式解除。");
+      return;
+    }
+    if (runLockRef.current || pending?.action === "run") {
+      setError("试发请求正在处理中，请等待当前确认完成，不要重复发起。");
+      return;
+    }
     const target = config.targets?.[0] || "";
     if (!target) {
       setError("尚未配置试发目标，请先编辑配置并保存。");
@@ -338,10 +356,12 @@ export function NudgePage() {
       runLockRef.current = false;
       setPending(null);
       const classified = classifyRunResult(result);
+      if (result.includes("不确定")) setRunUncertain(true);
       setNotice(classified);
       toast(result, classified.tone === "success" ? "success" : classified.tone === "warning" ? "error" : "info");
     } catch (cause) {
       if (isStaleRevisionError(cause) || isTargetChangedError(cause)) {
+        if (pending.action === "run") runLockRef.current = false;
         setPending(null);
         if (pending.action === "save") {
           setFormOpen(false);
@@ -354,12 +374,13 @@ export function NudgePage() {
       }
       if (pending.action === "run" && isUncertainError(cause)) {
         runLockRef.current = false;
+        setRunUncertain(true);
         setPending(null);
         setNotice({
           tone: "warning",
           title: "试发结果不确定",
           message:
-            "请求可能已在服务端发起并投递，当前无法确认是否送达。已停止自动重发；请刷新目标投递状态与投递记录核对，不要直接重复试发。",
+            "请求可能已在服务端发起并投递，当前无法确认是否送达。已停止自动重发并禁用试发；请刷新目标投递状态与投递记录核对后，再显式解除禁用。",
         });
         toast("试发结果不确定，请刷新核对，不会自动重发。", "error");
         return;
@@ -378,8 +399,8 @@ export function NudgePage() {
     setConfirmError("");
   }
 
-  if (query.isPending) return <LoadingPanel label="正在读取主动联系状态…" />;
-  if (query.isError) {
+  if (query.isPending && !query.data) return <LoadingPanel label="正在读取主动联系状态…" />;
+  if (!query.data && query.isError) {
     return (
       <ErrorPanel
         title="主动联系状态读取失败"
@@ -414,7 +435,7 @@ export function NudgePage() {
   return (
     <div className={styles.page}>
       <PageHeader
-        code="05"
+        code="08"
         title="主动联系"
         description="配置主动搭话、静默与预算，并查看目标投递、热点与记忆事件状态；写操作走两段确认。"
         actions={
@@ -447,6 +468,16 @@ export function NudgePage() {
 
       <ConfigLinks links={[{ to: "/settings?cluster=nudge", label: "主动联系配置" }]} />
 
+      {query.isError ? (
+        <Alert tone="warning" title="自动刷新失败">
+          当前显示上次成功读取的数据；正在编辑的草稿不会被清除，请稍后重试或点击「刷新状态」。
+        </Alert>
+      ) : null}
+      {data.env_overrides?.length ? (
+        <Alert tone="info" title="环境变量覆盖生效中">
+          以下字段当前被环境变量覆盖：{data.env_overrides.join("、")}。页面展示有效值；保存时未修改的字段会保留配置文件中的原值。
+        </Alert>
+      ) : null}
       {!available ? (
         <Alert tone="warning" title="服务尚未注册">
           启动时目标列表为空，服务未注册：填好目标 QQ 保存后还需重启一次 bot 才会注册；之后改参数即时生效；未启用不会发消息。
@@ -467,6 +498,23 @@ export function NudgePage() {
       {notice ? (
         <Alert tone={notice.tone} title={notice.title}>
           {notice.message}
+        </Alert>
+      ) : null}
+      {runUncertain ? (
+        <Alert tone="warning" title="试发结果不确定，已禁用试发">
+          为避免重复发送，需先核对目标投递状态与投递记录。核对完成后可显式解除禁用。
+          <div className={styles.runActions}>
+            <Button
+              type="button"
+              variant="secondary"
+              onClick={() => {
+                setRunUncertain(false);
+                void query.refetch();
+              }}
+            >
+              我已核对，刷新并解除试发禁用
+            </Button>
+          </div>
         </Alert>
       ) : null}
 
@@ -578,7 +626,7 @@ export function NudgePage() {
               type="button"
               variant="secondary"
               onClick={() => void beginRun("normal")}
-              disabled={!available || !firstTarget || Boolean(busy) || pending?.action === "run"}
+              disabled={!available || !firstTarget || Boolean(busy) || pending?.action === "run" || runUncertain}
               aria-label="立即试发一条"
             >
               {busy === "run-preview-normal" ? <Spinner label="正在请求确认" /> : null}
@@ -588,7 +636,7 @@ export function NudgePage() {
               type="button"
               variant="secondary"
               onClick={() => void beginRun("goodbye")}
-              disabled={!available || !firstTarget || Boolean(busy) || pending?.action === "run"}
+              disabled={!available || !firstTarget || Boolean(busy) || pending?.action === "run" || runUncertain}
               aria-label="试发告别"
             >
               {busy === "run-preview-goodbye" ? <Spinner label="正在请求确认" /> : null}
@@ -634,7 +682,7 @@ export function NudgePage() {
       {formOpen ? (
         <NudgeForm
           config={config}
-          busy={busy === "save-preview"}
+          busy={Boolean(busy)}
           targetsLocked={pending?.action === "run"}
           submitDisabled={Boolean(busy) || pending?.action === "run" || saveRevisionChanged || formStale}
           error={formStale ? "配置版本已变化，请关闭并重新打开表单后再保存。" : formError}

@@ -69,9 +69,9 @@ export function OverviewPage() {
   const data = query.data;
   const header = (
     <PageHeader
-      code="OV-01"
+      code="01"
       title="运行总览"
-      description="在一张工程图纸上检查模型线路、Bot 连接、用量预算与待处理事项。"
+      description="查看机器人状态、今日用量与待处理事项。"
       actions={
         <div className={styles.headerMeta}>
           <span className={styles.sync}>
@@ -79,7 +79,7 @@ export function OverviewPage() {
           </span>
           <Button
             type="button"
-            variant="secondary"
+            variant="primary"
             onClick={() => void query.refetch()}
             disabled={query.isFetching}
           >
@@ -215,13 +215,12 @@ function RuntimeStatus({
         id="runtime-status-title"
         code="01"
         title="运行链路"
-        description="先确认模型线路与协议端连接，再判断用量和待处理事项。"
+        description="当前模型与 OneBot 连接状态"
       />
       <div className={styles.statusGrid}>
         <article className={styles.panel} aria-labelledby="llm-title">
           <div className={styles.panelHeader}>
             <div>
-              <span className="mono">LLM / ROUTE</span>
               <h3 id="llm-title">LLM 主备与线路</h3>
             </div>
             <StatusBadge tone={llm ? lineTone : "neutral"}>
@@ -232,8 +231,9 @@ function RuntimeStatus({
             <>
               <strong className={styles.activeModel}>{llm.active || "—"}</strong>
               <p className={styles.caption}>当前生效模型</p>
-              <Facts
-                items={[
+              <details className={styles.routeDetails}>
+                <summary>线路详情</summary>
+                <Facts items={[
                   ["主模型", <code key="primary">{llm.primary || "未配置"}</code>],
                   ["备用模型", <code key="fallback">{llm.fallback || "未配置"}</code>],
                   ["调用链", llm.chain?.length ? llm.chain.join(" → ") : "未配置"],
@@ -241,8 +241,8 @@ function RuntimeStatus({
                   ["默认模型", <code key="default">{llm.default || "未配置"}</code>],
                   ["配置来源", llm.source || "—"],
                   ...(llm.active_id ? [["当前 Provider", <code key="active-id">{llm.active_id}</code>] as [string, ReactNode]] : []),
-                ]}
-              />
+                ]} />
+              </details>
             </>
           ) : (
             <p className={styles.emptyText}>暂无模型状态</p>
@@ -252,7 +252,6 @@ function RuntimeStatus({
         <article className={styles.panel} aria-labelledby="bots-title">
           <div className={styles.panelHeader}>
             <div>
-              <span className="mono">ONEBOT / CONNECTION</span>
               <h3 id="bots-title">Bot 连接</h3>
             </div>
             <StatusBadge tone={bots.length ? "success" : "danger"}>
@@ -296,11 +295,13 @@ function UsageSection({
         id="usage-title"
         code="02"
         title="用量与成本"
-        description="今日配额与趋势共用同一份快照；7 / 15 天切换不会额外请求。"
+        description="今日配额、历史累计与近期用量趋势"
       />
       {budget ? (
         <>
           <UsageMetrics budget={budget} />
+          <HistorySummary history={budget.history} />
+          <TodayBreakdown today={budget.today} />
           <TrendPanel budget={budget} days={days} onDaysChange={onDaysChange} />
         </>
       ) : (
@@ -365,6 +366,116 @@ function UsageMetrics({ budget }: { budget: OverviewBudget }) {
           </div>
         ) : null}
       </MetricCard>
+    </div>
+  );
+}
+
+function HistorySummary({ history }: { history: OverviewBudget["history"] }) {
+  return (
+    <div className={styles.panel}>
+      <div className={styles.panelHeader}>
+        <div>
+          <span className="mono">BUDGET / HISTORY</span>
+          <h3>历史累计</h3>
+        </div>
+      </div>
+      {history ? (
+        <dl className={styles.historySummary} aria-label="历史累计用量">
+          <div><dt>累计 Token</dt><dd>{formatNumber(history.total)}</dd></div>
+          <div><dt>Prompt</dt><dd>{formatNumber(history.prompt)}</dd></div>
+          <div><dt>Completion</dt><dd>{formatNumber(history.completion)}</dd></div>
+          <div><dt>Embedding Token</dt><dd>{formatNumber(history.embedding_tokens)}</dd></div>
+          <div><dt>对话请求</dt><dd>{formatNumber(history.chat_requests)}</dd></div>
+        </dl>
+      ) : (
+        <p className={styles.emptyText}>历史累计预算暂不可用</p>
+      )}
+    </div>
+  );
+}
+
+function bucketTotal(bucket: { prompt: number; completion: number; requests: number }) {
+  return bucket.prompt + bucket.completion;
+}
+
+function TodayBreakdown({ today }: { today: OverviewBudget["today"] }) {
+  const models = Object.entries(today.by_model ?? {})
+    .sort((left, right) => bucketTotal(right[1]) - bucketTotal(left[1]) || left[0].localeCompare(right[0]));
+  const routes = Object.entries(today.by_route ?? {})
+    .sort((left, right) => bucketTotal(right[1]) - bucketTotal(left[1]) || left[0].localeCompare(right[0]));
+
+  return (
+    <div className={styles.breakdownGrid}>
+      <div className={styles.panel}>
+        <div className={styles.panelHeader}>
+          <div>
+            <span className="mono">TODAY / MODELS</span>
+            <h3>今日按模型</h3>
+          </div>
+          <StatusBadge tone={models.length ? "info" : "neutral"}>{formatNumber(models.length)} 项</StatusBadge>
+        </div>
+        {models.length ? (
+          <div className={styles.tableWrap}>
+            <table className={styles.trendTable}>
+              <caption className="visually-hidden">今日按模型用量</caption>
+              <thead>
+                <tr>
+                  <th scope="col">模型</th>
+                  <th scope="col" className={styles.numeric}>Prompt</th>
+                  <th scope="col" className={styles.numeric}>Completion</th>
+                  <th scope="col" className={styles.numeric}>请求</th>
+                </tr>
+              </thead>
+              <tbody>
+                {models.map(([name, bucket]) => (
+                  <tr key={name}>
+                    <td><code>{name || "—"}</code></td>
+                    <td className={styles.numeric}>{formatNumber(bucket.prompt)}</td>
+                    <td className={styles.numeric}>{formatNumber(bucket.completion)}</td>
+                    <td className={styles.numeric}>{formatNumber(bucket.requests)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className={styles.emptyText}>今日暂无调用</p>
+        )}
+      </div>
+      <div className={styles.panel}>
+        <div className={styles.panelHeader}>
+          <div>
+            <span className="mono">TODAY / ROUTES</span>
+            <h3>今日按路由</h3>
+          </div>
+          <StatusBadge tone={routes.length ? "info" : "neutral"}>{formatNumber(routes.length)} 项</StatusBadge>
+        </div>
+        {routes.length ? (
+          <div className={styles.tableWrap}>
+            <table className={styles.trendTable}>
+              <caption className="visually-hidden">今日按路由用量</caption>
+              <thead>
+                <tr>
+                  <th scope="col">路由</th>
+                  <th scope="col" className={styles.numeric}>Token</th>
+                  <th scope="col" className={styles.numeric}>请求</th>
+                </tr>
+              </thead>
+              <tbody>
+                {routes.map(([name, bucket]) => (
+                  <tr key={name}>
+                    <td><code>{name || "—"}</code></td>
+                    <td className={styles.numeric}>{formatNumber(bucketTotal(bucket))}</td>
+                    <td className={styles.numeric}>{formatNumber(bucket.requests)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className={styles.emptyText}>今日暂无调用</p>
+        )}
+      </div>
     </div>
   );
 }

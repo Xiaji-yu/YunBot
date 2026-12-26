@@ -90,6 +90,9 @@ from agentcore.scheduler.nudge_config import (
 from agentcore.scheduler.nudge_config import (
     _coerce as _coerce,
 )
+from agentcore.scheduler.nudge_config import (
+    _coerce_targets as _coerce_targets,
+)
 from agentcore.scheduler.nudge_policy import (
     _local,
     after_late_night,
@@ -135,10 +138,12 @@ class NudgeService:
         on_alert=None,
         rng: random.Random | None = None,
         seed: dict | None = None,
+        scheduler=None,
     ) -> None:
         self.store = store
         self.sink = sink
         self.engine = engine
+        self.scheduler = scheduler
         # 评分用裸 LLMClient（与 PushService 同款入参）；未显式给时从引擎上取
         self.llm = llm if llm is not None else getattr(engine, "llm", None)
         self.on_alert = on_alert
@@ -152,7 +157,13 @@ class NudgeService:
             or os.getenv("AGENT_NUDGE_CONFIG", "").strip()
             or DEFAULT_CONFIG_FILE
         )
+        if config is not None and config.targets:
+            # M27：即使调用方直接注入 NudgeConfig，也统一按规范身份去重。
+            config.targets = _coerce_targets({"targets": config.targets})
         self._config: NudgeConfig = config or default_config()
+        self._registered_tick_seconds: int | None = (
+            int(self._config.tick_seconds) if scheduler is not None else None
+        )
         self._cfg_mtime: float | None = None
         # asyncio.Lock 懒加载（构造可能在无事件循环处发生）：串行化 tick 与
         # run_now——调度器只保证定时任务不重入，手动 `/nudge run` 不在其中
@@ -189,7 +200,23 @@ class NudgeService:
     def reload_config(self) -> NudgeConfig:
         """强制重读（Web 写完后调用，避免 mtime 精度问题）。"""
         self._cfg_mtime = None
-        return self._cfg()
+        cfg = self._cfg()
+        self._sync_tick_interval(cfg)
+        return cfg
+
+    def _sync_tick_interval(self, cfg: NudgeConfig) -> None:
+        """L09：tick_seconds 修改后重注册 scheduler interval（replace_existing）。"""
+        if self.scheduler is None:
+            return
+        seconds = int(cfg.tick_seconds)
+        if self._registered_tick_seconds == seconds:
+            return
+        try:
+            self.scheduler.add_interval("nudge", seconds, self.tick, name="主动联系")
+            self._registered_tick_seconds = seconds
+            logger.info("nudge: 检查间隔已重注册为 %ss", seconds)
+        except Exception:
+            logger.warning("nudge: 重注册检查间隔失败", exc_info=True)
 
     def enabled_now(self) -> bool:
         """当前**生效**的开关值（``AGENT_NUDGE_ENABLED`` 覆盖之后）。"""
@@ -772,6 +799,7 @@ class NudgeService:
             "disabled": 0,
         }
         cfg = self._cfg()
+        self._sync_tick_interval(cfg)
         if not cfg.enabled:
             return out
         # 热点轮询与目标无关：关掉主动联系时也不查（省搜索配额）
@@ -816,11 +844,20 @@ class NudgeService:
         return out
 
     async def _process(
-        self, row: dict, now: float, cfg: NudgeConfig, *, force: bool = False
+        self,
+        row: dict,
+        now: float,
+        cfg: NudgeConfig,
+        *,
+        force: bool = False,
+        force_kind: str | None = None,
+        revision: str | None = None,
     ) -> str:
         target = str(row.get("target") or "")
         sid = str(row["id"])
         state = dict(row.get("params") or {})
+        initial_user_seen = float(state.get("last_user_seen") or 0)
+        cfg_revision_at_start = config_revision(cfg)
         parsed = parse_target(target)
         if parsed is None:
             await self._disable(sid, target, f"目标不合法：{target!r}", state=state)
@@ -849,12 +886,12 @@ class NudgeService:
             await self._save(sid, state, nxt)
             return "reset"
 
-        if state.get("paused_until_user"):
+        if state.get("paused_until_user") and not force:
             state["last_skip_reason"] = "paused_until_user"
             await self._save(sid, state, None)
             return "paused_user"
         pause_until = float(state.get("pause_until") or 0)
-        if pause_until and now < pause_until:
+        if pause_until and now < pause_until and not force:
             state["last_skip_reason"] = "busy_pause"
             await self._save(sid, state, None)
             return "paused"
@@ -910,6 +947,9 @@ class NudgeService:
             else:
                 kind, cand, instruction = "normal", None, None
 
+        if force_kind == "goodbye" and kind == "normal":
+            kind, cand, instruction = "goodbye", None, None
+
         # 4) 计划时刻（None = 还没排过：新目标或已被 stop 清空）
         due = row.get("next_run")
         if due is None:
@@ -933,8 +973,15 @@ class NudgeService:
                 await self._save(sid, state, due)
             return "scheduled"
 
-        # 5) 第三条固定是告别：没到第 14 天就只等着（爆点/事件不占用告别名额）
-        if kind not in ("breaking", "event") and unanswered == cfg.max_unanswered - 1:
+        # 5) 最后一条固定是告别：没到第 14 天就只等着（爆点/事件不占用告别名额）。
+        # M23：max_unanswered=1 时首条未回复=0 不能被当成告别；至少已有 1 条
+        # 未回复才进入告别分支（max=2 首条普通、第二条告别；max=3 同旧行为）。
+        if (
+            kind not in ("breaking", "event", "goodbye")
+            and cfg.max_unanswered > 1
+            and unanswered >= 1
+            and unanswered == cfg.max_unanswered - 1
+        ):
             goodbye_at = self._goodbye_at(cfg, last_user if last_user else last_sent)
             if now < goodbye_at and not force:
                 await self._save(
@@ -1024,11 +1071,31 @@ class NudgeService:
         #      守卫是在生成**之前**判的，而 LLM 调用可能几十秒；不复查就会在
         #      你刚说完话时收到一条主动消息，并且覆盖掉 note_user_message 刚
         #      写好的重置（丢更新）。
-        if not force and await self._user_spoke_since(session_id, last_user):
-            fresh = self._row_for(await self._nudge_rows(include_disabled=True), target)
-            state = dict((fresh or row).get("params") or {})
+        fresh_rows = await self._nudge_rows(include_disabled=True)
+        fresh_before_send = self._row_for(fresh_rows, target)
+        fresh_params = dict((fresh_before_send or {}).get("params") or {})
+        try:
+            fresh_seen = float(fresh_params.get("last_user_seen") or 0)
+        except (TypeError, ValueError):
+            fresh_seen = 0.0
+        concurrent_user_reset = fresh_seen > max(
+            initial_user_seen, float(state.get("last_user_seen") or 0)
+        )
+        if not force and (
+            await self._user_spoke_since(session_id, last_user) or concurrent_user_reset
+        ):
+            state = fresh_params or state
             fresh_user = await self.store.last_user_message_ts(session_id)
-            base = fresh_user if fresh_user is not None else (last_user or now)
+            candidates = [
+                value
+                for value in (
+                    fresh_user,
+                    fresh_seen if fresh_seen > 0 else None,
+                    last_user,
+                )
+                if value is not None
+            ]
+            base = max(candidates) if candidates else now
             state["last_user_seen"] = base
             state["unanswered"] = 0
             state["paused_until_user"] = False
@@ -1046,6 +1113,26 @@ class NudgeService:
                 budget_reserve.rollback()
             await self._save(sid, state, self._retry_at(cfg, now, hours=1))
             return "empty"
+
+        # M26：生成期间目标可能被移除/改配置，或调度行被停用；发送前重读，
+        # 不再把旧目标的消息发出去（撤权窗口零投递）。
+        latest_cfg = self._cfg()
+        latest_rev = config_revision(latest_cfg)
+        row_still_active = fresh_before_send is not None and bool(
+            fresh_before_send.get("enabled")
+        )
+        if (
+            target not in latest_cfg.targets
+            or latest_rev != cfg_revision_at_start
+            or (revision is not None and latest_rev != revision)
+            or not row_still_active
+        ):
+            logger.info("nudge: %s 生成期间目标/配置已变化，丢弃本次发送", target)
+            state["last_skip_reason"] = "target_revoked"
+            if budget_reserve is not None:
+                budget_reserve.rollback()
+            await self._save(sid, state, None)
+            return "target_revoked"
 
         # 8) 先占用本轮再投递。最终状态仍在发送后写回；即使那次写回失败，
         # 下一 tick 也只会看到临时排期，不会立刻重发同一条。
@@ -1414,6 +1501,9 @@ class NudgeService:
         state["last_user_seen"] = time.time()
         if kind == "goodbye":
             state["unanswered"] = max(cfg.max_unanswered - 1, 0)
+            # L09：告别后 paused_until_user=True；再次手动试发告别必须解除暂停。
+            state["paused_until_user"] = False
+            state["pause_until"] = 0
             await self._save(str(row["id"]), state, time.time())
         else:
             state["unanswered"] = 0
@@ -1422,7 +1512,14 @@ class NudgeService:
             await self._save(str(row["id"]), state, time.time())
         rows = await self._nudge_rows(include_disabled=True)
         row = self._row_for(rows, target) or row
-        outcome = await self._process(row, time.time(), cfg, force=True)
+        outcome = await self._process(
+            row,
+            time.time(),
+            cfg,
+            force=True,
+            force_kind=kind,
+            revision=revision,
+        )
         if outcome == "sent":
             # 试发要能当"测试证明"用：把这次发送造成的后果一并回执
             # （字数 / 未回复计数 / 下次最早时间），否则只回"已发送"毫无信息量
@@ -1461,6 +1558,10 @@ class NudgeService:
             "stopped": "连续未回复已达上限，已停止",
             "no_session": "目标没有会话记录",
             "bad_target": "目标不合法",
+            "target_revoked": "目标或配置已变化，本次发送已取消",
+            "waiting_goodbye": "等待告别时间",
+            "reset": "已按最新消息重排",
+            "scheduled": "已重新排期",
         }
         return labels.get(outcome, f"结果：{outcome}")
 

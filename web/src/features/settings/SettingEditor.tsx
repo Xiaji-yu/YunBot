@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import { Alert } from "../../components/Alert";
 import { Button } from "../../components/Button";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
@@ -6,18 +6,25 @@ import { Drawer } from "../../components/Drawer";
 import { Spinner } from "../../components/Spinner";
 import { useToast } from "../../components/Toast";
 import { apiErrorMessage } from "../../lib/api/settings";
+import { useUnsavedChangesGuard } from "../../lib/navigationGuard";
 import type {
   SettingConfirmation,
   SettingItem,
+  SettingKind,
   SettingPreview,
   SettingValue,
   SettingWriteResult,
 } from "../../lib/api/types";
+import { normalizeBool } from "./boolean";
 import { usePreviewSetting, useWriteSetting, type SettingWriteInput } from "./queries";
 import styles from "./SettingEditor.module.css";
 
-function valueText(value: SettingValue | undefined): string {
+function valueText(value: SettingValue | undefined, kind?: SettingKind): string {
   if (value === null || value === undefined || value === "") return "未设置";
+  if (kind === "bool") {
+    const parsed = normalizeBool(value);
+    if (parsed !== null) return parsed ? "开启" : "关闭";
+  }
   if (Array.isArray(value)) return value.length ? value.join(", ") : "未设置";
   if (typeof value === "boolean") return value ? "开启" : "关闭";
   return String(value);
@@ -25,6 +32,10 @@ function valueText(value: SettingValue | undefined): string {
 
 function initialValue(item: SettingItem): string {
   if (item.secret) return "";
+  if (item.kind === "bool") {
+    const parsed = normalizeBool(item.value ?? item.default);
+    return parsed === null ? "" : parsed ? "true" : "false";
+  }
   const value = item.value ?? item.default;
   if (value === null || value === undefined) return "";
   if (Array.isArray(value)) return value.join(",");
@@ -41,19 +52,46 @@ function freezeItem(item: SettingItem): SettingItem {
   };
 }
 
-function SecretValue({ value, secret }: { value: SettingValue; secret: boolean }) {
-  if (secret) return <span>{value === null || value === "" ? "未设置" : "已设置（值不回显）"}</span>;
+function SecretValue({
+  value,
+  secret,
+  isSet,
+  clear,
+}: {
+  value?: SettingValue;
+  secret: boolean;
+  isSet?: boolean;
+  clear?: boolean;
+}) {
+  if (secret) {
+    if (clear) return <span>将清除（恢复未设置）</span>;
+    if (typeof value === "boolean") {
+      return <span>{value ? "已设置（值不回显）" : "未设置"}</span>;
+    }
+    if (typeof isSet === "boolean") {
+      return <span>{isSet ? "已设置（值不回显）" : "未设置"}</span>;
+    }
+    return (
+      <span>
+        {value === null || value === undefined || value === ""
+          ? "未设置"
+          : "已设置（值不回显）"}
+      </span>
+    );
+  }
   return <span>{valueText(value)}</span>;
 }
 
 export function SettingEditor({
   item: currentItem,
   writeEnabled = true,
+  lockedReason,
   onClose,
   onSaved,
 }: {
   item: SettingItem;
   writeEnabled?: boolean;
+  lockedReason?: string;
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -70,31 +108,36 @@ export function SettingEditor({
   const [discardOpen, setDiscardOpen] = useState(false);
   const [error, setError] = useState("");
   const [confirmError, setConfirmError] = useState("");
+  const [previewing, setPreviewing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const previewInFlight = useRef(false);
+  const saveInFlight = useRef(false);
+  const previewSeq = useRef(0);
   const listId = useId();
   const initial = useMemo(() => initialValue(item), [item]);
   const dataChanged = currentItem.key !== item.key
     || currentItem.rev !== item.rev
     || currentItem.writable !== item.writable;
-  const canEdit = writeEnabled && item.writable && currentItem.writable && !dataChanged;
+  const canEdit = writeEnabled
+    && item.writable
+    && currentItem.writable
+    && !dataChanged
+    && !lockedReason;
   const dirty = clear || (item.secret ? draft !== "" : draft !== initial);
-  const busy = writeMutation.isPending;
+  const writeBusy = writeMutation.isPending || saving;
+  const previewPending = previewMutation.isPending || previewing;
+  const busy = writeBusy || previewPending;
   const confirmationBlock = dataChanged
     ? "配置数据已变化，请取消并刷新后重新编辑。当前确认已停用。"
     : !writeEnabled
       ? "配置写面已关闭，当前确认已停用。请取消并刷新后重新编辑。"
-      : !item.writable || !currentItem.writable
-        ? "配置写入能力已变化，当前确认已停用。请取消并刷新后重新编辑。"
-        : "";
+      : lockedReason
+        ? lockedReason
+        : !item.writable || !currentItem.writable
+          ? "配置写入能力已变化，当前确认已停用。请取消并刷新后重新编辑。"
+          : "";
 
-  useEffect(() => {
-    if (!dirty) return;
-    const onBeforeUnload = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-      event.returnValue = "";
-    };
-    window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [dirty]);
+  useUnsavedChangesGuard(dirty);
 
   function requestClose() {
     if (busy) return;
@@ -103,25 +146,57 @@ export function SettingEditor({
   }
 
   function changeDraft(value: string) {
+    previewSeq.current += 1;
     setDraft(value);
     setClear(false);
     setPreview(null);
     setError("");
   }
 
+  function toggleClear(checked: boolean) {
+    previewSeq.current += 1;
+    setClear(checked);
+    setPreview(null);
+    setError("");
+  }
+
   async function onPreview() {
-    if (!canSave()) return;
+    if (
+      !canSave()
+      || previewPending
+      || writeBusy
+      || previewInFlight.current
+      || confirmation !== null
+    ) return;
+    previewInFlight.current = true;
+    setPreviewing(true);
+    const seq = ++previewSeq.current;
     setError("");
     setPreview(null);
     try {
-      setPreview(await previewMutation.mutateAsync({ key: item.key, value: clear ? "" : draft }));
+      const result = await previewMutation.mutateAsync({
+        key: item.key,
+        value: clear ? "" : draft,
+        clear,
+      });
+      if (seq === previewSeq.current) setPreview(result);
     } catch (cause) {
-      setError(apiErrorMessage(cause));
+      if (seq === previewSeq.current) setError(apiErrorMessage(cause));
+    } finally {
+      previewInFlight.current = false;
+      setPreviewing(false);
     }
   }
 
   function canSave() {
-    return canEdit && dirty && !busy && (!item.secret || clear || draft !== "");
+    return canEdit
+      && dirty
+      && !writeBusy
+      && !previewPending
+      && !previewInFlight.current
+      && !saveInFlight.current
+      && confirmation === null
+      && (!item.secret || clear || draft !== "");
   }
 
   function finish(result: SettingWriteResult) {
@@ -135,7 +210,15 @@ export function SettingEditor({
   }
 
   async function onSave() {
-    if (!canSave()) return;
+    if (
+      !canSave()
+      || writeBusy
+      || previewPending
+      || saveInFlight.current
+      || confirmation !== null
+    ) return;
+    saveInFlight.current = true;
+    setSaving(true);
     setError("");
     const input: SettingWriteInput = {
       key: item.key,
@@ -156,20 +239,33 @@ export function SettingEditor({
     } catch (cause) {
       setPendingWrite(null);
       setError(apiErrorMessage(cause));
+    } finally {
+      saveInFlight.current = false;
+      setSaving(false);
     }
   }
 
   function cancelConfirmation() {
-    if (busy) return;
+    if (writeBusy) return;
     setConfirmation(null);
     setPendingWrite(null);
     setConfirmError("");
   }
 
   async function onConfirm() {
-    if (!confirmation || !pendingWrite) return;
+    if (
+      !confirmation
+      || !pendingWrite
+      || writeBusy
+      || saveInFlight.current
+      || previewInFlight.current
+    ) return;
     if (dataChanged) {
       setConfirmError("配置数据已变化，请取消并刷新后重新编辑。");
+      return;
+    }
+    if (lockedReason) {
+      setConfirmError(lockedReason);
       return;
     }
     if (!writeEnabled || !item.writable || !currentItem.writable) {
@@ -177,6 +273,8 @@ export function SettingEditor({
       return;
     }
     setConfirmError("");
+    saveInFlight.current = true;
+    setSaving(true);
     try {
       const result = await writeMutation.mutateAsync({
         ...pendingWrite,
@@ -192,10 +290,18 @@ export function SettingEditor({
       }
     } catch (cause) {
       setConfirmError(apiErrorMessage(cause));
+    } finally {
+      saveInFlight.current = false;
+      setSaving(false);
     }
   }
 
-  const longText = item.kind === "csv" || (item.max_len ?? 0) > 120;
+  const draftBool = normalizeBool(draft) === true;
+  // M01：长文本/CSV 只渲染 textarea；secret 永远用 input（password/text），
+  // 绝不渲染明文 textarea（长度超过 120 的 secret 也一样）。
+  const longText = !item.secret
+    && (item.kind === "csv" || (item.max_len ?? 0) > 120);
+  const formLocked = !canEdit || busy || confirmation !== null;
 
   return (
     <>
@@ -205,6 +311,7 @@ export function SettingEditor({
         eyebrow={`SETTING / ${item.scope.toUpperCase()}`}
         title={item.label}
         closeLabel="关闭设置编辑器"
+        busy={busy}
         onClose={requestClose}
       >
         <div className={styles.form}>
@@ -217,7 +324,10 @@ export function SettingEditor({
           {!writeEnabled ? (
             <Alert tone="warning" title="写面当前关闭">当前部署未开启配置写面，只能查看。</Alert>
           ) : null}
-          {writeEnabled && !item.writable && !dataChanged ? (
+          {lockedReason ? (
+            <Alert tone="warning" title="功能簇当前关闭">{lockedReason}</Alert>
+          ) : null}
+          {writeEnabled && !lockedReason && !item.writable && !dataChanged ? (
             <Alert tone="warning" title="只读设置">该项当前不可写，可查看来源与默认值。</Alert>
           ) : null}
           {dataChanged ? (
@@ -231,8 +341,11 @@ export function SettingEditor({
           {error ? <Alert tone="danger" title="操作未完成">{error}</Alert> : null}
 
           <dl className={styles.meta}>
-            <div><dt>当前值</dt><dd><SecretValue value={item.value} secret={item.secret} /></dd></div>
-            <div><dt>默认值</dt><dd>{item.secret ? "不提供" : valueText(item.default)}</dd></div>
+            <div>
+              <dt>当前值</dt>
+              <dd><SecretValue value={item.value} secret={item.secret} isSet={item.is_set} /></dd>
+            </div>
+            <div><dt>默认值</dt><dd>{item.secret ? "不提供" : valueText(item.default, item.kind)}</dd></div>
             <div><dt>来源</dt><dd>{item.scope === "env" ? ".env" : "config.yaml"}</dd></div>
             <div><dt>生效时机</dt><dd>{item.live ? "保存后即时生效" : "重启后生效"}</dd></div>
             <div><dt>风险</dt><dd>{item.risk || "未标注"}</dd></div>
@@ -242,16 +355,28 @@ export function SettingEditor({
 
           {item.warning ? <Alert tone="warning" title="写入影响">{item.warning}</Alert> : null}
 
-          <fieldset className={styles.fieldset} disabled={!canEdit || busy}>
+          <fieldset className={styles.fieldset} disabled={formLocked}>
             <legend>修改值</legend>
             {item.kind === "bool" ? (
               <label className={styles.switchRow}>
                 <input
                   type="checkbox"
-                  checked={clear ? false : draft === "true"}
+                  checked={clear ? false : draftBool}
                   onChange={(event) => changeDraft(event.target.checked ? "true" : "false")}
                 />
-                <span>{!clear && draft === "true" ? "开启" : "关闭"}</span>
+                <span>{!clear && draftBool ? "开启" : "关闭"}</span>
+              </label>
+            ) : longText ? (
+              <label className={styles.field}>
+                <span>新值</span>
+                <textarea
+                  className={styles.textarea}
+                  value={clear ? "" : draft}
+                  onChange={(event) => changeDraft(event.target.value)}
+                  rows={5}
+                  maxLength={item.max_len ?? undefined}
+                  aria-label="新值"
+                />
               </label>
             ) : (
               <label className={styles.field}>
@@ -291,27 +416,12 @@ export function SettingEditor({
               </div>
             ) : null}
 
-            {longText && item.kind !== "bool" ? (
-              <textarea
-                className={styles.textarea}
-                value={clear ? "" : draft}
-                onChange={(event) => changeDraft(event.target.value)}
-                rows={5}
-                maxLength={item.max_len ?? undefined}
-                aria-label="新值"
-              />
-            ) : null}
-
             {item.can_clear ? (
               <label className={styles.clearRow}>
                 <input
                   type="checkbox"
                   checked={clear}
-                  onChange={(event) => {
-                    setClear(event.target.checked);
-                    setPreview(null);
-                    setError("");
-                  }}
+                  onChange={(event) => toggleClear(event.target.checked)}
                 />
                 保存时清除此值
               </label>
@@ -324,7 +434,7 @@ export function SettingEditor({
               <dl className={styles.meta}>
                 <div><dt>文件中的当前值</dt><dd><SecretValue value={preview.current_file} secret={item.secret} /></dd></div>
                 <div><dt>运行时当前值</dt><dd><SecretValue value={preview.current_runtime} secret={item.secret} /></dd></div>
-                <div><dt>即将写入</dt><dd><SecretValue value={preview.new_value} secret={item.secret} /></dd></div>
+                <div><dt>即将写入</dt><dd><SecretValue value={preview.new_value} secret={item.secret} clear={preview.clear} /></dd></div>
                 <div><dt>生效时机</dt><dd>{preview.effective === "live" ? "即时生效" : "重启后生效"}</dd></div>
               </dl>
             </section>
@@ -332,12 +442,12 @@ export function SettingEditor({
 
           <div className={styles.actions}>
             <Button type="button" variant="ghost" onClick={requestClose} disabled={busy}>取消</Button>
-            <Button type="button" variant="secondary" onClick={onPreview} disabled={!canSave() || previewMutation.isPending}>
-              {previewMutation.isPending ? <Spinner label="正在预览" /> : null}
+            <Button type="button" variant="secondary" onClick={onPreview} disabled={!canSave() || previewPending}>
+              {previewPending ? <Spinner label="正在预览" /> : null}
               预览变更
             </Button>
             <Button type="button" variant="primary" onClick={onSave} disabled={!canSave()}>
-              {busy ? <Spinner label="正在保存" /> : null}
+              {writeBusy ? <Spinner label="正在保存" /> : null}
               保存修改
             </Button>
           </div>
@@ -359,10 +469,14 @@ export function SettingEditor({
       <ConfirmDialog
         open={confirmation !== null}
         title="确认写入配置"
-        summary={`即将修改 ${item.key}。请核对旧值与新值。`}
+        summary={
+          confirmation?.clear
+            ? `即将清除 ${item.key}（恢复未设置）。请核对当前值。`
+            : `即将修改 ${item.key}。请核对旧值与新值。`
+        }
         confirmLabel={confirmation?.clear ? "确认清除" : "确认写入"}
         tone={item.risk === "high" ? "danger" : "primary"}
-        busy={busy}
+        busy={writeBusy}
         error={confirmError}
         warning={confirmationBlock || confirmation?.warning || item.warning}
         onCancel={cancelConfirmation}
@@ -371,7 +485,7 @@ export function SettingEditor({
         {confirmation ? (
           <dl className={styles.diff}>
             <div><dt>当前值</dt><dd><SecretValue value={confirmation.old} secret={confirmation.secret} /></dd></div>
-            <div><dt>新值</dt><dd><SecretValue value={confirmation.new} secret={confirmation.secret} /></dd></div>
+            <div><dt>新值</dt><dd><SecretValue value={confirmation.new} secret={confirmation.secret} clear={confirmation.clear} /></dd></div>
             <div><dt>生效时机</dt><dd>{confirmation.effective === "live" ? "保存后即时生效" : "重启后生效"}</dd></div>
             <div><dt>确认有效期</dt><dd>{confirmation.expires_in} 秒</dd></div>
           </dl>

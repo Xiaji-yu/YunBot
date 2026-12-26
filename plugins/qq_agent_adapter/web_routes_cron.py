@@ -55,6 +55,10 @@ def mount(app, _auth, ctx) -> None:
             n for n, (at, _value) in ctx._confirm_bases.items() if at < now - 600
         ]:
             del ctx._confirm_bases[stale]
+        if len(ctx._confirm_bases) > 256:
+            ordered = sorted(ctx._confirm_bases, key=lambda n: ctx._confirm_bases[n][0])
+            for stale in ordered[: len(ctx._confirm_bases) - 256]:
+                ctx._confirm_bases.pop(stale, None)
 
     def _take_revision(nonce: str, token: str, key: str, bound: str) -> str:
         base = ctx._confirm_bases.pop(nonce, None)
@@ -88,6 +92,36 @@ def mount(app, _auth, ctx) -> None:
             return ctx.cron_web.reminder_revision(hit) if hit is not None else ""
         raise HTTPException(status_code=422, detail="任务类型不合法")
 
+    async def _current_tz(kind: str, job_id: str) -> str:
+        from agentcore import tz as tz_mod
+
+        try:
+            if kind == "agent_turn":
+                hit = ctx.cron_web.find_agent_turn(job_id)
+                return str((hit.tz if hit is not None else "") or tz_mod.zoneinfo())
+            store = _store()
+            if store is not None:
+                hit = await ctx.cron_web.find_reminder(store, job_id)
+                if hit is not None:
+                    return str(hit.get("tz") or tz_mod.zoneinfo())
+        except Exception:
+            pass
+        return str(tz_mod.zoneinfo())
+
+    def _job_error_status(error: Exception) -> int:
+        msg = str(error)
+        if msg == "stale_revision":
+            return 409
+        if "没有 id" in msg or "不存在" in msg:
+            return 404
+        return 409
+
+    def _ip(request: Request) -> str:
+        try:
+            return ctx._login_client_ip(request)
+        except Exception:
+            return ""
+
     def _action_bound(
         action: str, kind: str, job_id: str, enabled: bool, revision: str
     ) -> str:
@@ -110,9 +144,12 @@ def mount(app, _auth, ctx) -> None:
             data = await ctx.cron_web.list_all(_store())
         except ctx.cron_web.CronWebError as e:
             raise HTTPException(status_code=500, detail=str(e)) from e
+        from agentcore import tz as tz_mod
+
         su = sorted(_superusers())
         data["default_owner"] = su[0] if su else ""
         data["superusers"] = su
+        data["default_tz"] = str(tz_mod.zoneinfo())
         return JSONResponse(data)
 
     @app.get(
@@ -158,6 +195,9 @@ def mount(app, _auth, ctx) -> None:
                 raise HTTPException(status_code=404, detail="job_not_found")
             if revision == "unavailable":
                 raise HTTPException(status_code=409, detail="提醒存储不可用")
+            # L04：toggle/delete/run 与 save 同口径校验调用方提交的 revision。
+            _check_revision_field(raw, revision)
+            current_tz = await _current_tz(kind, jid)
             bound = _action_bound(action, kind, jid, enabled, revision)
             nonce = secrets.token_hex(8)
             _remember_revision(nonce, revision)
@@ -181,6 +221,7 @@ def mount(app, _auth, ctx) -> None:
                         else ("试跑（真实执行）" if action == "run" else "删除"),
                         "delete_after_run": False,
                         "revision": revision,
+                        "tz": current_tz,
                     },
                 }
             )
@@ -214,6 +255,7 @@ def mount(app, _auth, ctx) -> None:
                     "summary": ctx.cron_web.describe(item),
                     "delete_after_run": item["delete_after_run"],
                     "revision": revision,
+                    "tz": item.get("tz") or "",
                 },
             }
         )
@@ -221,6 +263,7 @@ def mount(app, _auth, ctx) -> None:
     @app.post(f"{ctx.PREFIX}/api/cron/save", dependencies=[Depends(_auth)])
     async def _cron_save(request: Request) -> JSONResponse:
         raw = await _read_json(request)
+        source_ip = _ip(request)
         payload = raw.get("payload")
         if not isinstance(payload, dict):
             raise HTTPException(status_code=422, detail="missing_payload")
@@ -263,6 +306,8 @@ def mount(app, _auth, ctx) -> None:
                 job_kind=item["kind"],
                 id=item.get("id") or "",
                 reason=str(e),
+                source_ip=source_ip,
+                confirm_nonce=nonce,
             )
             raise HTTPException(status_code=409, detail=str(e)) from e
         except Exception as e:
@@ -274,9 +319,11 @@ def mount(app, _auth, ctx) -> None:
                 job_kind=item["kind"],
                 id=item.get("id") or "",
                 reason=type(e).__name__,
+                source_ip=source_ip,
+                confirm_nonce=nonce,
             )
             raise HTTPException(
-                status_code=409, detail=f"{type(e).__name__}: {e}"
+                status_code=409, detail=f"cron_save_failed:{type(e).__name__}"
             ) from e
         _record(
             "cron_web_saved",
@@ -284,12 +331,15 @@ def mount(app, _auth, ctx) -> None:
             id=target,
             trusted=item["trusted"],
             enabled=item["enabled"],
+            source_ip=source_ip,
+            confirm_nonce=nonce,
         )
         return JSONResponse({"ok": True, "id": target, "kind": item["kind"]})
 
     @app.post(f"{ctx.PREFIX}/api/cron/toggle", dependencies=[Depends(_auth)])
     async def _cron_toggle(request: Request) -> JSONResponse:
         raw = await _read_json(request)
+        source_ip = _ip(request)
         kind = str(raw.get("kind") or "agent_turn")
         jid = str(raw.get("id") or "")
         enabled = bool(raw.get("enabled"))
@@ -312,19 +362,34 @@ def mount(app, _auth, ctx) -> None:
         )
         if err:
             raise HTTPException(status_code=400, detail=err)
+        from agentcore.diagnostics import record as _record
+
         try:
             ctx.cron_web.toggle_agent_turn(jid, enabled, expected_revision=revision)
         except ctx.cron_web.CronWebError as e:
-            status = 409 if str(e) == "stale_revision" else 404
-            raise HTTPException(status_code=status, detail=str(e)) from e
-        from agentcore.diagnostics import record as _record
+            _record(
+                "cron_web_toggle_failed",
+                id=jid,
+                enabled=enabled,
+                reason=str(e),
+                source_ip=source_ip,
+                confirm_nonce=nonce,
+            )
+            raise HTTPException(status_code=_job_error_status(e), detail=str(e)) from e
 
-        _record("cron_web_toggled", id=jid, enabled=enabled)
+        _record(
+            "cron_web_toggled",
+            id=jid,
+            enabled=enabled,
+            source_ip=source_ip,
+            confirm_nonce=nonce,
+        )
         return JSONResponse({"ok": True, "enabled": enabled})
 
     @app.post(f"{ctx.PREFIX}/api/cron/delete", dependencies=[Depends(_auth)])
     async def _cron_delete(request: Request) -> JSONResponse:
         raw = await _read_json(request)
+        source_ip = _ip(request)
         kind = str(raw.get("kind") or "agent_turn")
         jid = str(raw.get("id") or "")
         nonce = str(raw.get("confirm_nonce") or "")
@@ -344,6 +409,8 @@ def mount(app, _auth, ctx) -> None:
         )
         if err:
             raise HTTPException(status_code=400, detail=err)
+        from agentcore.diagnostics import record as _record
+
         try:
             if kind == "reminder":
                 store = _store()
@@ -355,16 +422,29 @@ def mount(app, _auth, ctx) -> None:
             else:
                 ctx.cron_web.delete_agent_turn(jid, expected_revision=revision)
         except ctx.cron_web.CronWebError as e:
-            status = 409 if str(e) == "stale_revision" else 404
-            raise HTTPException(status_code=status, detail=str(e)) from e
-        from agentcore.diagnostics import record as _record
+            _record(
+                "cron_web_delete_failed",
+                job_kind=kind,
+                id=jid,
+                reason=str(e),
+                source_ip=source_ip,
+                confirm_nonce=nonce,
+            )
+            raise HTTPException(status_code=_job_error_status(e), detail=str(e)) from e
 
-        _record("cron_web_deleted", job_kind=kind, id=jid)
+        _record(
+            "cron_web_deleted",
+            job_kind=kind,
+            id=jid,
+            source_ip=source_ip,
+            confirm_nonce=nonce,
+        )
         return JSONResponse({"ok": True})
 
     @app.post(f"{ctx.PREFIX}/api/cron/run", dependencies=[Depends(_auth)])
     async def _cron_run(request: Request) -> JSONResponse:
         raw = await _read_json(request)
+        source_ip = _ip(request)
         jid = str(raw.get("id") or "")
         nonce = str(raw.get("confirm_nonce") or "")
         token = str(raw.get("confirm_token") or "")
@@ -386,13 +466,27 @@ def mount(app, _auth, ctx) -> None:
         )
         if err:
             raise HTTPException(status_code=400, detail=err)
+        from agentcore.diagnostics import record as _record
+
         try:
             started = ctx.cron_web.start_agent_turn_run(jid, expected_revision=revision)
         except ctx.cron_web.CronWebError as e:
+            _record(
+                "cron_web_run_failed",
+                id=jid,
+                reason=str(e),
+                source_ip=source_ip,
+                confirm_nonce=nonce,
+            )
             raise HTTPException(status_code=409, detail=str(e)) from e
-        from agentcore.diagnostics import record as _record
 
-        _record("cron_web_run", id=jid, run_id=started["run_id"])
+        _record(
+            "cron_web_run",
+            id=jid,
+            run_id=started["run_id"],
+            source_ip=source_ip,
+            confirm_nonce=nonce,
+        )
         return JSONResponse(
             {"ok": True, "message": started["message"], "run_id": started["run_id"]}
         )

@@ -18,22 +18,21 @@ export function PlaceholderPage() {
         <code>{pathname}</code>
       </header>
 
-      <Alert tone="info" title="基础骨架已就绪，业务页面尚未迁移">
-        当前批次只完成 beta 路由、登录、导航与通用交互组件。旧版
+      <Alert tone="info" title="当前路径没有对应的 beta 页面">
+        请检查地址是否正确，或从左侧导航返回已有页面。旧版
         <a href="/agent-web/"> /agent-web/ </a>
-        保持完整可用；本页数据将在后续批次接入现有 API。
+        保持完整可用；新版不会自动改变或重定向未知入口。
       </Alert>
 
-      <section className={styles.blueprint} aria-label="当前实施状态">
+      <section className={styles.blueprint} aria-label="可用的返回入口">
         <div className={styles.cell}>
-          <span>当前阶段</span>
-          <strong>P1 / SHELL</strong>
-          <p>路由、登录、侧边栏与移动导航</p>
+          <span>当前路径</span>
+          <strong>未匹配</strong>
+          <p>该地址尚未接入 beta 控制台页面。</p>
         </div>
         <div className={styles.cell}>
-          <span>数据接入</span>
-          <strong>P2 / P3</strong>
-          <p>沿用 36 个现有 API，不改变安全契约</p>
+          <span>工作台</span>
+          <a href="/agent-beta/overview">前往运行总览</a>
         </div>
         <div className={styles.cell}>
           <span>旧版入口</span>

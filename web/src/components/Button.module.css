@@ -22,9 +22,9 @@
 }
 
 .button:hover:not(:disabled) {
-  border-color: var(--ink);
+  border-color: var(--accent);
   background: var(--paper-sunken);
-  box-shadow: 2px 2px 0 color-mix(in srgb, var(--ink) 18%, transparent);
+  box-shadow: 0 3px 8px rgb(12 61 47 / 0.09);
   transform: translateY(-1px);
 }
 

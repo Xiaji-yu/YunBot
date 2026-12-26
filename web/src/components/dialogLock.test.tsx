@@ -170,3 +170,122 @@ describe("dialog portal stack", () => {
     expect(lowerClose).not.toHaveBeenCalled();
   });
 });
+
+describe("dialog lock focusability and restore", () => {
+  it("includes summary and excludes disabled, inert, and visibility-hidden controls", () => {
+    vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue({
+      length: 1,
+    } as DOMRectList);
+    createRoot();
+    const onClose = vi.fn();
+    const view = render(
+      <Drawer open title="焦点候选" onClose={onClose}>
+        <button type="button">可用操作</button>
+        <fieldset disabled>
+          <button type="button">禁用字段</button>
+        </fieldset>
+        <div inert>
+          <button type="button">惰性操作</button>
+        </div>
+        <button type="button" style={{ visibility: "hidden" }}>
+          隐藏操作
+        </button>
+      </Drawer>,
+    );
+    const panel = screen.getByRole("dialog", { name: "焦点候选" });
+    const close = within(panel).getByLabelText("关闭导航");
+    close.focus();
+    fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+    expect(within(panel).getByRole("button", { name: "可用操作" })).toHaveFocus();
+    view.unmount();
+  });
+
+  it("lets Tab reach a summary element", () => {
+    vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue({
+      length: 1,
+    } as DOMRectList);
+    createRoot();
+    const view = render(
+      <Drawer open title="折叠详情" onClose={vi.fn()}>
+        <details>
+          <summary>折叠项</summary>
+          <p>内容</p>
+        </details>
+      </Drawer>,
+    );
+    const panel = screen.getByRole("dialog", { name: "折叠详情" });
+    const close = within(panel).getByLabelText("关闭导航");
+    close.focus();
+    fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+    expect(within(panel).getByText("折叠项")).toHaveFocus();
+    view.unmount();
+  });
+
+  it("pulls focus back when focusin lands outside the top dialog", () => {
+    createRoot();
+    const outside = document.createElement("button");
+    outside.textContent = "外部按钮";
+    document.body.append(outside);
+    const view = render(
+      <Modal open title="焦点守卫" closeLabel="关闭焦点守卫" onClose={vi.fn()}>
+        <p>内容</p>
+      </Modal>,
+    );
+    const panel = screen.getByRole("dialog", { name: "焦点守卫" });
+    outside.focus();
+    expect(panel.contains(document.activeElement)).toBe(true);
+    view.unmount();
+    outside.remove();
+  });
+
+  it("restores the root opener when parent and child dialogs unmount together", () => {
+    const root = createRoot();
+    const outside = document.createElement("button");
+    outside.textContent = "页面触发按钮";
+    document.body.append(outside);
+    outside.focus();
+
+    function Nested({ open }: { open: boolean }) {
+      if (!open) return null;
+      return (
+        <Modal open title="父对话框" closeLabel="关闭父对话框" onClose={vi.fn()}>
+          <button type="button">父操作</button>
+          <ConfirmDialog
+            open
+            title="子确认"
+            summary="确认执行"
+            onCancel={vi.fn()}
+            onConfirm={vi.fn()}
+          />
+        </Modal>
+      );
+    }
+
+    const view = render(<Nested open />, { container: root });
+    expect(screen.getByRole("dialog", { name: "子确认" })).toBeInTheDocument();
+    view.rerender(<Nested open={false} />);
+    expect(root).not.toHaveAttribute("inert");
+    expect(outside).toHaveFocus();
+    outside.remove();
+  });
+
+  it("keeps a busy drawer open from Escape and backdrop clicks", () => {
+    createRoot();
+    const onClose = vi.fn();
+    render(
+      <Drawer open busy title="保存中" closeLabel="关闭保存中" onClose={onClose}>
+        <button type="button">保存中内容</button>
+      </Drawer>,
+    );
+    const panel = screen.getByRole("dialog", { name: "保存中" });
+    const close = within(panel).getByLabelText("关闭保存中");
+    expect(close).toBeDisabled();
+    const backdrop = panel.parentElement?.querySelector(
+      '[data-drawer-backdrop="true"]',
+    ) as HTMLElement;
+    expect(backdrop).toHaveAttribute("data-busy", "true");
+    fireEvent.click(backdrop);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+  });
+});

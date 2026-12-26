@@ -114,6 +114,9 @@ class CronJob:
     # sidecar 的 body-free 逐目标执行摘要；不落回 jobs.json。
     last_run: dict = field(default_factory=dict)
     raw: dict = field(default_factory=dict)
+    # 每次创建/重建生成的不可预测代次；revision 指针包含它，避免同一毫秒
+    # 删除后以同 id 重建时得到相同指纹（旧删除确认仍被接受）。
+    generation: str = ""
 
     def __post_init__(self) -> None:
         # 技能面会直接构造 CronJob；在这里统一收敛，避免 "false"/"disabled"
@@ -223,22 +226,32 @@ def _validate_job(raw: Any, index: int) -> tuple[CronJob | None, str | None]:
     cron = str(sched.get("expr") or "").strip()
     if not cron:
         return None, f"{name}: schedule.expr 不能为空"
-    # 表达式合法性与执行侧同一判据（apscheduler 的 from_crontab）
+    # 表达式合法性与执行侧同一判据（apscheduler 的 from_crontab）；时区与
+    # 下次触发检查放在时区解析之后，避免非法 tz 静默回退进程时区（M18）。
     from apscheduler.triggers.cron import CronTrigger
 
-    try:
-        trigger = CronTrigger.from_crontab(cron)
-    except Exception:
-        return None, f"{name}: cron 无法解析：{cron!r}"
     tz_raw = str(sched.get("tz") or "").strip()
     tz = tz_raw or None
+    if tz:
+        from zoneinfo import ZoneInfo
+
+        try:
+            zone = ZoneInfo(tz)
+        except Exception:
+            return None, f"{name}: schedule.tz 不是有效 IANA 时区：{tz!r}"
+    else:
+        zone = agent_tz.zoneinfo()
+    try:
+        trigger = CronTrigger.from_crontab(cron, timezone=zone)
+    except Exception:
+        return None, f"{name}: cron 无法解析：{cron!r}"
     # 「能解析」不等于「会有下次执行」：`0 0 30 2 *`（2 月 30 日）from_crontab
     # 成功，get_next_fire_time 却永远返回 None。这类 job 一旦放行，执行体算不出
     # nextRunAtMs（返 0），而 tick 的到点判断 `if next_run_at_ms and ...` 把 0 当
     # 「首次运行」——于是每 60s 跑一次完整 LLM 回合 + 投递，无限烧 token，且 job
     # 永远不会被标记 failed（评审遗留项）。装载期就拒掉，错误走现成的 per-job
     # errors 通道，由 AgentTurnRunner.tick 逐条告警。
-    if trigger.get_next_fire_time(None, agent_tz.now()) is None:
+    if trigger.get_next_fire_time(None, agent_tz.now().astimezone(zone)) is None:
         return None, f"{name}: cron 表达式永触发（不存在满足条件的日期）：{cron!r}"
     payload = raw.get("payload")
     if not isinstance(payload, dict):
@@ -288,6 +301,23 @@ def _validate_job(raw: Any, index: int) -> tuple[CronJob | None, str | None]:
     if owner and not (owner.isascii() and owner.isdigit()):
         return None, f"{name}: owner 非法（应为纯数字 QQ 号）：{owner!r}"
 
+    # L08：脏字符串 "false" 不能 bool() 成 True；与 enabled/trusted 同走 boolenv。
+    delete_after_run = env_flag(
+        f"jobs[{index}].deleteAfterRun", raw.get("deleteAfterRun", False), False
+    )
+    once_raw = raw.get("onceAtMs")
+    if once_raw in (None, ""):
+        once_at_ms = 0
+    elif isinstance(once_raw, bool):
+        return None, f"{name}: onceAtMs 必须是毫秒时间戳"
+    else:
+        try:
+            once_at_ms = int(once_raw)
+        except (TypeError, ValueError, OverflowError):
+            return None, f"{name}: onceAtMs 必须是毫秒时间戳"
+        if once_at_ms < 0 or once_at_ms > _MAX_TIMESTAMP_MS:
+            return None, f"{name}: onceAtMs 超出可表示范围"
+
     # 显式注解 + 先取后判：内联三元会让 pyright 把 state 推成含 None 的联合。
     # OpenClaw 互拷进来的文件带着 state 字段：作运行态初值（缺省 next=0 即
     # 「加载后首个 tick 立即跑一次」），此后权威在 sidecar。
@@ -303,24 +333,48 @@ def _validate_job(raw: Any, index: int) -> tuple[CronJob | None, str | None]:
         channel=channel,
         to=to,
         targets=targets,
-        delete_after_run=bool(raw.get("deleteAfterRun", False)),
+        delete_after_run=delete_after_run,
         created_at_ms=_as_ms(raw.get("createdAtMs")),
         owner=owner,
         trusted=trusted,
         next_run_at_ms=_as_ms(state.get("nextRunAtMs")),
-        once_at_ms=_as_ms(raw.get("onceAtMs")),
+        once_at_ms=once_at_ms,
         last_run_at_ms=_as_ms(state.get("lastRunAtMs")),
         last_status=str(state.get("lastStatus") or ""),
         raw=raw,
+        generation=str(raw.get("generation") or ""),
     )
     return job, None
 
 
+# 9999-12-31 23:59:59.999 UTC；超过它 datetime/timestamp 会抛 OverflowError。
+_MAX_TIMESTAMP_MS = 253402300799999
+
+
 def _as_ms(value: Any) -> int:
     try:
-        return max(0, int(value))
-    except (TypeError, ValueError):
+        out = int(value)
+    except (TypeError, ValueError, OverflowError):
         return 0
+    return max(0, min(_MAX_TIMESTAMP_MS, out))
+
+
+def _cron_fires_at(cron: str, tz_name: str | None, ts_ms: int) -> bool:
+    """判断 epoch ms 是否正好是 cron 在该时区的一次触发时刻。"""
+    if ts_ms <= 0 or ts_ms > _MAX_TIMESTAMP_MS or ts_ms % 1000:
+        return False
+    from zoneinfo import ZoneInfo
+
+    from apscheduler.triggers.cron import CronTrigger
+
+    zone = ZoneInfo(tz_name) if tz_name else agent_tz.zoneinfo()
+    try:
+        trigger = CronTrigger.from_crontab(cron, timezone=zone)
+    except Exception:
+        return False
+    instant = dt.datetime.fromtimestamp(ts_ms / 1000, zone)
+    nxt = trigger.get_next_fire_time(None, instant - dt.timedelta(milliseconds=1))
+    return nxt is not None and int(nxt.timestamp() * 1000) == ts_ms
 
 
 def parse_jobs(data: Any) -> tuple[list[CronJob], list[str]]:
@@ -488,6 +542,12 @@ def _atomic_write(path: Path, text: str) -> None:
             os.fsync(f.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
+    except OSError as exc:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise JobsError(f"写入 {path} 失败：{type(exc).__name__}") from exc
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
@@ -495,17 +555,21 @@ def _atomic_write(path: Path, text: str) -> None:
 
 def _copy2_0600(src: Path, dst: Path) -> None:
     """复制备份时创建即 0600，避免 copy2 先按 umask 落 0644 的窗口。"""
-    fd = os.open(
-        dst,
-        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
-        0o600,
-    )
     try:
-        os.fchmod(fd, 0o600)
-    finally:
-        os.close(fd)
-    shutil.copy2(src, dst)
-    os.chmod(dst, 0o600)
+        fd = os.open(
+            dst,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        shutil.copy2(src, dst)
+        os.chmod(dst, 0o600)
+    except OSError as exc:
+        raise JobsError(f"备份 {src} 到 {dst} 失败：{type(exc).__name__}") from exc
 
 
 def _dump_job(job: CronJob, now_ms: int) -> dict:
@@ -535,6 +599,7 @@ def _dump_job(job: CronJob, now_ms: int) -> dict:
         "updatedAtMs": now_ms,
         "deleteAfterRun": job.delete_after_run,
         **({"onceAtMs": job.once_at_ms} if job.once_at_ms else {}),
+        **({"generation": job.generation} if job.generation else {}),
     }
 
 
@@ -548,7 +613,10 @@ def save(jobs: list[CronJob], path: Path | None = None) -> None:
     p = path or jobs_path()
     if p.is_symlink():
         raise JobsError("jobs_file_is_symlink")
-    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise JobsError(f"创建 cron 目录失败：{type(e).__name__}") from e
     now = _now_ms()
     try:
         current = json.loads(p.read_text(encoding="utf-8"))
@@ -558,37 +626,92 @@ def save(jobs: list[CronJob], path: Path | None = None) -> None:
         current = {}
     except json.JSONDecodeError as e:
         raise JobsError(f"jobs_json_invalid: {type(e).__name__}") from e
+    except OSError as e:
+        raise JobsError(f"读取 {p} 失败：{type(e).__name__}") from e
+    # M19：新建/重建必须拥有独立 generation；legacy 条目首次保存时补发。
+    for job in jobs:
+        if not job.generation:
+            job.generation = uuid.uuid4().hex
     payload = dict(current)
     payload["version"] = current.get("version", 1)
     payload[_JOBS_KEY] = [_dump_job(j, now) for j in jobs]
     text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
 
     backup = None
-    if p.exists():
-        bdir = p.parent / "backups"
-        bdir.mkdir(parents=True, exist_ok=True)
-        stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 10**6:06d}"
-        backup = bdir / f"{p.name}.{stamp}.bak"
-        _copy2_0600(p, backup)
-        for old in sorted(bdir.glob(f"{p.name}.*.bak"))[:-_BACKUP_KEEP]:
-            old.unlink(missing_ok=True)
+    try:
+        if p.exists():
+            bdir = p.parent / "backups"
+            bdir.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 10**6:06d}"
+            backup = bdir / f"{p.name}.{stamp}.bak"
+            _copy2_0600(p, backup)
+            for old in sorted(bdir.glob(f"{p.name}.*.bak"))[:-_BACKUP_KEEP]:
+                old.unlink(missing_ok=True)
+    except OSError as e:
+        raise JobsError(f"备份 cron 配置失败：{type(e).__name__}") from e
 
-    _atomic_write(p, text)
+    try:
+        _atomic_write(p, text)
+    except OSError as e:
+        raise JobsError(f"写入 {p} 失败：{type(e).__name__}") from e
     # 写后重读校验：落盘内容必须能被原样读回（防半截文件/序列化丢字段）
     try:
         check, errs = parse_jobs(json.loads(p.read_text(encoding="utf-8")))
         assert not errs, errs
     except Exception:
-        if backup is not None:
-            _copy2_0600(backup, p)
-        else:
-            p.unlink(missing_ok=True)
+        try:
+            if backup is not None:
+                _copy2_0600(backup, p)
+            else:
+                p.unlink(missing_ok=True)
+        except Exception:
+            logger.warning("回滚 cron 配置失败", exc_info=True)
         raise JobsError("jobs_verify_failed_rolled_back") from None
     if [j.id for j in check] != [j.id for j in jobs]:
-        if backup is not None:
-            _copy2_0600(backup, p)
+        try:
+            if backup is not None:
+                _copy2_0600(backup, p)
+        except Exception:
+            logger.warning("回滚 cron 配置失败", exc_info=True)
         raise JobsError("jobs_verify_failed_rolled_back")
+    _prune_orphan_state(p, {j.id for j in jobs})
     logger.info("cron jobs saved: %d jobs", len(jobs))
+
+
+def _prune_orphan_state(path: Path, live_ids: set[str]) -> None:
+    """M19：jobs.json 不再包含的 id 从 sidecar 移除，避免同名重建继承旧状态。"""
+    sp = path.parent / STATE_FILENAME
+    try:
+        data = _load_state(sp)
+    except JobsError:
+        logger.warning("cron 运行态不可读，跳过孤儿清理：%s", sp)
+        return
+    if not isinstance(data, dict):
+        return
+    kept = {key: value for key, value in data.items() if key in live_ids}
+    if len(kept) == len(data):
+        return
+    try:
+        _atomic_write(sp, json.dumps(kept, ensure_ascii=False, indent=2) + "\n")
+    except (JobsError, OSError):
+        logger.warning("cron 孤儿运行态清理失败：%s", sp, exc_info=True)
+
+
+def remove_state(job_id: str, path: Path | None = None) -> None:
+    """显式移除单个 job 的 sidecar 运行态（删除任务时调用）。"""
+    sp = (path.parent / STATE_FILENAME) if path else state_path()
+    try:
+        data = _load_state(sp)
+    except JobsError:
+        logger.warning("cron 运行态不可读，跳过移除 %s：%s", job_id, sp)
+        return
+    if job_id not in data:
+        return
+    data.pop(job_id, None)
+    try:
+        _atomic_write(sp, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    except (JobsError, OSError):
+        logger.warning("cron 运行态移除 %s 失败：%s", job_id, sp, exc_info=True)
 
 
 def set_next_run(
@@ -613,8 +736,10 @@ def set_next_run(
         data[job_id] = ent
         sp.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write(sp, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-    except Exception:
+    except Exception as exc:
         if strict:
+            if isinstance(exc, OSError):
+                raise JobsError(f"cron 运行态写入失败：{type(exc).__name__}") from exc
             raise
         logger.warning("cron job %s 下次时间回写失败", job_id, exc_info=True)
 
@@ -632,13 +757,8 @@ def _next_fire_ms(job: CronJob, now_ms: int) -> int:
     if job.tz:
         try:
             zone = ZoneInfo(job.tz)
-        except Exception:
-            logger.warning(
-                "cron job %s 时区 %r 不可用，启用时回退进程统一时区（%s）",
-                job.id,
-                job.tz,
-                zone,
-            )
+        except Exception as e:
+            raise JobsError(f"任务 {job.id} 的时区非法：{job.tz!r}") from e
     try:
         from apscheduler.triggers.cron import CronTrigger
 
@@ -667,7 +787,12 @@ def set_enabled(
     """
     p = path or jobs_path()
     with write_lock(p):
-        jobs, _ = load(p)
+        jobs, errors = load(p)
+        if errors:
+            raise JobsError(
+                "jobs 配置存在无效条目，已禁止写入；请先修复 jobs.json："
+                + "；".join(errors[:3])
+            )
         hit = next((j for j in jobs if j.id == job_id), None)
         if hit is None:
             raise JobsError(f"没有 id 为 {job_id} 的任务")
@@ -724,7 +849,9 @@ def update_state(
         data[job_id] = ent
         sp.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write(sp, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-    except Exception:
+    except Exception as exc:
         if strict:
+            if isinstance(exc, OSError):
+                raise JobsError(f"cron 运行态写入失败：{type(exc).__name__}") from exc
             raise
         logger.warning("cron job %s 状态回写失败", job_id, exc_info=True)

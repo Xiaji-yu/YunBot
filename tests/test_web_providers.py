@@ -1,5 +1,7 @@
 """Web 面板的模型/搜索 provider 配置页。公共脚手架见 ``tests/web_support.py``。"""
 
+import pytest
+
 from plugins.qq_agent_adapter import web
 from tests.test_web_settings_write import TestSettingsWrite as _TestSettingsWrite
 from tests.web_support import _clean_env as _clean_env
@@ -36,15 +38,21 @@ class TestLLMProviders:
         return c.post(self.PATH, json=body)
 
     def _save(self, c, provider):
-        r1 = self._post(c, {"action": "save", "provider": provider})
+        body = {"action": "save", "provider": provider}
+        pid = str(provider.get("id") or "").strip().lower()
+        if pid:
+            payload = c.get(f"{web.PREFIX}/api/settings").json()
+            hit = next((p for p in payload["llm"]["providers"] if p["id"] == pid), None)
+            if hit is not None:
+                body["expected_rev"] = hit["revision"]
+        r1 = self._post(c, body)
         assert r1.status_code == 200, r1.text
         data = r1.json()
         assert data.get("need_confirm") is True
         r2 = self._post(
             c,
             {
-                "action": "save",
-                "provider": provider,
+                **body,
                 "confirm_token": data["confirm_token"],
                 "confirm_nonce": data["confirm_nonce"],
             },
@@ -95,6 +103,49 @@ class TestLLMProviders:
         assert main.name == "Renamed"
         assert main.api_key == "sk-test-secret", "留空 = 保持不变"
 
+    def test_stale_edit_confirmation_cannot_overwrite_newer_config(
+        self, monkeypatch, tmp_path
+    ):
+        c, _envf = self._mount(monkeypatch, tmp_path)
+        self._save(c, self._provider(id="main"))
+        payload = c.get(f"{web.PREFIX}/api/settings").json()
+        rev_a = next(
+            p["revision"] for p in payload["llm"]["providers"] if p["id"] == "main"
+        )
+
+        missing = self._post(
+            c,
+            {"action": "save", "provider": self._provider(id="main", name="NoRev")},
+        )
+        assert missing.status_code == 422
+        assert missing.json()["detail"] == "provider_expected_rev_required"
+
+        stale_body = {
+            "action": "save",
+            "provider": self._provider(id="main", name="A-stale", api_key=""),
+            "expected_rev": rev_a,
+        }
+        r1 = self._post(c, stale_body)
+        assert r1.status_code == 200 and r1.json()["need_confirm"] is True
+        challenge = r1.json()
+
+        winner = self._save(c, self._provider(id="main", name="B-wins", api_key=""))
+        assert winner.status_code == 200
+
+        r2 = self._post(
+            c,
+            {
+                **stale_body,
+                "confirm_token": challenge["confirm_token"],
+                "confirm_nonce": challenge["confirm_nonce"],
+            },
+        )
+        assert r2.status_code == 409
+        assert r2.json()["detail"] == "stale_revision"
+        from agentcore.llm import providers as store
+
+        assert store.load().by_id("main").name == "B-wins"
+
     def test_set_active(self, monkeypatch, tmp_path):
         c, _envf = self._mount(monkeypatch, tmp_path)
         self._save(c, self._provider(id="a", name="A", model="m-a"))
@@ -117,14 +168,16 @@ class TestLLMProviders:
         c, _envf = self._mount(monkeypatch, tmp_path)
         self._save(c, self._provider(id="only"))
         # 先删掉种子里的 base，再删 only → 409
-        r1 = self._post(c, {"action": "delete", "id": "base"})
+        llm = c.get(f"{web.PREFIX}/api/settings").json()["llm"]
+        base_rev = next(p["revision"] for p in llm["providers"] if p["id"] == "base")
+        body = {"action": "delete", "id": "base", "expected_rev": base_rev}
+        r1 = self._post(c, body)
         d = r1.json()
         assert (
             self._post(
                 c,
                 {
-                    "action": "delete",
-                    "id": "base",
+                    **body,
                     "confirm_token": d["confirm_token"],
                     "confirm_nonce": d["confirm_nonce"],
                 },
@@ -411,6 +464,143 @@ class TestLLMProviders:
         finally:
             _clear()
 
+    def test_nullable_optional_fields_omitted_preserved_and_cleared(
+        self, monkeypatch, tmp_path
+    ):
+        c, _envf = self._mount(monkeypatch, tmp_path)
+        self._save(c, self._provider(id="main", temperature=0.3, max_tokens=512))
+        from agentcore.llm import providers as store
+
+        main = store.load().by_id("main")
+        assert main.temperature == 0.3 and main.max_tokens == 512
+        # 只改名字、省略可空字段：不得把旧值覆盖成默认
+        self._save(c, {"id": "main", "name": "OnlyName"})
+        main = store.load().by_id("main")
+        assert main.name == "OnlyName"
+        assert main.temperature == 0.3 and main.max_tokens == 512
+        # 显式 null 才清空为继承全局默认
+        self._save(
+            c,
+            {"id": "main", "name": "Cleared", "temperature": None, "max_tokens": None},
+        )
+        main = store.load().by_id("main")
+        assert main.temperature is None and main.max_tokens is None
+
+    def test_save_preview_and_mutation_response_include_endpoint_and_revision(
+        self, monkeypatch, tmp_path
+    ):
+        c, _envf = self._mount(monkeypatch, tmp_path)
+        body = {
+            "action": "save",
+            "provider": self._provider(
+                id="preview",
+                endpoint="https://api.preview.example/v1",
+                temperature=None,
+                max_tokens=None,
+            ),
+        }
+        r1 = self._post(c, body)
+        assert r1.status_code == 200, r1.text
+        data = r1.json()
+        preview = data["preview"]
+        assert preview["endpoint"] == "https://api.preview.example/v1"
+        assert preview["clear_key"] is False
+        assert preview["temperature"] is None and preview["max_tokens"] is None
+        r2 = self._post(
+            c,
+            {
+                **body,
+                "confirm_token": data["confirm_token"],
+                "confirm_nonce": data["confirm_nonce"],
+            },
+        )
+        assert r2.status_code == 200, r2.text
+        saved = next(p for p in r2.json()["providers"] if p["id"] == "preview")
+        assert saved["endpoint"] == "https://api.preview.example/v1"
+        assert len(saved["revision"]) == 64
+        assert "api_key" not in saved
+
+    def test_clear_key_and_api_key_conflict_422(self, monkeypatch, tmp_path):
+        c, _envf = self._mount(monkeypatch, tmp_path)
+        self._save(c, self._provider(id="main"))
+        rev = next(
+            p["revision"]
+            for p in c.get(f"{web.PREFIX}/api/settings").json()["llm"]["providers"]
+            if p["id"] == "main"
+        )
+        r = self._post(
+            c,
+            {
+                "action": "save",
+                "provider": self._provider(id="main", api_key="sk-new-secret"),
+                "expected_rev": rev,
+                "clear_key": True,
+            },
+        )
+        assert r.status_code == 422
+        assert r.json()["detail"] == "clear_key_and_api_key_conflict"
+        from agentcore.llm import providers as store
+
+        assert store.load().by_id("main").api_key == "sk-test-secret"
+
+    def test_clear_key_alone_clears_key(self, monkeypatch, tmp_path):
+        c, _envf = self._mount(monkeypatch, tmp_path)
+        self._save(c, self._provider(id="main"))
+        rev = next(
+            p["revision"]
+            for p in c.get(f"{web.PREFIX}/api/settings").json()["llm"]["providers"]
+            if p["id"] == "main"
+        )
+        body = {
+            "action": "save",
+            "provider": self._provider(id="main", api_key=""),
+            "expected_rev": rev,
+            "clear_key": True,
+        }
+        r1 = self._post(c, body)
+        assert r1.status_code == 200 and r1.json()["need_confirm"] is True
+        r2 = self._post(
+            c,
+            {
+                **body,
+                "confirm_token": r1.json()["confirm_token"],
+                "confirm_nonce": r1.json()["confirm_nonce"],
+            },
+        )
+        assert r2.status_code == 200, r2.text
+        from agentcore.llm import providers as store
+
+        assert store.load().by_id("main").api_key == ""
+
+    @pytest.mark.parametrize("payload", [[], "text"])
+    def test_non_object_payload_returns_422(self, monkeypatch, tmp_path, payload):
+        c, _envf = self._mount(monkeypatch, tmp_path)
+        r = self._post(c, payload)
+        assert r.status_code == 422
+        assert r.json()["detail"] == "not_an_object"
+        r_null = c.post(
+            self.PATH,
+            content="null",
+            headers={"content-type": "application/json"},
+        )
+        assert r_null.status_code == 422
+        assert r_null.json()["detail"] == "not_an_object"
+
+    def test_validation_rejects_bool_numbers_and_bad_endpoint(
+        self, monkeypatch, tmp_path
+    ):
+        c, _envf = self._mount(monkeypatch, tmp_path)
+        bad_payloads = [
+            self._provider(id="b1", temperature=True),
+            self._provider(id="b2", max_tokens=1.5),
+            self._provider(id="b3", endpoint="https://u:p@api.example/v1"),
+            self._provider(id="b4", endpoint="https://api.example/v1?x=1"),
+            self._provider(id="b5", endpoint="https://api.example/v1#frag"),
+        ]
+        for provider in bad_payloads:
+            r = self._post(c, {"action": "save", "provider": provider})
+            assert r.status_code == 422, (provider, r.text)
+
     def test_settings_expose_protocol_registry(self, monkeypatch, tmp_path):
         c, _envf = self._mount(monkeypatch, tmp_path)
         protos = c.get(f"{web.PREFIX}/api/settings").json()["llm"]["protocols"]
@@ -446,15 +636,28 @@ class TestSearchProvidersWeb:
         return c.post(self.PATH, json=body)
 
     def _save(self, c, provider):
-        r1 = self._post(c, {"action": "save", "provider": provider})
+        body = {"action": "save", "provider": provider}
+        pid = str(provider.get("id") or "").strip().lower()
+        if pid:
+            payload = c.get(f"{web.PREFIX}/api/settings").json()
+            hit = next(
+                (
+                    p
+                    for p in payload["model_config"]["search"]["providers"]
+                    if p["id"] == pid
+                ),
+                None,
+            )
+            if hit is not None:
+                body["expected_rev"] = hit["revision"]
+        r1 = self._post(c, body)
         assert r1.status_code == 200, r1.text
         data = r1.json()
         assert data.get("need_confirm") is True
         r2 = self._post(
             c,
             {
-                "action": "save",
-                "provider": provider,
+                **body,
                 "confirm_token": data["confirm_token"],
                 "confirm_nonce": data["confirm_nonce"],
             },
@@ -478,6 +681,52 @@ class TestSearchProvidersWeb:
         from agentcore.skills import search_providers as store
 
         assert store.load().by_id("base").api_key == "k-base"
+
+    def test_stale_edit_confirmation_cannot_overwrite_newer_config(
+        self, monkeypatch, tmp_path
+    ):
+        c, _ = self._mount(monkeypatch, tmp_path)
+        payload = c.get(f"{web.PREFIX}/api/settings").json()
+        rev_a = next(
+            p["revision"]
+            for p in payload["model_config"]["search"]["providers"]
+            if p["id"] == "base"
+        )
+
+        missing = self._post(
+            c,
+            {
+                "action": "save",
+                "provider": {"id": "base", "name": "NoRev", "format": "bocha"},
+            },
+        )
+        assert missing.status_code == 422
+        assert missing.json()["detail"] == "provider_expected_rev_required"
+
+        stale_body = {
+            "action": "save",
+            "provider": {"id": "base", "name": "A-stale", "format": "bocha"},
+            "expected_rev": rev_a,
+        }
+        r1 = self._post(c, stale_body)
+        assert r1.status_code == 200 and r1.json()["need_confirm"] is True
+        challenge = r1.json()
+
+        self._save(c, {"id": "base", "name": "B-wins", "format": "bocha"})
+
+        r2 = self._post(
+            c,
+            {
+                **stale_body,
+                "confirm_token": challenge["confirm_token"],
+                "confirm_nonce": challenge["confirm_nonce"],
+            },
+        )
+        assert r2.status_code == 409
+        assert r2.json()["detail"] == "stale_revision"
+        from agentcore.skills import search_providers as store
+
+        assert store.load().by_id("base").name == "B-wins"
 
     def test_endpoint_change_requires_key(self, monkeypatch, tmp_path):
         """H2：改端点但不提供 key = 拒（防旧 key 发到新端点）。"""
@@ -522,6 +771,146 @@ class TestSearchProvidersWeb:
         from agentcore.skills import search_providers as store
 
         assert [p.id for p in store.load().providers] == ["tavily", "base"]
+
+    def test_clear_endpoint_requires_key_but_omitted_inherits(
+        self, monkeypatch, tmp_path
+    ):
+        c, _ = self._mount(monkeypatch, tmp_path)
+        self._save(
+            c,
+            {
+                "id": "proxy",
+                "name": "Proxy",
+                "format": "bocha",
+                "api_key": "k-proxy",
+                "endpoint": "https://internal.proxy.example/search",
+            },
+        )
+        rev = next(
+            p["revision"]
+            for p in c.get(f"{web.PREFIX}/api/settings").json()["model_config"][
+                "search"
+            ]["providers"]
+            if p["id"] == "proxy"
+        )
+        # 显式清空 endpoint = 换回格式默认端点，旧 key 不得被发往新端点
+        r = self._post(
+            c,
+            {
+                "action": "save",
+                "provider": {
+                    "id": "proxy",
+                    "name": "Proxy",
+                    "format": "bocha",
+                    "endpoint": "",
+                },
+                "expected_rev": rev,
+            },
+        )
+        assert r.status_code == 409
+        assert "provider_key_required_for_endpoint_change" in r.json()["detail"]
+        # 省略 endpoint：沿用旧端点，允许只改名字
+        self._save(c, {"id": "proxy", "name": "Proxy2", "format": "bocha"})
+        from agentcore.skills import search_providers as store
+
+        stored = store.load().by_id("proxy")
+        assert stored.name == "Proxy2"
+        assert stored.base_url == "https://internal.proxy.example/search"
+        assert stored.api_key == "k-proxy"
+        # 显式清空 + 新 key 允许回默认端点
+        self._save(
+            c,
+            {
+                "id": "proxy",
+                "name": "Proxy3",
+                "format": "bocha",
+                "endpoint": "",
+                "api_key": "k-new",
+            },
+        )
+        stored = store.load().by_id("proxy")
+        assert stored.base_url == ""
+        assert stored.api_key == "k-new"
+
+    def test_preview_and_response_include_endpoint_and_revision(
+        self, monkeypatch, tmp_path
+    ):
+        c, _ = self._mount(monkeypatch, tmp_path)
+        body = {
+            "action": "save",
+            "provider": {
+                "name": "Proxy",
+                "format": "bocha",
+                "api_key": "k-proxy",
+                "endpoint": "https://search.proxy.example",
+            },
+        }
+        r1 = self._post(c, body)
+        data = r1.json()
+        assert data["preview"]["endpoint"] == "https://search.proxy.example"
+        assert data["preview"]["clear_key"] is False
+        r2 = self._post(
+            c,
+            {
+                **body,
+                "confirm_token": data["confirm_token"],
+                "confirm_nonce": data["confirm_nonce"],
+            },
+        )
+        assert r2.status_code == 200
+        saved = next(p for p in r2.json()["providers"] if p["id"] == "proxy")
+        assert saved["endpoint"] == "https://search.proxy.example"
+        assert len(saved["revision"]) == 64
+        assert "api_key" not in saved
+
+    def test_new_search_provider_requires_key(self, monkeypatch, tmp_path):
+        c, _ = self._mount(monkeypatch, tmp_path)
+        r = self._post(
+            c,
+            {"action": "save", "provider": {"name": "NoKey", "format": "bocha"}},
+        )
+        assert r.status_code == 422
+        assert "api_key" in r.json()["detail"]
+
+    def test_clear_key_and_api_key_conflict_422(self, monkeypatch, tmp_path):
+        c, _ = self._mount(monkeypatch, tmp_path)
+        rev = next(
+            p["revision"]
+            for p in c.get(f"{web.PREFIX}/api/settings").json()["model_config"][
+                "search"
+            ]["providers"]
+            if p["id"] == "base"
+        )
+        r = self._post(
+            c,
+            {
+                "action": "save",
+                "provider": {
+                    "id": "base",
+                    "name": "Base",
+                    "format": "bocha",
+                    "api_key": "k-new",
+                },
+                "expected_rev": rev,
+                "clear_key": True,
+            },
+        )
+        assert r.status_code == 422
+        assert r.json()["detail"] == "clear_key_and_api_key_conflict"
+
+    def test_non_object_payload_returns_422(self, monkeypatch, tmp_path):
+        c, _ = self._mount(monkeypatch, tmp_path)
+        for payload in ([], "text"):
+            r = self._post(c, payload)
+            assert r.status_code == 422
+            assert r.json()["detail"] == "not_an_object"
+        r_null = c.post(
+            self.PATH,
+            content="null",
+            headers={"content-type": "application/json"},
+        )
+        assert r_null.status_code == 422
+        assert r_null.json()["detail"] == "not_an_object"
 
     def test_probe_detail_hides_upstream_body(self, monkeypatch, tmp_path):
         """M5（REVIEW-1b16fa7..9c2d3c1）：test 连接只回状态码——不回显上游

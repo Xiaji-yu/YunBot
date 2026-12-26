@@ -15,6 +15,7 @@ import {
   createNebulaFixture,
   emptyNebulaFixture,
   factDetailFixture,
+  kbDetailFixture,
   userDetailFixture,
 } from "./fixtures";
 import { MemoryPage } from "./MemoryPage";
@@ -92,26 +93,26 @@ describe("MemoryPage", () => {
     const factFilter = screen.getByRole("button", { name: /^事实 / });
     await user.click(factFilter);
     expect(factFilter).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByRole("button", { name: "查看事实 fact-01" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "查看摘要 session-01" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "查看事实 101" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "查看摘要 42" })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /^摘要 / }));
-    expect(screen.getByRole("button", { name: "查看摘要 session-01" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "查看事实 fact-01" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "查看摘要 42" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "查看事实 101" })).not.toBeInTheDocument();
 
-    await user.selectOptions(screen.getByRole("combobox", { name: "聚类" }), "2:0");
+    await user.selectOptions(screen.getByRole("combobox", { name: "聚类" }), "2:5");
     const list = screen.getByRole("list", { name: "记忆抽样点" });
-    expect(within(list).getAllByRole("button")).toHaveLength(3);
+    expect(within(list).getAllByRole("button")).toHaveLength(1);
   });
 
   it("restores non-sensitive filters from the URL and keeps search terms local", async () => {
     const user = userEvent.setup();
-    renderPage("/data/memory?kind=session&cluster=2%3A0");
+    renderPage("/data/memory?kind=session&cluster=2%3A5");
 
     await screen.findByRole("heading", { name: "事实与摘要索引" });
     expect(screen.getByRole("button", { name: /^摘要 / })).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByRole("combobox", { name: "聚类" })).toHaveValue("2:0");
-    expect(within(screen.getByRole("list", { name: "记忆抽样点" })).getAllByRole("button")).toHaveLength(3);
+    expect(screen.getByRole("combobox", { name: "聚类" })).toHaveValue("2:5");
+    expect(within(screen.getByRole("list", { name: "记忆抽样点" })).getAllByRole("button")).toHaveLength(1);
 
     await user.click(screen.getByRole("button", { name: /^事实 / }));
     expect(screen.getByRole("combobox", { name: "聚类" })).toHaveValue("all");
@@ -130,18 +131,18 @@ describe("MemoryPage", () => {
     expect(within(list).getAllByRole("button")).toHaveLength(20);
 
     await user.click(screen.getByRole("button", { name: /加载更多/ }));
-    expect(within(list).getAllByRole("button")).toHaveLength(33);
+    expect(within(list).getAllByRole("button")).toHaveLength(37);
 
     const search = screen.getByRole("searchbox", { name: "搜索" });
-    await user.type(search, "fact-25");
+    await user.type(search, "115");
     expect(within(list).getAllByRole("button")).toHaveLength(1);
-    expect(screen.getByRole("button", { name: "查看事实 fact-25" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "查看事实 115" })).toBeInTheDocument();
     await user.clear(search);
 
-    await user.click(screen.getByRole("button", { name: "查看事实 fact-01" }));
+    await user.click(screen.getByRole("button", { name: "查看事实 101" }));
     const dialog = await screen.findByRole("dialog", { name: "事实详情" });
     expect(within(dialog).getByText("部署前检查：确认测试通过，并保留回退路径。")).toBeInTheDocument();
-    expect(apiMocks.item).toHaveBeenCalledWith("fact", "fact-01", expect.any(AbortSignal));
+    expect(apiMocks.item).toHaveBeenCalledWith("fact", "101", expect.any(AbortSignal));
     await user.click(within(dialog).getByRole("button", { name: "关闭记忆详情" }));
     expect(within(list).queryByText(/部署前检查/)).not.toBeInTheDocument();
 
@@ -186,7 +187,7 @@ describe("MemoryPage", () => {
     renderPage();
 
     await screen.findByRole("heading", { name: "事实与摘要索引" });
-    await user.click(screen.getByRole("button", { name: "查看事实 fact-01" }));
+    await user.click(screen.getByRole("button", { name: "查看事实 101" }));
     const dialog = await screen.findByRole("dialog", { name: "事实详情" });
 
     expect(within(dialog).getByText(/部署前检查/)).toBeInTheDocument();
@@ -200,7 +201,7 @@ describe("MemoryPage", () => {
     const second = deferred<MemoryItemResponse>();
     let firstSignal: AbortSignal | undefined;
     apiMocks.item.mockImplementation((_kind: string, id: string, signal?: AbortSignal) => {
-      if (id === "fact-01") {
+      if (id === "101") {
         firstSignal = signal;
         return first.promise;
       }
@@ -209,13 +210,13 @@ describe("MemoryPage", () => {
     renderPage();
 
     await screen.findByRole("heading", { name: "事实与摘要索引" });
-    await user.click(screen.getByRole("button", { name: "查看事实 fact-01" }));
+    await user.click(screen.getByRole("button", { name: "查看事实 101" }));
     const firstDialog = await screen.findByRole("dialog", { name: "事实详情" });
     await waitFor(() => expect(apiMocks.item).toHaveBeenCalledTimes(1));
     await user.click(within(firstDialog).getByRole("button", { name: "关闭记忆详情" }));
     expect(firstSignal?.aborted).toBe(true);
 
-    await user.click(screen.getByRole("button", { name: "查看事实 fact-02" }));
+    await user.click(screen.getByRole("button", { name: "查看事实 102" }));
     const secondDialog = await screen.findByRole("dialog", { name: "事实详情" });
     await waitFor(() => expect(apiMocks.item).toHaveBeenCalledTimes(2));
     await act(async () => {
@@ -238,7 +239,7 @@ describe("MemoryPage", () => {
     renderPage();
 
     await screen.findByRole("heading", { name: "事实与摘要索引" });
-    await user.click(screen.getByRole("button", { name: "查看事实 fact-01" }));
+    await user.click(screen.getByRole("button", { name: "查看事实 101" }));
     const dialog = await screen.findByRole("dialog", { name: "事实详情" });
     expect(within(dialog).getByText("记忆详情读取失败")).toBeInTheDocument();
     expect(within(dialog).queryByText(/sensitive item detail/)).not.toBeInTheDocument();
@@ -261,7 +262,7 @@ describe("MemoryPage", () => {
     expect(apiMocks.nebula).toHaveBeenLastCalledWith(true, expect.any(AbortSignal));
   });
 
-  it("uses a monotonic refresh token so repeated refreshes never reuse an older cache key", async () => {
+  it("bypasses cache only on manual refresh and keeps one cache key", async () => {
     const user = userEvent.setup();
     queryClient = new QueryClient({
       defaultOptions: {
@@ -275,7 +276,8 @@ describe("MemoryPage", () => {
     apiMocks.nebula
       .mockResolvedValueOnce(nebulaWithFact("fact-initial", "初始索引"))
       .mockResolvedValueOnce(nebulaWithFact("fact-second", "第二次索引"))
-      .mockResolvedValueOnce(nebulaWithFact("fact-third", "第三次索引"));
+      .mockResolvedValueOnce(nebulaWithFact("fact-third", "第三次索引"))
+      .mockResolvedValueOnce(nebulaWithFact("fact-auto", "自动刷新索引"));
     renderPage();
 
     expect(await screen.findByRole("button", { name: "查看事实 fact-initial" })).toBeInTheDocument();
@@ -285,10 +287,18 @@ describe("MemoryPage", () => {
     expect(await screen.findByRole("button", { name: "查看事实 fact-third" })).toBeInTheDocument();
 
     expect(apiMocks.nebula.mock.calls.map(([refresh]) => refresh)).toEqual([false, true, true]);
-    const queryKeys = queryClient.getQueryCache().getAll().map((query) => query.queryKey);
-    expect(queryKeys).toContainEqual(["memory", "nebula", 0]);
-    expect(queryKeys).toContainEqual(["memory", "nebula", 1]);
-    expect(queryKeys).toContainEqual(["memory", "nebula", 2]);
+    const nebulaKeys = queryClient
+      .getQueryCache()
+      .getAll()
+      .map((query) => query.queryKey)
+      .filter((key) => key[1] === "nebula");
+    expect(nebulaKeys).toEqual([["memory", "nebula"]]);
+
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: ["memory", "nebula"] });
+    });
+    expect(apiMocks.nebula).toHaveBeenLastCalledWith(false, expect.any(AbortSignal));
+    expect(apiMocks.nebula.mock.calls.map(([refresh]) => refresh)).toEqual([false, true, true, false]);
   });
 
   it("keeps healthy index sections visible when the payload is partial", async () => {
@@ -325,16 +335,40 @@ describe("MemoryPage", () => {
     expect(within(screen.getByRole("list", { name: "记忆抽样点" })).getAllByRole("button")).toHaveLength(20);
   });
 
-  it("does not request an item for the timeline layout point", async () => {
+  it("labels timeline points with their session cluster and unique accessible names", async () => {
     const user = userEvent.setup();
     renderPage();
 
     await screen.findByRole("heading", { name: "事实与摘要索引" });
     await user.click(screen.getByRole("button", { name: /^时间轨道 / }));
-    await user.click(screen.getByRole("button", { name: "查看时间轨道 0" }));
+    const list = screen.getByRole("list", { name: "记忆抽样点" });
+    const buttons = within(list).getAllByRole("button");
+    expect(buttons).toHaveLength(6);
+    const names = buttons.map((button) => button.getAttribute("aria-label"));
+    expect(new Set(names).size).toBe(buttons.length);
+    expect(names).toContain("查看时间轨道 会话 #42 第 1 点");
+    expect(names).toContain("查看时间轨道 会话 #42 第 3 点");
+    expect(names).toContain("查看时间轨道 会话 #44 第 2 点");
+    expect(within(list).queryByText(/时间轨道聚类/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "查看时间轨道 会话 #42 第 1 点" }));
     const dialog = await screen.findByRole("dialog", { name: "时间轨道详情" });
     expect(within(dialog).getByText("时间轨道是布局索引")).toBeInTheDocument();
     expect(apiMocks.item).not.toHaveBeenCalled();
+  });
+
+  it("renders the knowledge source id in item details", async () => {
+    const user = userEvent.setup();
+    apiMocks.item.mockResolvedValue(kbDetailFixture());
+    renderPage();
+
+    await screen.findByRole("heading", { name: "事实与摘要索引" });
+    await user.click(screen.getByRole("button", { name: /^知识 / }));
+    await user.click(screen.getByRole("button", { name: "查看知识 201" }));
+    const dialog = await screen.findByRole("dialog", { name: "知识详情" });
+    expect(within(dialog).getByText("来源编号")).toBeInTheDocument();
+    expect(within(dialog).getByText("1")).toBeInTheDocument();
+    expect(within(dialog).getByText("知识库片段：发布前先确认回退路径。")).toBeInTheDocument();
   });
 
   it("waits for visibility and never starts a polling interval", async () => {

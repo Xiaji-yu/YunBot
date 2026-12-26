@@ -13,6 +13,7 @@ import {
   clearSession,
   readSession,
   UNAUTHORIZED_EVENT,
+  writeSession,
 } from "../../lib/session";
 
 interface AuthContextValue {
@@ -29,20 +30,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const login = useCallback(async (token: string, totpCode: string) => {
     const result = await api.login(token, totpCode);
-    setSession(result.session);
+    writeSession(result.session);
+    setSession(readSession() || result.session);
     queryClient.clear();
   }, [queryClient]);
 
   const logout = useCallback(async () => {
     await api.logout();
-    setSession("");
+    clearSession();
+    setSession(readSession());
     queryClient.clear();
   }, [queryClient]);
 
   useEffect(() => {
     const onUnauthorized = () => {
       clearSession();
-      setSession("");
+      setSession(readSession());
       queryClient.clear();
     };
     window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);

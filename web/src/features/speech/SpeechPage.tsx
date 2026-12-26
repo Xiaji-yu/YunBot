@@ -8,6 +8,7 @@ import { EmptyPanel, ErrorPanel, LoadingPanel } from "../../components/StateView
 import { apiErrorMessage } from "../../lib/api/settings";
 import type { Effective, SettingItem } from "../../lib/api/types";
 import { SettingEditor } from "../settings/SettingEditor";
+import { normalizeBool } from "../settings/boolean";
 import { useSettingsQuery } from "../settings/queries";
 import styles from "./SpeechPage.module.css";
 
@@ -28,6 +29,10 @@ interface TtsStatus {
 
 function displayValue(item: SettingItem): string {
   if (item.secret) return item.is_set ? "已设置（值不回显）" : "未设置";
+  if (item.kind === "bool") {
+    const parsed = normalizeBool(item.value ?? item.default);
+    if (parsed !== null) return parsed ? "开启" : "关闭";
+  }
   const value = item.value ?? item.default;
   if (value === null || value === undefined || value === "") return "未设置";
   if (typeof value === "boolean") return value ? "开启" : "关闭";
@@ -74,8 +79,8 @@ export function SpeechPage() {
   );
   const tts = asTtsStatus(settings.data?.tts);
 
-  if (settings.isPending) return <LoadingPanel label="正在读取语音配置…" />;
-  if (settings.isError) {
+  if (settings.isPending && !settings.data) return <LoadingPanel label="正在读取语音配置…" />;
+  if (settings.isError && !settings.data) {
     return (
       <ErrorPanel
         title="语音配置读取失败"
@@ -89,6 +94,12 @@ export function SpeechPage() {
   const data = settings.data;
   const ready = Boolean(tts?.provider_ready && tts.silk_ready);
   const stateLabel = !tts ? "UNAVAILABLE" : ready ? "READY" : "DEGRADED";
+  const gateValue = normalizeBool(cluster?.gate_value);
+  const gateDisabled = Boolean(cluster?.gate_key && (gateValue === false || cluster.enabled === false));
+  const lockedReason = "TTS 功能簇当前已关闭，请先启用 TTS 开关。";
+  function isLockedItem(item: SettingItem) {
+    return gateDisabled && Boolean(cluster?.gate_key) && item.key !== cluster?.gate_key;
+  }
 
   return (
     <div className={styles.page}>
@@ -111,6 +122,11 @@ export function SpeechPage() {
 
       <ConfigLinks links={[{ to: "/settings?cluster=tts", label: "语音合成配置" }]} />
 
+      {settings.isError ? (
+        <Alert tone="warning" title="自动刷新失败">
+          自动刷新失败，当前显示上次成功读取的数据。
+        </Alert>
+      ) : null}
       {!data.write_enabled ? (
         <Alert tone="warning" title="写面当前关闭">
           语音配置可以查看，但修改需要启用 web 写面。页面不会绕过确认或版本校验。
@@ -167,29 +183,44 @@ export function SpeechPage() {
           {cluster ? <span className={styles.count}>{cluster.items.length} 项</span> : null}
         </div>
 
+        {gateDisabled ? (
+          <Alert tone="warning" title="TTS 功能簇当前已关闭">
+            请先启用 TTS 开关（AGENT_TTS_ENABLED）并保存，再修改同簇其他配置项。
+          </Alert>
+        ) : null}
+
         {cluster ? (
           cluster.items.length ? (
             <div className={styles.items}>
-              {cluster.items.map((item) => (
-                <button
-                  key={item.key}
-                  type="button"
-                  className={styles.item}
-                  onClick={() => setSelectedKey(item.key)}
-                >
-                  <span className={styles.itemMain}>
-                    <strong>{item.label}</strong>
-                    <code>{item.key}</code>
-                    <small>{item.description}</small>
-                  </span>
-                  <span className={styles.itemValue}>{displayValue(item)}</span>
-                  <span className={styles.itemMeta}>
-                    <span>{item.live ? "即时生效" : "重启生效"}</span>
-                    <span>{data.write_enabled && item.writable ? "可写" : "只读"}</span>
-                    {item.secret ? <span>secret</span> : null}
-                  </span>
-                </button>
-              ))}
+              {cluster.items.map((item) => {
+                const locked = isLockedItem(item);
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    className={styles.item}
+                    onClick={() => setSelectedKey(item.key)}
+                  >
+                    <span className={styles.itemMain}>
+                      <strong>{item.label}</strong>
+                      <code>{item.key}</code>
+                      <small>{item.description}</small>
+                    </span>
+                    <span className={styles.itemValue}>{displayValue(item)}</span>
+                    <span className={styles.itemMeta}>
+                      <span>{item.live ? "即时生效" : "重启生效"}</span>
+                      <span>
+                        {locked
+                          ? "需先启用 TTS 开关"
+                          : data.write_enabled && item.writable
+                            ? "可写"
+                            : "只读"}
+                      </span>
+                      {item.secret ? <span>secret</span> : null}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           ) : (
             <EmptyPanel title="暂无语音配置项" message="设置 schema 未返回 TTS 配置项。" />
@@ -206,7 +237,8 @@ export function SpeechPage() {
           <ul>
             <li>启用开关修改后需要重启；模型、音色与限额在技能已注册时可实时生效。</li>
             <li>写入保留两段确认、单次 nonce、版本校验、审计与改前备份。</li>
-            <li>端点与 key 当前为只读；更换端点需走 SSH 配对流程，避免旧 key 发往新端点。</li>
+            <li>端点与 key 可写但只写不回显；已有端点或 key 时更换端点需经 SSH 成对修改，避免旧 key 发往新端点。</li>
+            <li>功能簇关闭时，除 TTS 开关外的同簇配置项会被锁定，需先启用开关。</li>
           </ul>
         </article>
         <article>
@@ -225,6 +257,7 @@ export function SpeechPage() {
           key={selectedItem.key}
           item={selectedItem}
           writeEnabled={data.write_enabled}
+          lockedReason={isLockedItem(selectedItem) ? lockedReason : undefined}
           onClose={() => setSelectedKey(null)}
           onSaved={() => setSelectedKey(null)}
         />

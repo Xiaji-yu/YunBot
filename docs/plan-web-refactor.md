@@ -44,7 +44,7 @@
 - 测试：Vitest + Testing Library + Playwright。
 - 构建产物：JS/CSS 内联为单个 HTML，并生成 Python 页面模块；运行时不需要 Node 或静态目录。
 - 双线部署：旧版保留 `/agent-web/`，新版 beta 使用 `/agent-beta/`，共用现有 `/agent-web/api/*`。
-- 视觉方向：采用现代管理台的布局与可读性，但尽量延续现有工程图纸风的纸色、墨色、细线、斜纹和等宽标签语言。
+- 视觉方向：登录页保留深绿网格与 DOS 验证动画，工作区使用浅色背景、细线、图标导航和等宽数据标签。总览默认显示当前模型与连接状态，展开「线路详情」查看主备模型、调用链和配置来源。宽度不超过 900px 时，左上角菜单和底栏「更多」均从左侧展开导航，点击右侧遮罩可关闭。
 - 交互组件：统一引入侧边栏、抽屉、Tooltip、Toast、Alert、Modal、Popconfirm，并明确各自的使用边界。
 
 ## 4. 信息架构
@@ -255,20 +255,20 @@ P2 的总览、全部设置、模型与检索页面已实施；语音、MCP、�
 - 静态门禁：ruff check 通过，ruff format check 通过（460 files）；`pyright agentcore` 为 0 errors / 0 warnings / 0 informations。
 - 交付检查：`git diff --check` 通过；旧版页面、旧前端实现与生产环境均未改动或访问。
 
-### 9.6 P3 验证证据（2026-12-26）
+### 9.6 P3 验证证据（2026-12-26，2026-12-27 综合评审修复后复核更新）
 
-以下结果均为本次实际运行，未连接生产服务或生产数据库：
+以下结果均为实际运行，未连接生产服务或生产数据库：
 
 - 九页范围：语音、MCP、人格、定时任务、主动联系、记忆、群统计、备份、日志全部接入 beta；12 个业务路由均渲染真实页面，旧版 `/agent-web/` 保持可用。
-- 共享交互修复：嵌套 Dialog 可访问性栈、busy 关闭保护、隐藏后轮询恢复、写请求结果不确定提示、mutation 缓存清理、移动端 16px 输入和 muted 对比度均已补齐。
-- 安全与契约加固：Cron/Nudge 增加 revision、target、run_id 与重复运行保护；MCP 增加 expected state 和逐通道凭据校验；Persona 增加 revision/effective default 与挑战基线；Backup 增加独立 `download_id`/cookie、严格 query 校验和文件身份绑定。未改变写面两段确认、TOTP、审计、备份和 secret 不回显语义。
-- 前端静态门禁：`npm run lint`、`npm run typecheck` 通过；`npm test` 通过（27 个测试文件、211 个用例）。
-- 构建与生成：`npm run build` 通过，单文件产物 651.30 kB（gzip 181.66 kB）；`npm run check:generated` 通过，生成源 HTML 为 651309 bytes。
-- 浏览器：`npm run test:e2e` 通过（Chromium + mobile-chrome，共 34 个用例），覆盖 P1/P2/P3 全部页面、登录/fragment、360/390px 无横向溢出、设置焦点、总览趋势和桌面分组导航。
-- Python 全量默认回归（排除 `pg` 与 `perf`）：6413 passed，126 deselected，1 xfailed，202 warnings。
-- 静态门禁：ruff check 通过，ruff format check 通过（461 files）；`pyright agentcore` 为 0 errors / 0 warnings / 0 informations。
+- 共享交互修复：嵌套 Dialog 可访问性栈、busy 关闭保护、隐藏后轮询恢复、写请求结果不确定提示、mutation 缓存清理、移动端 16px 输入和 muted 对比度均已补齐；综合评审后进一步补齐路由 dirty 拦截、焦点陷阱、Toast portal、Tooltip、标题/焦点、触控与底栏安全间距。
+- 安全与契约加固：Cron/Nudge 增加 revision、target、run_id 与重复运行保护；MCP 增加 expected state 和逐通道凭据校验；Persona 增加 revision/effective default 与挑战基线；Backup 增加独立 `download_id`/cookie、严格 query 校验和文件身份绑定。未改变写面两段确认、TOTP、审计、备份和 secret 不回显语义。综合评审后补上运行期写面关闭实时校验、共享试跑去重、一次性改期一致性、Provider expected_rev、keyed HMAC revision、真实客户端 IP 白名单和 symlink/TOCTOU 防护。
+- 前端静态门禁：`npm run lint`、`npm run typecheck` 通过；`npm test` 通过（34 个测试文件、319 个用例）。
+- 构建与生成：`npm run build` 通过，单文件产物 766.61 kB（gzip 215.99 kB）；`npm run check:generated` 通过，生成源 HTML 为 766615 bytes。
+- 浏览器：`npm run test:e2e` 通过（单 Chromium 项目 + 测试内移动设备场景，共 34 个用例），覆盖登录 2FA/过期恢复/登出、设置两段确认与 dirty 放弃、busy 保护、Toast/错误态、标题/焦点、Tooltip、全部页面无横向溢出、移动底栏/触控/Drawer 焦点陷阱。
+- Python 全量默认回归（`pytest -q`）：**6638 passed / 127 skipped / 1 xfailed**（`scripts/check_review_docs.py --write-stats` 实测，详见 `BACKLOG.md` 顶部计数块；本地未配置 PG，PG 契约与迁移由 CI 独立 job 复验）。
+- 静态门禁：ruff check 通过，ruff format check 通过（463 files）；`pyright agentcore` 为 0 errors / 0 warnings / 0 informations。
 - 交付检查：`git diff --check` 通过；旧版页面、旧前端实现与生产环境均未改动或访问。
-- 剩余风险：Cron in-flight 与部分文件写入锁仍为进程内，多进程部署存在窄竞态；Backup 文件身份使用元数据而非全量哈希；日志大文件下载仍可能在浏览器内缓冲至 200 MiB；真实跨标签页 Web Locks 下载时序尚未做浏览器验证。扩展诊断 `pyright agentcore plugins` 仍报告既有插件错误，不属于 CI 门禁，未扩大到无关模块修复。
+- 剩余风险：多 worker/多实例部署时进程内 session/限速/nonce/票据/锁不共享（revision key 可显式配置）；MCP/Provider revision 未配置专用 key 时进程随机 fallback；Windows 兼容为模拟验证；真实跨标签页 Web Locks 下载时序尚未做浏览器验证。扩展诊断 `pyright agentcore plugins` 仍报告既有插件错误，不属于 CI 门禁，未扩大到无关模块修复。
 
 ### 9.7 推送前兼容性修复
 

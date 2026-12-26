@@ -1,11 +1,19 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { AppRoutes } from "./App";
+import { appRoutes } from "./App";
 import { AuthProvider } from "../features/auth/AuthProvider";
 import { ToastProvider } from "../components/Toast";
 import { SESSION_KEY } from "../lib/session";
+
+vi.mock("../features/overview/OverviewPage", () => ({
+  OverviewPage: () => <h1>运行总览</h1>,
+}));
+
+vi.mock("../features/logs/LogsPage", () => ({
+  LogsPage: () => <h1>日志</h1>,
+}));
 
 vi.mock("../features/memory/MemoryPage", () => ({
   MemoryPage: () => <h1>记忆</h1>,
@@ -22,6 +30,7 @@ vi.mock("../features/settings/queries", () => ({
 }));
 
 beforeEach(() => {
+  document.title = "YunBot 控制台 · Beta";
   settingsQuery.mockReset();
   settingsQuery.mockReturnValue({
     data: {
@@ -40,17 +49,17 @@ beforeEach(() => {
 function renderApp(path = "/") {
   sessionStorage.setItem(SESSION_KEY, "session-value");
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
+  const router = createMemoryRouter(appRoutes, { initialEntries: [path] });
+  render(
     <QueryClientProvider client={client}>
       <ToastProvider>
-        <MemoryRouter basename="/" initialEntries={[path]}>
-          <AuthProvider>
-            <AppRoutes />
-          </AuthProvider>
-        </MemoryRouter>
+        <AuthProvider>
+          <RouterProvider router={router} />
+        </AuthProvider>
       </ToastProvider>
     </QueryClientProvider>,
   );
+  return { router };
 }
 
 describe("beta navigation", () => {
@@ -72,6 +81,23 @@ describe("beta navigation", () => {
       "aria-expanded",
       "false",
     );
+  });
+
+  it("renders the placeholder for unknown paths inside the shell", () => {
+    renderApp("/unknown/path");
+    expect(screen.getByText("当前路径没有对应的 beta 页面")).toBeInTheDocument();
+    expect(screen.getByRole("navigation", { name: "主导航" })).toBeInTheDocument();
+  });
+
+  it("updates the document title and moves focus on route changes", () => {
+    renderApp("/overview");
+    expect(document.title).toBe("工作台 · YunBot 控制台");
+    expect(document.getElementById("main-content")).not.toHaveFocus();
+
+    fireEvent.click(screen.getByRole("link", { name: "日志" }));
+    expect(document.title).toBe("日志 · YunBot 控制台");
+    expect(screen.getByRole("heading", { name: "日志" })).toBeInTheDocument();
+    expect(document.getElementById("main-content")).toHaveFocus();
   });
 
   it("promotes setting groups to top-level collapsible menus", () => {
@@ -102,6 +128,23 @@ describe("beta navigation", () => {
       "false",
     );
     expect(screen.queryByRole("link", { name: "消息与交互" })).not.toBeInTheDocument();
+  });
+
+  it("keeps an expanded settings group open when the search query changes", async () => {
+    const { router } = renderApp("/settings?q=first");
+    fireEvent.click(screen.getByRole("button", { name: "对话与内容" }));
+    expect(screen.getByRole("button", { name: "对话与内容" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+
+    await act(async () => {
+      await router.navigate("/settings?q=second");
+    });
+    expect(screen.getByRole("button", { name: "对话与内容" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
   });
 
   it("auto-expands the active setting group for direct cluster links", () => {
@@ -144,17 +187,28 @@ describe("beta navigation", () => {
       "/agent-web/",
     );
   });
+
+  it("exposes the beta badge as a focusable tooltip trigger", () => {
+    renderApp("/overview");
+    const badge = screen.getByRole("button", { name: "新版 beta" });
+    fireEvent.focus(badge);
+    expect(badge).toHaveAttribute("aria-describedby");
+    expect(screen.getByRole("tooltip")).toHaveTextContent(
+      "新版 beta 与旧版并行，不自动替换旧入口。",
+    );
+  });
 });
 
 function renderAppWithoutSession() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const router = createMemoryRouter(appRoutes, { initialEntries: ["/"] });
   render(
     <QueryClientProvider client={client}>
-      <MemoryRouter basename="/" initialEntries={["/"]}>
+      <ToastProvider>
         <AuthProvider>
-          <AppRoutes />
+          <RouterProvider router={router} />
         </AuthProvider>
-      </MemoryRouter>
+      </ToastProvider>
     </QueryClientProvider>,
   );
 }

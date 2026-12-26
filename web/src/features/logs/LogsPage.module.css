@@ -403,3 +403,11 @@
     padding: 0.65rem 0.7rem;
   }
 }
+
+@media (max-width: 900px), (hover: none) and (pointer: coarse) {
+  .field select,
+  .input,
+  .pinLabel {
+    min-height: 44px;
+  }
+}

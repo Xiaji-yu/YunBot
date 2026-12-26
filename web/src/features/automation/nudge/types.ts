@@ -78,6 +78,8 @@ export interface NudgeListData {
   available: boolean;
   revision: string;
   config: NudgeConfig;
+  file_config?: NudgeConfig;
+  env_overrides?: string[];
   targets: NudgeTargetStatus[];
   hotspot: NudgeHotspot;
   events: NudgeEvent[];
@@ -92,6 +94,7 @@ export interface NudgeSavePreview {
   hot_topics: boolean;
   memory_events: boolean;
   max_chars: number;
+  env_overrides?: string[];
 }
 
 export interface NudgeSavePreviewResponse {

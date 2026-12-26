@@ -236,6 +236,12 @@ export function McpPage() {
   function saveEditor(input: McpMutationInput) {
     if (!editor) return;
     const snapshot = editor.server;
+    const transportChanged = Boolean(
+      snapshot && input.server && snapshot.transport !== input.server.transport,
+    );
+    const switchWarning = transportChanged
+      ? " 切换传输类型会清理旧传输类型专属配置与凭据（旧凭据将被删除），确认前请核对归一化预览。"
+      : "";
     void runAction({
       ...input,
       expected_exists: snapshot !== null,
@@ -246,7 +252,7 @@ export function McpPage() {
       summary: snapshot ? "即将更新这条 MCP Server 配置。" : "即将新增一条 MCP Server 配置。",
       confirmLabel: "确认保存",
       tone: "primary",
-      warning: "保存前会备份 mcp-servers.json 并写入审计；保存后不会热切换运行连接，必须重启。",
+      warning: `保存前会备份 mcp-servers.json 并写入审计；保存后不会热切换运行连接，必须重启。${switchWarning}`,
     });
   }
 
@@ -279,6 +285,10 @@ export function McpPage() {
 
   function testServer(server: McpServer) {
     if (busy) return;
+    if (!server.enabled) {
+      toast("该 MCP Server 已停用；请先启用并重启后再测试连接。", "error");
+      return;
+    }
     if (server.transport === "stdio") {
       setStdioConsent(server);
       return;
@@ -313,8 +323,8 @@ export function McpPage() {
     });
   }
 
-  if (settings.isPending) return <LoadingPanel label="正在读取 MCP 配置…" />;
-  if (settings.isError) {
+  if (settings.isPending && !settings.data) return <LoadingPanel label="正在读取 MCP 配置…" />;
+  if (settings.isError && !settings.data) {
     return (
       <ErrorPanel
         title="MCP 配置读取失败"
@@ -348,6 +358,11 @@ export function McpPage() {
         }
       />
 
+      {settings.isError && settings.data ? (
+        <Alert tone="warning" title="自动刷新失败">
+          当前显示上次成功读取的数据；{apiErrorMessage(settings.error)}
+        </Alert>
+      ) : null}
       {!data.write_enabled ? (
         <Alert tone="warning" title="写面当前关闭">
           MCP 配置可以查看，但保存、删除、启停与测试需要先启用 web 写面。
@@ -419,6 +434,9 @@ export function McpPage() {
                       <code>{server.id}</code>
                     </div>
                     <p className={styles.target}>{target || "未设置目标"}</p>
+                    {!server.enabled ? (
+                      <p className={styles.target}>已停用：请先启用并重启后再测试连接。</p>
+                    ) : null}
                     <dl className={styles.facts}>
                       <div><dt>传输</dt><dd>{server.transport}</dd></div>
                       <div><dt>配置</dt><dd>{server.enabled ? "启用" : "停用"}</dd></div>
@@ -454,8 +472,9 @@ export function McpPage() {
                       type="button"
                       variant="ghost"
                       aria-label={`测试 ${server.name}`}
+                      title={!server.enabled ? "请先启用该 Server 并重启后再测试连接" : undefined}
                       onClick={() => testServer(server)}
-                      disabled={!data.write_enabled || Boolean(busy)}
+                      disabled={!data.write_enabled || Boolean(busy) || !server.enabled}
                     >
                       测试
                     </Button>
@@ -497,9 +516,9 @@ export function McpPage() {
             ? `打开时状态：配置 ${editor.server.enabled ? "启用" : "停用"} · 运行 ${editor.runtime?.connected ? "已连接" : editor.server.enabled ? "未连接" : "已停用"}`
             : "打开时状态：尚未保存"}
           stale={editorStale}
-          busy={busy === "save" || busy === "confirm"}
+          busy={busy === "save" || busy === "confirm" || confirmation !== null}
           error={error}
-          onClose={() => { if (busy !== "save" && busy !== "confirm") setEditor(null); }}
+          onClose={() => { if (busy !== "save" && busy !== "confirm" && confirmation === null) setEditor(null); }}
           onReload={reloadEditor}
           onSave={saveEditor}
         />

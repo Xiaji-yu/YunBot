@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import math
 import os
 import shutil
 import stat
@@ -191,14 +192,12 @@ def _guard_key(key: str, s: str) -> None:
     if key in _PATH_KEYS:
         guard_path(s)
     if key == "AGENT_2FA_SECRET_FILE":
-        # H4（REVIEW-858afcc..909e19e）：2FA secret 是专用数据文件，不能指向
-        # dotenv / YAML 配置。损坏 secret 的再生路径会原子替换目标文件。
+        # H4（REVIEW-858afcc..909e19e）+ M05：2FA secret 只能使用专用文件。
+        # 仅靠扩展名黑名单会放过任意 .json（如 llm-providers.json）；损坏
+        # secret 的再生路径会原子替换目标文件，因此这里固定要求专用文件名，
+        # 不接受其它 JSON 配置/状态文件。
         target = Path(s)
-        if (
-            target.name.lower() == ".env"
-            or target.name.lower().startswith(".env.")
-            or target.suffix.lower() in {".yaml", ".yml", ".db", ".sqlite", ".sqlite3"}
-        ):
+        if target.name.lower() != "2fa-secret.json":
             raise ValueValidationError("guard_2fa_secret_dedicated_file_required")
     if key in _CIDR_KEYS:
         for item in (x.strip() for x in s.split(",")):
@@ -230,9 +229,14 @@ def _guard_key(key: str, s: str) -> None:
             raise ValueValidationError("guard_feishu_id_invalid")
     if key == "AGENT_PERMISSION_LEVEL" and s.lower() not in _PERMISSION_LEVELS:
         raise ValueValidationError("guard_permission_level")
-    if key == "AGENT_WEB_TOKEN" and len(s) < _WEB_TOKEN_MIN_LEN:
-        # 太短的 token 等于没有鉴权；而写错/写空会让整个 /agent-web 不挂载
-        raise ValueValidationError("guard_token_too_short")
+    if key == "AGENT_WEB_TOKEN":
+        if len(s) < _WEB_TOKEN_MIN_LEN:
+            # 太短的 token 等于没有鉴权；而写错/写空会让整个 /agent-web 不挂载
+            raise ValueValidationError("guard_token_too_short")
+        if not s.isascii() or any(c.isspace() or not c.isprintable() for c in s):
+            # M06：非 ASCII token 在 mount_web 会直接拒绝挂载（自锁）；空白/
+            # 控制字符也会破坏 Bearer 头与比较语义。
+            raise ValueValidationError("guard_token_invalid_chars")
 
 
 def validate_value(
@@ -304,6 +308,9 @@ def validate_value(
             normalized = float(s)
         except ValueError:
             raise ValueValidationError("float_expect_number") from None
+        if not math.isfinite(normalized):
+            # L02：nan/inf 能写进 .env 并热生效（比较/预算/阈值全部失真）
+            raise ValueValidationError("float_not_finite")
         if spec.min_value is not None and normalized < spec.min_value:
             raise ValueValidationError("float_below_min")
         if spec.max_value is not None and normalized > spec.max_value:
@@ -507,7 +514,13 @@ def _copy2_0600(src: Path, dst: Path) -> None:
         0o600,
     )
     try:
-        os.fchmod(fd, 0o600)
+        fchmod = getattr(os, "fchmod", None)
+        if fchmod is not None:
+            try:
+                fchmod(fd, 0o600)
+            except OSError:
+                # 某些平台/文件系统不支持 fchmod；关闭后仍有 os.chmod 兜底。
+                pass
     finally:
         os.close(fd)
     shutil.copy2(src, dst)
@@ -546,7 +559,11 @@ def atomic_write(path: Path, text: str) -> None:
     except FileNotFoundError:
         mode = 0o600
     tmp = path.with_name(path.name + ".tmp.write")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    fd = os.open(
+        tmp,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
         f.flush()
@@ -627,12 +644,28 @@ def _sync_llm_active(file_text: str) -> None:
     get_shared_llm_client().set_active(parse_model_spec(file_text, allow_key=False))
 
 
+def redact_model_spec(value: object) -> str:
+    """``LLM_MODEL`` 的 ``模型[@端点]`` 展示口径：端点属于 URL 类，不回显。
+
+    L03：LLM_MODEL 允许携带 ``@base_url``，旧实现把整串放进 GET/preview/
+    写确认与 recent_events；这里只保留模型名并把端点替换为 ``***``。
+    """
+    s = str(value if value is not None else "")
+    if "@" in s:
+        model, _sep, _endpoint = s.rpartition("@")
+        return f"{model}@***"
+    return s
+
+
 def masked(value: object, secret: bool = False) -> str:
-    """审计用掩码口径：``secret=True``（凭据类键）一律 ``***``——secret 键的
-    值不得以任何形态（含 ``sk-`` 之外的形态）进响应/确认框/审计；非 secret 键
-    超长截断（REVIEW-1b16fa7..9c2d3c1 H2：旧口径只认 ``sk-`` 前缀，
+    """审计用掩码口径：``secret=True``（凭据类键）非空一律 ``***``——secret 键
+    的值不得以任何形态（含 ``sk-`` 之外的形态）进响应/确认框/审计；空 secret
+    返回空串（专用「未设置」语义，M03），不再伪装成已设置的 ``***``。非 secret
+    键超长截断（REVIEW-1b16fa7..9c2d3c1 H2：旧口径只认 ``sk-`` 前缀，
     bocha/tavily/任意 URL 原样漏出）。"""
     if secret:
+        if value is None or value == "":
+            return ""
         return "***"
     s = str(value if value is not None else "")
     if s.startswith("sk-"):

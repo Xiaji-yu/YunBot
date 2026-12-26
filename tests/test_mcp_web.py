@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import stat
 import sys
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -801,3 +802,339 @@ if __name__ == "__main__":
     assert response.status_code == 200, response.text
     assert response.json()["ok"] is True
     assert "tools=1" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    "header", ["X-Auth", "X-Access-Key", "X-Key", "X-Signature", "X-Amz-Signature"]
+)
+def test_mcp_endpoint_change_requires_all_old_nonempty_headers(monkeypatch, header):
+    probes = _fake_probe(monkeypatch)
+    app = _mount(monkeypatch, write=True)
+    client = _client(app)
+    url = f"{web.PREFIX}/api/settings/mcp/servers"
+    _save_confirmed(
+        client,
+        {
+            "action": "save",
+            "server": {
+                "id": "blog",
+                "transport": "http",
+                "url": "https://example.com/mcp",
+                "headers": {header: "old-header-value"},
+            },
+        },
+    )
+    changed = {"id": "blog", "transport": "http", "url": "https://other.example/mcp"}
+    for action in ("save", "test"):
+        rejected = client.post(
+            url, json=_with_expected(client, {"action": action, "server": changed})
+        )
+        assert rejected.status_code == 409
+        assert rejected.json()["detail"] == (
+            "mcp_credentials_required_for_endpoint_change"
+        )
+    # 只换其中一个旧 header、漏掉其余也不允许
+    saved = _save_confirmed(
+        client,
+        {
+            "action": "save",
+            "server": {
+                **changed,
+                "headers": {header.lower(): "new-header-value"},
+            },
+        },
+    )[1]
+    assert saved["servers"][0]["header_names"] == [header.lower()]
+    assert load_config().by_id("blog").headers == {header.lower(): "new-header-value"}
+    assert probes == []
+
+
+def test_mcp_endpoint_alias_save_and_guard_compat(monkeypatch):
+    _fake_probe(monkeypatch)
+    app = _mount(monkeypatch, write=True)
+    client = _client(app)
+    url = f"{web.PREFIX}/api/settings/mcp/servers"
+    _save_confirmed(
+        client,
+        {
+            "action": "save",
+            "server": {
+                "id": "legacy",
+                "transport": "http",
+                "endpoint": "https://example.com/mcp",
+                "token": "old-token",
+            },
+        },
+    )
+    loaded = load_config().by_id("legacy")
+    assert loaded.url == "https://example.com/mcp"
+    rejected = client.post(
+        url,
+        json=_with_expected(
+            client,
+            {
+                "action": "save",
+                "server": {
+                    "id": "legacy",
+                    "transport": "http",
+                    "endpoint": "https://other.example/mcp",
+                },
+            },
+        ),
+    )
+    assert rejected.status_code == 409
+    saved = _save_confirmed(
+        client,
+        {
+            "action": "save",
+            "server": {
+                "id": "legacy",
+                "transport": "http",
+                "endpoint": "https://other.example/mcp",
+                "token": "new-token",
+            },
+        },
+    )[1]
+    assert saved["servers"][0]["endpoint"] == "https://other.example/mcp"
+    assert load_config().by_id("legacy").url == "https://other.example/mcp"
+
+
+def test_mcp_test_probe_uses_isolated_drafts_and_releases_lock(monkeypatch):
+    from agentcore.mcp import drafts
+
+    roots = []
+    original_init = drafts.DraftStore.__init__
+
+    def spy_init(self, root="data/state/mcp-drafts", **kwargs):
+        roots.append(str(root))
+        original_init(self, root, **kwargs)
+
+    monkeypatch.setattr(drafts.DraftStore, "__init__", spy_init)
+
+    class TrackingLock:
+        def __init__(self):
+            self.depth = 0
+
+        async def __aenter__(self):
+            self.depth += 1
+            return self
+
+        async def __aexit__(self, *_args):
+            self.depth -= 1
+
+    lock = TrackingLock()
+    monkeypatch.setattr(web, "_write_lock", lock)
+    probes = _fake_probe(monkeypatch)
+    probe_lock_depth = []
+    probe_timeouts = []
+
+    async def fake_wait_ready(self, timeout):
+        probe_lock_depth.append(lock.depth)
+        probe_timeouts.append(timeout)
+        return None
+
+    monkeypatch.setattr(_FakeProbe, "wait_ready", fake_wait_ready)
+    app = _mount(monkeypatch, write=True)
+    client = _client(app)
+    url = f"{web.PREFIX}/api/settings/mcp/servers"
+    _save_confirmed(
+        client,
+        {
+            "action": "save",
+            "server": {
+                "id": "a",
+                "transport": "http",
+                "url": "https://a.example/mcp",
+                "connect_timeout": 120,
+            },
+        },
+    )
+    payload = _with_expected(client, {"action": "test", "id": "a"})
+    first = client.post(url, json=payload)
+    confirmed = client.post(
+        url,
+        json={
+            **payload,
+            "confirm_token": first.json()["confirm_token"],
+            "confirm_nonce": first.json()["confirm_nonce"],
+        },
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    assert len(probes) == 1
+    assert roots and all("mcp-probe-" in root for root in roots)
+    assert all(not Path(root).exists() for root in roots)
+    assert probe_lock_depth == [0]
+    assert probe_timeouts and probe_timeouts[0] <= 15
+
+
+def test_mcp_test_probes_disabled_server_with_enabled_copy_without_persisting(
+    monkeypatch,
+):
+    probes = _fake_probe(monkeypatch)
+    app = _mount(monkeypatch, write=True)
+    client = _client(app)
+    url = f"{web.PREFIX}/api/settings/mcp/servers"
+    _save_confirmed(
+        client,
+        {
+            "action": "save",
+            "server": {
+                "id": "a",
+                "transport": "http",
+                "url": "https://a.example/mcp",
+                "enabled": False,
+            },
+        },
+    )
+    payload = _with_expected(client, {"action": "test", "id": "a"})
+    first = client.post(url, json=payload)
+    confirmed = client.post(
+        url,
+        json={
+            **payload,
+            "confirm_token": first.json()["confirm_token"],
+            "confirm_nonce": first.json()["confirm_nonce"],
+        },
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["ok"] is True
+    assert confirmed.json()["status"]["enabled"] is False
+    assert len(probes) == 1 and probes[0].config.enabled is True
+    saved = load_config().by_id("a")
+    assert saved is not None and saved.enabled is False
+
+
+def test_mcp_transport_switch_normalizes_preview_response_and_disk(monkeypatch):
+    _fake_probe(monkeypatch)
+    app = _mount(monkeypatch, write=True)
+    client = _client(app)
+    url = f"{web.PREFIX}/api/settings/mcp/servers"
+    _save_confirmed(
+        client,
+        {
+            "action": "save",
+            "server": {
+                "id": "blog",
+                "transport": "http",
+                "url": "https://example.com/mcp",
+                "token": "old-token",
+                "headers": {"Authorization": "Bearer old"},
+            },
+        },
+    )
+    payload = _with_expected(
+        client,
+        {
+            "action": "save",
+            "server": {
+                "id": "blog",
+                "transport": "stdio",
+                "command": "python",
+                "args": ["--flag", "", " two words ", "line1\nline2"],
+                "env": {"LEGACY_SECRET": "value"},
+            },
+        },
+    )
+    first = client.post(url, json=payload)
+    assert first.status_code == 200 and first.json()["need_confirm"] is True
+    preview = first.json()["preview"]
+    assert preview["transport"] == "stdio"
+    assert preview["token_set"] is False and preview["header_names"] == []
+    assert (
+        preview["command"] == "python" and preview["args"] == payload["server"]["args"]
+    )
+    saved = client.post(
+        url,
+        json={
+            **payload,
+            "confirm_token": first.json()["confirm_token"],
+            "confirm_nonce": first.json()["confirm_nonce"],
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    server_view = saved.json()["servers"][0]
+    assert server_view["token_set"] is False and server_view["header_names"] == []
+    disk = load_config().by_id("blog")
+    assert disk.transport == "stdio" and disk.url == "" and disk.token == ""
+    assert disk.headers == {} and disk.args == tuple(payload["server"]["args"])
+
+    back = _save_confirmed(
+        client,
+        {
+            "action": "save",
+            "server": {
+                "id": "blog",
+                "transport": "http",
+                "url": "https://new.example/mcp",
+                "token": "new-token",
+            },
+            "clear_env": True,
+        },
+    )
+    preview2, saved2 = back
+    assert preview2["preview"]["transport"] == "http"
+    assert preview2["preview"]["command"] == "" and preview2["preview"]["args"] == []
+    assert preview2["preview"]["env_names"] == []
+    view2 = saved2["servers"][0]
+    assert view2["command"] == "" and view2["args"] == [] and view2["env_names"] == []
+    disk2 = load_config().by_id("blog")
+    assert disk2.transport == "http" and disk2.url == "https://new.example/mcp"
+    assert disk2.command == "" and disk2.args == () and disk2.env == {}
+
+
+def test_mcp_http_legacy_env_shown_and_guarded_on_endpoint_change(
+    monkeypatch, tmp_path
+):
+    path = tmp_path / "mcp-servers.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "servers": [
+                    {
+                        "id": "legacy",
+                        "transport": "http",
+                        "url": "https://old.example/mcp",
+                        "env": {"LEGACY_SECRET": "old-env"},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    app = _mount(monkeypatch, write=True)
+    client = _client(app)
+    settings_resp = client.get(f"{web.PREFIX}/api/settings")
+    server = settings_resp.json()["mcp"]["servers"][0]
+    assert server["env_names"] == ["LEGACY_SECRET"]
+
+    url = f"{web.PREFIX}/api/settings/mcp/servers"
+    changed = {
+        "id": "legacy",
+        "transport": "http",
+        "url": "https://new.example/mcp",
+    }
+    rejected = client.post(
+        url, json=_with_expected(client, {"action": "save", "server": changed})
+    )
+    assert rejected.status_code == 409
+    preview, saved = _save_confirmed(
+        client,
+        {"action": "save", "server": changed, "clear_env": True},
+    )
+    assert preview["preview"]["env_names"] == []
+    assert saved["servers"][0]["env_names"] == []
+    assert load_config().by_id("legacy").env == {}
+
+
+@pytest.mark.parametrize("body", [[], None, "string", 42])
+def test_mcp_route_rejects_non_object_json_with_422(monkeypatch, body):
+    app = _mount(monkeypatch, write=True)
+    client = _client(app)
+    response = client.post(
+        f"{web.PREFIX}/api/settings/mcp/servers",
+        content=json.dumps(body),
+        headers={"content-type": "application/json"},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"] == "not_an_object"

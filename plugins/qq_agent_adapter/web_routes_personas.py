@@ -35,6 +35,17 @@ from plugins.qq_agent_adapter.web_personas import (
 def mount(app, _auth, ctx) -> None:
     """人格写面：保存 / 删除 / 群人格绑定。"""
 
+    def _backup_persona_file(name: str, source: Path) -> Path | None:
+        """覆盖/删除前把实际存在的目标文件复制到唯一名 0600 备份。"""
+        if not source.is_file():
+            return None
+        bdir = Path(os.getenv("AGENT_WEB_BACKUP_DIR", "data/backups")) / "personas"
+        bdir.mkdir(parents=True, exist_ok=True)
+        backup = persona_backup_path(bdir, name)
+        atomic_copy_0600(source, backup)
+        prune_persona_backups(bdir, name)
+        return backup
+
     # ---- 人格导入/编辑/删除：两段确认（HMAC 绑定最终 md 文本）----
     # 确认码绑定的 file_text 由 manager.render_persona_md 生成——与
     # save 共用同一渲染函数，拿到码也改不了别的名字/别的正文。
@@ -63,6 +74,8 @@ def mount(app, _auth, ctx) -> None:
         except ValueError as e:
             raise HTTPException(status_code=422, detail=str(e)) from e
         pm.refresh()
+        if pm.conflict_for(name):
+            raise HTTPException(status_code=409, detail="persona_name_conflict")
         existing = pm.get(name)
         base_text = persona_state_text(pm, name)
         confirm_key = f"persona:save:{name}"
@@ -115,29 +128,22 @@ def mount(app, _auth, ctx) -> None:
             raise HTTPException(status_code=409, detail="stale_revision")
         backup = None
         async with ctx._write_lock:  # 单进程写者串行化（备份 + 落盘一体）
+            pm.refresh()
+            if pm.conflict_for(name):
+                raise HTTPException(status_code=409, detail="persona_name_conflict")
             if persona_state_text(pm, name) != base_text:
                 raise HTTPException(status_code=409, detail="stale_revision")
             existing = pm.get(name)
             try:
-                if existing is not None:
-                    # 改前备份：覆盖是唯一会丢旧内容的动作（写面纪律）。
-                    # 落点是 web 备份根（AGENT_WEB_BACKUP_DIR，测试注入
-                    # tmp）下的 personas/ 子目录——不能用 backup_dir()
-                    # 的 .parent：env 覆盖时父目录会撞上 PERSONAS_DIR
-                    # （e2e 实测抓到：.bak 落进了人格目录本身）
-                    bdir = (
-                        Path(os.getenv("AGENT_WEB_BACKUP_DIR", "data/backups"))
-                        / "personas"
-                    )
-                    bdir.mkdir(parents=True, exist_ok=True)
-                    # 上轮遗留 M1 三重不一致一并修：① write_bytes 落
-                    # 0644（人格正文非凭据但同样不该全局可读）→ O_NOFOLLOW
-                    # 0600 一步到位；② 秒级同名，同秒两次保存后者覆前者
-                    # → 唯一名（时间戳 + 单调计数）；③ 无滚动 → 每人格
-                    # 保留最近 _PERSONA_BAK_KEEP 份。
-                    backup = persona_backup_path(bdir, name)
-                    atomic_copy_0600(Path(existing.file), backup)
-                    prune_persona_backups(bdir, name)
+                # M44/M07：备份基于目标物理文件实际存在（错名文件用
+                # Persona.file；损坏/非 UTF-8 同名文件 existing=None 也要
+                # 先备份再覆盖）。落点是 web 备份根下 personas/，唯一名 0600。
+                target_path = (
+                    Path(existing.file)
+                    if existing is not None and existing.file
+                    else pm.dir / f"{name}.md"
+                )
+                backup = _backup_persona_file(name, target_path)
                 pm.save(name, description, body, default)
             except ValueError as e:
                 raise HTTPException(status_code=422, detail=str(e)) from e
@@ -150,7 +156,7 @@ def mount(app, _auth, ctx) -> None:
             key=confirm_key,
             new=json.dumps(preview, ensure_ascii=False)[:200],
             mode="persona-save",
-            source_ip=request.client.host if request.client else "",
+            source_ip=ctx._login_client_ip(request),
             confirm_nonce=nonce,
             backup=backup.name if backup else None,
         )
@@ -169,6 +175,8 @@ def mount(app, _auth, ctx) -> None:
             payload = await request.json()
         except Exception as e:
             raise HTTPException(status_code=422, detail="invalid json") from e
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="not_an_object")
         pm = ctx._persona_manager()
         if pm is None:
             raise HTTPException(
@@ -233,13 +241,23 @@ def mount(app, _auth, ctx) -> None:
         ctx._confirm_bases.pop(nonce, None)
         if observed_base != base_text:
             raise HTTPException(status_code=409, detail="stale_revision")
+        backup = None
         async with ctx._write_lock:
+            pm.refresh()
             if persona_state_text(pm, name) != base_text:
                 raise HTTPException(status_code=409, detail="stale_revision")
             current_default = pm.default()
             if current_default is not None and current_default.name == target.name:
                 raise HTTPException(status_code=409, detail="persona_default")
             try:
+                # M07：删除不可撤销，写锁内先给实际目标文件做唯一名 0600 备份。
+                target_now = pm.get(name)
+                target_path = (
+                    Path(target_now.file)
+                    if target_now is not None and target_now.file
+                    else pm.dir / f"{name}.md"
+                )
+                backup = _backup_persona_file(name, target_path)
                 ok = pm.delete(name)
             except ValueError as e:
                 raise HTTPException(status_code=422, detail=str(e)) from e
@@ -254,10 +272,18 @@ def mount(app, _auth, ctx) -> None:
             key=confirm_key,
             new=name,
             mode="persona-delete",
-            source_ip=request.client.host if request.client else "",
+            source_ip=ctx._login_client_ip(request),
             confirm_nonce=nonce,
+            backup=backup.name if backup else None,
         )
-        return JSONResponse({"ok": True, "action": "delete", "name": name})
+        return JSONResponse(
+            {
+                "ok": True,
+                "action": "delete",
+                "name": name,
+                "backup": backup.name if backup else None,
+            }
+        )
 
     @app.post(f"{ctx.PREFIX}/api/personas/group", dependencies=[Depends(_auth)])
     async def _persona_group(request: Request) -> JSONResponse:
@@ -348,14 +374,36 @@ def mount(app, _auth, ctx) -> None:
         async with ctx._write_lock:
             if await _base_snapshot() != base_text:
                 raise HTTPException(status_code=409, detail="stale_revision")
+            try:
+                expected_group = json.loads(base_text).get("group_persona")
+            except (TypeError, ValueError):
+                expected_group = None
             if action == "save":
-                await mem.set_group_persona(group_id, preview["persona"])
+                # L25：最后快照检查与写入之间仍可能被其他进程/通道修改，
+                # 用 store CAS 原子拒绝并发覆盖（旧式 store 无 CAS 时回落）。
+                set_cas = getattr(mem, "set_group_persona_cas", None)
+                if set_cas is not None:
+                    ok = await set_cas(group_id, preview["persona"], expected_group)
+                else:
+                    ok = await mem.get_group_persona(group_id) == expected_group
+                    if ok:
+                        await mem.set_group_persona(group_id, preview["persona"])
+                if not ok:
+                    raise HTTPException(status_code=409, detail="stale_revision")
             else:
-                existed = await mem.clear_group_persona(group_id)
+                existed = False
+                if expected_group is not None:
+                    clear_cas = getattr(mem, "clear_group_persona_cas", None)
+                    if clear_cas is not None:
+                        existed = await clear_cas(group_id, expected_group)
+                    elif await mem.get_group_persona(group_id) == expected_group:
+                        existed = await mem.clear_group_persona(group_id)
                 if not existed:
-                    raise HTTPException(
-                        status_code=404, detail="group_persona_not_found"
-                    )
+                    if await mem.get_group_persona(group_id) is None:
+                        raise HTTPException(
+                            status_code=404, detail="group_persona_not_found"
+                        )
+                    raise HTTPException(status_code=409, detail="stale_revision")
         from agentcore.diagnostics import record as _record
 
         _record(
@@ -363,7 +411,7 @@ def mount(app, _auth, ctx) -> None:
             key=confirm_key,
             new=json.dumps(preview, ensure_ascii=False)[:200],
             mode="persona-group",
-            source_ip=request.client.host if request.client else "",
+            source_ip=ctx._login_client_ip(request),
             confirm_nonce=nonce,
         )
         return JSONResponse({"ok": True, "action": action, **preview})

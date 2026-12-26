@@ -100,6 +100,7 @@ function DetailFields({ detail }: { detail: MemoryItemResponse }) {
   const metaFields = [
     ["title", "标题"],
     ["source", "来源"],
+    ["source_id", "来源编号"],
     ["scope", "范围"],
     ["created_at", "创建时间"],
     ["user_label", "用户标记"],
@@ -274,6 +275,19 @@ export function MemoryPage() {
       ].some((value) => value.toLocaleLowerCase("zh-CN").includes(needle));
     });
   }, [clusterFilter, kindPoints, nebula.data?.clusters, search]);
+
+  const timelineOrdinals = useMemo(() => {
+    const counts = new Map<string, number>();
+    const ordinals = new Map<string, number>();
+    for (const point of points) {
+      if (point[3] !== 4) continue;
+      const cluster = pointClusterKey(point);
+      const ordinal = (counts.get(cluster) ?? 0) + 1;
+      counts.set(cluster, ordinal);
+      ordinals.set(pointKey(point), ordinal);
+    }
+    return ordinals;
+  }, [points]);
 
   const visiblePoints = filteredPoints.slice(0, visibleCount);
   const canLoadMore = visibleCount < filteredPoints.length;
@@ -457,21 +471,29 @@ export function MemoryPage() {
               {visiblePoints.map((point) => {
                 const meta = TIER_META[point[3]];
                 const id = pointId(point);
+                const label = clusterLabel(data.clusters, point[3], point[4]);
+                const ordinal = timelineOrdinals.get(pointKey(point));
+                const accessibleName = ordinal
+                  ? `查看${meta.label} ${label} 第 ${ordinal} 点`
+                  : `查看${meta.label} ${id}`;
                 return (
                   <li key={pointKey(point)}>
                     <button
                       type="button"
                       className={styles.pointButton}
-                      aria-label={`查看${meta.label} ${id}`}
+                      aria-label={accessibleName}
                       onClick={() => setSelected(point)}
                     >
                       <span className={styles.tierCode}>{meta.code}</span>
                       <span className={styles.pointCopy}>
                         <span className={styles.pointTitle}>
-                          {clusterLabel(data.clusters, point[3], point[4])}
+                          {label}
                         </span>
                         <span className={styles.pointMeta}>
-                          {meta.label} · <span className="mono">{id}</span>
+                          {meta.label} ·{" "}
+                          <span className="mono">
+                            {ordinal ? `${id} · 第 ${ordinal} 点` : id}
+                          </span>
                         </span>
                       </span>
                       <span className={styles.arrow} aria-hidden="true">→</span>

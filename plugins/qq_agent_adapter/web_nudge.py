@@ -85,9 +85,22 @@ def _nudge_config_payload(cfg) -> dict:
     return {key: getattr(cfg, key) for key in _NUDGE_CONFIG_KEYS}
 
 
+def load_nudge_views(path, seed=None):
+    """返回 (file_cfg, effective_cfg)：文件层不含 env 覆盖，effective 再叠加 env。
+
+    Web 保存必须以文件层为基线，否则在 AGENT_NUDGE_ENABLED / AGENT_NUDGE_TICK
+    覆盖期间保存任意字段都会把 env 值写回文件（M24）。
+    """
+    from agentcore.scheduler.nudge import load_nudge_config
+
+    file_cfg = load_nudge_config(path, config=seed, env={})
+    effective_cfg = load_nudge_config(path, config=seed)
+    return file_cfg, effective_cfg
+
+
 async def build_nudge() -> dict:
     """主动联系页数据：配置 + 每目标状态 + 热点候选池 + 待问事件。"""
-    from agentcore.scheduler.nudge import load_nudge_config
+    from agentcore.scheduler import nudge as nudge_mod
     from agentcore.scheduler.nudge_config import config_revision
 
     svc = _nudge_service()
@@ -95,12 +108,22 @@ async def build_nudge() -> dict:
         seed = _boot_config()
     except Exception:
         seed = None
-    cfg = load_nudge_config(config=seed)
+    # L10：读取路径与写入共用 _nudge_config_path 校验，避免 GET 读取 data 外文件。
+    path = _nudge_config_path(nudge_mod.DEFAULT_CONFIG_FILE)
+    file_cfg, cfg = load_nudge_views(path, seed)
+    file_payload = _nudge_config_payload(file_cfg)
+    effective_payload = _nudge_config_payload(cfg)
     rows = await svc.status() if svc is not None else []
     events = await svc.events_all() if svc is not None else []
     return {
         "available": svc is not None,
-        "config": _nudge_config_payload(cfg),
+        "config": effective_payload,
+        "file_config": file_payload,
+        "env_overrides": [
+            key
+            for key in _NUDGE_CONFIG_KEYS
+            if effective_payload.get(key) != file_payload.get(key)
+        ],
         "revision": config_revision(cfg),
         "targets": rows,
         "hotspot": svc.hotspot_status() if svc is not None else {},

@@ -391,10 +391,16 @@ class TestCronAPI:
         assert "DETAIL-SECRET" not in json.dumps(detail, ensure_ascii=False)
 
     def test_once_timezone_owner_revision_roundtrip_on_edit(self, monkeypatch):
+        from zoneinfo import ZoneInfo
+
         from agentcore import tz
 
         c = self._client(monkeypatch)
-        once_at_ms = int((tz.now() + dt.timedelta(days=1)).timestamp() * 1000)
+        zone = ZoneInfo("America/New_York")
+        day = (tz.now().astimezone(zone) + dt.timedelta(days=1)).date()
+        once_at_ms = int(
+            dt.datetime.combine(day, dt.time(9, 0), tzinfo=zone).timestamp() * 1000
+        )
         payload = self._payload(
             freq="custom",
             cron="0 9 * * *",
@@ -427,6 +433,31 @@ class TestCronAPI:
         assert after["owner"] == "10000"
         assert after["message"] == "自定义一次性正文"
         assert after["revision"] == detail["revision"]
+
+        # H3：改 cron 时前端省略旧 once_at_ms，后端按新表达式重算
+        rescheduled = {
+            **detail,
+            "cron": "0 10 * * *",
+            "freq": "custom",
+        }
+        rescheduled.pop("once_at_ms", None)
+        _, edited = self._save(c, rescheduled)
+        after2 = c.get(f"{web.PREFIX}/api/cron/detail/agent_turn/{jid}").json()
+        assert after2["once_at_ms"] != once_at_ms
+        assert after2["once_at_ms"] > 0
+
+        # 旧客户端带着旧 once_at_ms 改 cron：必须 422，不能沿用旧时间
+        mismatch = c.post(
+            f"{web.PREFIX}/api/cron/preview",
+            json={
+                **after2,
+                "freq": "custom",
+                "cron": "0 10 * * *",
+                "once_at_ms": once_at_ms,
+            },
+        )
+        assert mismatch.status_code == 422, mismatch.text
+        assert "once_at_ms" in mismatch.json()["detail"]
 
     def test_detail_missing_items_and_bad_kind(self, monkeypatch):
         from types import SimpleNamespace
@@ -587,6 +618,67 @@ class TestCronAPI:
         assert rejected.status_code == 422
         assert "脱敏占位符" in rejected.json()["detail"]
         assert len(store.schedules) == before
+
+    @pytest.mark.parametrize("action", ["toggle", "delete", "run"])
+    def test_preview_action_rejects_stale_supplied_revision(self, monkeypatch, action):
+        c = self._client(monkeypatch)
+        _, saved = self._save(c, self._payload())
+        jid = saved.json()["id"]
+        body = {
+            "action": action,
+            "kind": "agent_turn",
+            "id": jid,
+            "revision": "stale-rev",
+        }
+        if action == "toggle":
+            body["enabled"] = False
+        r = c.post(f"{web.PREFIX}/api/cron/preview", json=body)
+        assert r.status_code == 409, r.text
+        assert r.json()["detail"] == "stale_revision"
+
+    def test_list_and_preview_return_effective_timezone(self, monkeypatch):
+        from agentcore import tz
+
+        c = self._client(monkeypatch)
+        listed = c.get(f"{web.PREFIX}/api/cron").json()
+        assert listed["default_tz"] == str(tz.zoneinfo())
+
+        payload = self._payload(freq="custom", cron="0 9 * * *", tz="America/New_York")
+        pv = c.post(f"{web.PREFIX}/api/cron/preview", json=payload)
+        assert pv.status_code == 200, pv.text
+        assert pv.json()["preview"]["tz"] == "America/New_York"
+        _, saved = self._save(c, payload)
+        jid = saved.json()["id"]
+        rev = c.get(f"{web.PREFIX}/api/cron").json()["jobs"][0]["revision"]
+        action_pv = c.post(
+            f"{web.PREFIX}/api/cron/preview",
+            json={
+                "action": "toggle",
+                "kind": "agent_turn",
+                "id": jid,
+                "enabled": False,
+                "revision": rev,
+            },
+        )
+        assert action_pv.status_code == 200, action_pv.text
+        assert action_pv.json()["preview"]["tz"] == "America/New_York"
+
+    def test_cron_write_audit_includes_source_ip_and_nonce(self, monkeypatch):
+        from agentcore.diagnostics import clear as diag_clear
+        from agentcore.diagnostics import recent
+
+        c = self._client(monkeypatch)
+        diag_clear()
+        try:
+            _, saved = self._save(c, self._payload())
+        finally:
+            events = recent()
+        saved_events = [e for e in events if e.get("kind") == "cron_web_saved"]
+        assert saved_events, events
+        ev = saved_events[-1]
+        assert ev.get("source_ip") == "10.1.2.3"
+        assert ev.get("confirm_nonce")
+        assert ev.get("id") == saved.json()["id"]
 
 
 async def _schedule_add(store) -> str:

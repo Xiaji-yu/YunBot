@@ -61,12 +61,14 @@ export interface UsagePoint {
   embedding_requests: number;
 }
 
+export type UsageHistory = Omit<UsageTotal, "date"> & { date?: string };
+
 export interface OverviewBudget {
   today: UsageTotal;
   cost_today: number;
   daily_tokens: number;
   enforce: boolean;
-  history: UsageTotal | null;
+  history: UsageHistory | null;
   series: UsagePoint[];
 }
 
@@ -108,7 +110,7 @@ export type RecentEvent = {
 
 export interface KnowledgeBaseSummary {
   stats: Record<string, unknown>;
-  describe: string;
+  describe: Record<string, unknown> | string | null;
 }
 
 export interface OverviewPayload {
@@ -192,9 +194,10 @@ export interface LlmProvider {
   endpoint_host: string;
   model: string;
   enabled: boolean;
-  temperature: number;
-  max_tokens: number;
+  temperature: number | null;
+  max_tokens: number | null;
   key_set: boolean;
+  revision: string;
 }
 
 export interface SearchProvider {
@@ -205,6 +208,7 @@ export interface SearchProvider {
   endpoint_host: string;
   enabled: boolean;
   key_set: boolean;
+  revision: string;
 }
 
 export interface ModelConfigPayload {
@@ -244,9 +248,14 @@ export interface SettingsPayload {
   generated_at: number;
   errors: string[];
   write_enabled: boolean;
-  env_write: { writable: boolean; reason?: string | null };
-  settings: SettingsCollection;
-  config: SettingsCollection;
+  env_write: {
+    writable: boolean;
+    reason?: string | null;
+    scope?: "env";
+    path?: string;
+  };
+  settings: SettingsCollection | null;
+  config: SettingsCollection | null;
   clusters: SettingsCluster[] | null;
   llm: LlmSettings | null;
   runtime_flags: Record<string, unknown>;
@@ -267,6 +276,7 @@ export interface SettingPreview {
   current_file: SettingValue;
   current_runtime: SettingValue;
   new_value: SettingValue;
+  clear?: boolean;
   effective: Effective;
 }
 

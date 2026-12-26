@@ -82,6 +82,7 @@ export interface CronListData {
   errors: string[];
   default_owner: string;
   superusers: string[];
+  default_tz?: string;
 }
 
 export interface CronPayload {
@@ -104,6 +105,7 @@ export interface CronPayload {
   once_at_ms?: number | null;
   tz?: string;
   revision?: string;
+  params?: Record<string, unknown>;
 }
 
 export interface CronPreview {
@@ -117,6 +119,7 @@ export interface CronPreview {
   summary: string;
   delete_after_run: boolean;
   revision: string;
+  tz?: string;
 }
 
 export interface CronPreviewResponse {

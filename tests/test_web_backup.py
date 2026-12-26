@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -660,3 +661,226 @@ class TestBackupAPI:
             "a.href = data.download_url",
         ):
             assert marker in web._PAGE, marker
+
+
+class TestBackupHardening:
+    """M51/M52/M53/M55/L12/L13/M08/M09 的 Web 备份回归。"""
+
+    def test_delete_removes_all_sidecar_variants(self, monkeypatch, tmp_path):
+        api = TestBackupAPI()
+        c, d = api._mount_write(monkeypatch, tmp_path)
+        old = "agent-demo-2026-10-22.sql.gz"
+        for suffix in (".sha256", ".schema.json", ".age.schema.json"):
+            (d / f"{old}{suffix}").write_text(
+                hashlib.sha256((d / old).read_bytes()).hexdigest()
+                if suffix == ".sha256"
+                else "{}",
+                encoding="utf-8",
+            )
+        r1 = api._post(c, api.DELETE, {"name": old})
+        r2 = api._post(
+            c,
+            api.DELETE,
+            {
+                "name": old,
+                "confirm_token": r1.json()["confirm_token"],
+                "confirm_nonce": r1.json()["confirm_nonce"],
+            },
+        )
+        assert r2.status_code == 200, r2.text
+        for suffix in ("", ".sha256", ".schema.json", ".age.schema.json"):
+            assert not (d / f"{old}{suffix}").exists(), suffix
+
+    @pytest.mark.skipif(__import__("os").name == "nt", reason="POSIX symlink semantics")
+    def test_backup_symlink_not_listed_verified_or_downloadable(
+        self, monkeypatch, tmp_path
+    ):
+        api = TestBackupAPI()
+        c, d = api._mount_write(monkeypatch, tmp_path)
+        secret = tmp_path / "outside-secret.txt"
+        secret.write_text("SECRET-CONTENT-123", encoding="utf-8")
+        link = d / "agent-demo-2026-10-20.sql.gz"
+        link.symlink_to(secret)
+        status = c.get(api.BACKUP).json()
+        names = [i["name"] for i in status["items"]]
+        assert link.name not in names
+        rv = api._post(c, api.VERIFY, {"name": link.name})
+        assert rv.status_code == 404
+        rd = api._post(c, api.DOWNLOAD, {"name": link.name})
+        assert rd.status_code == 404
+        assert "SECRET-CONTENT-123" not in rv.text + rd.text
+        from agentcore.backup import db_backup
+
+        with pytest.raises(OSError):
+            db_backup.file_identity(link)
+        assert db_backup.verify_backup(link)["ok"] is False
+
+    def test_verify_and_delete_mutex_with_backup_lock(self, monkeypatch, tmp_path):
+        api = TestBackupAPI()
+        c, d = api._mount_write(monkeypatch, tmp_path)
+        from agentcore.backup.db_backup import _backup_lock
+
+        old = "agent-demo-2026-10-22.sql.gz"
+        with _backup_lock(d):
+            rv = api._post(c, api.VERIFY, {"name": old})
+            assert rv.status_code == 409 and rv.json()["detail"] == "backup_running"
+            r1 = api._post(c, api.DELETE, {"name": old})
+            assert r1.status_code == 200
+            r2 = api._post(
+                c,
+                api.DELETE,
+                {
+                    "name": old,
+                    "confirm_token": r1.json()["confirm_token"],
+                    "confirm_nonce": r1.json()["confirm_nonce"],
+                },
+            )
+            assert r2.status_code == 409
+            assert r2.json()["detail"] == "backup_running"
+            assert (d / old).exists()
+
+    def test_verify_blocked_while_job_flag_running(self, monkeypatch, tmp_path):
+        api = TestBackupAPI()
+        c, d = api._mount_write(monkeypatch, tmp_path)
+        web._backup_job["running"] = True
+        try:
+            r = api._post(c, api.VERIFY, {"name": "agent-demo-2026-10-22.sql.gz"})
+            assert r.status_code == 409
+            assert r.json()["detail"] == "backup_running"
+        finally:
+            web._backup_job["running"] = False
+
+    def test_verify_timeout_returns_504(self, monkeypatch, tmp_path):
+        import threading
+
+        api = TestBackupAPI()
+        c, d = api._mount_write(monkeypatch, tmp_path)
+        import agentcore.backup as backup_mod
+
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def slow(_path):
+            started.set()
+            release.wait(timeout=5)
+            finished.set()
+            return {
+                "ok": True,
+                "kind": "pg_dump",
+                "status": "ok",
+                "checksum": "verified",
+            }
+
+        monkeypatch.setattr(backup_mod, "verify_backup", slow)
+        monkeypatch.setenv("AGENT_WEB_VERIFY_TIMEOUT", "0.05")
+        try:
+            r = api._post(c, api.VERIFY, {"name": "agent-demo-2026-10-22.sql.gz"})
+            assert r.status_code == 504
+            assert r.json()["detail"] == "verify_timeout"
+            assert started.wait(timeout=2)
+        finally:
+            release.set()
+            finished.wait(timeout=2)
+
+    def test_identity_changes_on_inplace_same_size_mtime_restore(
+        self, monkeypatch, tmp_path
+    ):
+        api = TestBackupAPI()
+        _c, d = api._mount_write(monkeypatch, tmp_path)
+        path = d / "agent-demo-2026-10-22.sql.gz"
+        before = path.stat()
+        ident_before = web._backup_file_identity(path)
+        data = bytearray(path.read_bytes())
+        data[0] ^= 0xFF
+        with open(path, "r+b") as fh:
+            fh.seek(0)
+            fh.write(data)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        ident_after = web._backup_file_identity(path)
+        assert ident_after != ident_before
+
+    def test_login_whitelist_uses_real_client_ip_only(self, monkeypatch, tmp_path):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        d = tmp_path / "backups"
+        d.mkdir()
+        monkeypatch.setenv("AGENT_BACKUP_DIR", str(d))
+        monkeypatch.setenv("AGENT_WEB_TOKEN", "t0ken")
+        monkeypatch.setenv("AGENT_WEB_ALLOW_CIDRS", "198.51.100.0/24")
+        monkeypatch.setenv("AGENT_WEB_TRUSTED_PROXIES", "10.0.0.0/8")
+        monkeypatch.delenv("AGENT_WEB_WRITE", raising=False)
+        import asyncio
+
+        monkeypatch.setattr(web, "_backup_op_lock", asyncio.Lock())
+        monkeypatch.setattr(web, "_verify_lock", asyncio.Lock())
+        app = FastAPI()
+        assert web.mount_web(app) is True
+        ok = TestClient(
+            app,
+            headers={
+                "Authorization": "Bearer t0ken",
+                "X-Forwarded-For": "198.51.100.7",
+            },
+            client=("10.0.0.2", 5000),
+        ).post(f"{web.PREFIX}/api/login", json={})
+        assert ok.status_code == 200, ok.text
+        denied = TestClient(
+            app,
+            headers={
+                "Authorization": "Bearer t0ken",
+                "X-Forwarded-For": "203.0.113.9",
+            },
+            client=("10.0.0.2", 5000),
+        ).post(f"{web.PREFIX}/api/login", json={})
+        assert denied.status_code == 403
+
+    def test_audit_source_ip_uses_forwarded_client_ip(self, monkeypatch, tmp_path):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        d = tmp_path / "backups"
+        d.mkdir()
+        p = d / "agent-demo-2026-10-22.sql.gz"
+        p.write_bytes(gzip.compress(b"-- fake dump\n"))
+        p.with_name(p.name + ".sha256").write_text(
+            hashlib.sha256(p.read_bytes()).hexdigest(), encoding="utf-8"
+        )
+        monkeypatch.setenv("AGENT_BACKUP_DIR", str(d))
+        monkeypatch.setenv("AGENT_WEB_TOKEN", "t0ken")
+        monkeypatch.setenv("AGENT_WEB_ALLOW_CIDRS", "198.51.100.0/24")
+        monkeypatch.setenv("AGENT_WEB_TRUSTED_PROXIES", "10.0.0.0/8")
+        monkeypatch.delenv("AGENT_WEB_WRITE", raising=False)
+        import asyncio
+
+        monkeypatch.setattr(web, "_backup_op_lock", asyncio.Lock())
+        monkeypatch.setattr(web, "_verify_lock", asyncio.Lock())
+        web._backup_job.update(
+            running=False, started_at=0.0, last=None, last_error=None
+        )
+        app = FastAPI()
+        assert web.mount_web(app) is True
+        raw = TestClient(
+            app,
+            headers={
+                "Authorization": "Bearer t0ken",
+                "X-Forwarded-For": "198.51.100.7",
+            },
+            client=("10.0.0.2", 5000),
+        )
+        login = raw.post(f"{web.PREFIX}/api/login", json={})
+        assert login.status_code == 200
+        session = login.json()["session"]
+        c = TestClient(
+            app,
+            headers={
+                "Authorization": f"Bearer {session}",
+                "X-Forwarded-For": "198.51.100.7",
+            },
+            client=("10.0.0.2", 5000),
+        )
+        r = c.post(f"{web.PREFIX}/api/backup/verify", json={"name": p.name})
+        assert r.status_code == 200, r.text
+        events = [e for e in web._recent_events(50) if e.get("kind") == "backup_verify"]
+        assert events and events[0].get("source_ip") == "198.51.100.7"

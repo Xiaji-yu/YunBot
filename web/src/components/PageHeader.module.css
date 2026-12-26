@@ -1,36 +1,14 @@
 .header {
-  position: relative;
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 16px;
-  border-bottom: 1px solid var(--ink);
-  padding-bottom: 12px;
-}
-
-.header::after {
-  position: absolute;
-  bottom: -1px;
-  left: 0;
-  width: min(180px, 36%);
-  height: 2px;
-  transform-origin: left center;
-  background: var(--accent);
-  content: "";
-  animation: header-line 0.42s var(--ease) both;
-}
-
-@keyframes header-line {
-  from {
-    transform: scaleX(0);
-  }
-  to {
-    transform: scaleX(1);
-  }
 }
 
 .copy {
   min-width: 0;
+  flex: 1 1 320px;
 }
 
 .copy h1 {
@@ -48,12 +26,16 @@
 
 .actions {
   display: flex;
-  flex: 0 0 auto;
+  max-width: 100%;
   flex-wrap: wrap;
   gap: 8px;
 }
 
 @media (max-width: 720px) {
+  .copy {
+    flex: none;
+  }
+
   .header {
     align-items: stretch;
     flex-direction: column;

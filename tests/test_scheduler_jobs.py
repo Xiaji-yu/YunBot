@@ -766,12 +766,8 @@ class TestAgentTurn:
         assert engine2.contexts[0]["trusted_channel"] is True
 
     @pytest.mark.asyncio
-    async def test_m9_concurrent_run_jobs_are_serialized(self, tmp_path):
-        """M9：手动试跑（/cron run）与 tick 并发进入 run_job 必须串行。
-
-        旧实现无锁：试跑 create_task 与 60s tick 的竞争窗口内同一 job 双跑，
-        同一天两次投递（nudge 有现成同款锁未复用）。
-        """
+    async def test_m9_concurrent_run_jobs_are_deduped(self, tmp_path):
+        """H2：手动试跑与 tick 并发进入 run_job 必须去重（而不是排队长跑两轮）。"""
         import asyncio
 
         p = self._write_job(tmp_path)
@@ -788,10 +784,54 @@ class TestAgentTurn:
             _SlowEngine(), _FakeSink(), group_allowed=lambda g: True, jobs_path=p
         )
         jobs, _ = jobs_mod.load(p)
-        await asyncio.gather(runner.run_job(jobs[0]), runner.run_job(jobs[0]))
-        assert events == ["in", "out", "in", "out"], (
-            "并发 run_job 必须串行，否则同 job 双投递"
+        results = await asyncio.gather(runner.run_job(jobs[0]), runner.run_job(jobs[0]))
+        assert events == ["in", "out"], "并发 run_job 必须去重，否则同 job 双投递"
+        assert sorted(results) == ["ok", "skipped"]
+        assert not runner.is_running("j1")
+
+    @pytest.mark.asyncio
+    async def test_tick_skips_job_claimed_by_manual_run(self, tmp_path):
+        """H2：Web/QQ 已登记 claim 后，tick 不能再用旧快照抢跑同一 job。"""
+        import asyncio
+
+        p = self._write_job(tmp_path)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls = 0
+
+        class _BlockingEngine:
+            async def run(self, context, message):
+                nonlocal calls
+                calls += 1
+                started.set()
+                await release.wait()
+                return "x"
+
+        runner = AgentTurnRunner(
+            _BlockingEngine(), _FakeSink(), group_allowed=lambda g: True, jobs_path=p
         )
+        jobs, _ = jobs_mod.load(p)
+        token = "web-run-token"
+        assert runner.try_claim("j1", token)
+        task = asyncio.create_task(runner.run_job(jobs[0], run_id=token))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        await runner.tick()
+        assert calls == 1, "tick 不得与已登记试跑并发执行同一 job"
+        release.set()
+        assert await task == "ok"
+        assert not runner.is_running("j1")
+
+    @pytest.mark.asyncio
+    async def test_tick_reloads_and_skips_deleted_or_advanced_job(self, tmp_path):
+        """H2：tick 持锁后重读配置，已删除或 next_run 被推进的旧快照跳过。"""
+        p = self._write_job(tmp_path)
+        runner = AgentTurnRunner(
+            _FakeEngine(), _FakeSink(), group_allowed=lambda g: True, jobs_path=p
+        )
+        jobs, _ = jobs_mod.load(p)
+        jobs_mod.set_next_run("j1", jobs_mod._now_ms() + 3600_000, p)
+        assert await runner.run_job(jobs[0], from_tick=True) == "skipped"
+        assert await runner.run_job(jobs[0]) == "ok"
 
     @pytest.mark.asyncio
     async def test_l3_crash_mid_run_does_not_rerun(self, tmp_path):
@@ -2327,3 +2367,194 @@ class TestMultiTarget:
         assert loaded[0].enabled is False
         assert loaded[0].last_status == "partial"
         assert len(sink.sent) == 2
+
+
+class TestSchedulerAuditFixes:
+    def test_delete_after_run_dirty_string_false_is_false(self):
+        jobs, errors = jobs_mod.parse_jobs({"jobs": [_job_raw(deleteAfterRun="false")]})
+        assert not errors and jobs[0].delete_after_run is False
+
+    def test_invalid_iana_timezone_rejected_on_parse(self):
+        jobs, errors = jobs_mod.parse_jobs(
+            {
+                "jobs": [
+                    _job_raw(
+                        schedule={
+                            "kind": "cron",
+                            "expr": "0 9 * * *",
+                            "tz": "Not/AZone",
+                        }
+                    )
+                ]
+            }
+        )
+        assert jobs == [] and errors and "IANA" in errors[0]
+
+    def test_cron_service_rejects_invalid_timezone(self, tmp_path):
+        from agentcore.scheduler.cron_service import apply_update
+
+        p = _write_jobs(tmp_path)
+        with pytest.raises(jobs_mod.JobsError, match="IANA"):
+            apply_update("j1", {"tz": "Not/AZone"}, jobs_path=p)
+
+    def test_huge_once_at_ms_rejected_on_parse(self):
+        jobs, errors = jobs_mod.parse_jobs(
+            {"jobs": [_job_raw(deleteAfterRun=True, onceAtMs=10**20)]}
+        )
+        assert jobs == [] and errors and "onceAtMs" in errors[0]
+
+    def test_revision_changes_after_delete_recreate_same_millisecond(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(jobs_mod, "_now_ms", lambda: 1_700_000_000_000)
+        p = tmp_path / "jobs.json"
+        jobs, _ = jobs_mod.parse_jobs({"jobs": [_job_raw()]})
+        jobs_mod.save(jobs, p)
+        old_rev = jobs_mod.load(p)[0][0].revision()
+        jobs_mod.save([], p)
+        jobs2, _ = jobs_mod.parse_jobs({"jobs": [_job_raw()]})
+        jobs_mod.save(jobs2, p)
+        new_rev = jobs_mod.load(p)[0][0].revision()
+        assert new_rev != old_rev, "同毫秒重建必须获得不同的不可预测 revision"
+
+    @pytest.mark.asyncio
+    async def test_tick_skips_job_disabled_while_another_job_blocked(self, tmp_path):
+        import time
+
+        raw_a = _job_raw(id="a", name="A")
+        raw_b = _job_raw(
+            id="b",
+            name="B",
+            payload={
+                "kind": "agent_turn",
+                "message": "B",
+                "channel": "onebot",
+                "to": "private:20000",
+            },
+        )
+        p = tmp_path / "jobs.json"
+        jobs, errors = jobs_mod.parse_jobs({"jobs": [raw_a, raw_b]})
+        assert not errors
+        jobs_mod.save(jobs, p)
+        now_ms = int(time.time() * 1000)
+        jobs_mod.set_next_run("a", now_ms - 1000, p)
+        jobs_mod.set_next_run("b", now_ms - 1000, p)
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class _BlockingEngine:
+            def __init__(self):
+                self.calls = []
+
+            async def run(self, context, message):
+                self.calls.append(message)
+                if message == "跑一轮报告":
+                    started.set()
+                    await release.wait()
+                return "正文"
+
+        class _Sink:
+            def __init__(self):
+                self.sent = []
+
+            async def send_once(self, target, message, *, ref=""):
+                self.sent.append(target)
+                return "sent"
+
+        engine = _BlockingEngine()
+        sink = _Sink()
+        runner = AgentTurnRunner(
+            engine, sink, group_allowed=lambda g: True, jobs_path=p
+        )
+        task = asyncio.create_task(runner.tick())
+        await asyncio.wait_for(started.wait(), timeout=1)
+        # A 执行期间停用 B
+        a_loaded, _ = jobs_mod.load(p)
+        for job in a_loaded:
+            if job.id == "b":
+                job.enabled = False
+        jobs_mod.save(a_loaded, p)
+        release.set()
+        await task
+        assert sink.sent == ["group:123456789"], "阻塞期间停用的 B 不得执行/投递"
+
+    @pytest.mark.asyncio
+    async def test_tick_send_recheck_skips_job_disabled_during_engine(self, tmp_path):
+        import time
+
+        p = _write_jobs(tmp_path)
+        now_ms = int(time.time() * 1000)
+        jobs_mod.set_next_run("j1", now_ms - 1000, p)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class _BlockingEngine:
+            async def run(self, context, message):
+                started.set()
+                await release.wait()
+                return "正文"
+
+        class _Sink:
+            def __init__(self):
+                self.sent = []
+
+            async def send_once(self, target, message, *, ref=""):
+                self.sent.append(target)
+                return "sent"
+
+        sink = _Sink()
+        runner = AgentTurnRunner(
+            _BlockingEngine(), sink, group_allowed=lambda g: True, jobs_path=p
+        )
+        task = asyncio.create_task(runner.tick())
+        await asyncio.wait_for(started.wait(), timeout=1)
+        loaded, _ = jobs_mod.load(p)
+        loaded[0].enabled = False
+        jobs_mod.save(loaded, p)
+        release.set()
+        await task
+        assert sink.sent == [], "执行期间被停用的任务发送前必须丢弃结果"
+
+    @pytest.mark.asyncio
+    async def test_once_failure_retry_beyond_five_minute_grace_still_runs(
+        self, tmp_path
+    ):
+        import time
+
+        p = _write_jobs(
+            tmp_path,
+            deleteAfterRun=True,
+            payload={
+                "kind": "agent_turn",
+                "message": "只跑一次",
+                "channel": "onebot",
+                "to": "private:123456789",
+            },
+        )
+        # 第一次失败后重试排到 now+600s（超过旧 5 分钟宽限）；模拟已到重试时刻。
+        runner = AgentTurnRunner(
+            _FakeEngine(), _FakeSink(outcome="failed"), jobs_path=p, retry_delay=600
+        )
+        jobs, _ = jobs_mod.load(p)
+        assert await runner.run_job(jobs[0]) == "failed"
+        now_ms = int(time.time() * 1000)
+        # once_at 设为 6 分钟前，next_run 为当前（失败重试已到期）
+        jobs_mod.update_state(
+            "j1",
+            status="failed",
+            next_run_ms=now_ms - 1000,
+            last_run={"status": "failed", "targets": {}},
+            path=p,
+        )
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        raw["jobs"][0]["onceAtMs"] = now_ms - 6 * 60 * 1000
+        p.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+        sink = _FakeSink()
+        runner2 = AgentTurnRunner(
+            _FakeEngine(), sink, group_allowed=lambda g: True, jobs_path=p
+        )
+        await runner2.tick()
+        assert len(sink.sent) == 1, "失败重试不得被 5 分钟宽限提前停用"
+        after, _ = jobs_mod.load(p)
+        assert after[0].enabled is False, "成功投递后一次性任务仍应停用"

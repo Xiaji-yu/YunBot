@@ -16,6 +16,8 @@ env
 .mimosa
 
 # 测试与工具产物
+web
+node_modules
 .pytest_cache
 .ruff_cache
 .coverage

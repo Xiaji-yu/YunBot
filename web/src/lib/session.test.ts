@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   clearPrefilledToken,
   clearSession,
@@ -9,12 +9,38 @@ import {
   writeSession,
 } from "./session";
 
+afterEach(() => {
+  vi.restoreAllMocks();
+  clearSession();
+});
+
 describe("web session", () => {
   it("stores only the server-issued session token", () => {
     writeSession("session-value");
     expect(readSession()).toBe("session-value");
     clearSession();
     expect(readSession()).toBe("");
+  });
+
+  it("keeps an in-memory fallback when sessionStorage.setItem throws", () => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("quota exceeded", "QuotaExceededError");
+    });
+
+    writeSession("memory-session");
+    expect(sessionStorage.getItem("agent_web_token")).toBeNull();
+    expect(readSession()).toBe("memory-session");
+
+    clearSession();
+    expect(readSession()).toBe("");
+  });
+
+  it("falls back to memory when sessionStorage.getItem throws", () => {
+    writeSession("seeded");
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new DOMException("blocked", "SecurityError");
+    });
+    expect(readSession()).toBe("seeded");
   });
 
   it("consumes the one-time token fragment before it can remain in history", () => {

@@ -423,7 +423,9 @@ def cmd_env(force: bool = False, full: bool = False) -> int:
     # （同文件 :315-320 已为备份记过 L22 的同类教训，主写入不能只补事后 chmod）。
     fd = os.open(ENV_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        os.fchmod(fd, 0o600)
+        fchmod = getattr(os, "fchmod", None)
+        if fchmod is not None:
+            fchmod(fd, 0o600)
     except OSError:
         # Windows 无 POSIX 权限语义（只读位除外）
         _warn(".env 收紧 0600 失败（Windows 无 POSIX 权限语义？）")

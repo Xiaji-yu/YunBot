@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { Alert } from "../../components/Alert";
 import { Button } from "../../components/Button";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { Drawer } from "../../components/Drawer";
 import type { McpMutationInput, McpServer, McpServerInput, McpTransport } from "./types";
+import { useUnsavedChangesGuard } from "../../lib/navigationGuard";
 import styles from "./McpServerEditor.module.css";
 
 interface Draft {
@@ -42,7 +43,7 @@ function initialDraft(server: McpServer | null): Draft {
     headersText: "",
     clearHeaders: false,
     command: server?.command ?? "",
-    argsText: server?.args.join("\n") ?? "",
+    argsText: JSON.stringify(server?.args ?? []),
     envText: "",
     clearEnv: false,
     cwd: server?.cwd ?? "",
@@ -58,6 +59,21 @@ function initialDraft(server: McpServer | null): Draft {
 
 function lines(value: string): string[] {
   return value.split("\n").map((line) => line.trim()).filter(Boolean);
+}
+
+function parseStringArray(value: string, label: string): string[] {
+  const text = value.trim();
+  if (!text) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error(`${label} 必须是 JSON 字符串数组。`);
+  }
+  if (!Array.isArray(parsed) || parsed.some((entry) => typeof entry !== "string")) {
+    throw new Error(`${label} 必须是 JSON 字符串数组。`);
+  }
+  return parsed as string[];
 }
 
 function parseStringMap(value: string, label: string): Record<string, string> | undefined {
@@ -82,14 +98,39 @@ function parseStringMap(value: string, label: string): Record<string, string> | 
   return result;
 }
 
+const SENSITIVE_HEADER_NAMES = new Set([
+  "authorization",
+  "proxy-authorization",
+  "x-api-key",
+  "api-key",
+  "apikey",
+  "cookie",
+  "set-cookie",
+  "x-auth-token",
+  "x-access-token",
+  "x-session-token",
+  "x-secret-key",
+  "x-amz-security-token",
+  "x-amz-signature",
+  "x-goog-api-key",
+  "x-api-token",
+  "x-token",
+  "x-auth",
+  "x-access-key",
+  "x-key",
+  "x-signature",
+  "x-functions-key",
+  "x-csrf-token",
+  "x-xsrf-token",
+  "authentication",
+]);
+
 function sensitiveHeader(name: string): boolean {
-  const normalized = name.toLowerCase().replace(/[^a-z0-9]/g, "");
-  return normalized.endsWith("token") ||
-    normalized.endsWith("secret") ||
-    normalized.endsWith("password") ||
-    normalized.endsWith("apikey") ||
-    normalized.endsWith("authorization") ||
-    normalized.endsWith("cookie");
+  const lowered = name.toLowerCase();
+  const normalized = lowered.replace(/[^a-z0-9]/g, "");
+  return SENSITIVE_HEADER_NAMES.has(lowered) ||
+    ["token", "secret", "password", "passwd", "apikey", "authorization", "cookie", "auth", "key", "signature", "credential"]
+      .some((suffix) => normalized.endsWith(suffix));
 }
 
 function numberInRange(value: string, label: string, min: number, max: number): number {
@@ -142,15 +183,7 @@ export function McpServerEditor({
   const [discardOpen, setDiscardOpen] = useState(false);
   const dirty = JSON.stringify(draft) !== JSON.stringify(initial);
 
-  useEffect(() => {
-    if (!dirty) return;
-    const onBeforeUnload = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-      event.returnValue = "";
-    };
-    window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [dirty]);
+  useUnsavedChangesGuard(dirty);
 
   function update<K extends keyof Draft>(key: K, value: Draft[K]) {
     setDraft((current) => ({ ...current, [key]: value }));
@@ -198,14 +231,30 @@ export function McpServerEditor({
         if (server.token_set && !draft.token.trim() && !draft.clearToken) {
           missingChannels.push("token");
         }
-        const sensitiveHeaders = server.header_names.filter(sensitiveHeader);
-        if (sensitiveHeaders.length > 0 && !draft.clearHeaders) {
+        if (server.header_names.length > 0 && !draft.clearHeaders) {
           const replacements = new Map(
             Object.entries(headers ?? {}).map(([key, value]) => [key.toLowerCase(), value.trim()]),
           );
-          const missingHeaders = sensitiveHeaders.filter((name) => !replacements.get(name.toLowerCase()));
+          const missingHeaders = server.header_names.filter((name) => !replacements.get(name.toLowerCase()));
           if (missingHeaders.length > 0) {
-            missingChannels.push(`敏感 header（${missingHeaders.join("、")}）`);
+            const sensitiveMissing = missingHeaders.filter(sensitiveHeader);
+            const otherMissing = missingHeaders.filter((name) => !sensitiveHeader(name));
+            if (sensitiveMissing.length > 0) {
+              missingChannels.push(`敏感 header（${sensitiveMissing.join("、")}）`);
+            }
+            if (otherMissing.length > 0) {
+              missingChannels.push(`header（${otherMissing.join("、")}）`);
+            }
+          }
+        }
+        if (server.env_names.length > 0 && !draft.clearEnv) {
+          const envReplacements = env ?? {};
+          const missingEnv = server.env_names.filter((name) => {
+            const replacement = envReplacements[name];
+            return typeof replacement !== "string" || !replacement.trim();
+          });
+          if (missingEnv.length > 0) {
+            missingChannels.push(`env（${missingEnv.join("、")}）`);
           }
         }
         if (missingChannels.length > 0) {
@@ -229,7 +278,7 @@ export function McpServerEditor({
       if (draft.transport === "stdio") {
         if (!draft.command.trim()) throw new Error("stdio 传输需要 command。");
         input.command = draft.command.trim();
-        input.args = lines(draft.argsText);
+        input.args = parseStringArray(draft.argsText, "stdio args");
         input.cwd = draft.cwd.trim();
       } else {
         input.url = validateEndpoint(draft.endpoint);
@@ -255,6 +304,7 @@ export function McpServerEditor({
 
   const message = validation || error;
   const httpTransport = draft.transport !== "stdio";
+  const transportChanged = Boolean(server && server.transport !== draft.transport);
 
   return (
     <>
@@ -264,13 +314,18 @@ export function McpServerEditor({
         eyebrow="MCP / SERVER"
         title={server ? `编辑 MCP Server · ${server.name}` : "新增 MCP Server"}
         closeLabel="关闭 MCP Server 编辑器"
+        busy={busy}
         onClose={requestClose}
       >
         <form className={styles.form} onSubmit={submit}>
           <div className={styles.notice}>
             <strong>{server ? `当前凭据状态：token ${server.token_set ? "已设置" : "未设置"}` : "新 Server 尚未保存凭据"}</strong>
             <p>{status}</p>
-            <p>token、headers 与 env 值只写不回显。留空表示保留已存值；清除必须单独勾选。更换端点时，每个已存敏感通道都必须重新填写或显式清除。</p>
+            {transportChanged ? (
+              <p>切换传输类型会清理旧传输类型的专属配置与凭据（旧凭据将被删除）；确认预览会展示落盘后的归一化结果。</p>
+            ) : (
+              <p>token、headers 与 env 值只写不回显。留空表示保留已存值；清除必须单独勾选。更换端点时，所有已存非空 header、token 与 env 都必须重新填写或显式清除。</p>
+            )}
             {server?.header_names.length ? <p>现有 header 名：{server.header_names.join(", ")}</p> : null}
             {server?.env_names.length ? <p>现有 env 名：{server.env_names.join(", ")}</p> : null}
           </div>
@@ -379,6 +434,24 @@ export function McpServerEditor({
                 />
                 <span>清除全部 headers</span>
               </label>
+              <label className={styles.field}>
+                <span>env（JSON）</span>
+                <textarea
+                  value={draft.envText}
+                  onChange={(event) => update("envText", event.target.value)}
+                  rows={4}
+                  placeholder={'旧配置遗留 env：填写替换值或勾选清除；值支持 env:NAME'}
+                  spellCheck={false}
+                />
+              </label>
+              <label className={styles.check}>
+                <input
+                  type="checkbox"
+                  checked={draft.clearEnv}
+                  onChange={(event) => update("clearEnv", event.target.checked)}
+                />
+                <span>清除全部 env</span>
+              </label>
             </fieldset>
           ) : (
             <fieldset className={styles.fieldset} disabled={busy || stale}>
@@ -394,11 +467,12 @@ export function McpServerEditor({
                 />
               </label>
               <label className={styles.field}>
-                <span>stdio args（每行一个）</span>
+                <span>stdio args（JSON 字符串数组）</span>
                 <textarea
                   value={draft.argsText}
                   onChange={(event) => update("argsText", event.target.value)}
                   rows={4}
+                  placeholder={'["--flag", "", "two words"]'}
                   spellCheck={false}
                 />
               </label>

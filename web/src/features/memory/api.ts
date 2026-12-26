@@ -40,12 +40,15 @@ export interface NebulaResponse {
  * fields available to the renderer while modelling the documented ones.
  */
 export interface MemoryItemResponse {
+  kind?: unknown;
+  id?: unknown;
   content?: unknown;
   chunk?: unknown;
   text?: unknown;
   body?: unknown;
   title?: unknown;
   source?: unknown;
+  source_id?: unknown;
   created_at?: unknown;
   user_label?: unknown;
   summary?: unknown;

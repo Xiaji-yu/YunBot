@@ -46,6 +46,7 @@ export const llmProvidersFixture: LlmProvider[] = [
     temperature: 0.7,
     max_tokens: 4096,
     key_set: true,
+    revision: "a".repeat(64),
   },
   {
     id: "fallback",
@@ -58,6 +59,7 @@ export const llmProvidersFixture: LlmProvider[] = [
     temperature: 0.4,
     max_tokens: 2048,
     key_set: false,
+    revision: "b".repeat(64),
   },
 ];
 
@@ -70,6 +72,7 @@ export const searchProvidersFixture: SearchProvider[] = [
     endpoint_host: "search.example.test",
     enabled: true,
     key_set: true,
+    revision: "c".repeat(64),
   },
   {
     id: "search-backup",
@@ -79,6 +82,7 @@ export const searchProvidersFixture: SearchProvider[] = [
     endpoint_host: "search-backup.example.test",
     enabled: false,
     key_set: false,
+    revision: "d".repeat(64),
   },
 ];
 
@@ -186,7 +190,12 @@ export const settingsFixture: SettingsPayload = {
   generated_at: 1_800_000_000,
   errors: [],
   write_enabled: true,
-  env_write: { writable: true, reason: null },
+  env_write: {
+    writable: true,
+    reason: null,
+    scope: "env",
+    path: ".env",
+  },
   settings: {
     total: 4,
     secret_count: 1,
@@ -202,6 +211,8 @@ export const settingsFixture: SettingsPayload = {
   config: {
     total: 1,
     writable: 1,
+    path: "config.yaml",
+    error: null,
     groups: [{ name: "记忆", items: items.filter((item) => item.scope === "yaml") }],
   },
   clusters,
@@ -222,12 +233,38 @@ export const settingsFixture: SettingsPayload = {
       { value: "anthropic", label: "Anthropic" },
     ],
   },
-  runtime_flags: {},
-  tts: {},
-  budget: {},
-  memory_summary: {},
-  rag: {},
-  backup_archive: {},
+  runtime_flags: {
+    effective: "live",
+    vision: false,
+    group_context: true,
+    wake_words: [],
+  },
+  tts: {
+    effective: "boot",
+    enabled: false,
+    voice_probability: 0,
+    provider_ready: false,
+    silk_ready: false,
+    silk_reason: "未安装 SILK 依赖",
+    model: "",
+    voice: "",
+    allowed_group_count: 0,
+    max_chars: 300,
+  },
+  budget: {
+    effective: "live",
+    daily_tokens: 100_000,
+    enforce: false,
+    today: null,
+    cost_today: 0,
+  },
+  memory_summary: { effective: "boot" },
+  rag: { effective: "boot" },
+  backup_archive: {
+    effective: "boot",
+    archive: { dir: "", keep_days: 30 },
+    backup: { dir: "", keep: 7, cron: "", mirror_dir: "" },
+  },
   model_config: {
     effective: "boot",
     embedding: {

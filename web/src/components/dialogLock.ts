@@ -4,17 +4,34 @@ const DialogStackContext = createContext<string | null>(null);
 
 export { DialogStackContext };
 
-const FOCUSABLE =
-  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "area[href]",
+  "button",
+  "input:not([type='hidden'])",
+  "select",
+  "textarea",
+  "summary",
+  "[contenteditable='true']",
+  "[contenteditable='']",
+  "audio[controls]",
+  "video[controls]",
+  "iframe",
+  "object",
+  "embed",
+  "[tabindex]",
+].join(",");
 
 interface DialogEntry {
   id: string;
   parentId: string | null;
+  parent: DialogEntry | undefined;
   layer: HTMLElement;
   baseZIndex: number;
   panel: HTMLElement;
   initialFocus: HTMLElement | null;
   previousFocus: HTMLElement | null;
+  rootOpener: HTMLElement | null;
   onClose: () => void;
 }
 
@@ -25,10 +42,66 @@ function topDialog(): DialogEntry | undefined {
   return dialogs[dialogs.length - 1];
 }
 
+function isInDisabledFieldset(element: HTMLElement): boolean {
+  const fieldset = element.closest("fieldset[disabled]");
+  if (!fieldset) return false;
+  const firstLegend = Array.from(fieldset.children).find(
+    (child) => child.tagName === "LEGEND",
+  );
+  return !(firstLegend && firstLegend.contains(element));
+}
+
+function isReallyDisabled(element: HTMLElement): boolean {
+  if (element.hasAttribute("disabled")) return true;
+  if (element.closest("[inert]")) return true;
+  if (isInDisabledFieldset(element)) return true;
+  try {
+    if (element.matches(":disabled")) return true;
+  } catch {
+    // Some elements such as <summary> do not support :disabled universally.
+  }
+  return false;
+}
+
+function isVisible(element: HTMLElement): boolean {
+  if (!element.isConnected || element.hidden) return false;
+  if (element.getAttribute("tabindex") === "-1") return false;
+  if (element.closest("details:not([open])")) {
+    const summary = element.closest("summary");
+    const details = element.closest("details");
+    if (!summary || summary.parentElement !== details) return false;
+  }
+  const style = window.getComputedStyle(element);
+  if (
+    style.display === "none" ||
+    style.visibility === "hidden" ||
+    style.visibility === "collapse"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isFocusableElement(element: HTMLElement | null): element is HTMLElement {
+  if (!element || !element.isConnected) return false;
+  if (!element.matches(FOCUSABLE_SELECTOR)) return false;
+  if (isReallyDisabled(element)) return false;
+  if (!isVisible(element)) return false;
+  return element.getClientRects().length > 0;
+}
+
+function canReceiveInitialFocus(element: HTMLElement | null): element is HTMLElement {
+  if (!element || !element.isConnected) return false;
+  if (isReallyDisabled(element)) return false;
+  if (element.hidden) return false;
+  const style = window.getComputedStyle(element);
+  if (style.display === "none" || style.visibility === "hidden") return false;
+  return true;
+}
+
 function focusDialog(entry: DialogEntry): void {
   if (
-    entry.initialFocus?.isConnected &&
-    !entry.initialFocus.matches(":disabled") &&
+    canReceiveInitialFocus(entry.initialFocus) &&
     entry.panel.contains(entry.initialFocus)
   ) {
     entry.initialFocus.focus();
@@ -39,6 +112,7 @@ function focusDialog(entry: DialogEntry): void {
 
 function capturePreviousFocus(id: string): HTMLElement | null {
   const activeElement = document.activeElement as HTMLElement | null;
+  if (!activeElement || activeElement === document.body) return null;
   const focusedEntry = [...dialogs]
     .reverse()
     .find((entry) => entry.panel.contains(activeElement));
@@ -65,6 +139,7 @@ function orderDialogs(): void {
   const children = new Map<string | null, DialogEntry[]>();
   for (const entry of dialogs) {
     const parent = entry.parentId ? byId.get(entry.parentId) : undefined;
+    entry.parent = parent;
     const siblings = children.get(parent?.id ?? null) ?? [];
     siblings.push(entry);
     children.set(parent?.id ?? null, siblings);
@@ -96,8 +171,26 @@ function syncDialogLayers(): void {
   });
 }
 
+function onFocusIn(event: FocusEvent): void {
+  const entry = topDialog();
+  if (!entry) return;
+  const target = event.target as HTMLElement | null;
+  if (!target || target === entry.panel || entry.panel.contains(target)) return;
+  // Toast notifications intentionally live outside #root and stay interactive
+  // while a modal drawer is open.
+  if (target.closest("[data-toast-viewport]")) return;
+  const insideDialog = target.closest("[role='dialog']");
+  if (insideDialog && !target.closest("[inert]")) {
+    // A dialog outside the current top layer should not receive focus.
+    if (insideDialog !== entry.panel) focusDialog(entry);
+    return;
+  }
+  focusDialog(entry);
+}
+
 function restoreLock(): void {
   document.removeEventListener("keydown", onKeyDown, true);
+  document.removeEventListener("focusin", onFocusIn, true);
   document.body.style.overflow = previousOverflow;
   document.getElementById("root")?.removeAttribute("inert");
 }
@@ -116,8 +209,8 @@ function onKeyDown(event: KeyboardEvent): void {
   if (event.key !== "Tab") return;
 
   const focusable = Array.from(
-    entry.panel.querySelectorAll<HTMLElement>(FOCUSABLE),
-  ).filter((element) => element.getClientRects().length > 0);
+    entry.panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+  ).filter(isFocusableElement);
   if (focusable.length === 0) {
     event.preventDefault();
     entry.panel.focus();
@@ -137,6 +230,17 @@ function onKeyDown(event: KeyboardEvent): void {
     event.preventDefault();
     first.focus();
   }
+}
+
+function restoreTargets(entry: DialogEntry): HTMLElement[] {
+  const targets: HTMLElement[] = [];
+  let current: DialogEntry | undefined = entry;
+  while (current) {
+    if (current.previousFocus) targets.push(current.previousFocus);
+    current = current.parent;
+  }
+  if (entry.rootOpener) targets.push(entry.rootOpener);
+  return targets;
 }
 
 /**
@@ -163,16 +267,27 @@ export function acquireDialogLock({
     document.body.style.overflow = "hidden";
     document.getElementById("root")?.setAttribute("inert", "");
     document.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("focusin", onFocusIn, true);
   }
+
+  const parent = parentId
+    ? dialogs.find((candidate) => candidate.id === parentId)
+    : undefined;
+  const previousFocus = capturePreviousFocus(id);
+  const rootOpener = parent
+    ? (parent.rootOpener ?? parent.previousFocus)
+    : previousFocus;
 
   const entry: DialogEntry = {
     id,
     parentId,
+    parent,
     layer,
     baseZIndex: Number.parseInt(window.getComputedStyle(layer).zIndex, 10) || 0,
     panel,
     initialFocus,
-    previousFocus: capturePreviousFocus(id),
+    previousFocus,
+    rootOpener,
     onClose,
   };
   dialogs.push(entry);
@@ -203,11 +318,14 @@ export function acquireDialogLock({
     }
 
     const next = topDialog();
-    if (
-      entry.previousFocus?.isConnected &&
-      (!next || next.layer.contains(entry.previousFocus))
-    ) {
-      entry.previousFocus.focus();
+    const targets = restoreTargets(entry);
+    const target = targets.find((candidate) => {
+      if (!candidate.isConnected) return false;
+      if (next) return next.layer.contains(candidate);
+      return true;
+    });
+    if (target) {
+      target.focus();
     } else if (next) {
       focusDialog(next);
     }

@@ -72,7 +72,16 @@ export function kindForTier(tier: MemoryTier): MemoryKind | null {
 }
 
 export function pointKey(point: MemoryPoint) {
-  return JSON.stringify([point[3], point[4], pointId(point)]);
+  // 时间轨道点与所属会话恒星共享 (tier, clusterIndex, id) 之外的标识；
+  // 坐标来自确定性布局，作为稳定键可区分同一会话的多个轨道点。
+  return JSON.stringify([
+    point[3],
+    point[4],
+    pointId(point),
+    point[0],
+    point[1],
+    point[2],
+  ]);
 }
 
 export function clusterKey(tier: number, clusterIndex: number) {
@@ -88,12 +97,21 @@ export function clusterLabel(
   tier: MemoryTier,
   index: number,
 ) {
-  const tierClusters = clusters.filter((cluster) => cluster.tier === tier);
+  // 后端协议的 clusterIndex 始终是 clusters 数组的全局下标。时间轨道点
+  // (tier=4) 共享所属会话簇 (tier=2) 的下标，因此直接按 clusters[index]
+  // 映射，而不是在 tier=4 的簇里再找一次。
   const direct = clusters[index];
-  const cluster = tierClusters.find((item) => {
+  if (direct && (direct.tier === tier || (tier === 4 && direct.tier === 2))) {
+    return direct.label || `${TIER_META[tier].label}聚类 ${index}`;
+  }
+  // 兼容早期仅含局部序号的 payload：回落为同层（时间轨道映射到会话层）序号。
+  const mappedTier = tier === 4 ? 2 : tier;
+  const tierClusters = clusters.filter((cluster) => cluster.tier === mappedTier);
+  const byExplicit = tierClusters.find((item) => {
     const explicit = item["clusterIndex"] ?? item["cluster_index"] ?? item["index"];
     return typeof explicit === "number" && explicit === index;
-  }) ?? (direct?.tier === tier ? direct : tierClusters[index]);
+  });
+  const cluster = byExplicit ?? tierClusters[index];
   return cluster?.label || `${TIER_META[tier].label}聚类 ${index}`;
 }
 

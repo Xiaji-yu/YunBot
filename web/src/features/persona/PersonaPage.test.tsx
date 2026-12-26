@@ -354,6 +354,94 @@ describe("persona page", () => {
     expect(await screen.findByRole("dialog", { name: "确认保存人格" })).toBeInTheDocument();
   });
 
+  it("imports an old markdown persona file and still saves through two-phase confirmation", async () => {
+    mutateAsync
+      .mockResolvedValueOnce(challenge("save", { name: "imported", overwrite: false }))
+      .mockResolvedValueOnce({ ok: true, action: "save", name: "imported", backup: null });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(screen.getByRole("button", { name: "新增人格" }));
+    const editor = screen.getByRole("dialog", { name: "新增人格" });
+    const file = new File(
+      [
+        "---\nname: imported\ndescription: \"导入 \\\"人格\\\"\"\ndefault: true\n---\n\n导入正文\n第二行",
+      ],
+      "legacy.md",
+      { type: "text/markdown" },
+    );
+    await user.upload(within(editor).getByLabelText("从旧版 .md 文件导入"), file);
+    await waitFor(() => {
+      expect(within(editor).getByLabelText(/^名字/)).toHaveValue("imported");
+    });
+    expect(within(editor).getByLabelText(/描述/)).toHaveValue('导入 "人格"');
+    expect(within(editor).getByLabelText(/正文/)).toHaveValue("导入正文\n第二行");
+    expect(within(editor).getByRole("checkbox", { name: "设为默认人格" })).toBeChecked();
+
+    await user.click(within(editor).getByRole("button", { name: "检查并保存" }));
+    expect(mutateAsync).toHaveBeenNthCalledWith(1, {
+      kind: "save",
+      payload: {
+        name: "imported",
+        description: '导入 "人格"',
+        body: "导入正文\n第二行",
+        default: true,
+      },
+    });
+    const confirmation = await screen.findByRole("dialog", { name: "确认保存人格" });
+    await user.click(within(confirmation).getByRole("button", { name: "确认保存" }));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(2));
+  });
+
+  it("shows a clear error when importing a file with invalid frontmatter", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(screen.getByRole("button", { name: "新增人格" }));
+    const editor = screen.getByRole("dialog", { name: "新增人格" });
+    const file = new File(["---\nname: bad name\n---\n正文"], "bad.md", {
+      type: "text/markdown",
+    });
+    await user.upload(within(editor).getByLabelText("从旧版 .md 文件导入"), file);
+    expect(await within(editor).findByText(/名字只能使用字母、数字、_ 和 -/)).toBeInTheDocument();
+    expect(within(editor).getByLabelText(/^名字/)).toHaveValue("");
+  });
+
+  it("disables editor fields and the drawer while a preview/save request is pending", async () => {
+    let resolveChallenge: ((value: ReturnType<typeof challenge>) => void) | undefined;
+    mutateAsync.mockReturnValueOnce(new Promise((resolve) => { resolveChallenge = resolve; }));
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(screen.getByRole("button", { name: "新增人格" }));
+    const editor = screen.getByRole("dialog", { name: "新增人格" });
+    await user.type(within(editor).getByLabelText(/^名字/), "tester");
+    await user.type(within(editor).getByLabelText(/正文/), "正文");
+    const save = within(editor).getByRole("button", { name: "检查并保存" });
+    await user.click(save);
+    expect(within(editor).getByRole("button", { name: "关闭人格编辑器" })).toBeDisabled();
+    expect(within(editor).getByLabelText(/^名字/)).toBeDisabled();
+    expect(within(editor).getByLabelText(/正文/)).toBeDisabled();
+    expect(within(editor).getByRole("button", { name: "正在保存…" })).toBeDisabled();
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    resolveChallenge?.(challenge("save", { name: "tester" }));
+    expect(await screen.findByRole("dialog", { name: "确认保存人格" })).toBeInTheDocument();
+  });
+
+  it("keeps the editor and shows a top warning when persona list polling fails", async () => {
+    const user = userEvent.setup();
+    const { rerender } = renderPage();
+    await user.click(within(personaCard("writer")).getByRole("button", { name: "编辑 writer" }));
+    const editor = screen.getByRole("dialog", { name: "编辑人格 · writer" });
+    await user.type(within(editor).getByLabelText(/描述/), " 草稿");
+
+    mocks.personas.mockReturnValue(
+      personasResult(personaListFixture(), { isError: true, error: new Error("offline") }),
+    );
+    rerender(<Page />);
+    expect(screen.getByRole("dialog", { name: "编辑人格 · writer" })).toBeInTheDocument();
+    expect(screen.getByText("自动刷新失败，当前显示上次成功读取的数据")).toBeInTheDocument();
+    expect(within(editor).getByLabelText(/描述/)).toHaveValue("写作与编辑人格 草稿");
+  });
+
   it("shows read-only partial and empty states without hiding healthy sections", () => {
     mocks.personas.mockReturnValue(personasResult(personaListFixture({
       personas: [],

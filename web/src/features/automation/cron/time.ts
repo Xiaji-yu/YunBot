@@ -1,4 +1,7 @@
-export const CRON_DEFAULT_TIME_ZONE = "Asia/Shanghai";
+// 后端通过 /api/cron 的 default_tz 与任务/预览的 tz 返回时区；这里仅作
+// API 缺失时的浏览器本地回退，不再硬编码 Asia/Shanghai 参与校验（M32）。
+export const CRON_DEFAULT_TIME_ZONE =
+  Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 
 function resolveTimeZone(timeZone?: string | null): string {
   if (!timeZone) return CRON_DEFAULT_TIME_ZONE;
@@ -30,7 +33,7 @@ function dateParts(ms: number, timeZone?: string | null) {
 
 export function cronTimeZoneLabel(timeZone?: string | null): string {
   const resolved = resolveTimeZone(timeZone);
-  return timeZone ? resolved : `${resolved}（API 未返回）`;
+  return timeZone ? resolved : `${resolved}（API 未返回，使用本地时区）`;
 }
 
 export function formatCronTimestamp(ms?: number | null, timeZone?: string | null): string {

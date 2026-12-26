@@ -247,6 +247,7 @@ FAIL 不得归档。该脚本机械检查：索引覆盖与链接、产物位置
 |---|---|---|
 | [FIX-web-overhaul-ui-20261226.md](FIX-web-overhaul-ui-20261226.md) | [REVIEW-web-overhaul-ui-20261226.md](REVIEW-web-overhaul-ui-20261226.md) | M1/M2、L1–L3：恢复隐藏配置簇入口、同步文档、分组状态与懒加载；前端 219 passed、E2E 36 passed |
 | [FIX-web-overhaul-20261226.md](FIX-web-overhaul-20261226.md) | [REVIEW-web-overhaul.md](REVIEW-web-overhaul.md) | H1、M1–M6：提醒参数与并发、构建、旧版兼容、改期及 CI 计数 |
+| [FIX-web-overhaul-audit-20261227.md](FIX-web-overhaul-audit-20261227.md) | 本轮综合审核报告（H1–H5、M01–M84、L01–L26，未入库） | 剩余 M/L 逐条修复；前端 34 文件/319 用例 + E2E 34 通过；全量 Python 详见 BACKLOG |
 | [FIX-full-2.0.0.md](FIX-full-2.0.0.md) | [REVIEW-full-2.0.0.md](REVIEW-full-2.0.0.md) | H2/M15/L11 共 28 项全部处置；PG 198 passed（显式 scratch 容器隔离）；2.0.1 最终全量 5728 passed / 86.36%；真实 CI 状态见 GitHub |
 | [FIX-272c802..25cf3de.md](FIX-272c802..25cf3de.md) | [REVIEW-272c802..25cf3de.md](REVIEW-272c802..25cf3de.md) | M1–M3/L1 已处置；完整 pytest 5935 passed / 124 skipped / 1 xfailed；eval 20 PASS / 1 XFAIL |
 | [FIX-tool-permissions-20261225.md](FIX-tool-permissions-20261225.md) | [REVIEW-tool-permissions.md](REVIEW-tool-permissions.md) + [REVIEW-dae2db8..3be94e3.md](REVIEW-dae2db8..3be94e3.md) | M1/M2 由 b2726d3+5024857 修复并回归 304 passed；L1 EOF 空行已修 |

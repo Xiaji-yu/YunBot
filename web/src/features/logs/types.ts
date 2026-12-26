@@ -49,6 +49,9 @@ export interface LogWindowResponse {
   returned?: number;
   reset?: boolean;
   truncated?: boolean;
+  generation?: string;
+  file_identity?: string;
+  identity?: string;
 }
 
 export interface LogQueryParams {
@@ -58,6 +61,7 @@ export interface LogQueryParams {
   level?: string;
   module?: string;
   grep?: string;
+  generation?: string;
 }
 
 export interface LogFeedMeta {
@@ -69,4 +73,5 @@ export interface LogFeedMeta {
   returned?: number;
   reset?: boolean;
   truncated?: boolean;
+  generation?: string;
 }

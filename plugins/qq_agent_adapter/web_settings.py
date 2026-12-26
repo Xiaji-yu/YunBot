@@ -108,8 +108,14 @@ def _env_settings_payload(settings_rev: Callable[[str], str]) -> dict:
         if s.secret:
             item["value"] = None
         else:
-            # provider 模式下 legacy 模型键的值可能内嵌 endpoint，不回显
-            item["value"] = None if item.get("legacy") else raw
+            # provider 模式下 legacy 模型键的值可能内嵌 endpoint，不回显；
+            # LLM_MODEL 的 ``模型[@端点]`` 同样隐藏端点（L03，URL 类不回显）
+            if item.get("legacy"):
+                item["value"] = None
+            elif s.key == "LLM_MODEL" and raw is not None:
+                item["value"] = cw.redact_model_spec(raw)
+            else:
+                item["value"] = raw
         item["is_set"] = bool(raw)
         groups.setdefault(s.group, []).append(item)
     return {

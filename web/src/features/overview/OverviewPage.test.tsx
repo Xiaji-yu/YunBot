@@ -60,6 +60,23 @@ describe("OverviewPage", () => {
     expect(screen.getByRole("progressbar", { name: "今日 Token 限额使用" }))
       .toHaveAttribute("aria-valuenow", "18");
 
+    const history = screen.getByRole("heading", { name: "历史累计" }).closest("div")?.parentElement;
+    expect(history).not.toBeNull();
+    const historyList = screen.getByLabelText("历史累计用量");
+    expect(within(historyList).getByText("180,000")).toBeInTheDocument();
+    expect(within(historyList).getByText("120,000")).toBeInTheDocument();
+    expect(within(historyList).getByText("60,000")).toBeInTheDocument();
+    expect(within(historyList).getByText("20,000")).toBeInTheDocument();
+    expect(within(historyList).getByText("420")).toBeInTheDocument();
+
+    const modelTable = screen.getByRole("table", { name: "今日按模型用量" });
+    expect(within(modelTable).getByText("primary-engine")).toBeInTheDocument();
+    expect(within(modelTable).getByText("12,000")).toBeInTheDocument();
+    expect(within(modelTable).getByText("42")).toBeInTheDocument();
+    const routeTable = screen.getByRole("table", { name: "今日按路由用量" });
+    expect(within(routeTable).getByText("chat")).toBeInTheDocument();
+    expect(within(routeTable).getByText("18,000")).toBeInTheDocument();
+
     expect(screen.getByText("结果不确定，绝不自动重发。请先确认是否送达，再决定是否手动补发。"))
       .toBeInTheDocument();
     expect(screen.getByText("主动投递被预算拦截")).toBeInTheDocument();
@@ -69,7 +86,8 @@ describe("OverviewPage", () => {
     expect(screen.getByRole("heading", { name: "技能" })).toBeInTheDocument();
     expect(screen.getByText("web_search")).toBeInTheDocument();
     expect(screen.getByText("工程助理")).toBeInTheDocument();
-    expect(screen.getByText("知识库已启用，向量检索在线。")).toBeInTheDocument();
+    expect(screen.getByText("Top K")).toBeInTheDocument();
+    expect(screen.getByText("0 4 * * *")).toBeInTheDocument();
     expect(screen.getByText("群上下文")).toBeInTheDocument();
     expect(screen.getByText("Vision")).toBeInTheDocument();
     expect(screen.getByText("llm_fallback")).toBeInTheDocument();
@@ -81,7 +99,7 @@ describe("OverviewPage", () => {
     render(<OverviewPage />);
 
     const usage = screen.getByRole("region", { name: "用量与成本" });
-    const table = within(usage).getByRole("table");
+    const table = within(usage).getByRole("table", { name: "近 7 天每日 Token 与请求数" });
     expect(within(table).getAllByRole("row")).toHaveLength(8);
     expect(within(table).getByText("2026-12-20")).toBeInTheDocument();
     expect(within(table).queryByText("2026-12-19")).not.toBeInTheDocument();
@@ -152,6 +170,25 @@ describe("OverviewPage", () => {
     expect(screen.getByText("pending.budget_blocked: RuntimeError")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "LLM 主备与线路" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "今日 Token" })).toBeInTheDocument();
+  });
+
+  it("handles missing history and empty today breakdown buckets explicitly", () => {
+    mockOverview(createOverviewFixture({
+      budget: {
+        ...createOverviewFixture().budget!,
+        history: null,
+        today: {
+          ...createOverviewFixture().budget!.today,
+          by_model: {},
+          by_route: {},
+        },
+      },
+    }));
+    render(<OverviewPage />);
+
+    expect(screen.getByText("历史累计预算暂不可用")).toBeInTheDocument();
+    expect(screen.getAllByText("今日暂无调用")).toHaveLength(2);
+    expect(screen.queryByRole("table", { name: "今日按模型用量" })).not.toBeInTheDocument();
   });
 
   it("keeps the mobile layout in one semantic flow with named controls", () => {

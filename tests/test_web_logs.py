@@ -1,5 +1,6 @@
 """Web 面板日志视图。公共脚手架见 ``tests/web_support.py``。"""
 
+import os
 import re
 
 import pytest
@@ -162,7 +163,9 @@ class TestLogsView:
             assert r.status_code == 200
             assert "agent.log" in r.headers.get("content-disposition", "")
             assert "hello log" in r.text
+            assert r.headers.get("cache-control") == "no-store"
             events = _recent(5)
+            assert events[0]["source_ip"] == "testclient"
             assert events[0]["kind"] == "logs_downloaded"
             assert events[0]["file"] == "agent.log"
             assert "hello" not in str(events[0])  # 审计不含内容
@@ -218,3 +221,144 @@ class TestLogsView:
         assert re.search(
             r"if \(logInFlight\) return;\s*\n\s*logInFlight = true;", src
         ), "互斥置位必须紧跟在守卫之后"
+
+
+class TestLogsHardening:
+    """M51/M59/M60/L06/L11/L26 回归。"""
+
+    URL = f"{web.PREFIX}/api/logs"
+
+    @pytest.fixture
+    def logdir(self, monkeypatch, tmp_path):
+        d = tmp_path / "logs"
+        d.mkdir()
+        monkeypatch.setenv("AGENT_LOG_DIR", str(d))
+        return d
+
+    def _write(self, logdir, name, text):
+        p = logdir / name
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def _get(self, monkeypatch, query):
+        app = _mount(monkeypatch)
+        return _client(app)[0].get(self.URL + query)
+
+    def test_returned_always_present(self, logdir, monkeypatch):
+        self._write(
+            logdir,
+            "agent.log",
+            "2026-09-28 10:00:00,000 INFO m: line\n",
+        )
+        bad = self._get(monkeypatch, "?file=../../x").json()
+        assert bad["returned"] == 0 and bad["lines"] == [] and bad["errors"]
+        # 末尾半行未换行：不推进游标，但仍必须返回 returned=0
+        d = self._get(monkeypatch, "?file=agent.log").json()
+        p = logdir / "agent.log"
+        with open(p, "a", encoding="utf-8") as fh:
+            fh.write("2026-09-28 10:00:01,000 INFO m: partial")
+        d2 = self._get(monkeypatch, f"?file=agent.log&after={d['end_offset']}").json()
+        assert d2["returned"] == 0
+        assert d2["end_offset"] == d["end_offset"]
+        assert "returned" in d2 and "start_offset" in d2
+
+    def test_incremental_long_line_not_stalled(self, logdir, monkeypatch):
+        p = self._write(
+            logdir,
+            "agent.log",
+            "2026-09-28 10:00:00,000 INFO m: first\n",
+        )
+        d = self._get(monkeypatch, "?file=agent.log").json()
+        line = "2026-09-28 10:00:01,000 INFO m: " + "L" * 5000 + "\n"
+        with open(p, "a", encoding="utf-8") as fh:
+            fh.write(line)
+        d2 = self._get(
+            monkeypatch,
+            f"?file=agent.log&after={d['end_offset']}&bytes=1024",
+        ).json()
+        assert d2["returned"] == 1
+        assert len(d2["lines"][0]["msg"]) >= 5000
+        assert d2["end_offset"] == d["end_offset"] + len(line.encode())
+        assert d2["errors"] == []
+
+    def test_incremental_oversized_line_skipped_and_advances(self, logdir, monkeypatch):
+        from plugins.qq_agent_adapter import web_logs
+
+        monkeypatch.setattr(web_logs, "_LOG_LINE_MAX", 200)
+        p = self._write(logdir, "agent.log", "2026-09-28 10:00:00,000 INFO m: ok\n")
+        d = self._get(monkeypatch, "?file=agent.log").json()
+        huge = "2026-09-28 10:00:01,000 INFO m: " + "X" * 500 + "\n"
+        good = "2026-09-28 10:00:02,000 INFO m: after\n"
+        with open(p, "a", encoding="utf-8") as fh:
+            fh.write(huge + good)
+        d2 = self._get(monkeypatch, f"?file=agent.log&after={d['end_offset']}").json()
+        assert d2["end_offset"] == d["end_offset"] + len(huge.encode())
+        assert d2["returned"] == 0
+        assert d2["truncated"] is True
+        assert "line_truncated" in d2["errors"]
+        d3 = self._get(monkeypatch, f"?file=agent.log&after={d2['end_offset']}").json()
+        assert d3["returned"] == 1 and d3["lines"][0]["msg"] == "after"
+
+    def test_incremental_reset_on_generation_change_when_new_file_larger(
+        self, logdir, monkeypatch
+    ):
+        p = self._write(
+            logdir,
+            "agent.log",
+            "2026-09-28 10:00:00,000 INFO m: old1\n"
+            "2026-09-28 10:00:01,000 INFO m: old2\n",
+        )
+        d = self._get(monkeypatch, "?file=agent.log").json()
+        gen = d["generation"]
+        assert gen and d["file_identity"] == gen
+        # 原地截断重写（同 inode）且新文件更大：必须凭 generation 识别轮转
+        new_text = "".join(
+            f"2026-09-28 11:00:0{i},000 INFO m: new{i}\n" for i in range(6)
+        )
+        assert len(new_text.encode()) > d["end_offset"]
+        p.write_text(new_text, encoding="utf-8")
+        d2 = self._get(
+            monkeypatch,
+            f"?file=agent.log&after={d['end_offset']}&generation={gen}",
+        ).json()
+        assert d2["reset"] is True
+        assert [x["msg"] for x in d2["lines"]] == [f"new{i}" for i in range(6)]
+        assert d2["generation"] != gen
+
+    def test_incremental_non_line_boundary_resets(self, logdir, monkeypatch):
+        self._write(
+            logdir,
+            "agent.log",
+            "2026-09-28 10:00:00,000 INFO m: abcdef\n",
+        )
+        d = self._get(monkeypatch, "?file=agent.log").json()
+        d2 = self._get(
+            monkeypatch, f"?file=agent.log&after={max(1, d['end_offset'] - 2)}"
+        ).json()
+        assert d2["reset"] is True
+
+    def test_tail_start_offset_bytes_crlf_and_invalid_level(self, logdir, monkeypatch):
+        line1 = "2026-09-28 10:00:00,000 INFO m: " + "中文" * 500 + "\r\n"
+        line2 = "2026-09-28 10:00:01,000 INFO m: tail\r\n"
+        self._write(logdir, "agent.log", line1 + line2)
+        d = self._get(monkeypatch, "?file=agent.log&bytes=1200").json()
+        assert d["start_offset"] == len(line1.encode("utf-8"))
+        assert d["lines"][-1]["msg"] == "tail"
+        assert all("\r" not in x["msg"] for x in d["lines"])
+        bad = self._get(monkeypatch, "?file=agent.log&level=BOGUS")
+        assert bad.status_code == 422
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX symlink semantics")
+    def test_symlink_log_rejected_everywhere(self, logdir, monkeypatch, tmp_path):
+        target = tmp_path / "outside-secret.txt"
+        target.write_text("SECRET-LOG-123\n", encoding="utf-8")
+        (logdir / "agent.log").symlink_to(target)
+        app = _mount(monkeypatch)
+        c, _ = _client(app)
+        files = c.get(f"{web.PREFIX}/api/logs/files").json()["files"]
+        assert all(f["name"] != "agent.log" for f in files)
+        d = c.get(self.URL + "?file=agent.log").json()
+        assert d["lines"] == [] and d["errors"] and d["returned"] == 0
+        r = c.get(f"{web.PREFIX}/api/logs/download?file=agent.log")
+        assert r.status_code == 404
+        assert "SECRET-LOG-123" not in r.text

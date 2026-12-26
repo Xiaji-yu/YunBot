@@ -87,7 +87,6 @@ export function createLogWindowFixture(
     size: 182340,
     start_offset: 161956,
     end_offset: 182340,
-    returned: 3,
     reset: false,
     truncated: false,
     ...overrides,

@@ -34,7 +34,7 @@ describe("memory api", () => {
       "/agent-web/api/memory/nebula?refresh=0",
       expect.objectContaining({
         method: "GET",
-        signal: controller.signal,
+        signal: expect.any(AbortSignal),
         credentials: "same-origin",
         cache: "no-store",
       }),

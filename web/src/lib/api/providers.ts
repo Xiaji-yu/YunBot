@@ -14,6 +14,7 @@ export interface LlmProviderInput {
   id?: string;
   ids?: string[];
   provider?: Partial<LlmProvider> & { api_key?: string };
+  expected_rev?: string;
   clear_key?: boolean;
   confirm_token?: string;
   confirm_nonce?: string;
@@ -24,6 +25,7 @@ export interface SearchProviderInput {
   id?: string;
   ids?: string[];
   provider?: Partial<SearchProvider> & { api_key?: string };
+  expected_rev?: string;
   clear_key?: boolean;
   confirm_token?: string;
   confirm_nonce?: string;

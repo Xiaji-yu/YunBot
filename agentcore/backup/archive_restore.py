@@ -49,15 +49,27 @@ async def restore_from_archive(
 
     if dry_run:
         count = 0
+        failed = 0
         sessions: set[tuple[str, str | None]] = set()
         first_id = last_id = None
         for rec in records:
             count += 1
+            if not isinstance(rec, dict):
+                failed += 1
+                logger.warning("archive_restore: skip non-object row")
+                continue
+            raw_id = rec.get("id")
+            try:
+                int(raw_id or 0)
+            except (TypeError, ValueError):
+                failed += 1
+                logger.warning("archive_restore: skip row with bad id %r", raw_id)
+                continue
             sessions.add((str(rec.get("user_id") or "unknown"), rec.get("group_id")))
             if first_id is None:
-                first_id = rec.get("id")
-            last_id = rec.get("id")
-        return {
+                first_id = raw_id
+            last_id = raw_id
+        result = {
             "status": "dry-run",
             "records": count,
             "sessions": len(sessions),
@@ -65,6 +77,9 @@ async def restore_from_archive(
             "first_id": first_id,
             "last_id": last_id,
         }
+        if failed:
+            result["messages_failed"] = failed
+        return result
 
     conn = await asyncpg.connect(db_url)
     stats: dict[str, int] = {
@@ -79,6 +94,19 @@ async def restore_from_archive(
         async with conn.transaction():
             for rec in records:
                 record_count += 1
+                if not isinstance(rec, dict):
+                    # 防御性：即便 iter_records 实现变化/替身产出坏行也不让整次恢复中止
+                    stats["messages_failed"] = stats.get("messages_failed", 0) + 1
+                    logger.warning("archive_restore: skip non-object row")
+                    continue
+                raw_id = rec.get("id")
+                try:
+                    msg_id = int(raw_id or 0)
+                except (TypeError, ValueError):
+                    # JSON 行有 try、id 没有：一行被篡改/损坏此前会让整个回灌中止
+                    stats["messages_failed"] = stats.get("messages_failed", 0) + 1
+                    logger.warning("archive_restore: skip row with bad id %r", raw_id)
+                    continue
                 user_id = str(rec.get("user_id") or "unknown")
                 group_id = rec.get("group_id")
                 key = (user_id, group_id)
@@ -90,14 +118,6 @@ async def restore_from_archive(
                         session_cache.popitem(last=False)
                 else:
                     session_cache.move_to_end(key)
-                raw_id = rec.get("id")
-                try:
-                    msg_id = int(raw_id or 0)
-                except (TypeError, ValueError):
-                    # JSON 行有 try、id 没有：一行被篡改/损坏此前会让整个回灌中止
-                    stats["messages_failed"] = stats.get("messages_failed", 0) + 1
-                    logger.warning("archive_restore: skip row with bad id %r", raw_id)
-                    continue
                 sql = (
                     "INSERT INTO messages(id, session_id, role, content, tool_calls, tool_call_id) "
                     "VALUES($1,$2,$3,$4,$5::jsonb,$6) ON CONFLICT (id) DO NOTHING"
@@ -122,7 +142,8 @@ async def restore_from_archive(
             )
     finally:
         await conn.close()
-    result = {**stats, "status": "ok", "records": record_count}
+    status = "partial" if stats.get("messages_failed") else "ok"
+    result = {**stats, "status": status, "records": record_count}
     logger.info("archive restore: %s", result)
     return result
 

@@ -4,13 +4,10 @@
 }
 
 .tooltip {
-  position: absolute;
-  z-index: 90;
-  left: 50%;
-  bottom: calc(100% + 8px);
+  position: fixed;
+  z-index: 190;
   width: max-content;
   max-width: min(260px, calc(100vw - 32px));
-  transform: translateX(-50%);
   border: 1px solid var(--ink);
   border-radius: var(--radius-sm);
   padding: 6px 9px;
@@ -25,13 +22,23 @@
 
 .tooltip::after {
   position: absolute;
-  top: 100%;
   left: 50%;
   width: 7px;
   height: 7px;
+  background: var(--ink);
+  content: "";
+}
+
+.tooltip[data-placement="top"]::after {
+  top: 100%;
   transform: translate(-50%, -50%) rotate(45deg);
   border-right: 1px solid var(--ink);
   border-bottom: 1px solid var(--ink);
-  background: var(--ink);
-  content: "";
+}
+
+.tooltip[data-placement="bottom"]::after {
+  bottom: 100%;
+  transform: translate(-50%, 50%) rotate(45deg);
+  border-top: 1px solid var(--ink);
+  border-left: 1px solid var(--ink);
 }

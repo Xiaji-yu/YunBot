@@ -8,6 +8,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import styles from "./Toast.module.css";
 
 type ToastTone = "success" | "error" | "info";
@@ -25,30 +26,48 @@ interface ToastContextValue {
 
 const ToastContext = createContext<ToastContextValue | null>(null);
 const MAX_TOASTS = 3;
+const TOAST_DURATIONS: Record<ToastTone, number> = {
+  success: 2000,
+  info: 2000,
+  error: 6000,
+};
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([]);
+  const itemsRef = useRef<ToastItem[]>([]);
   const nextId = useRef(1);
   const timers = useRef(new Map<number, number>());
 
-  const dismiss = useCallback((id: number) => {
+  const clearTimer = useCallback((id: number) => {
     const timer = timers.current.get(id);
     if (timer !== undefined) window.clearTimeout(timer);
     timers.current.delete(id);
-    setItems((current) => current.filter((item) => item.id !== id));
   }, []);
+
+  const dismiss = useCallback((id: number) => {
+    clearTimer(id);
+    const next = itemsRef.current.filter((item) => item.id !== id);
+    itemsRef.current = next;
+    setItems(next);
+  }, [clearTimer]);
 
   const toast = useCallback(
     (message: string, tone: ToastTone = "info") => {
       const id = nextId.current++;
-      setItems((current) => [...current.slice(-(MAX_TOASTS - 1)), { id, message, tone }]);
-      const timeout = tone === "error" ? 6000 : 2800;
+      const next = [...itemsRef.current, { id, message, tone }];
+      while (next.length > MAX_TOASTS) {
+        const evicted = next.shift();
+        if (evicted) clearTimer(evicted.id);
+      }
+      itemsRef.current = next;
+      setItems(next);
+      const timeout = TOAST_DURATIONS[tone];
       timers.current.set(
         id,
         window.setTimeout(() => dismiss(id), timeout),
       );
     },
-    [dismiss],
+    [clearTimer, dismiss],
   );
 
   useEffect(() => {
@@ -61,29 +80,40 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo(() => ({ toast, dismiss }), [toast, dismiss]);
 
+  const viewport = createPortal(
+    <div
+      className={styles.viewport}
+      data-toast-viewport="true"
+      aria-live="polite"
+      aria-relevant="additions"
+      aria-atomic="false"
+    >
+      {items.map((item) => (
+        <div
+          key={item.id}
+          className={`${styles.toast} ${styles[item.tone]}`}
+          role={item.tone === "error" ? "alert" : "status"}
+        >
+          <span className={styles.marker} aria-hidden="true" />
+          <span>{item.message}</span>
+          <button
+            type="button"
+            className={styles.close}
+            aria-label="关闭提示"
+            onClick={() => dismiss(item.id)}
+          >
+            ×
+          </button>
+        </div>
+      ))}
+    </div>,
+    document.body,
+  );
+
   return (
     <ToastContext.Provider value={value}>
       {children}
-      <div className={styles.viewport} aria-live="polite" aria-relevant="additions">
-        {items.map((item) => (
-          <div
-            key={item.id}
-            className={`${styles.toast} ${styles[item.tone]}`}
-            role={item.tone === "error" ? "alert" : "status"}
-          >
-            <span className={styles.marker} aria-hidden="true" />
-            <span>{item.message}</span>
-            <button
-              type="button"
-              className={styles.close}
-              aria-label="关闭提示"
-              onClick={() => dismiss(item.id)}
-            >
-              ×
-            </button>
-          </div>
-        ))}
-      </div>
+      {typeof document !== "undefined" ? viewport : null}
     </ToastContext.Provider>
   );
 }

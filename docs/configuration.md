@@ -70,14 +70,19 @@ LLM_FALLBACK_NOTIFY_COOLDOWN=1800
 AGENT_WEB_TOKEN=
 AGENT_WEB_ALLOW_CIDRS=
 # 可选：可信反向代理 CIDR/IP（逗号分隔）。仅这些代理的 X-Forwarded-For/X-Real-IP
-# 会用于登录限速；loopback 始终可信。不要把所有客户端 CIDR 填这里。
+# 会用于真实客户端 IP 判定（登录、数据面、审计与源 IP 白名单）；loopback 始终可信。
+# 不要把所有客户端 CIDR 填这里。
 AGENT_WEB_TRUSTED_PROXIES=
 # 登录（token + 2FA）签发的会话有效期（分钟，下限 5）；会话内编辑不再逐个收 2FA
 AGENT_WEB_SESSION_TTL_MIN=720
+# 可选：备份完整性校验超时（秒，默认 60）；超时返回 504 verify_timeout
+AGENT_WEB_VERIFY_TIMEOUT=60
 ```
 
-**`AGENT_WEB_TRUSTED_PROXIES`（反代部署才需要）**：它管的是「**登录限速按哪个 IP 分桶**」，
-与 `AGENT_WEB_ALLOW_CIDRS`（**谁被允许访问**）是两件独立的事，不要混填。
+**`AGENT_WEB_TRUSTED_PROXIES`（反代部署才需要）**：只有来自这些代理（loopback 总是可信）
+的请求才采信 `X-Forwarded-For`/`X-Real-IP` 得到真实客户端 IP；登录限速、源 IP 白名单、
+数据面鉴权、审计与 CIDR 护栏统一按这个真实 IP 判定。与 `AGENT_WEB_ALLOW_CIDRS`（**谁被允许访问**）
+配合时，白名单应填写真实客户端网段，而不是只填写反代地址；不要把所有客户端 CIDR 填进可信代理。
 
 - 留空 = 只信回环（`127.0.0.1` / `::1`）与直连 peer；直连部署下 XFF 一律不采信
 - 配了之后，**只有来自可信代理的请求**才会读 `X-Forwarded-For`（无 XFF 时退 `X-Real-IP`），

@@ -19,11 +19,13 @@ import {
   useVerifyBackupMutation,
 } from "./queries";
 import type {
+  BackupChecksumStatus,
   BackupDeleteConfirmation,
   BackupDownloadConfirmation,
   BackupItem,
   BackupRunConfirmation,
   BackupVerifyResult,
+  BackupVerifyStatus,
 } from "./types";
 import styles from "./BackupPage.module.css";
 
@@ -96,6 +98,29 @@ function challengeMatchesItem(
   item: BackupItem,
 ): boolean {
   return challenge.name === item.name && challenge.bytes === item.bytes && challenge.mtime === item.mtime;
+}
+
+const verifyStatusCopy: Record<BackupVerifyStatus, string> = {
+  ok: "结构校验通过",
+  corrupt: "归档已损坏",
+  unreadable: "归档不可读",
+};
+
+const checksumStatusCopy: Record<BackupChecksumStatus, string> = {
+  verified: "SHA-256 一致（已比对 sidecar）",
+  missing: "未找到 .sha256 sidecar，未做摘要比对",
+  mismatch: "SHA-256 不一致（文件可能被篡改或写入中断）",
+  unreadable: "校验文件或归档不可读，未完成 SHA-256 比对",
+};
+
+function verifyAlertCopy(result: BackupVerifyResult) {
+  if (!result.ok) {
+    return { tone: "danger" as const, title: "校验失败" };
+  }
+  if (result.checksum === "verified") {
+    return { tone: "success" as const, title: "校验通过" };
+  }
+  return { tone: "warning" as const, title: "校验通过（未比对 SHA-256）" };
 }
 
 function confirmationCopy(confirmation: ConfirmationState) {
@@ -336,6 +361,7 @@ export function BackupPage() {
 
       let started = false;
       let targetChanged = false;
+      let downloadFailure: unknown = null;
       await withBackupDownloadLock(async () => {
         if (!confirmationTargetCurrent(current)) {
           targetChanged = true;
@@ -350,19 +376,29 @@ export function BackupPage() {
           throw new Error("下载确认结果异常，请重新发起下载。");
         }
         try {
-          startBackupDownload(result.download_url);
+          await startBackupDownload(result.download_url, {
+            fileName: current.item.name,
+            signal,
+          });
           started = true;
-        } catch {
-          setConfirmation(null);
-          setError("下载未能开始，未自动重试。请重新发起下载以获取新票据。");
-          toast("下载未能开始，未自动重试。", "error");
+        } catch (cause) {
+          downloadFailure = cause;
         }
       }, signal);
       if (targetChanged) {
         rejectChangedTarget();
         return;
       }
-      if (!started) return;
+      if (!started) {
+        if (signal.aborted) return;
+        setConfirmation(null);
+        const message = downloadFailure instanceof ApiError
+          ? `下载未完成：${backupErrorMessage(downloadFailure)} 下载票据已使用，请重新发起下载。`
+          : "下载未完成，未自动重试。请重新发起下载以获取新票据。";
+        setError(message);
+        toast(message, "error");
+        return;
+      }
       setConfirmation(null);
       toast("下载已发起；一次性票据未被保存。", "success");
     } catch (cause) {
@@ -393,7 +429,7 @@ export function BackupPage() {
 
   const header = (
     <PageHeader
-      code="BK-01"
+      code="11"
       title="备份与恢复"
       description="管理归档、校验与清理；恢复只能由授权人员按 SSH/CLI 运行手册执行。"
       actions={
@@ -601,15 +637,30 @@ export function BackupPage() {
                       <div><dt>校验文件</dt><dd>{item.has_sha256 ? "已存在" : "缺失"}</dd></div>
                     </dl>
                     {result ? (
-                      result.ok ? (
-                        <Alert tone="success" title="校验通过">
-                          SHA-256：<code>{result.checksum || "未提供"}</code>
-                        </Alert>
-                      ) : (
-                        <Alert tone="danger" title="校验失败">
-                          {result.error || "归档校验未通过。"}
-                        </Alert>
-                      )
+                      <Alert {...verifyAlertCopy(result)}>
+                        <p>{checksumStatusCopy[result.checksum] ?? `未知校验状态：${String(result.checksum)}`}</p>
+                        <dl className={styles.verifyFacts}>
+                          <div>
+                            <dt>归档类型</dt>
+                            <dd><code>{result.kind || "—"}</code></dd>
+                          </div>
+                          <div>
+                            <dt>校验状态</dt>
+                            <dd>
+                              <code>{result.status || "—"}</code>
+                              {result.status && verifyStatusCopy[result.status]
+                                ? ` · ${verifyStatusCopy[result.status]}`
+                                : ""}
+                            </dd>
+                          </div>
+                          {result.error ? (
+                            <div>
+                              <dt>错误</dt>
+                              <dd>{result.error}</dd>
+                            </div>
+                          ) : null}
+                        </dl>
+                      </Alert>
                     ) : null}
                   </div>
                   <div className={styles.archiveActions}>
@@ -660,6 +711,7 @@ export function BackupPage() {
         eyebrow="ARCHIVE / PRUNE"
         size="wide"
         closeLabel="关闭清理面板"
+        busy={isBusy}
         onClose={() => {
           if (!actionsDisabled) setCleanupOpen(false);
         }}

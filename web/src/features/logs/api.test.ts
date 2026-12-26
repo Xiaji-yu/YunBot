@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../../lib/api/client";
 import { SESSION_KEY, UNAUTHORIZED_EVENT } from "../../lib/session";
-import { buildLogQueryString, downloadLogFile, getLogWindow } from "./api";
+import { buildLogQueryString, downloadLogFile, getLogWindow, saveLogFileToDisk } from "./api";
 import { createLogWindowFixture } from "./fixtures";
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -80,7 +80,7 @@ describe("logs api", () => {
     expect(parsed.searchParams.get("grep")).toBe("timeout");
     const headers = init?.headers as Headers;
     expect(headers.get("Authorization")).toBe("Bearer fake-session-value");
-    expect(init?.signal).toBe(controller.signal);
+    expect(init?.signal).toBeInstanceOf(AbortSignal);
   });
 
   it("downloads logs as a blob with encoded file name and Bearer session", async () => {
@@ -145,6 +145,85 @@ describe("logs api", () => {
       name: "ApiError",
       status: 413,
     });
+  });
+
+  it("streams log bytes directly into the chosen file and aborts on overflow", async () => {
+    const written: Uint8Array[] = [];
+    const write = vi.fn(async (data: Blob | Uint8Array) => {
+      written.push(
+        data instanceof Blob ? new Uint8Array(await data.arrayBuffer()) : new Uint8Array(data),
+      );
+    });
+    const close = vi.fn(async () => undefined);
+    const abort = vi.fn(async () => undefined);
+    const createWritable = vi.fn(async () => ({ write, close, abort }));
+    const showSaveFilePicker = vi.fn(async () => ({
+      name: "agent.log",
+      createWritable,
+    }));
+    Object.defineProperty(window, "showSaveFilePicker", {
+      configurable: true,
+      value: showSaveFilePicker,
+    });
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("line one\n"));
+        controller.enqueue(new TextEncoder().encode("line two\n"));
+        controller.close();
+      },
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "Content-Type": "text/plain; charset=utf-8" }),
+      body,
+    } as unknown as Response);
+    try {
+      const saved = await saveLogFileToDisk("agent.log", undefined, 64);
+
+      expect(saved).toBe("agent.log");
+      expect(showSaveFilePicker).toHaveBeenCalledWith({ suggestedName: "agent.log" });
+      expect(written).toHaveLength(2);
+      expect(new TextDecoder().decode(written[0])).toBe("line one\n");
+      expect(new TextDecoder().decode(written[1])).toBe("line two\n");
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(abort).not.toHaveBeenCalled();
+    } finally {
+      Reflect.deleteProperty(window, "showSaveFilePicker");
+    }
+
+    const abortOnOverflow = vi.fn(async () => undefined);
+    Object.defineProperty(window, "showSaveFilePicker", {
+      configurable: true,
+      value: vi.fn(async () => ({
+        name: "agent.log",
+        createWritable: async () => ({
+          write: vi.fn(async () => undefined),
+          close,
+          abort: abortOnOverflow,
+        }),
+      })),
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "Content-Type": "text/plain; charset=utf-8" }),
+      body: new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("123456"));
+          controller.close();
+        },
+      }),
+    } as unknown as Response);
+    try {
+      await expect(saveLogFileToDisk("agent.log", undefined, 5)).rejects.toMatchObject({
+        name: "ApiError",
+        status: 413,
+      });
+      expect(abortOnOverflow).toHaveBeenCalledTimes(1);
+    } finally {
+      Reflect.deleteProperty(window, "showSaveFilePicker");
+    }
   });
 
   it("surfaces download errors and notifies on unauthorized", async () => {

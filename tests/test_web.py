@@ -36,11 +36,18 @@ def test_legacy_editor_contract(area):
 const assert = require('node:assert/strict');
 const page = require('fs').readFileSync(0, 'utf8');
 const field = (_, value) => value, esc = String, tok = () => 'session';
-const lastSettings = {mcp:{servers:[{id:'demo', revision:'a'.repeat(64)}]}};
+const lastSettings = {mcp:{servers:[{id:'demo', transport:'http', revision:'a'.repeat(64)}]}};
 const lastCron = {jobs:[{id:'j'}], reminders:[{id:'r'}]};
 const view='cron', CRON_FREQS=[], CRON_WEEK=[], requests=[];
 const setBusy=()=>()=>{}, toast=()=>{}, load=()=>{}, closeModal=()=>{};
-const doPost=async (_,body)=>{requests.push(body);return {status:200,data:{ok:true}}};
+const confirmDialog=async()=>true;
+const doPost=async (_,body)=>{
+  requests.push(body);
+  if(body.action==='test' && !body.confirm_token){
+    return {status:200,data:{need_confirm:true,action:'test',confirm_token:'ct-demo',confirm_nonce:'cn-demo',expires_in:300,preview:{id:body.id}}};
+  }
+  return {status:200,data:{ok:true,detail:'连接正常',status:{connected:true}}};
+};
 let submit, html, values={mvName:'demo',mvId:'demo'};
 const document={getElementById:id=>({value:values[id]||'',checked:false}),querySelectorAll:()=>[]};
 const openModal=(_,body,fn)=>{submit=fn;html=body};
@@ -54,10 +61,23 @@ if(process.argv[1]==='mcp'){
   eval(page.slice(page.indexOf('async function mcpPost'), page.indexOf('\nbindMcpPanelActions();')));
   await mcpTest(null,'demo');await mcpAct(null,'delete','demo');mcpEdit('demo');
   lastSettings.mcp.servers=[];await submit();mcpEdit(null);await submit();
-  assert.equal(requests.length,4);
+  assert.equal(requests.length,5);
+  assert.equal(requests[0].action,'test');
+  assert.equal(requests[0].allow_stdio_test,undefined);
+  assert.equal(requests[1].action,'test');
+  assert.equal(requests[1].confirm_token,'ct-demo');
+  assert.equal(requests[1].confirm_nonce,'cn-demo');
+  assert.equal(requests[1].expected_exists,true);
+  assert.equal(requests[1].expected_rev,'a'.repeat(64));
   for(const [i,b] of requests.entries()){
-    assert.equal(b.expected_exists,i<3);assert.equal(b.expected_rev,i<3?'a'.repeat(64):null);
+    const editIdx=i===3?true:i<3;
+    assert.equal(b.expected_exists,editIdx);assert.equal(b.expected_rev,editIdx?'a'.repeat(64):null);
   }
+  // 旧版编辑保存应发送 url（而非仅 endpoint）
+  const saved = requests[3].server;
+  assert.equal(saved.url, ''); // mock 未提供 mvEndpoint 值；字段名必须是 url
+  assert.ok(Object.prototype.hasOwnProperty.call(saved,'url'));
+  assert.ok(!Object.prototype.hasOwnProperty.call(saved,'endpoint'));
 }else{
   const cronKindChanged=()=>{},cronFreqChanged=()=>{},cronSubmit=()=>{};
   eval(page.slice(page.indexOf('let cronCurrentId'),page.indexOf('const CRON_FREQS',page.indexOf('let cronCurrentId'))).split('function ')[0]+page.slice(page.indexOf('function cronFormBody'),page.indexOf('async function cronSubmit')));
@@ -72,6 +92,107 @@ if(process.argv[1]==='mcp'){
 """
     result = subprocess.run(
         [node, "-e", script, area], input=web._PAGE, text=True, capture_output=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_legacy_mcp_stdio_test_requires_consent_and_replays_opt_in():
+    """旧版 stdio 测试必须先显式同意，并在两段确认的第二段保留 allow_stdio_test。"""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node 不可用")
+    script = r"""
+const assert = require('node:assert/strict');
+const page = require('fs').readFileSync(0, 'utf8');
+const esc = String, dialogs = [], requests = [], toasts = [];
+const lastSettings = {mcp:{servers:[{id:'local', transport:'stdio', command:'python', revision:'b'.repeat(64)}]}};
+const setBusy=()=>()=>{}, toast=(m,l)=>toasts.push([m,l]);
+const confirmDialog=async(title)=>{dialogs.push(title);return true;};
+const doPost=async (_,body)=>{
+  requests.push(body);
+  if(!body.confirm_token) return {status:200,data:{need_confirm:true,action:'test',confirm_token:'ct',confirm_nonce:'cn',expires_in:300,preview:{id:'local'}}};
+  return {status:200,data:{ok:true,detail:'连接正常',status:{connected:true}}};
+};
+(async()=>{
+  eval(page.slice(page.indexOf('async function mcpPost'), page.indexOf('\nbindMcpPanelActions();')));
+  await mcpTest(null,'local');
+  assert.equal(dialogs.length,2);
+  assert.ok(dialogs[0].includes('stdio'));
+  assert.equal(requests.length,2);
+  assert.equal(requests[0].allow_stdio_test,true);
+  assert.equal(requests[0].confirm_token,undefined);
+  assert.equal(requests[1].allow_stdio_test,true);
+  assert.equal(requests[1].confirm_token,'ct');
+  assert.equal(requests[1].confirm_nonce,'cn');
+  assert.equal(requests[1].expected_exists,true);
+  assert.equal(requests[1].expected_rev,'b'.repeat(64));
+  assert.equal(toasts.at(-1)[0],'连接正常');
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+    result = subprocess.run(
+        [node, "-e", script], input=web._PAGE, text=True, capture_output=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_legacy_persona_file_import_limits_bytes_and_rejects_invalid_utf8():
+    """旧版人格导入按字节限制读取，并严格 UTF-8 解码（非法字节不静默替换）。"""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node 不可用")
+    script = r"""
+const assert = require('node:assert/strict');
+const page = require('fs').readFileSync(0, 'utf8');
+const toasts = [];
+const toast = (message, tone) => toasts.push([message, tone]);
+const fields = { psName: { value: '' }, psDesc: { value: '' }, psBody: { value: '' } };
+const document = { getElementById: (id) => fields[id] };
+(async () => {
+  eval(page.slice(page.indexOf('const PERSONA_FILE_MAX_BYTES'), page.indexOf('async function personaSave')));
+  const valid = new TextEncoder().encode('---\nname: demo\ndescription: 说明\n---\n\n正文🙂');
+  let input = {
+    value: 'demo.md',
+    files: [{
+      name: 'demo.md',
+      size: valid.length,
+      arrayBuffer: async () => valid.buffer.slice(valid.byteOffset, valid.byteOffset + valid.byteLength),
+    }],
+  };
+  await personaFillFromFile(input);
+  assert.equal(fields.psName.value, 'demo');
+  assert.equal(fields.psDesc.value, '说明');
+  assert.ok(fields.psBody.value.includes('正文🙂'));
+
+  // 非法 UTF-8：必须拒绝，不写入替换字符
+  fields.psName.value = 'unchanged';
+  input = {
+    value: 'bad.md',
+    files: [{ name: 'bad.md', size: 2, arrayBuffer: async () => new Uint8Array([0xff, 0xfe]).buffer }],
+  };
+  await personaFillFromFile(input);
+  assert.equal(fields.psName.value, 'unchanged');
+  assert.ok(toasts.at(-1)[0].includes('UTF-8'));
+  assert.equal(input.value, '');
+
+  // 超限：读取前按字节拒绝，不调用 arrayBuffer
+  let read = false;
+  input = {
+    value: 'big.md',
+    files: [{ name: 'big.md', size: 1024 * 1024, arrayBuffer: async () => { read = true; return new ArrayBuffer(0); } }],
+  };
+  await personaFillFromFile(input);
+  assert.equal(read, false);
+  assert.ok(toasts.at(-1)[0].includes('过大'));
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+    result = subprocess.run(
+        [node, "-e", script], input=web._PAGE, text=True, capture_output=True
     )
     assert result.returncode == 0, result.stderr
 

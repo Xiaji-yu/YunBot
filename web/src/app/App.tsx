@@ -1,4 +1,12 @@
-import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from "react-router-dom";
+import { useState } from "react";
+import {
+  createBrowserRouter,
+  Navigate,
+  Outlet,
+  RouterProvider,
+  useLocation,
+  type RouteObject,
+} from "react-router-dom";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { ToastProvider } from "../components/Toast";
 import { AuthProvider, useAuth } from "../features/auth/AuthProvider";
@@ -15,7 +23,11 @@ import { MemoryPage } from "../features/memory/MemoryPage";
 import { GroupsPage } from "../features/groups/GroupsPage";
 import { BackupPage } from "../features/backup/BackupPage";
 import { LogsPage } from "../features/logs/LogsPage";
-import { consumeTokenFragment } from "../lib/session";
+import {
+  clearPrefilledToken,
+  consumeTokenFragment,
+  readSession,
+} from "../lib/session";
 import { AppShell } from "./AppShell";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { NAV_GROUPS } from "./navigation";
@@ -66,43 +78,44 @@ function pageFor(path: string) {
   }
 }
 
-export function AppRoutes() {
-  return (
-    <Routes>
-      <Route path="/login" element={<LoginPage />} />
-      <Route element={<RequireAuth />}>
-        <Route index element={<Navigate to="/overview" replace />} />
-        <Route element={<AppShell />}>
-          <Route path="settings" element={<SettingsPage />} />
-          {NAV_GROUPS.flatMap((group) =>
+export const appRoutes: RouteObject[] = [
+  { path: "/login", element: <LoginPage /> },
+  {
+    element: <RequireAuth />,
+    children: [
+      { index: true, element: <Navigate to="/overview" replace /> },
+      {
+        element: <AppShell />,
+        children: [
+          { path: "settings", element: <SettingsPage /> },
+          ...NAV_GROUPS.flatMap((group) =>
             group.items.flatMap((item) =>
-              [item, ...(item.children ?? [])].map((route) => (
-                <Route
-                  key={route.to}
-                  path={route.to.slice(1)}
-                  element={pageFor(route.to)}
-                />
-              )),
+              [item, ...(item.children ?? [])].map((route) => ({
+                path: route.to.slice(1),
+                element: pageFor(route.to),
+              })),
             ),
-          )}
-        </Route>
-        <Route path="*" element={<Navigate to="/overview" replace />} />
-      </Route>
-    </Routes>
-  );
-}
+          ),
+          { path: "*", element: <PlaceholderPage /> },
+        ],
+      },
+    ],
+  },
+];
 
 export default function App() {
+  const [router] = useState(() =>
+    createBrowserRouter(appRoutes, { basename: "/agent-beta" }),
+  );
   consumeTokenFragment();
+  if (readSession()) clearPrefilledToken();
   return (
     <ErrorBoundary>
       <QueryClientProvider client={queryClient}>
         <ToastProvider>
-          <BrowserRouter basename="/agent-beta">
-            <AuthProvider>
-              <AppRoutes />
-            </AuthProvider>
-          </BrowserRouter>
+          <AuthProvider>
+            <RouterProvider router={router} />
+          </AuthProvider>
         </ToastProvider>
       </QueryClientProvider>
     </ErrorBoundary>

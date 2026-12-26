@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import time
 from pathlib import Path
 from typing import Any
@@ -76,10 +77,17 @@ def _take_download_ticket(
     source_ip: str,
     download_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """一次性消费票据：过期/伪造/换 IP/换 download_id 都返回 None。"""
+    """一次性消费票据：过期/伪造/换 IP/换 download_id 都返回 None。
+
+    L12：必须先校验 download_id/IP 再 pop——否则错误搭配的请求会消耗掉
+    另一张仍有效的票据（多标签页下载相互踩踏）。
+    """
     _prune_download_tickets()
-    item = _download_tickets.pop(ticket, None)
+    item = _download_tickets.get(ticket)
     if not item:
+        return None
+    if item.get("exp", 0) <= time.time():
+        _download_tickets.pop(ticket, None)
         return None
     if download_id is not None and item.get("id") != download_id:
         return None
@@ -87,6 +95,7 @@ def _take_download_ticket(
         # 严格相等：一空一非空即拒（fail-closed，REVIEW L2）。双侧同空（签发与消费
         # 都拿不到 client 地址）仍相等放行——那是「双方都没有 IP 信息」，不是绕过。
         return None
+    _download_tickets.pop(ticket, None)
     return item
 
 
@@ -125,6 +134,14 @@ def _backup_settings() -> dict:
     }
 
 
+def _is_regular_file(path: str | Path) -> bool:
+    """lstat 判定普通文件（M51：不跟随符号链接）。"""
+    try:
+        return stat.S_ISREG(Path(path).lstat().st_mode)
+    except OSError:
+        return False
+
+
 def _backup_items(directory: Path) -> list[dict]:
     from agentcore.backup import list_backups
 
@@ -139,7 +156,7 @@ def _backup_items(directory: Path) -> list[dict]:
                 "mtime": it["mtime"],
                 "kind": it["kind"],
                 "age_h": max(0, int((now - it["mtime"]) / 3600)),
-                "has_sha256": Path(f"{p}.sha256").is_file(),
+                "has_sha256": _is_regular_file(f"{p}.sha256"),
             }
         )
     return out
@@ -174,18 +191,20 @@ def _backup_config_identity(cfg: dict[str, Any]) -> str:
 
 
 def _backup_file_identity(path: str | Path) -> str:
-    """Identify a file by metadata, not merely by its reusable filename."""
-    st = Path(path).stat()
-    return ":".join(
-        str(value)
-        for value in (
-            st.st_dev,
-            st.st_ino,
-            st.st_size,
-            st.st_mtime_ns,
-            st.st_ctime_ns,
-        )
-    )
+    """内容绑定的文件身份（M52）：安全打开 + fstat + 全量 SHA-256。
+
+    不再把 st_ctime 当跨平台内容变更时间（Windows 上是创建时间）；同大小
+    原地改写并恢复 mtime 仍会改变摘要。同时拒绝符号链接/非普通文件。
+    """
+    from agentcore.backup import db_backup
+
+    return db_backup.file_identity(path)
+
+
+def _backup_file_identity_fd(fd: int, st: os.stat_result | None = None) -> str:
+    from agentcore.backup import db_backup
+
+    return db_backup.file_identity_from_fd(fd, st)
 
 
 def _backup_sidecar_identity(path: str | Path) -> str:

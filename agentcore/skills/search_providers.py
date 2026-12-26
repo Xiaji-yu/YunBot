@@ -29,6 +29,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from agentcore.boolenv import env_flag
+from agentcore.llm.revision import revision_hmac
 
 logger = logging.getLogger(__name__)
 
@@ -77,9 +78,17 @@ class SearchProvider:
             "key_set": bool(self.api_key),
         }
 
+    def revision(self) -> str:
+        """配置快照指纹（keyed HMAC，防离线字典验证凭据），用于 Web 并发校验。"""
+        return revision_hmac(asdict(self))
+
     def admin_view(self) -> dict:
         """web 管理员编辑面：在 public 基础上补完整 endpoint（不含 key）。"""
-        return {**self.public(), "endpoint": self.base_url}
+        return {
+            **self.public(),
+            "endpoint": self.base_url,
+            "revision": self.revision(),
+        }
 
 
 @dataclass
@@ -135,8 +144,10 @@ def validate_provider(raw: dict) -> SearchProvider:
         raise SearchProviderConfigError("name 过长（≤64）")
     if fmt not in FORMATS:
         raise SearchProviderConfigError(f"format 必须是 {'/'.join(FORMATS)}")
-    if base_url and not base_url.startswith(("http://", "https://")):
-        raise SearchProviderConfigError("base_url 必须以 http:// 或 https:// 开头")
+    if base_url:
+        if not base_url.startswith(("http://", "https://")):
+            raise SearchProviderConfigError("base_url 必须以 http:// 或 https:// 开头")
+        _validate_endpoint_parts(base_url)
     if not api_key:
         raise SearchProviderConfigError("缺少 api_key")
     if any(c in api_key for c in "\r\n"):
@@ -153,6 +164,22 @@ def validate_provider(raw: dict) -> SearchProvider:
         # 这类脏值静默按**开**处理（搜索源列表同为 web 面板手写的 0600 JSON）
         enabled=env_flag("search-providers.enabled", raw.get("enabled"), True),
     )
+
+
+def _validate_endpoint_parts(base_url: str) -> None:
+    """Reject endpoint forms that smuggle credentials or query/fragment (L14)."""
+    try:
+        parts = urlsplit(base_url)
+    except ValueError:
+        raise SearchProviderConfigError("base_url 格式不合法") from None
+    if not parts.hostname:
+        raise SearchProviderConfigError("base_url 必须包含主机名")
+    if parts.username is not None or parts.password is not None:
+        raise SearchProviderConfigError("base_url 不能包含用户信息")
+    if parts.query:
+        raise SearchProviderConfigError("base_url 不能包含查询参数")
+    if parts.fragment:
+        raise SearchProviderConfigError("base_url 不能包含片段")
 
 
 def migrate_from_env() -> SearchProviderConfig:
@@ -239,7 +266,11 @@ def save(cfg: SearchProviderConfig, path: Path | None = None) -> None:
         for old in sorted(backup_dir.glob(f"{p.name}.*.bak"))[:-_BACKUP_KEEP]:
             old.unlink(missing_ok=True)
     tmp = p.with_name(f"{p.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    fd = os.open(
+        tmp,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)

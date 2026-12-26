@@ -833,6 +833,7 @@ async def _build_nudge(
             # config.yaml 的 nudge 段要一直传给热读：文件缺失/损坏时它是
             # 回落值，否则同一个坏文件在启动时用 seed、首个 tick 掉回默认
             seed=CONFIG,
+            scheduler=scheduler,
         )
         try:
             await nudge.register_targets()

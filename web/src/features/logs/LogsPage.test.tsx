@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { downloadLogFile } from "./api";
+import { downloadLogFile, saveLogFileToDisk, supportsLogFileStreaming } from "./api";
 import {
   createLogFilesFixture,
   createLogLine,
@@ -20,6 +20,8 @@ vi.mock("./queries", () => ({
 
 vi.mock("./api", () => ({
   downloadLogFile: vi.fn(),
+  saveLogFileToDisk: vi.fn(),
+  supportsLogFileStreaming: vi.fn(() => false),
 }));
 
 const filesRefetch = vi.fn();
@@ -98,6 +100,7 @@ function lastFeedOptions() {
 describe("LogsPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(supportsLogFileStreaming).mockReturnValue(false);
     mockFiles();
     mockFeed();
   });
@@ -143,6 +146,14 @@ describe("LogsPage", () => {
     expect(container.querySelector("img")).toBeNull();
     expect(container.querySelector("script")).toBeNull();
     expect((window as unknown as { __xss?: boolean }).__xss).toBeUndefined();
+  });
+
+  it("shows a dash for 本次返回 when backend omits the optional returned count", () => {
+    mockFeed({ meta: { ...defaultMeta, returned: undefined } });
+    renderPage();
+
+    expect(screen.getByText("本次返回").parentElement).toHaveTextContent("— 行");
+    expect(screen.getByText("已载入").parentElement).toHaveTextContent("3 行");
   });
 
   it("caps rendered log rows at 3000 even if a stale client state contains more", () => {
@@ -429,5 +440,21 @@ describe("LogsPage", () => {
       expect(screen.getByText("日志下载失败")).toBeInTheDocument();
     });
     expect(screen.getByText("日志文件不存在")).toBeInTheDocument();
+  });
+
+  it("streams large logs to disk when the browser supports a file picker", async () => {
+    const user = userEvent.setup();
+    vi.mocked(supportsLogFileStreaming).mockReturnValue(true);
+    vi.mocked(saveLogFileToDisk).mockResolvedValueOnce("agent.log");
+    renderPage();
+
+    await user.click(screen.getByRole("button", { name: "下载日志" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("下载已开始")).toBeInTheDocument();
+    });
+    expect(saveLogFileToDisk).toHaveBeenCalledWith("agent.log", expect.any(AbortSignal));
+    expect(downloadLogFile).not.toHaveBeenCalled();
+    expect(screen.getByText(/已流式保存 agent.log/)).toBeInTheDocument();
   });
 });

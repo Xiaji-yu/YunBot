@@ -123,14 +123,23 @@ function cronJobRow(j) {
     '<div class="cnav" style="margin:-6px 0 12px">' +
     '<button class="btn" data-id="' + esc(j.id) + '" onclick="cronToggle(this.dataset.id,' +
       (j.enabled ? "false" : "true") + ')"><span>' + (j.enabled ? "停用" : "启用") + "</span></button>" +
-    '<button class="btn" data-id="' + esc(j.id) + '" onclick="cronRun(this.dataset.id)"><span>试跑</span></button>' +
+    '<button class="btn" data-id="' + esc(j.id) + '" onclick="cronRun(this.dataset.id)"' +
+      ((j.last_status === "partial" || j.last_status === "uncertain" || j.last_status === "running") ? " disabled" : "") +
+      '><span>试跑</span></button>' +
     '<button class="btn" data-kind="agent_turn" data-id="' + esc(j.id) + '" onclick="openCronForm(this.dataset.id,this.dataset.kind)"><span>编辑</span></button>' +
     '<button class="btn" data-id="' + esc(j.id) + '" onclick="cronDelete(\'agent_turn\',this.dataset.id)"><span>删除</span></button>' +
     "</div>";
 }
 
 function cronRemRow(r) {
-  const next = r.next_run ? new Date(r.next_run * 1000).toLocaleString() : "—";
+  let next = "—";
+  if (r.next_run) {
+    try {
+      next = new Date(r.next_run * 1000).toLocaleString("zh-CN", r.tz ? { timeZone: r.tz } : undefined);
+    } catch (_) {
+      next = new Date(r.next_run * 1000).toLocaleString();
+    }
+  }
   return '<div class="row"><span class="row__k">' + esc(r.message || "提醒") + "</span>" +
     '<span class="row__v"><span class="mono">' + esc(r.kind === "cron" ? r.cron : "一次性") +
     "</span> · " + esc(r.target) + " · 下次 " + esc(next) + "</span></div>" +
@@ -320,15 +329,20 @@ function cronCollect() {
   if (val("crKind") === "reminder" && targets.length > 1) {
     throw new Error("提醒只支持一个推送目标");
   }
+  const freq = val("crFreq");
+  const kind = val("crKind");
+  const cronUnchanged = !!cronOriginal && val("crCron").trim() === String(cronOriginal.cron || "").trim();
+  const keepInstant = !!cronOriginal?.once_at_ms && (
+    (freq === 'custom' && cronUnchanged) ||
+    (freq === 'once' && val('crDate') === cronOriginal.date && val('crTime') === cronOriginal.time)
+  );
   return {
     id: cronCurrentId || "",
     ...(cronOriginal ? {revision: cronOriginal.revision, tz: cronOriginal.tz} : {}),
-    ...(cronOriginal?.once_at_ms && (val('crFreq') === 'custom' ||
-      (val('crFreq') === 'once' && val('crDate') === cronOriginal.date && val('crTime') === cronOriginal.time))
-      ? {once_at_ms: cronOriginal.once_at_ms} : {}),
-    kind: val("crKind"),
+    ...(keepInstant ? {once_at_ms: cronOriginal.once_at_ms} : {}),
+    kind: kind,
     name: name,
-    freq: val("crFreq"),
+    freq: freq,
     time: val("crTime"),
     date: val("crDate"),
     weekdays: Array.from(document.querySelectorAll("input[name=crWeek]:checked")).map(x => Number(x.value)),
@@ -340,7 +354,7 @@ function cronCollect() {
     trusted: checked("crTrusted"),
     owner: val("crOwner").trim(),
     enabled: checked("crEnabled"),
-    delete_after_run: cronCurrentDelete,
+    delete_after_run: kind === "reminder" && freq === "once" ? true : freq === "custom" ? cronCurrentDelete : false,
   };
 }
 
@@ -390,14 +404,19 @@ async function cronToggle(id, enabled) {
     "确认");
   if (!ok) return;
   // M4：与 save 同机制——先 preview 拿 challenge，再带 challenge 写入
+  const meta = cronJobMeta(id);
   const pv = await doPost("api/cron/preview",
-    { action: "toggle", kind: "agent_turn", id: id, enabled: enabled });
+    {
+      action: "toggle", kind: "agent_turn", id: id, enabled: enabled,
+      ...(meta && meta.revision ? { revision: meta.revision } : {}),
+    });
   if (pv.status !== 200) {
     toast("失败：" + (pv.data.detail || JSON.stringify(pv.data)), "err");
     return;
   }
   const r = await doPost("api/cron/toggle", {
     kind: "agent_turn", id: id, enabled: enabled,
+    revision: pv.data.revision,
     confirm_token: pv.data.confirm_token, confirm_nonce: pv.data.confirm_nonce,
   });
   if (r.status !== 200) {
@@ -408,19 +427,40 @@ async function cronToggle(id, enabled) {
   load();
 }
 
+function cronJobMeta(id) {
+  return ((lastCron && lastCron.jobs) || []).find(j => String(j.id) === String(id)) || null;
+}
+function cronReminderMeta(id) {
+  return ((lastCron && lastCron.reminders) || []).find(r => String(r.id) === String(id)) || null;
+}
+
 async function cronRun(id) {
+  const meta = cronJobMeta(id);
+  if (meta && (meta.last_status === "partial" || meta.last_status === "uncertain" || meta.last_status === "running")) {
+    const why = meta.last_status === "partial"
+      ? "上次仅部分目标投递成功，不能整轮重跑（会重复给已成功目标发内容）；请检查 lastRun 后重新配置或新建任务"
+      : meta.last_status === "uncertain"
+        ? "上次投递结果不确定，不能整轮重跑（可能重复投递）；请检查 lastRun 后重新配置或新建任务"
+        : "任务正在运行，不能重复试跑；请等待当前轮次结束";
+    toast(why, "err");
+    return;
+  }
   const ok = await confirmDialog("确认试跑",
     '<div class="mfield"><span class="mfield__label">' + esc(id) + "</span>" +
     '<div class="mfield__hint">试跑会真实执行引擎/工具并投递结果，once 任务成功后会被停用。</div></div>',
     "确认试跑");
   if (!ok) return;
-  const pv = await doPost("api/cron/preview", { action: "run", kind: "agent_turn", id: id });
+  const pv = await doPost("api/cron/preview", {
+    action: "run", kind: "agent_turn", id: id,
+    ...(meta && meta.revision ? { revision: meta.revision } : {}),
+  });
   if (pv.status !== 200) {
     toast("失败：" + (pv.data.detail || JSON.stringify(pv.data)), "err");
     return;
   }
   const r = await doPost("api/cron/run", {
     id: id,
+    revision: pv.data.revision,
     confirm_token: pv.data.confirm_token, confirm_nonce: pv.data.confirm_nonce,
   });
   if (r.status !== 200) {
@@ -437,13 +477,18 @@ async function cronDelete(kind, id) {
     "确认删除");
   if (!ok) return;
   // M4：删除同走两段确认（challenge 绑定 kind+id）
-  const pv = await doPost("api/cron/preview", { action: "delete", kind: kind, id: id });
+  const meta = kind === "reminder" ? cronReminderMeta(id) : cronJobMeta(id);
+  const pv = await doPost("api/cron/preview", {
+    action: "delete", kind: kind, id: id,
+    ...(meta && meta.revision ? { revision: meta.revision } : {}),
+  });
   if (pv.status !== 200) {
     toast("失败：" + (pv.data.detail || JSON.stringify(pv.data)), "err");
     return;
   }
   const r = await doPost("api/cron/delete", {
     kind: kind, id: id,
+    revision: pv.data.revision,
     confirm_token: pv.data.confirm_token, confirm_nonce: pv.data.confirm_nonce,
   });
   if (r.status !== 200) {

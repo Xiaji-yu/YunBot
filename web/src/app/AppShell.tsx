@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { Button } from "../components/Button";
 import { Drawer } from "../components/Drawer";
@@ -14,6 +14,8 @@ import {
   SETTING_CLUSTER_GROUPS,
 } from "./navigation";
 import styles from "./AppShell.module.css";
+import { NavIcon } from "./NavIcon";
+import { NavigationGuard } from "../lib/navigationGuard";
 
 function ConfigSettingsNav({ onNavigate }: { onNavigate?: () => void }) {
   const location = useLocation();
@@ -125,11 +127,15 @@ function ConfigSettingsNav({ onNavigate }: { onNavigate?: () => void }) {
 
 function NavGroups({ onNavigate }: { onNavigate?: () => void }) {
   const location = useLocation();
+  const activeCluster =
+    location.pathname === "/settings"
+      ? new URLSearchParams(location.search).get("cluster") ?? ""
+      : "";
   return (
     <nav className={styles.nav} aria-label="主导航">
       {NAV_GROUPS.map((group) => (
         <div key={group.label} className={styles.navGroup}>
-          <div className={styles.groupLabel}>{group.label}</div>
+          {group.label !== "工作台" && <div className={styles.groupLabel}>{group.label}</div>}
           {group.items.map((item) => (
             <NavLink
               key={item.to}
@@ -141,7 +147,7 @@ function NavGroups({ onNavigate }: { onNavigate?: () => void }) {
                 `${styles.navItem} ${isActive ? styles.active : ""}`
               }
             >
-              <span className={styles.code}>{item.code}</span>
+              <NavIcon code={item.code} />
               <span>{item.label}</span>
             </NavLink>
           ))}
@@ -149,7 +155,7 @@ function NavGroups({ onNavigate }: { onNavigate?: () => void }) {
             <>
               <div className={styles.navDivider} aria-hidden="true" />
               <ConfigSettingsNav
-                key={`${location.pathname}${location.search}`}
+                key={`${location.pathname}|${activeCluster}`}
                 onNavigate={onNavigate}
               />
             </>
@@ -180,12 +186,12 @@ function MobilePrimary({
             `${styles.bottomItem} ${isActive ? styles.active : ""}`
           }
         >
-          <span className={styles.bottomCode} aria-hidden="true">{item.code}</span>
+          <NavIcon code={item.code} />
           <span>{item.label}</span>
         </NavLink>
       ))}
       <button type="button" className={styles.bottomItem} onClick={onMore}>
-        <span className={styles.bottomCode} aria-hidden="true">13</span>
+        <NavIcon code="more" />
         <span>更多</span>
       </button>
     </nav>
@@ -200,6 +206,19 @@ export function AppShell() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const meta = PAGE_META.get(location.pathname);
+  const mounted = useRef(false);
+
+  useEffect(() => {
+    document.title = meta
+      ? `${meta.title} · YunBot 控制台`
+      : "控制台 · YunBot 控制台";
+    if (!mounted.current) {
+      mounted.current = true;
+      return;
+    }
+    const main = document.getElementById("main-content");
+    main?.focus({ preventScroll: true });
+  }, [location.pathname, meta]);
 
   async function onLogout() {
     if (loggingOut) return;
@@ -221,10 +240,7 @@ export function AppShell() {
       <aside className={styles.sidebar}>
         <div className={styles.brand}>
           <span className={styles.brandMark} aria-hidden="true">Y</span>
-          <div>
-            <strong>YunBot</strong>
-            <span className="mono">CONTROL / BETA</span>
-          </div>
+          <strong>YunBot</strong>
         </div>
         <div className={styles.sidebarScroll}>
           <NavGroups />
@@ -233,7 +249,6 @@ export function AppShell() {
           <span className={styles.statusDot} aria-hidden="true" />
           <div>
             <strong>安全会话已建立</strong>
-            <span>沿用旧版 API 鉴权契约</span>
           </div>
         </div>
       </aside>
@@ -247,16 +262,19 @@ export function AppShell() {
               aria-label="打开导航"
               onClick={() => setDrawerOpen(true)}
             >
-              ≡
+              <NavIcon code="menu" />
             </button>
-            <div>
-              <span className="mono">{meta?.code ?? "00"} / BETA</span>
-              <strong>{meta?.title ?? "控制台"}</strong>
-            </div>
+            <span className={styles.breadcrumb}>YunBot /</span>
+            <strong>{meta?.title ?? "控制台"}</strong>
           </div>
           <div className={styles.topbarActions}>
-            <Tooltip label="新版 beta 与旧版并行，不自动替换旧入口。">
-              <span className={styles.betaBadge}>新版 beta</span>
+            <Tooltip
+              label="新版 beta 与旧版并行，不自动替换旧入口。"
+              placement="bottom"
+            >
+              <button type="button" className={styles.betaBadge}>
+                新版 beta
+              </button>
             </Tooltip>
             <a className={styles.oldLink} href="/agent-web/">返回旧版</a>
             <Button variant="ghost" onClick={onLogout} disabled={loggingOut}>
@@ -277,9 +295,12 @@ export function AppShell() {
         onMore={() => setDrawerOpen(true)}
       />
 
+      <NavigationGuard />
+
       <Drawer
         open={drawerOpen}
         title="导航"
+        side="left"
         onClose={() => setDrawerOpen(false)}
       >
         <NavGroups onNavigate={() => setDrawerOpen(false)} />

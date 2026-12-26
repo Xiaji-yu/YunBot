@@ -263,6 +263,8 @@ describe("MCP page", () => {
     const editor = screen.getByRole("dialog", { name: "编辑 MCP Server · Blog" });
     await user.type(within(editor).getByLabelText("展示名"), " 修改");
     await user.click(within(editor).getByRole("button", { name: "检查并保存" }));
+    expect(within(editor).getByLabelText("展示名")).toBeDisabled();
+    expect(within(editor).getByRole("button", { name: "关闭 MCP Server 编辑器" })).toBeDisabled();
     await user.click(within(editor).getByRole("button", { name: "关闭 MCP Server 编辑器" }));
 
     expect(editor).toBeInTheDocument();
@@ -483,5 +485,188 @@ describe("MCP page", () => {
     renderPage();
     expect(screen.getByRole("alert")).toHaveTextContent("MCP 配置读取失败");
     expect(screen.getByRole("button", { name: "重新读取" })).toBeEnabled();
+  });
+
+  it("round-trips stdio args as a JSON string array without trimming empty or spaced values", async () => {
+    const specialArgs = ["--flag", "", " two words ", "line1\nline2"];
+    const local = mcpServerFixture({
+      id: "local",
+      name: "Local",
+      transport: "stdio",
+      endpoint: "",
+      command: "python",
+      args: specialArgs,
+      token_set: false,
+      header_names: [],
+      env_names: [],
+    });
+    mocks.settings.mockReturnValue(settingsResult(mcpSettingsFixture({
+      mcp: {
+        effective: "boot",
+        servers: [local],
+        runtime: { local: { connected: false, tools: 0, resources: 0, prompts: 0 } },
+        degraded: false,
+      },
+    })));
+    mutateAsync.mockResolvedValueOnce(challenge("save", { id: "local", transport: "stdio" }));
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(within(serverCard("Local")).getByRole("button", { name: "编辑 Local" }));
+    const editor = screen.getByRole("dialog", { name: "编辑 MCP Server · Local" });
+    expect(within(editor).getByLabelText("stdio args（JSON 字符串数组）")).toHaveValue(JSON.stringify(specialArgs));
+    const nameInput = within(editor).getByLabelText("展示名");
+    await user.clear(nameInput);
+    await user.type(nameInput, "Local 2");
+    await user.click(within(editor).getByRole("button", { name: "检查并保存" }));
+
+    expect(mutateAsync.mock.calls[0][0].server.args).toEqual(specialArgs);
+  });
+
+  it("warns in the confirmation preview that transport switch deletes old credentials", async () => {
+    mutateAsync.mockResolvedValueOnce(challenge("save", {
+      id: "blog",
+      transport: "stdio",
+      token_set: false,
+      header_names: [],
+    }));
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(within(serverCard("Blog")).getByRole("button", { name: "编辑 Blog" }));
+    const editor = screen.getByRole("dialog", { name: "编辑 MCP Server · Blog" });
+    await user.selectOptions(within(editor).getByLabelText("传输"), "stdio");
+    await user.type(within(editor).getByLabelText("stdio command"), "python");
+    await user.click(within(editor).getByRole("button", { name: "检查并保存" }));
+
+    const confirmation = await screen.findByRole("dialog", { name: "确认保存 MCP Server 修改" });
+    expect(confirmation).toHaveTextContent("旧凭据将被删除");
+  });
+
+  it("supports env display and explicit clear_env on HTTP/SSE endpoint changes", async () => {
+    const legacy = mcpServerFixture({
+      token_set: false,
+      header_names: [],
+      env_names: ["LEGACY_SECRET"],
+    });
+    mocks.settings.mockReturnValue(settingsResult(mcpSettingsFixture({
+      mcp: {
+        effective: "boot",
+        servers: [legacy],
+        runtime: { blog: { connected: false, tools: 0, resources: 0, prompts: 0 } },
+        degraded: false,
+      },
+    })));
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(within(serverCard("Blog")).getByRole("button", { name: "编辑 Blog" }));
+    const editor = screen.getByRole("dialog", { name: "编辑 MCP Server · Blog" });
+    const endpoint = within(editor).getByLabelText("HTTP / SSE 端点");
+    await user.clear(endpoint);
+    await user.type(endpoint, "https://other.example.test/mcp");
+    await user.click(within(editor).getByRole("button", { name: "检查并保存" }));
+    expect(within(editor).getByRole("alert")).toHaveTextContent("env（LEGACY_SECRET）");
+    expect(mutateAsync).not.toHaveBeenCalled();
+
+    mutateAsync.mockResolvedValueOnce(challenge("save", { id: "blog", env_names: [] }));
+    await user.click(within(editor).getByLabelText("清除全部 env"));
+    await user.click(within(editor).getByRole("button", { name: "检查并保存" }));
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(mutateAsync.mock.calls[0][0].clear_env).toBe(true);
+  });
+
+  it("requires replacing every old header (even non-sensitive names) on endpoint change", async () => {
+    const legacy = mcpServerFixture({
+      token_set: false,
+      header_names: ["X-Custom"],
+      env_names: [],
+    });
+    mocks.settings.mockReturnValue(settingsResult(mcpSettingsFixture({
+      mcp: {
+        effective: "boot",
+        servers: [legacy],
+        runtime: { blog: { connected: false, tools: 0, resources: 0, prompts: 0 } },
+        degraded: false,
+      },
+    })));
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(within(serverCard("Blog")).getByRole("button", { name: "编辑 Blog" }));
+    const editor = screen.getByRole("dialog", { name: "编辑 MCP Server · Blog" });
+    const endpoint = within(editor).getByLabelText("HTTP / SSE 端点");
+    await user.clear(endpoint);
+    await user.type(endpoint, "https://other.example.test/mcp");
+    await user.click(within(editor).getByRole("button", { name: "检查并保存" }));
+    expect(within(editor).getByRole("alert")).toHaveTextContent("X-Custom");
+    expect(mutateAsync).not.toHaveBeenCalled();
+
+    mutateAsync.mockResolvedValueOnce(challenge("save", { id: "blog" }));
+    fireEvent.change(within(editor).getByLabelText("自定义 headers（JSON）"), {
+      target: { value: JSON.stringify({ "X-Custom": "new-value" }) },
+    });
+    await user.click(within(editor).getByRole("button", { name: "检查并保存" }));
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+  });
+
+  it("disables testing for disabled servers and explains why", () => {
+    const disabled = mcpServerFixture({ id: "off", name: "Off", enabled: false });
+    mocks.settings.mockReturnValue(settingsResult(mcpSettingsFixture({
+      mcp: {
+        effective: "boot",
+        servers: [disabled],
+        runtime: { off: { connected: false, tools: 0, resources: 0, prompts: 0 } },
+        degraded: false,
+      },
+    })));
+    renderPage();
+
+    expect(within(serverCard("Off")).getByRole("button", { name: "测试 Off" })).toBeDisabled();
+    expect(serverCard("Off")).toHaveTextContent("请先启用并重启后再测试连接");
+  });
+
+  it("keeps the editor mounted with draft text when background polling fails", async () => {
+    const data = mcpSettingsFixture();
+    const user = userEvent.setup();
+    const { rerender } = renderPage();
+
+    await user.click(within(serverCard("Blog")).getByRole("button", { name: "编辑 Blog" }));
+    const editor = screen.getByRole("dialog", { name: "编辑 MCP Server · Blog" });
+    await user.type(within(editor).getByLabelText("展示名"), " 草稿");
+
+    mocks.settings.mockReturnValue(settingsResult(data, {
+      isError: true,
+      error: new Error("poll failed"),
+    }));
+    rerender(
+      <ToastProvider>
+        <MemoryRouter basename="/" initialEntries={["/settings/mcp"]}>
+          <McpPage />
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+
+    expect(screen.getByText("自动刷新失败")).toBeInTheDocument();
+    expect(screen.getByText(/当前显示上次成功读取的数据/)).toBeInTheDocument();
+    const stillOpen = screen.getByRole("dialog", { name: "编辑 MCP Server · Blog" });
+    expect(within(stillOpen).getByLabelText("展示名")).toHaveValue("Blog 草稿");
+  });
+
+  it("keeps the underlying editor disabled while a confirmation preview is open", async () => {
+    mutateAsync.mockResolvedValueOnce(challenge("save", { id: "blog", name: "Blog" }));
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(within(serverCard("Blog")).getByRole("button", { name: "编辑 Blog" }));
+    const editor = screen.getByRole("dialog", { name: "编辑 MCP Server · Blog" });
+    await user.type(within(editor).getByLabelText("展示名"), " 草稿");
+    await user.click(within(editor).getByRole("button", { name: "检查并保存" }));
+
+    await screen.findByRole("dialog", { name: "确认保存 MCP Server 修改" });
+    expect(within(editor).getByLabelText("展示名")).toBeDisabled();
+    expect(within(editor).getByRole("button", { name: "正在保存…", hidden: true })).toBeDisabled();
+    expect(within(editor).getByRole("button", { name: "关闭 MCP Server 编辑器", hidden: true })).toBeDisabled();
+    expect(editor.parentElement).toHaveAttribute("inert");
   });
 });

@@ -1,9 +1,10 @@
-import { useEffect, useId, useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import { Alert } from "../../../components/Alert";
 import { Button } from "../../../components/Button";
 import { ConfirmDialog } from "../../../components/ConfirmDialog";
 import { Drawer } from "../../../components/Drawer";
 import { Spinner } from "../../../components/Spinner";
+import { useUnsavedChangesGuard } from "../../../lib/navigationGuard";
 import type {
   CronAgentTurnDetail,
   CronFreq,
@@ -95,7 +96,7 @@ export function createCronFormState(data: CronListData): CronFormModel {
     enabled: true,
     deleteAfterRun: false,
     onceAtMs: null,
-    tz: "",
+    tz: data.default_tz || "",
     tzKnown: true,
     revision: "",
     revisionKnown: true,
@@ -197,6 +198,7 @@ function draftSummary(model: CronFormModel): string {
 function collectPayload(
   model: CronFormModel,
   data: CronListData,
+  initial: CronFormModel,
 ): CronPayload {
   const name = model.name.trim();
   if (!name) throw new Error("任务名称不能为空");
@@ -209,9 +211,6 @@ function collectPayload(
   }
   if (model.id && !model.tzKnown) {
     throw new Error("API 未返回 tz，无法安全保存，已阻止用默认时区覆盖原任务。");
-  }
-  if (model.redactedParams.length) {
-    throw new Error("提醒 params 含脱敏凭据，当前表单无法安全回写，请重新填写后再保存。");
   }
   if (model.id && model.kind === "agent_turn" && model.deleteAfterRun && (!model.onceAtMs || model.onceAtMs <= 0)) {
     throw new Error("API 未返回有效 once_at_ms，无法安全保存一次性任务。");
@@ -259,9 +258,12 @@ function collectPayload(
     if (!/^\d{4}-\d{2}-\d{2}$/.test(model.date.trim())) {
       throw new Error("一次性任务需要 YYYY-MM-DD 格式的日期");
     }
-    const now = cronDateTimeFromMs(Date.now(), model.tz);
-    if (now && `${model.date.trim()}T${model.time.trim()}` <= `${now.date}T${now.time}`) {
-      throw new Error("一次性任务的时间必须晚于当前时间");
+    const validationTz = model.tz || data.default_tz || "";
+    if (validationTz) {
+      const now = cronDateTimeFromMs(Date.now(), validationTz);
+      if (now && `${model.date.trim()}T${model.time.trim()}` <= `${now.date}T${now.time}`) {
+        throw new Error("一次性任务的时间必须晚于当前时间");
+      }
     }
   }
   if (model.freq === "weekly" && model.weekdays.length === 0) {
@@ -273,8 +275,11 @@ function collectPayload(
   }
 
   const original = cronDateTimeFromMs(model.onceAtMs, model.tz);
-  const keepInstant = model.freq === 'custom' || (model.freq === 'once' &&
-    original?.date === model.date.trim() && original.time === model.time.trim());
+  const tzUnchanged = model.tz === initial.tz;
+  const keepInstant = model.freq === 'custom'
+    ? tzUnchanged && model.cron.trim() === initial.cron.trim()
+    : model.freq === 'once' && tzUnchanged &&
+      original?.date === model.date.trim() && original.time === model.time.trim();
   const payload: CronPayload = {
     id: model.id,
     kind: model.kind,
@@ -295,6 +300,35 @@ function collectPayload(
     ...(model.id ? { tz: model.tz, revision: model.revision } : {}),
     ...(model.id && model.deleteAfterRun && model.onceAtMs && keepInstant ? { once_at_ms: model.onceAtMs } : {}),
   };
+  return payload;
+}
+
+function withReminderParams(
+  payload: CronPayload,
+  model: CronFormModel,
+  mode: "keep" | "clear" | "replace",
+  rawText: string,
+): CronPayload {
+  if (model.kind !== "reminder") return payload;
+  if (mode === "clear") return { ...payload, params: {} };
+  if (mode === "replace") {
+    const text = rawText.trim();
+    if (!text) throw new Error("替换提醒参数需要填写 JSON 对象");
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new Error("提醒参数 JSON 不是合法 JSON");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("提醒参数必须是 JSON 对象");
+    }
+    if (redactedParamPaths(parsed).length) {
+      throw new Error("提醒参数不能包含 [redacted] 脱敏占位符，请填写完整新值");
+    }
+    return { ...payload, params: parsed as Record<string, unknown> };
+  }
+  // keep：省略 params，后端保留既有值（含脱敏凭据）
   return payload;
 }
 
@@ -324,18 +358,12 @@ export function CronForm({
   const [model, setModel] = useState<CronFormModel>(editor.initial);
   const [localError, setLocalError] = useState("");
   const [discardOpen, setDiscardOpen] = useState(false);
+  const [paramsMode, setParamsMode] = useState<"keep" | "clear" | "replace">("keep");
+  const [paramsText, setParamsText] = useState("");
   const [initialSnapshot] = useState(() => JSON.stringify(editor.initial));
   const dirty = JSON.stringify(model) !== initialSnapshot;
 
-  useEffect(() => {
-    if (!dirty) return;
-    const onBeforeUnload = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-      event.returnValue = "";
-    };
-    window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [dirty]);
+  useUnsavedChangesGuard(dirty);
 
   function requestClose() {
     if (busy) return;
@@ -351,7 +379,13 @@ export function CronForm({
     if (busy || unsafeRoundTrip) return;
     setLocalError("");
     try {
-      onSubmit(collectPayload(model, data));
+      const payload = withReminderParams(
+        collectPayload(model, data, editor.initial),
+        model,
+        paramsMode,
+        paramsText,
+      );
+      onSubmit(payload);
     } catch (cause) {
       setLocalError(cause instanceof Error ? cause.message : "表单校验失败");
     }
@@ -370,7 +404,7 @@ export function CronForm({
     && (!model.onceAtMs || model.onceAtMs <= 0);
   const revisionMissing = editor.mode === "edit" && !model.revisionKnown;
   const timezoneMissing = editor.mode === "edit" && !model.tzKnown;
-  const unsafeRoundTrip = ownerMissing || onceMissing || revisionMissing || timezoneMissing || model.redactedParams.length > 0;
+  const unsafeRoundTrip = ownerMissing || onceMissing || revisionMissing || timezoneMissing;
 
   return (
     <>
@@ -380,6 +414,7 @@ export function CronForm({
         eyebrow="SCHEDULE /"
         size="wide"
         closeLabel="关闭任务表单"
+        busy={busy}
         onClose={requestClose}
       >
         <form className={styles.form} onSubmit={submit} noValidate>
@@ -409,10 +444,11 @@ export function CronForm({
           ) : null}
           {model.redactedParams.length ? (
             <Alert tone="warning" title="提醒参数含脱敏凭据">
-              详情 params 中包含 [redacted]：{model.redactedParams.join("、")}。当前表单无法安全回写这些值，已禁用保存；请通过安全配置流程重新填写。
+              详情 params 中包含 [redacted]：{model.redactedParams.join("、")}。默认保留原参数（不提交 params），仍可安全编辑其他字段；也可显式清空或替换为新的 JSON。
             </Alert>
           ) : null}
 
+          <fieldset className={styles.fields} disabled={busy}>
           <div className={styles.grid}>
             <label className={styles.field}>
               <span>任务类型</span>
@@ -562,12 +598,46 @@ export function CronForm({
               rows={3}
               value={model.targets}
               onChange={(event) => setModel((prev) => ({ ...prev, targets: event.target.value }))}
-              placeholder="private:10001"
+              placeholder="private:123456789"
             />
             <small>
               每行一个目标：private:&lt;QQ号&gt; 或 group:&lt;群号&gt;；自主任务最多 8 个，提醒只能 1 个（当前 {targets.length} 个）。
             </small>
           </div>
+
+          {reminder ? (
+            <div className={styles.field}>
+              <label htmlFor={`${idPrefix}-params-mode`}>提醒参数（params）</label>
+              <select
+                id={`${idPrefix}-params-mode`}
+                value={paramsMode}
+                disabled={busy}
+                onChange={(event) => {
+                  setParamsMode(event.target.value as "keep" | "clear" | "replace");
+                  setParamsText("");
+                }}
+              >
+                <option value="keep">保留原参数（不提交 params）</option>
+                <option value="clear">清空参数（提交 {"{}"}）</option>
+                <option value="replace">替换为新的 JSON 对象</option>
+              </select>
+              <small>
+                {model.redactedParams.length
+                  ? `原参数含脱敏字段：${model.redactedParams.join("、")}；保留模式不会回写占位符。`
+                  : "保留模式不发送 params，由后端沿用当前参数；清空会写入空对象。"}
+              </small>
+              {paramsMode === "replace" ? (
+                <textarea
+                  aria-label="提醒参数 JSON"
+                  className="mono"
+                  rows={4}
+                  value={paramsText}
+                  onChange={(event) => setParamsText(event.target.value)}
+                  placeholder='{"note": "keep"}'
+                />
+              ) : null}
+            </div>
+          ) : null}
 
           <label className={styles.check}>
             <input
@@ -624,6 +694,8 @@ export function CronForm({
               ? "提醒只支持启用态，保存后到点投递固定文本。"
               : "保存本身不会发送消息；启用后到点自动执行。trusted 任务保存后需手动启用。"}
           </small>
+
+          </fieldset>
 
           <div className={styles.actions}>
             <Button type="button" variant="ghost" onClick={requestClose} disabled={busy}>

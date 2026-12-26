@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Alert } from "../../components/Alert";
 import { Button } from "../../components/Button";
 import { ConfigLinks } from "../../components/ConfigLinks";
@@ -43,9 +43,45 @@ interface ActionMeta {
   tone?: "primary" | "danger";
 }
 
-function previewText(value: unknown): string {
-  if (value === null || value === undefined) return "—";
-  return typeof value === "object" ? JSON.stringify(value) : String(value);
+const PREVIEW_LABELS: Record<string, string> = {
+  id: "标识",
+  name: "名称",
+  protocol: "协议",
+  format: "格式",
+  model: "模型",
+  endpoint: "端点",
+  temperature: "温度",
+  max_tokens: "最大 Token",
+  enabled: "启用",
+  key_set: "密钥状态",
+  clear_key: "清除旧密钥",
+  action: "操作",
+  value: "值",
+  description: "描述",
+  default: "设为默认",
+  group_id: "群号",
+  persona: "人格",
+  body_len: "正文字数",
+  overwrite: "覆盖同名文件",
+  revision: "版本",
+};
+
+function previewLabel(key: string): string {
+  return PREVIEW_LABELS[key] ?? key;
+}
+
+function previewValue(key: string, value: unknown): string {
+  if (value === null || value === undefined) {
+    if (key === "temperature" || key === "max_tokens") return "继承默认";
+    return "—";
+  }
+  if (key === "endpoint") return value === "" ? "使用格式默认端点" : String(value);
+  if (key === "key_set") return value ? "已设置" : "未设置";
+  if (key === "clear_key") return value ? "是（将清除旧密钥）" : "否";
+  if (typeof value === "boolean") return value ? "是" : "否";
+  if (Array.isArray(value)) return value.join(", ");
+  if (typeof value === "object") return JSON.stringify(value);
+  return String(value);
 }
 
 export function ModelsPage() {
@@ -58,12 +94,33 @@ export function ModelsPage() {
   const [confirmError, setConfirmError] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
+  const busyRef = useRef(false);
   const [probe, setProbe] = useState<{ tone: "success" | "danger"; title: string; detail: string } | null>(null);
   const [modelsOpen, setModelsOpen] = useState(false);
   const [models, setModels] = useState<string[]>([]);
 
   const llm = settings.data?.llm ?? null;
   const modelConfig = settings.data?.model_config ?? null;
+
+  function currentProvider(kind: "llm" | "search", id: string) {
+    const providers = kind === "llm" ? llm?.providers : modelConfig?.search.providers;
+    return providers?.find((provider) => provider.id === id) ?? null;
+  }
+
+  const editorProvider = editor?.provider ?? null;
+  const editorStale = Boolean(
+    editorProvider &&
+      currentProvider(editor?.mode ?? "llm", editorProvider.id)?.revision !==
+        editorProvider.revision,
+  );
+  const confirmationStale = (() => {
+    if (!confirmation) return false;
+    const expected = confirmation.input.expected_rev;
+    if (!expected) return false;
+    const id = confirmation.input.provider?.id ?? confirmation.input.id;
+    if (!id) return false;
+    return currentProvider(confirmation.kind, id)?.revision !== expected;
+  })();
 
   function showResult(result: LlmProviderMutationResult | SearchProviderMutationResult, fallback: string) {
     if ("need_confirm" in result) return false;
@@ -88,6 +145,8 @@ export function ModelsPage() {
   }
 
   async function runLlm(input: LlmProviderInput, meta: ActionMeta) {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(input.action);
     setError("");
     try {
@@ -103,11 +162,14 @@ export function ModelsPage() {
       setError(message);
       toast(message, "error");
     } finally {
+      busyRef.current = false;
       setBusy("");
     }
   }
 
   async function runSearch(input: SearchProviderInput, meta: ActionMeta) {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(input.action);
     setError("");
     try {
@@ -123,12 +185,14 @@ export function ModelsPage() {
       setError(message);
       toast(message, "error");
     } finally {
+      busyRef.current = false;
       setBusy("");
     }
   }
 
   async function confirmAction() {
-    if (!confirmation) return;
+    if (!confirmation || confirmationStale || busyRef.current) return;
+    busyRef.current = true;
     setBusy("confirm");
     setConfirmError("");
     try {
@@ -147,12 +211,17 @@ export function ModelsPage() {
     } catch (cause) {
       setConfirmError(apiErrorMessage(cause));
     } finally {
+      busyRef.current = false;
       setBusy("");
     }
   }
 
   function saveEditor(input: LlmProviderInput | SearchProviderInput) {
     if (!editor) return;
+    if (editorStale) {
+      setError("配置已在其他会话更新，请关闭并重新打开最新配置后再保存。");
+      return;
+    }
     if (editor.mode === "llm") {
       void runLlm(input as LlmProviderInput, {
         title: editor.provider ? "LLM Provider 已保存" : "LLM Provider 已添加",
@@ -178,8 +247,8 @@ export function ModelsPage() {
     else void runSearch({ action: "reorder", ids }, meta);
   }
 
-  if (settings.isPending) return <LoadingPanel label="正在读取模型与检索配置…" />;
-  if (settings.isError) {
+  if (settings.isPending && !settings.data) return <LoadingPanel label="正在读取模型与检索配置…" />;
+  if (settings.isError && !settings.data) {
     return <ErrorPanel title="模型配置读取失败" message={apiErrorMessage(settings.error)} onRetry={() => void settings.refetch()} />;
   }
   if (!settings.data || (!llm && !modelConfig)) {
@@ -213,6 +282,11 @@ export function ModelsPage() {
         ]}
       />
 
+      {settings.isError ? (
+        <Alert tone="warning" title="自动刷新失败，当前显示上次成功读取的数据">
+          {apiErrorMessage(settings.error)}
+        </Alert>
+      ) : null}
       {data.errors.length ? (
         <Alert tone="warning" title="部分配置读取不完整">
           {data.errors.join("；")}
@@ -276,7 +350,7 @@ export function ModelsPage() {
                 onMove={(direction) => moveProvider("llm", provider.id, direction)}
                 onTest={() => void runLlm({ action: "test", id: provider.id }, { title: "连接测试完成", summary: "" })}
                 onModels={() => void runLlm({ action: "models", id: provider.id }, { title: "模型列表已读取", summary: "" })}
-                onDelete={() => void runLlm({ action: "delete", id: provider.id }, { title: "LLM Provider 已删除", summary: `删除 ${provider.name} 后，后续请求将使用其他线路。`, tone: "danger" })}
+                onDelete={() => void runLlm({ action: "delete", id: provider.id, expected_rev: provider.revision }, { title: "LLM Provider 已删除", summary: `删除 ${provider.name} 后，后续请求将使用其他线路。`, tone: "danger" })}
               />
             ))}
             {providers.length === 0 ? <EmptyPanel title="尚未配置 LLM Provider" description="新增一条线路后才能开始处理模型请求。" /> : null}
@@ -310,7 +384,7 @@ export function ModelsPage() {
                 onEdit={() => { setError(""); setEditor({ mode: "search", provider }); }}
                 onMove={(direction) => moveProvider("search", provider.id, direction)}
                 onTest={() => void runSearch({ action: "test", id: provider.id }, { title: "连接测试完成", summary: "" })}
-                onDelete={() => void runSearch({ action: "delete", id: provider.id }, { title: "搜索源已删除", summary: `删除 ${provider.name} 后，检索将使用剩余线路。`, tone: "danger" })}
+                onDelete={() => void runSearch({ action: "delete", id: provider.id, expected_rev: provider.revision }, { title: "搜索源已删除", summary: `删除 ${provider.name} 后，检索将使用剩余线路。`, tone: "danger" })}
               />
             ))}
             {searchProviders.length === 0 ? <EmptyPanel title="尚未配置搜索源" description="新增搜索源后，知识库检索才能使用外部搜索。" /> : null}
@@ -323,9 +397,10 @@ export function ModelsPage() {
           state={editor}
           protocols={llm?.protocols ?? []}
           formats={modelConfig?.search.formats ?? []}
-          busy={busy === "save"}
+          busy={busy === "save" || busy === "confirm"}
+          stale={editorStale}
           error={error}
-          onClose={() => setEditor(null)}
+          onClose={() => { if (!busyRef.current) setEditor(null); }}
           onSave={saveEditor}
         />
       ) : null}
@@ -337,7 +412,12 @@ export function ModelsPage() {
         confirmLabel="确认执行"
         tone={confirmation?.tone ?? "primary"}
         busy={busy === "confirm"}
-        error={confirmError}
+        confirmDisabled={confirmationStale}
+        error={
+          confirmationStale
+            ? "配置已在其他会话更新，此确认已失效。请关闭后刷新并基于最新配置重新发起。"
+            : confirmError
+        }
         onCancel={() => { if (busy !== "confirm") { setConfirmation(null); setConfirmError(""); } }}
         onConfirm={() => void confirmAction()}
       >
@@ -345,7 +425,7 @@ export function ModelsPage() {
           <>
             <dl className={styles.preview}>
               {Object.entries(confirmation.result.preview).map(([key, value]) => (
-                <div key={key}><dt>{key}</dt><dd>{previewText(value)}</dd></div>
+                <div key={key}><dt>{previewLabel(key)}</dt><dd>{previewValue(key, value)}</dd></div>
               ))}
             </dl>
             <p className={styles.expiry}>确认凭证 {confirmation.result.expires_in} 秒内有效；过期后需要重新发起。</p>

@@ -1,9 +1,10 @@
-import { useEffect, useId, useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import { Alert } from "../../../components/Alert";
 import { Button } from "../../../components/Button";
 import { ConfirmDialog } from "../../../components/ConfirmDialog";
 import { Drawer } from "../../../components/Drawer";
 import { Spinner } from "../../../components/Spinner";
+import { useUnsavedChangesGuard } from "../../../lib/navigationGuard";
 import type {
   NudgeConfig,
   NudgeConfigPayload,
@@ -212,6 +213,29 @@ export function collectNudgeConfig(values: NudgeFormValues): NudgeConfigPayload 
   return payload as NudgeConfigPayload;
 }
 
+export function collectChangedNudgeConfig(
+  full: NudgeConfigPayload,
+  values: NudgeFormValues,
+  initialValues: NudgeFormValues,
+): NudgeConfigPayload {
+  const changed: Record<string, unknown> = {};
+  const fullRecord = full as Record<string, unknown>;
+  for (const field of NUDGE_FIELDS) {
+    const before = initialValues[field.key];
+    const after = values[field.key];
+    let same: boolean;
+    if (field.kind === "bool") {
+      same = Boolean(before) === Boolean(after);
+    } else if (field.kind === "lines") {
+      same = splitLines(before).join("\n") === splitLines(after).join("\n");
+    } else {
+      same = String(before ?? "").trim() === String(after ?? "").trim();
+    }
+    if (!same) changed[field.key] = fullRecord[field.key];
+  }
+  return changed as NudgeConfigPayload;
+}
+
 function fieldHint(field: NudgeFieldDef): string {
   if (field.key === "targets") {
     return "每行一个 private:<5–12位QQ号>；仅支持私聊目标，至少一个，重复项会合并。";
@@ -246,21 +270,14 @@ export function NudgeForm({
   onSubmit: (config: NudgeConfigPayload) => void;
 }) {
   const idPrefix = useId();
-  const [values, setValues] = useState<NudgeFormValues>(() => createNudgeFormValues(config));
+  const [initialValues] = useState<NudgeFormValues>(() => createNudgeFormValues(config));
+  const [values, setValues] = useState<NudgeFormValues>(() => ({ ...initialValues }));
   const [localError, setLocalError] = useState("");
   const [discardOpen, setDiscardOpen] = useState(false);
-  const [initialSnapshot] = useState(() => JSON.stringify(createNudgeFormValues(config)));
+  const [initialSnapshot] = useState(() => JSON.stringify(initialValues));
   const dirty = JSON.stringify(values) !== initialSnapshot;
 
-  useEffect(() => {
-    if (!dirty) return;
-    const onBeforeUnload = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-      event.returnValue = "";
-    };
-    window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [dirty]);
+  useUnsavedChangesGuard(dirty);
 
   function setField(key: string, value: string | boolean) {
     setValues((prev) => ({ ...prev, [key]: value }));
@@ -277,9 +294,11 @@ export function NudgeForm({
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (busy || submitDisabled) return;
     setLocalError("");
     try {
-      onSubmit(collectNudgeConfig(values));
+      const full = collectNudgeConfig(values);
+      onSubmit(collectChangedNudgeConfig(full, values, initialValues));
     } catch (cause) {
       setLocalError(cause instanceof Error ? cause.message : "表单校验失败");
     }
@@ -295,6 +314,7 @@ export function NudgeForm({
         eyebrow="NUDGE / CONFIG"
         size="wide"
         closeLabel="关闭配置表单"
+        busy={busy}
         onClose={requestClose}
       >
         <form className={styles.form} onSubmit={submit} noValidate>
@@ -303,6 +323,7 @@ export function NudgeForm({
           </Alert>
           {shownError ? <Alert tone="danger" title="无法保存">{shownError}</Alert> : null}
 
+          <fieldset className={styles.fields} disabled={busy}>
           {NUDGE_GROUPS.map((group) => {
             const headingId = `${idPrefix}-${group.id}`;
             return (
@@ -374,6 +395,7 @@ export function NudgeForm({
               </section>
             );
           })}
+          </fieldset>
 
           <div className={styles.actions}>
             <Button type="button" variant="ghost" onClick={requestClose} disabled={busy}>

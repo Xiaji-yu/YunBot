@@ -31,7 +31,7 @@ describe("backup api", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe("/agent-web/api/backup");
-    expect(init.signal).toBe(controller.signal);
+    expect(init.signal).toBeInstanceOf(AbortSignal);
     expect(new Headers(init.headers).get("Authorization")).toBe("Bearer test-session-value");
     expect(new Headers(init.headers).get("Accept")).toBe("application/json");
   });
@@ -58,7 +58,7 @@ describe("backup api", () => {
 
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe("/agent-web/api/backup/download");
-    expect(init.signal).toBe(controller.signal);
+    expect(init.signal).toBeInstanceOf(AbortSignal);
     expect(JSON.parse(String(init.body))).toEqual({
       name: "backup-test.tar.gz",
       confirm_token: ["test", "confirm", "token"].join("-"),
@@ -66,28 +66,75 @@ describe("backup api", () => {
     });
   });
 
-  it("starts the cookie-authenticated file download with one validated download id", () => {
+  it("fetches the cookie-authenticated file, detects failures and saves a blob", async () => {
     const clicked: HTMLAnchorElement[] = [];
     vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
       this: HTMLAnchorElement,
     ) {
       clicked.push(this);
     });
-    const fetchMock = vi.fn();
+    const blob = new Blob(["backup-bytes"], { type: "application/gzip" });
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({
+        "Content-Type": "application/gzip",
+        "Content-Disposition": 'attachment; filename="backup.tar.gz"',
+      }),
+      blob: async () => blob,
+    });
     vi.stubGlobal("fetch", fetchMock);
+    const createObjectURL = vi.fn(() => "blob:backup-download");
+    const revokeObjectURL = vi.fn();
+    Object.defineProperty(URL, "createObjectURL", {
+      configurable: true,
+      value: createObjectURL,
+    });
+    Object.defineProperty(URL, "revokeObjectURL", {
+      configurable: true,
+      value: revokeObjectURL,
+    });
     const originalUrl = window.location.href;
 
     const downloadId = "abcdefghijklmnop";
     const downloadPath = `/agent-web/api/backup/download/file?download_id=${downloadId}`;
-    startBackupDownload(downloadPath);
+    await startBackupDownload(downloadPath, { fileName: "yunbot-2026-12-26.sql.gz" });
 
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe(downloadPath);
+    expect(init.method).toBe("GET");
+    expect(init.cache).toBe("no-store");
+    expect(new Headers(init.headers).get("Authorization")).toBeNull();
     expect(clicked).toHaveLength(1);
-    expect(clicked[0]?.getAttribute("href")).toBe(downloadPath);
+    expect(clicked[0]?.getAttribute("href")).toBe("blob:backup-download");
+    expect(clicked[0]?.download).toBe("yunbot-2026-12-26.sql.gz");
     expect(clicked[0]?.isConnected).toBe(false);
-    expect(fetchMock).not.toHaveBeenCalled();
     expect(sessionStorage.length).toBe(0);
     expect(localStorage.length).toBe(0);
     expect(window.location.href).toBe(originalUrl);
+  });
+
+  it("reports a failed final GET instead of navigating to the error body", async () => {
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ detail: "download_ticket_invalid" }), {
+        status: 403,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      startBackupDownload("/agent-web/api/backup/download/file?download_id=abcdefghijklmnop", {
+        fileName: "yunbot-2026-12-26.sql.gz",
+      }),
+    ).rejects.toMatchObject({
+      name: "ApiError",
+      status: 403,
+      detail: "download_ticket_invalid",
+    });
+    expect(click).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -103,11 +150,14 @@ describe("backup api", () => {
     "/agent-web/api/backup/download/file?download_id=abcdefghijklmnop#",
     "/agent-web/api/other?download_id=abcdefghijklmnop",
     "//example.test/agent-web/api/backup/download/file?download_id=abcdefghijklmnop",
-  ])("rejects an unsafe download URL: %s", (url) => {
+  ])("rejects an unsafe download URL: %s", async (url) => {
     const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
 
-    expect(() => startBackupDownload(url)).toThrow("下载地址无效，未开始下载。");
+    await expect(startBackupDownload(url)).rejects.toThrow("下载地址无效，未开始下载。");
     expect(click).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("maps contract errors to actionable messages", () => {

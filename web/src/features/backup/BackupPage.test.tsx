@@ -2,12 +2,14 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastProvider } from "../../components/Toast";
+import { ApiError } from "../../lib/api/client";
 import {
   createBackupDeleteConfirmation,
   createBackupDownloadConfirmation,
   createBackupFixture,
   createBackupItem,
   createBackupRunConfirmation,
+  createBackupVerifyResult,
   createEmptyBackupFixture,
 } from "./fixtures";
 import { BackupPage } from "./BackupPage";
@@ -253,7 +255,10 @@ describe("BackupPage", () => {
     await user.click(within(dialog).getByRole("button", { name: "确认并下载" }));
 
     await waitFor(() => {
-      expect(mocks.startDownload).toHaveBeenCalledWith(downloadUrl);
+      expect(mocks.startDownload).toHaveBeenCalledWith(downloadUrl, {
+        fileName: item.name,
+        signal: expect.any(AbortSignal),
+      });
     });
     expect(downloadMock).toHaveBeenNthCalledWith(2, {
       name: item.name,
@@ -268,6 +273,36 @@ describe("BackupPage", () => {
     expect(screen.queryByText(downloadUrl)).not.toBeInTheDocument();
     expect(sessionStorage.length).toBe(0);
     expect(localStorage.length).toBe(0);
+  });
+
+  it("reports a failed final download GET after the one-time ticket is issued", async () => {
+    const user = userEvent.setup();
+    const data = createBackupFixture();
+    const item = data.latest ?? createBackupItem();
+    const challenge = createBackupDownloadConfirmation(item);
+    const downloadUrl = "/agent-web/api/backup/download/file?download_id=abcdefghijklmnop";
+    downloadMock
+      .mockResolvedValueOnce(challenge)
+      .mockResolvedValueOnce({
+        ok: true,
+        name: item.name,
+        bytes: item.bytes,
+        download_url: downloadUrl,
+        expires_in: 90,
+      });
+    mocks.startDownload.mockRejectedValueOnce(new ApiError(403, "download_ticket_invalid"));
+    renderPage();
+
+    await user.click(screen.getByRole("button", { name: `下载归档 ${item.name}` }));
+    const dialog = await screen.findByRole("dialog", { name: "确认下载备份" });
+    await user.click(within(dialog).getByRole("button", { name: "确认并下载" }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "确认下载备份" })).not.toBeInTheDocument();
+    });
+    expect((await screen.findAllByText(/下载票据无效、已过期或来源不匹配/)).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/下载票据已使用，请重新发起下载/).length).toBeGreaterThan(0);
+    expect(screen.queryByText("下载已发起；一次性票据未被保存。")).not.toBeInTheDocument();
   });
 
   it("does not automatically retry an uncertain confirmed write", async () => {
@@ -286,21 +321,25 @@ describe("BackupPage", () => {
     expect(refetch).toHaveBeenCalledTimes(1);
   });
 
-  it("verifies only the selected archive and shows its checksum", async () => {
+  it("verifies only the selected archive and maps real checksum/status/kind enums", async () => {
     const user = userEvent.setup();
     const data = createBackupFixture();
     const item = data.latest ?? createBackupItem();
-    verifyMock.mockResolvedValue({
+    verifyMock.mockResolvedValueOnce(createBackupVerifyResult({
       name: item.name,
-      ok: true,
-      checksum: "sha256-test-checksum",
-    });
+      kind: "pg_dump",
+      status: "ok",
+      checksum: "verified",
+    }));
     renderPage();
 
     await user.click(screen.getByRole("button", { name: `校验归档 ${item.name}` }));
 
     expect(await screen.findByText("校验通过")).toBeInTheDocument();
-    expect(screen.getByText("sha256-test-checksum")).toBeInTheDocument();
+    expect(screen.getByText("SHA-256 一致（已比对 sidecar）")).toBeInTheDocument();
+    expect(screen.getByText("归档类型").parentElement).toHaveTextContent("pg_dump");
+    expect(screen.getByText("校验状态").parentElement).toHaveTextContent("ok · 结构校验通过");
+    expect(screen.queryByText("sha256-test-checksum")).not.toBeInTheDocument();
     expect(verifyMock).toHaveBeenCalledWith({
       name: item.name,
       signal: expect.any(AbortSignal),
@@ -308,16 +347,66 @@ describe("BackupPage", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
+  it("does not claim checksum verification when the sidecar is missing or unreadable", async () => {
+    const user = userEvent.setup();
+    const data = createBackupFixture();
+    const item = data.latest ?? createBackupItem();
+    verifyMock
+      .mockResolvedValueOnce(createBackupVerifyResult({
+        name: item.name,
+        ok: true,
+        kind: "jsonl",
+        status: "ok",
+        checksum: "missing",
+      }))
+      .mockResolvedValueOnce(createBackupVerifyResult({
+        name: item.name,
+        ok: false,
+        kind: "jsonl",
+        status: "unreadable",
+        checksum: "unreadable",
+        error: "sha256 sidecar 不可读：PermissionError",
+      }))
+      .mockResolvedValueOnce(createBackupVerifyResult({
+        name: item.name,
+        ok: false,
+        kind: "jsonl",
+        status: "corrupt",
+        checksum: "mismatch",
+        error: "sha256 校验和不符",
+      }));
+    renderPage();
+
+    const verifyButton = screen.getByRole("button", { name: `校验归档 ${item.name}` });
+    await user.click(verifyButton);
+    expect(await screen.findByText("校验通过（未比对 SHA-256）")).toBeInTheDocument();
+    expect(screen.getByText("未找到 .sha256 sidecar，未做摘要比对")).toBeInTheDocument();
+    expect(screen.getByText("归档类型").parentElement).toHaveTextContent("jsonl");
+    expect(screen.queryByText("SHA-256 一致（已比对 sidecar）")).not.toBeInTheDocument();
+
+    await user.click(verifyButton);
+    expect(await screen.findByText("校验失败")).toBeInTheDocument();
+    expect(screen.getByText("校验文件或归档不可读，未完成 SHA-256 比对")).toBeInTheDocument();
+    expect(screen.getByText("sha256 sidecar 不可读：PermissionError")).toBeInTheDocument();
+    expect(screen.getByText(/· 归档不可读/)).toBeInTheDocument();
+
+    await user.click(verifyButton);
+    expect(await screen.findByText("SHA-256 不一致（文件可能被篡改或写入中断）")).toBeInTheDocument();
+    expect(screen.getByText("sha256 校验和不符")).toBeInTheDocument();
+    expect(screen.getByText(/· 归档已损坏/)).toBeInTheDocument();
+  });
+
   it("invalidates a cached verification when the archive identity changes", async () => {
     const user = userEvent.setup();
     const data = createBackupFixture();
     const item = data.latest ?? createBackupItem();
-    verifyMock.mockResolvedValue({ name: item.name, ok: true, checksum: "identity-checksum" });
+    verifyMock.mockResolvedValue(createBackupVerifyResult({ name: item.name, checksum: "verified" }));
     mockQuery(data);
     const { rerender } = renderPage();
 
     await user.click(screen.getByRole("button", { name: `校验归档 ${item.name}` }));
     expect(await screen.findByText("校验通过")).toBeInTheDocument();
+    expect(screen.getByText("SHA-256 一致（已比对 sidecar）")).toBeInTheDocument();
 
     const changed = createBackupFixture();
     const changedItem = changed.items?.find((candidate) => candidate.name === item.name);
@@ -332,7 +421,7 @@ describe("BackupPage", () => {
     );
 
     expect(screen.queryByText("校验通过")).not.toBeInTheDocument();
-    expect(screen.queryByText("identity-checksum")).not.toBeInTheDocument();
+    expect(screen.queryByText("SHA-256 一致（已比对 sidecar）")).not.toBeInTheDocument();
   });
 
   it("freezes the confirmed download target and blocks duplicate archive actions", async () => {

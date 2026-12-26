@@ -25,6 +25,9 @@ export function buildLogQueryString(params: LogQueryParams): string {
   if (params.grep) {
     query.set("grep", params.grep);
   }
+  if (params.generation) {
+    query.set("generation", params.generation);
+  }
   return query.toString();
 }
 
@@ -68,11 +71,11 @@ function downloadTooLarge(maxBytes: number) {
   return new ApiError(413, `日志文件超过 ${downloadLimitLabel(maxBytes)} 下载上限。`);
 }
 
-export async function downloadLogFile(
+async function fetchLogDownload(
   file: string,
-  signal?: AbortSignal,
-  maxBytes = MAX_LOG_DOWNLOAD_BYTES,
-): Promise<Blob> {
+  signal: AbortSignal | undefined,
+  maxBytes: number,
+): Promise<Response> {
   const sessionValue = readSession();
   const headers: Record<string, string> = { Accept: "text/plain, */*" };
   if (sessionValue) {
@@ -111,14 +114,15 @@ export async function downloadLogFile(
     await response.body?.cancel().catch(() => undefined);
     throw downloadTooLarge(maxBytes);
   }
-  if (!response.body) {
-    const blob = await response.blob();
-    if (blob.size > maxBytes) throw downloadTooLarge(maxBytes);
-    return blob;
-  }
+  return response;
+}
 
-  const reader = response.body.getReader();
-  const chunks: BlobPart[] = [];
+async function readResponseChunks(
+  body: ReadableStream<Uint8Array>,
+  maxBytes: number,
+  onChunk: (chunk: Uint8Array) => void | Promise<void>,
+): Promise<void> {
+  const reader = body.getReader();
   let received = 0;
   try {
     while (true) {
@@ -129,12 +133,106 @@ export async function downloadLogFile(
         await reader.cancel();
         throw downloadTooLarge(maxBytes);
       }
-      chunks.push(new Uint8Array(value).buffer);
+      await onChunk(value);
     }
+  } catch (error) {
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore cancel failure; preserve the original streaming error
+    }
+    throw error;
   } finally {
     reader.releaseLock();
   }
+}
+
+export async function downloadLogFile(
+  file: string,
+  signal?: AbortSignal,
+  maxBytes = MAX_LOG_DOWNLOAD_BYTES,
+): Promise<Blob> {
+  const response = await fetchLogDownload(file, signal, maxBytes);
+  if (!response.body) {
+    const blob = await response.blob();
+    if (blob.size > maxBytes) throw downloadTooLarge(maxBytes);
+    return blob;
+  }
+
+  const chunks: BlobPart[] = [];
+  await readResponseChunks(response.body, maxBytes, (chunk) => {
+    chunks.push(new Uint8Array(chunk).buffer);
+  });
   return new Blob(chunks, {
     type: response.headers?.get("Content-Type") ?? "text/plain; charset=utf-8",
   });
+}
+
+interface WritableFileLike {
+  write: (data: Blob | Uint8Array) => Promise<void>;
+  close: () => Promise<void>;
+  abort?: () => Promise<void>;
+}
+
+interface FileHandleLike {
+  name?: string;
+  createWritable: () => Promise<WritableFileLike>;
+}
+
+type ShowSaveFilePicker = (options?: {
+  suggestedName?: string;
+}) => Promise<FileHandleLike>;
+
+function getSaveFilePicker(): ShowSaveFilePicker | null {
+  if (typeof window === "undefined") return null;
+  const picker = (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker;
+  return typeof picker === "function" ? (picker as ShowSaveFilePicker) : null;
+}
+
+export function supportsLogFileStreaming(): boolean {
+  return getSaveFilePicker() !== null;
+}
+
+/**
+ * L15：优先把日志响应流式写入用户选择的文件，避免 200 MiB 上限被整段
+ * 读入 Blob 内存。浏览器不支持 File System Access API 时由调用方回退到
+ * downloadLogFile（Blob + anchor），并继续受同一大小上限保护。
+ */
+export async function saveLogFileToDisk(
+  file: string,
+  signal?: AbortSignal,
+  maxBytes = MAX_LOG_DOWNLOAD_BYTES,
+): Promise<string> {
+  const picker = getSaveFilePicker();
+  if (!picker) {
+    throw new Error("当前浏览器不支持流式保存日志。");
+  }
+  const handle = await picker({ suggestedName: file });
+  const response = await fetchLogDownload(file, signal, maxBytes);
+  let writable: WritableFileLike | null = null;
+  try {
+    writable = await handle.createWritable();
+    if (!response.body) {
+      const blob = await response.blob();
+      if (blob.size > maxBytes) throw downloadTooLarge(maxBytes);
+      await writable.write(blob);
+    } else {
+      const writer = writable;
+      await readResponseChunks(response.body, maxBytes, async (chunk) => {
+        await writer.write(chunk);
+      });
+    }
+    await writable.close();
+    writable = null;
+  } catch (error) {
+    if (writable?.abort) {
+      try {
+        await writable.abort();
+      } catch {
+        // ignore abort failure; preserve the original write/limit error
+      }
+    }
+    throw error;
+  }
+  return handle.name || file;
 }

@@ -68,6 +68,7 @@ export interface PersonaDeleteResult {
   ok: true;
   action: "delete";
   name: string;
+  backup?: string | null;
 }
 
 export interface PersonaGroupResult {

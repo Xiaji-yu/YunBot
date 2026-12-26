@@ -1227,3 +1227,53 @@ async def test_pending_facts_contract(store):
     assert await store.list_pending_facts() == []
     hits = await store.recall_facts("u1", onehot(0), top_k=5, threshold=0.0)
     assert [h["content"] for h in hits] == ["待补嵌事实"]
+
+
+@pytest.mark.asyncio
+async def test_schedule_tz_cancel_cas_and_nested_params_contract(store):
+    sid = await store.schedule_add(
+        kind="cron",
+        target="private:10000",
+        message="周期",
+        user_id="10000",
+        cron="0 9 * * *",
+        next_run=100.0,
+        action="remind",
+        params={"nested": {"keep": [1, 2]}},
+        tz="America/New_York",
+    )
+    (row,) = await store.schedule_list()
+    assert row["tz"] == "America/New_York"
+    assert row["params"] == {"nested": {"keep": [1, 2]}}
+    assert row["id"] == sid
+
+    # CAS：期望快照不匹配时不得取消行
+    assert (
+        await store.schedule_cancel(sid, expected={**row, "message": "stale"}) is False
+    )
+    (still,) = await store.schedule_list(include_disabled=False)
+    assert still["id"] == sid
+
+    # 并发修改 params 后旧快照失效；新快照才能取消
+    assert await store.schedule_set_params(sid, {"nested": {"changed": True}})
+    (updated,) = await store.schedule_list()
+    assert updated["params"] == {"nested": {"changed": True}}
+    assert await store.schedule_cancel(sid, expected=row) is False
+    assert await store.schedule_cancel(sid, expected=updated) is True
+    assert await store.schedule_list(include_disabled=False) == []
+
+
+@pytest.mark.asyncio
+async def test_empty_session_id_semantics_contract(store):
+    sid = await store.resolve_session("u1", None)
+    assert await store.save_fact("u1", "无会话事实", onehot(0), session_id=None)
+    assert await store.save_fact("u1", "会话事实", onehot(1), session_id=sid)
+
+    # 空 session 不可解析：与 PG 的 AND FALSE 对齐，读/删/清都 fail-closed
+    assert await store.list_facts("u1", session_id="") == []
+    assert await store.list_facts_detailed("u1", session_id="") == []
+    detailed = await store.list_facts_detailed("u1")
+    fact_id = next(d["id"] for d in detailed if d["content"] == "会话事实")
+    assert await store.delete_fact("u1", fact_id, session_id="") is False
+    assert await store.clear_facts("u1", session_id="") == 0
+    assert len(await store.list_facts("u1")) == 2

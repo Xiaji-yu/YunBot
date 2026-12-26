@@ -17,12 +17,15 @@ import type {
 type BackupQuery = Query<BackupResponse, Error, BackupResponse, readonly unknown[]>;
 
 export function backupPolling(query: BackupQuery): number | false {
-  if (typeof document === "undefined" || document.visibilityState !== "visible") {
-    return false;
-  }
-  const data = query.state.data;
-  if (data === undefined) return false;
-  return data.job.running ? 5_000 : 30_000;
+  const data = query.state.data as Partial<BackupResponse> | null | undefined;
+  // 2xx 空/损坏响应防御：没有可信快照前不安排轮询，但已有快照后必须
+  // 始终返回间隔，由 refetchIntervalInBackground:false 在后台跳过请求；
+  // 不要在这里按 visibilityState 返回 false，否则隐藏态收到首包后
+  // React Query 不会因 visibilitychange 重算轮询而永久停止。
+  if (!data || typeof data !== "object") return false;
+  const job = data.job;
+  if (!job || typeof job !== "object") return false;
+  return job.running === true ? 5_000 : 30_000;
 }
 
 export function useBackupQuery() {

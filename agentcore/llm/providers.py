@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -30,6 +31,7 @@ from agentcore.boolenv import env_flag
 
 # 协议白名单与 web 协议下拉共用 protocols 的有序注册表：新增协议只改那一处。
 from agentcore.llm.protocols import PROTOCOLS as _PROTOCOLS
+from agentcore.llm.revision import revision_hmac
 
 logger = logging.getLogger(__name__)
 
@@ -73,9 +75,17 @@ class Provider:
             "key_set": bool(self.api_key),
         }
 
+    def revision(self) -> str:
+        """配置快照指纹（keyed HMAC，防离线字典验证凭据），用于 Web 并发校验。"""
+        return revision_hmac(asdict(self))
+
     def admin_view(self) -> dict:
         """web 管理员编辑面：在 public 基础上补完整 endpoint（不含 key）。"""
-        return {**self.public(), "endpoint": self.base_url}
+        return {
+            **self.public(),
+            "endpoint": self.base_url,
+            "revision": self.revision(),
+        }
 
 
 @dataclass
@@ -135,6 +145,7 @@ def validate_provider(raw: dict) -> Provider:
         raise ProviderConfigError(f"protocol 必须是 {'/'.join(sorted(_PROTOCOLS))}")
     if not base_url.startswith(("http://", "https://")):
         raise ProviderConfigError("base_url 必须以 http:// 或 https:// 开头")
+    _validate_endpoint_parts(base_url)
     if not model or any(c in model for c in " \t\r\n"):
         raise ProviderConfigError("model 不能为空或含空白")
     if any(c in api_key for c in "\r\n"):
@@ -145,20 +156,32 @@ def validate_provider(raw: dict) -> Provider:
     if temp in ("", None):
         temp = None
     else:
+        if isinstance(temp, bool):
+            raise ProviderConfigError("temperature 必须是数字")
         try:
             temp = float(temp)
         except (TypeError, ValueError):
             raise ProviderConfigError("temperature 必须是数字") from None
-        if not 0 <= temp <= 2:
+        if not math.isfinite(temp) or not 0 <= temp <= 2:
             raise ProviderConfigError("temperature 必须在 0~2")
     max_tokens = raw.get("max_tokens")
     if max_tokens in ("", None):
         max_tokens = None
     else:
-        try:
+        if isinstance(max_tokens, bool):
+            raise ProviderConfigError("max_tokens 必须是整数")
+        if isinstance(max_tokens, int):
+            pass
+        elif isinstance(max_tokens, float):
+            if not math.isfinite(max_tokens) or not max_tokens.is_integer():
+                raise ProviderConfigError("max_tokens 必须是整数")
             max_tokens = int(max_tokens)
-        except (TypeError, ValueError):
-            raise ProviderConfigError("max_tokens 必须是整数") from None
+        elif isinstance(max_tokens, str) and re.fullmatch(
+            r"[+-]?[0-9]+", max_tokens.strip()
+        ):
+            max_tokens = int(max_tokens.strip())
+        else:
+            raise ProviderConfigError("max_tokens 必须是整数")
         if not 1 <= max_tokens <= 10**6:
             raise ProviderConfigError("max_tokens 必须在 1~1000000")
     return Provider(
@@ -174,6 +197,22 @@ def validate_provider(raw: dict) -> Provider:
         temperature=temp,
         max_tokens=max_tokens,
     )
+
+
+def _validate_endpoint_parts(base_url: str) -> None:
+    """Reject endpoint forms that smuggle routing/credentials details (L14)."""
+    try:
+        parts = urlsplit(base_url)
+    except ValueError:
+        raise ProviderConfigError("base_url 格式不合法") from None
+    if not parts.hostname:
+        raise ProviderConfigError("base_url 必须包含主机名")
+    if parts.username is not None or parts.password is not None:
+        raise ProviderConfigError("base_url 不能包含用户信息")
+    if parts.query:
+        raise ProviderConfigError("base_url 不能包含查询参数")
+    if parts.fragment:
+        raise ProviderConfigError("base_url 不能包含片段")
 
 
 def migrate_from_env(cfg) -> ProviderConfig:
@@ -292,7 +331,11 @@ def save(cfg: ProviderConfig, path: Path | None = None) -> None:
         for old in sorted(backup_dir.glob(f"{p.name}.*.bak"))[:-_BACKUP_KEEP]:
             old.unlink(missing_ok=True)
     tmp = p.with_name(f"{p.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    fd = os.open(
+        tmp,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)

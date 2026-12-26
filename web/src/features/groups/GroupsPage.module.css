@@ -468,3 +468,10 @@
     grid-template-columns: 1fr;
   }
 }
+
+@media (max-width: 900px), (hover: none) and (pointer: coarse) {
+  .filterField select,
+  .segmented button {
+    min-height: 44px;
+  }
+}

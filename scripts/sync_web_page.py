@@ -55,7 +55,7 @@ def main() -> int:
         return 0
 
     TARGET.parent.mkdir(parents=True, exist_ok=True)
-    TARGET.write_text(expected, encoding="utf-8")
+    TARGET.write_text(expected, encoding="utf-8", newline="\n")
     print(f"已生成 {TARGET.relative_to(ROOT)}（{SOURCE.stat().st_size} bytes）")
     return 0
 

@@ -64,6 +64,7 @@ export const cronListFixture: CronListData = {
   errors: ["示例告警：一条历史任务配置需要检查"],
   default_owner: "10001",
   superusers: ["10001", "10002"],
+  default_tz: "Asia/Shanghai",
 };
 
 export const cronAgentTurnDetailFixture: CronAgentTurnDetail = {
@@ -127,5 +128,6 @@ export const cronPreviewFixture: CronPreviewResponse = {
     summary: "每天 09:00",
     delete_after_run: false,
     revision: "job-rev-1",
+    tz: "Asia/Shanghai",
   },
 };

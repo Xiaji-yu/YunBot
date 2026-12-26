@@ -193,13 +193,110 @@ describe("speech page", () => {
     expect(within(editor).getByRole("button", { name: "保存修改" })).toBeDisabled();
 
     view.unmount();
-    mocks.settings.mockReturnValue(settingsResult());
+    const current = speechSettingsFixture();
+    mocks.settings.mockReturnValue(settingsResult(speechSettingsFixture({
+      clusters: current.clusters?.map((entry) => ({
+        ...entry,
+        items: entry.items.map((item) => item.key === "AGENT_TTS_VOICE"
+          ? { ...item, writable: false }
+          : item),
+      })) ?? null,
+    })));
     renderPage();
-    await user.click(screen.getByRole("button", { name: /TTS 端点/ }));
-    const readOnlyEditor = screen.getByRole("dialog", { name: "TTS 端点" });
+    await user.click(screen.getByRole("button", { name: /TTS 音色/ }));
+    const readOnlyEditor = screen.getByRole("dialog", { name: "TTS 音色" });
     expect(within(readOnlyEditor).getByText("该项当前不可写，可查看来源与默认值。")).toBeInTheDocument();
-    expect(within(readOnlyEditor).getByLabelText("新的 secret 值")).toBeDisabled();
+    expect(within(readOnlyEditor).getByLabelText("新值")).toBeDisabled();
     expect(within(readOnlyEditor).getByRole("button", { name: "保存修改" })).toBeDisabled();
+  });
+
+  it("normalizes env boolean 1/0 for the TTS switch", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    expect(screen.getByRole("button", { name: /TTS 开关/ })).toHaveTextContent("开启");
+    await user.click(screen.getByRole("button", { name: /^TTS 开关/ }));
+    const editor = screen.getByRole("dialog", { name: "TTS 开关" });
+    const checkbox = within(editor).getByRole("checkbox", { checked: true });
+    expect(checkbox).toBeChecked();
+    expect(checkbox.closest("label")).toHaveTextContent("开启");
+  });
+
+  it("locks non-gate items while the TTS cluster gate is off", async () => {
+    const user = userEvent.setup();
+    const base = speechSettingsFixture();
+    mocks.settings.mockReturnValue(settingsResult(speechSettingsFixture({
+      clusters: base.clusters?.map((entry) => ({
+        ...entry,
+        gate_value: false,
+        enabled: false,
+      })) ?? null,
+    })));
+    renderPage();
+
+    expect(screen.getByText("TTS 功能簇当前已关闭")).toBeInTheDocument();
+    const probability = screen.getByRole("button", { name: /语音回复概率/ });
+    expect(probability).toHaveTextContent("需先启用 TTS 开关");
+    const gate = screen.getByRole("button", { name: /^TTS 开关/ });
+    expect(gate).toHaveTextContent("可写");
+
+    await user.click(probability);
+    const lockedEditor = screen.getByRole("dialog", { name: "语音回复概率" });
+    expect(within(lockedEditor).getByText("功能簇当前关闭")).toBeInTheDocument();
+    expect(within(lockedEditor).getByText(/请先启用 TTS 开关/)).toBeInTheDocument();
+    expect(within(lockedEditor).getByLabelText("新值")).toBeDisabled();
+    expect(within(lockedEditor).getByRole("button", { name: "预览变更" })).toBeDisabled();
+    expect(within(lockedEditor).getByRole("button", { name: "保存修改" })).toBeDisabled();
+    await user.click(within(lockedEditor).getByRole("button", { name: "关闭设置编辑器" }));
+
+    await user.click(gate);
+    const gateEditor = screen.getByRole("dialog", { name: "TTS 开关" });
+    expect(within(gateEditor).getByRole("checkbox", { checked: true })).toBeEnabled();
+    expect(within(gateEditor).getByRole("button", { name: "保存修改" })).toBeDisabled();
+  });
+
+  it("matches the writable TTS schema policy and explains endpoint change risk", () => {
+    renderPage();
+    expect(screen.getByRole("button", { name: /TTS 端点/ })).toHaveTextContent("可写");
+    expect(screen.getByRole("button", { name: /TTS key/ })).toHaveTextContent("可写");
+    expect(screen.getByText(/已有端点或 key 时更换端点需经 SSH 成对修改/)).toBeInTheDocument();
+    expect(screen.queryByText(/端点与 key 当前为只读/)).not.toBeInTheDocument();
+  });
+
+  it("keeps the speech draft when polling fails with cached data", async () => {
+    const user = userEvent.setup();
+    const view = renderPage();
+    await user.click(screen.getByRole("button", { name: /语音回复概率/ }));
+    const editor = screen.getByRole("dialog", { name: "语音回复概率" });
+    const input = within(editor).getByLabelText("新值");
+    await user.clear(input);
+    await user.type(input, "65");
+
+    mocks.settings.mockReturnValue(settingsResult(speechSettingsFixture(), {
+      isError: true,
+      error: new Error("offline"),
+    }));
+    view.rerender(page());
+    expect(screen.getByText("自动刷新失败，当前显示上次成功读取的数据。")).toBeInTheDocument();
+    expect(screen.queryByText("语音配置读取失败")).not.toBeInTheDocument();
+    expect(within(editor).getByLabelText("新值")).toHaveValue("65");
+  });
+
+  it("locks editing while preview is pending and prevents duplicate preview", async () => {
+    const user = userEvent.setup();
+    const previewMock = vi.fn(() => new Promise(() => undefined));
+    mocks.preview.mockReturnValue({ mutateAsync: previewMock, isPending: false });
+    renderPage();
+    await user.click(screen.getByRole("button", { name: /语音回复概率/ }));
+    const editor = screen.getByRole("dialog", { name: "语音回复概率" });
+    const input = within(editor).getByLabelText("新值");
+    await user.clear(input);
+    await user.type(input, "65");
+    await user.click(within(editor).getByRole("button", { name: "预览变更" }));
+    expect(previewMock).toHaveBeenCalledTimes(1);
+    expect(input).toBeDisabled();
+    expect(within(editor).getByRole("button", { name: /预览变更/ })).toBeDisabled();
+    expect(within(editor).getByRole("button", { name: /保存修改/ })).toBeDisabled();
+    expect(within(editor).getByRole("button", { name: "关闭设置编辑器" })).toBeDisabled();
   });
 
   it("blocks confirming an old speech draft after polling exposes a new revision", async () => {

@@ -15,7 +15,7 @@ export function PageHeader({
   return (
     <header className={styles.header}>
       <div className={styles.copy}>
-        <span className="mono">BETA / {code}</span>
+        <span className="visually-hidden">BETA / {code}</span>
         <h1>{title}</h1>
         <p>{description}</p>
       </div>

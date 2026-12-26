@@ -1,6 +1,6 @@
 .viewport {
   position: fixed;
-  z-index: 100;
+  z-index: 200;
   right: max(16px, env(safe-area-inset-right));
   bottom: max(16px, env(safe-area-inset-bottom));
   display: flex;
@@ -60,4 +60,10 @@
 
 .close:hover {
   color: var(--ink);
+}
+
+@media (max-width: 900px) {
+  .viewport {
+    bottom: calc(var(--bottom-nav-height) + 12px + env(safe-area-inset-bottom));
+  }
 }

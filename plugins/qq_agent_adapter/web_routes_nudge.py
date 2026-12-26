@@ -33,15 +33,39 @@ def mount(app, _auth, ctx) -> None:
     def _snapshot():
         from agentcore.scheduler import nudge as nudge_mod
         from agentcore.scheduler.nudge_config import config_revision
+        from plugins.qq_agent_adapter.web_nudge import (
+            _nudge_config_payload,
+            load_nudge_views,
+        )
 
         path = ctx._nudge_config_path(nudge_mod.DEFAULT_CONFIG_FILE)
         try:
             seed = ctx._boot_config()
         except Exception:
             seed = None
-        cfg = nudge_mod.load_nudge_config(path, config=seed)
-        current = ctx._nudge_config_payload(cfg)
-        return path, cfg, current, config_revision(cfg)
+        file_cfg, cfg = load_nudge_views(path, seed)
+        current = _nudge_config_payload(cfg)
+        current_file = _nudge_config_payload(file_cfg)
+        return path, cfg, current, config_revision(cfg), file_cfg, current_file
+
+    def _merge_config_raw(
+        raw: dict, current: dict, current_file: dict
+    ) -> tuple[dict, list[str]]:
+        """以文件层为缺省合并前端提交；env 覆盖字段未被真正改动则保留文件值（M24）。"""
+        env_overridden = {
+            key for key in current if current.get(key) != current_file.get(key)
+        }
+        merged = dict(current_file)
+        for key, value in raw.items():
+            if (
+                key in env_overridden
+                and value == current.get(key)
+                and value != current_file.get(key)
+            ):
+                # 前端从 effective 视图原样回传 env 覆盖值：视作未修改，保留文件原值
+                continue
+            merged[key] = value
+        return merged, sorted(env_overridden)
 
     def _remember_revision(nonce: str, revision: str) -> None:
         now = int(time.time())
@@ -50,6 +74,10 @@ def mount(app, _auth, ctx) -> None:
             n for n, (at, _value) in ctx._confirm_bases.items() if at < now - 600
         ]:
             del ctx._confirm_bases[stale]
+        if len(ctx._confirm_bases) > 256:
+            ordered = sorted(ctx._confirm_bases, key=lambda n: ctx._confirm_bases[n][0])
+            for stale in ordered[: len(ctx._confirm_bases) - 256]:
+                ctx._confirm_bases.pop(stale, None)
 
     def _take_revision(nonce: str, token: str, key: str, bound: str) -> str:
         base = ctx._confirm_bases.pop(nonce, None)
@@ -80,22 +108,26 @@ def mount(app, _auth, ctx) -> None:
         if not isinstance(raw, dict):
             raise HTTPException(status_code=422, detail="config_not_an_object")
         from agentcore.scheduler import nudge as nudge_mod
-        from agentcore.scheduler.nudge_config import config_revision
+        from agentcore.scheduler.nudge_config import (
+            apply_env_overrides,
+            config_revision,
+        )
 
         # 配置路径不依赖服务实例：targets 还是空时服务根本没注册，
         # 而"写下第一个目标"恰恰是启用它的前提。前端只提交 UI 渲染的字段：
-        # 缺的键沿用当前配置，不能掉回内置默认。
-        path, _current_cfg, current, revision = _snapshot()
+        # 缺的键沿用文件层当前配置，不能掉回内置默认，也不能被 env 覆盖污染。
+        path, _current_cfg, current, revision, _file_cfg, current_file = _snapshot()
+        merged, env_overridden = _merge_config_raw(raw, current, current_file)
         # 复用配置收敛：非法值在这里就被钳制/告警，不会写坏文件
-        merged = {**current, **raw}
         cfg = nudge_mod._coerce(merged)
         if not cfg.targets:
             raise HTTPException(
                 status_code=422,
                 detail="targets_empty（至少配一个 private:<QQ号>）",
             )
+        eff_cfg = apply_env_overrides(nudge_mod._coerce(merged))
         confirm_key = "nudge:save"
-        target = cfg.targets[0]
+        target = eff_cfg.targets[0] if eff_cfg.targets else cfg.targets[0]
         # 确认码同时绑定将要写入的配置、最终首目标与预览时的配置版本。
         file_text = json.dumps(
             {"config": merged, "target": target, "revision": revision},
@@ -103,14 +135,15 @@ def mount(app, _auth, ctx) -> None:
             sort_keys=True,
         )
         preview = {
-            "enabled": cfg.enabled,
-            "targets": cfg.targets,
+            "enabled": eff_cfg.enabled,
+            "targets": eff_cfg.targets,
             "target": target,
             "revision": revision,
-            "quiet": f"{cfg.quiet_start}-{cfg.quiet_end}",
-            "hot_topics": cfg.hot_topics,
-            "memory_events": cfg.memory_events,
-            "max_chars": cfg.max_chars,
+            "quiet": f"{eff_cfg.quiet_start}-{eff_cfg.quiet_end}",
+            "hot_topics": eff_cfg.hot_topics,
+            "memory_events": eff_cfg.memory_events,
+            "max_chars": eff_cfg.max_chars,
+            "env_overrides": env_overridden,
         }
         token = str(payload.get("confirm_token") or "")
         nonce = str(payload.get("confirm_nonce") or "")
@@ -145,8 +178,15 @@ def mount(app, _auth, ctx) -> None:
                 if path.exists():
                     bdir = Path(os.getenv("AGENT_WEB_BACKUP_DIR", "data/backups"))
                     bdir.mkdir(parents=True, exist_ok=True)
-                    stamp = time.strftime("%Y%m%d-%H%M%S")
+                    # L09：微秒精度 + 碰撞后缀，避免同一秒内两次保存覆盖旧备份。
+                    stamp = time.strftime("%Y%m%d-%H%M%S") + (
+                        f"-{time.time_ns() % 10**6:06d}"
+                    )
                     backup = bdir / f"nudge-{stamp}.json"
+                    n = 1
+                    while backup.exists():
+                        backup = bdir / f"nudge-{stamp}-{n}.json"
+                        n += 1
                     atomic_copy_0600(path, backup)
                     olds = sorted(
                         bdir.glob("nudge-*.json"),
@@ -170,14 +210,14 @@ def mount(app, _auth, ctx) -> None:
             key=confirm_key,
             new=json.dumps(preview, ensure_ascii=False)[:200],
             mode="nudge",
-            source_ip=request.client.host if request.client else "",
+            source_ip=ctx._login_client_ip(request),
             confirm_nonce=nonce,
         )
         return JSONResponse(
             {
                 "ok": True,
                 "backup": backup.name if backup else None,
-                "revision": config_revision(cfg),
+                "revision": config_revision(eff_cfg),
             }
         )
 
@@ -194,7 +234,7 @@ def mount(app, _auth, ctx) -> None:
         if kind not in ("normal", "goodbye"):
             raise HTTPException(status_code=422, detail="bad_kind")
         confirm_key = f"nudge:run:{kind}"
-        _path, cfg, _current, revision = _snapshot()
+        _path, cfg, _current, revision, _file_cfg, _current_file = _snapshot()
         target = cfg.targets[0] if cfg.targets else ""
         file_text = json.dumps(
             {"kind": kind, "target": target, "revision": revision},
@@ -221,7 +261,14 @@ def mount(app, _auth, ctx) -> None:
         if base_revision != revision:
             raise HTTPException(status_code=409, detail="stale_revision")
         _check_fields(payload, target=target, revision=revision)
-        _latest_path, latest_cfg, _latest_current, latest_revision = _snapshot()
+        (
+            _latest_path,
+            latest_cfg,
+            _latest_current,
+            latest_revision,
+            _latest_file,
+            _latest_file_payload,
+        ) = _snapshot()
         latest_target = latest_cfg.targets[0] if latest_cfg.targets else ""
         if latest_revision != revision or latest_target != target:
             raise HTTPException(status_code=409, detail="stale_revision")
@@ -244,7 +291,7 @@ def mount(app, _auth, ctx) -> None:
             nudge_kind=kind,
             target=target,
             revision=revision,
-            source_ip=request.client.host if request.client else "",
+            source_ip=ctx._login_client_ip(request),
             confirm_nonce=nonce,
         )
         return JSONResponse(

@@ -73,6 +73,8 @@ def _session_scope_sql(
     """
     if session_id is None:
         return "", []
+    if not str(session_id).strip():
+        return "AND FALSE ", []
     try:
         sid = int(session_id)
     except (TypeError, ValueError):
@@ -128,6 +130,10 @@ class ScheduleConflict(Exception):
 
 
 def _schedule_row(r) -> dict:
+    try:
+        tz_value = str(r["tz"] or "")
+    except (KeyError, IndexError):
+        tz_value = ""
     return {
         "id": str(r["id"]),
         "kind": r["kind"],
@@ -141,6 +147,7 @@ def _schedule_row(r) -> dict:
         # 老行的 action 可能为 NULL（M7 之前只有提醒）：归一成 remind，与内存实现一致
         "action": r["action"] or "remind",
         "params": _as_json_dict(r["params"]),
+        "tz": tz_value,
     }
 
 
@@ -454,6 +461,21 @@ class BaseMemoryStore(ABC):
         """清除该群的默认人格；返回**原本是否存在**记录（回执要能区分两者）。"""
         raise NotImplementedError
 
+    async def set_group_persona_cas(
+        self, group_id: str, persona_name: str, expected: str | None
+    ) -> bool:
+        """Compare-and-set group persona; default fallback for simple stores."""
+        if await self.get_group_persona(group_id) != expected:
+            return False
+        await self.set_group_persona(group_id, persona_name)
+        return True
+
+    async def clear_group_persona_cas(self, group_id: str, expected: str) -> bool:
+        """Clear group persona only when it still equals *expected*."""
+        if await self.get_group_persona(group_id) != expected:
+            return False
+        return await self.clear_group_persona(group_id)
+
     @abstractmethod
     async def list_group_personas(self) -> dict[str, str]:
         """列出全部群人格（group_id → persona），供 web 管理面展示。"""
@@ -581,6 +603,7 @@ class BaseMemoryStore(ABC):
         action: str = "remind",
         params: dict | None = None,
         replace_expected: dict | None = None,
+        tz: str = "",
     ) -> str:
         """登记一条计划任务（kind='once' 一次性 / 'cron' 周期），返回 id。
 
@@ -598,7 +621,7 @@ class BaseMemoryStore(ABC):
         self, user_id: str | None = None, include_disabled: bool = False
     ) -> list[dict]:
         """列出计划任务（按 next_run 升序）：
-        [{id,kind,target,message,user_id,cron,next_run,enabled,action,params}]。
+        [{id,kind,target,message,user_id,cron,next_run,enabled,action,params,tz}]。
 
         ``action`` 与 ``params`` 为 M7 定时内容推送新增字段，老行按 ``remind``
         与空 dict 归一（两实现必须一致，见 tests/test_store_contract.py）。
@@ -607,9 +630,16 @@ class BaseMemoryStore(ABC):
 
     @abstractmethod
     async def schedule_cancel(
-        self, schedule_id: str, user_id: str | None = None
+        self,
+        schedule_id: str,
+        user_id: str | None = None,
+        expected: dict | None = None,
     ) -> bool:
-        """取消提醒（只能取消自己的，除非 user_id 为 None 表示管理员操作）。"""
+        """取消提醒（只能取消自己的，除非 user_id 为 None 表示管理员操作）。
+
+        ``expected`` 给定时为原子 CAS：仅当行仍启用且快照与 expected 一致才停用；
+        任一不匹配返回 False（并发编辑/触发窗口的旧删除不得停用已变化行）。
+        """
         raise NotImplementedError
 
     @abstractmethod
@@ -881,6 +911,7 @@ class InMemoryMemoryStore(BaseMemoryStore):
         """
         facts = self.facts.setdefault(user_id, [])
         scope = str(session_id or "")
+        stored_scope = session_id if session_id else None
         for f in facts:
             if f["content"] == content and str(f.get("session_id") or "") == scope:
                 return False
@@ -892,7 +923,7 @@ class InMemoryMemoryStore(BaseMemoryStore):
                 # 预计算模长：召回时只做一次点积，不再每个候选重算 L2
                 "norm": None if embedding is None else _norm(embedding),
                 "source": source,
-                "session_id": session_id,
+                "session_id": stored_scope,
                 "created_at": time.time() if created_at is None else float(created_at),
             }
         )
@@ -1045,6 +1076,8 @@ class InMemoryMemoryStore(BaseMemoryStore):
         if not facts:
             return False
         self._ensure_fact_meta(facts)
+        if session_id is not None and not str(session_id).strip():
+            return False
         scope = str(session_id) if session_id is not None else None
         for idx, f in enumerate(facts):
             if int(f["id"]) != int(fact_id):
@@ -1063,6 +1096,8 @@ class InMemoryMemoryStore(BaseMemoryStore):
             removed = len(facts)
             facts.clear()
             return removed
+        if not str(session_id).strip():
+            return 0
         scope = str(session_id)
         kept = [f for f in facts if str(f.get("session_id") or "") != scope]
         removed = len(facts) - len(kept)
@@ -1090,10 +1125,16 @@ class InMemoryMemoryStore(BaseMemoryStore):
         return self._fact_seq
 
     def _facts_in_scope(self, user_id: str, session_id: str | None) -> list[dict]:
-        """会话作用域过滤：session_id 给定时只取该会话内的事实。"""
+        """会话作用域过滤：session_id 给定时只取该会话内的事实。
+
+        与 PG 的 _session_scope_sql 对齐：空/空白 session_id 不可解析，fail-closed
+        返回空（不得退化成跨全部会话，也不能因 "" 匹配无作用域事实）。
+        """
         facts = self.facts.get(user_id, [])
         if session_id is None:
             return list(facts)
+        if not str(session_id).strip():
+            return []
         return [f for f in facts if str(f.get("session_id") or "") == str(session_id)]
 
     # ---------- 用户级偏好（内存实现） ----------
@@ -1112,6 +1153,21 @@ class InMemoryMemoryStore(BaseMemoryStore):
 
     async def clear_group_persona(self, group_id: str) -> bool:
         return self.group_personas.pop(str(group_id), None) is not None
+
+    async def set_group_persona_cas(
+        self, group_id: str, persona_name: str, expected: str | None
+    ) -> bool:
+        key = str(group_id)
+        if self.group_personas.get(key) != expected:
+            return False
+        self.group_personas[key] = str(persona_name)
+        return True
+
+    async def clear_group_persona_cas(self, group_id: str, expected: str) -> bool:
+        key = str(group_id)
+        if self.group_personas.get(key) != expected:
+            return False
+        return self.group_personas.pop(key, None) is not None
 
     async def list_group_personas(self) -> dict[str, str]:
         return dict(self.group_personas)
@@ -1610,6 +1666,7 @@ class InMemoryMemoryStore(BaseMemoryStore):
         action: str = "remind",
         params: dict | None = None,
         replace_expected: dict | None = None,
+        tz: str = "",
     ) -> str:
         old = None
         if replace_expected is not None:
@@ -1636,6 +1693,7 @@ class InMemoryMemoryStore(BaseMemoryStore):
             # 读取方按 remind/空 dict 归一，见 _schedule_of）
             "action": action or "remind",
             "params": dict(params or {}),
+            "tz": str(tz or ""),
         }
         # 校验、插入、停用之间无 await；构造新行失败也保留旧行。
         if old is not None:
@@ -1661,15 +1719,21 @@ class InMemoryMemoryStore(BaseMemoryStore):
         out["action"] = out.get("action") or "remind"
         params = out.get("params")
         out["params"] = dict(params) if isinstance(params, dict) else {}
+        out["tz"] = str(out.get("tz") or "")
         return out
 
     async def schedule_cancel(
-        self, schedule_id: str, user_id: str | None = None
+        self,
+        schedule_id: str,
+        user_id: str | None = None,
+        expected: dict | None = None,
     ) -> bool:
         row = self.schedules.get(str(schedule_id))
         if not row or not row["enabled"]:
             return False
         if user_id is not None and row["user_id"] != user_id:
+            return False
+        if expected is not None and self._schedule_of(row) != expected:
             return False
         row["enabled"] = False
         return True
@@ -2267,6 +2331,36 @@ class PgMemoryStore(BaseMemoryStore):
         rows = status.removeprefix("DELETE ").strip()
         return rows.isdigit() and int(rows) > 0
 
+    async def set_group_persona_cas(
+        self, group_id: str, persona_name: str, expected: str | None
+    ) -> bool:
+        async with self._pool.acquire() as conn:
+            if expected is None:
+                status = await conn.execute(
+                    "INSERT INTO group_persona(group_id, persona) VALUES($1,$2) "
+                    "ON CONFLICT (group_id) DO NOTHING",
+                    str(group_id),
+                    str(persona_name),
+                )
+                return status.strip().endswith(" 1")
+            status = await conn.execute(
+                "UPDATE group_persona SET persona=$2, updated_at=NOW() "
+                "WHERE group_id=$1 AND persona=$3",
+                str(group_id),
+                str(persona_name),
+                expected,
+            )
+            return status.removeprefix("UPDATE ").strip() == "1"
+
+    async def clear_group_persona_cas(self, group_id: str, expected: str) -> bool:
+        async with self._pool.acquire() as conn:
+            status = await conn.execute(
+                "DELETE FROM group_persona WHERE group_id=$1 AND persona=$2",
+                str(group_id),
+                expected,
+            )
+        return status.removeprefix("DELETE ").strip() == "1"
+
     async def list_group_personas(self) -> dict[str, str]:
         async with self._pool.acquire() as conn:
             rows = await conn.fetch("SELECT group_id, persona FROM group_persona")
@@ -2831,11 +2925,12 @@ class PgMemoryStore(BaseMemoryStore):
         action: str = "remind",
         params: dict | None = None,
         replace_expected: dict | None = None,
+        tz: str = "",
     ) -> str:
         async def insert(conn):
             return await conn.fetchval(
-                "INSERT INTO schedules(kind, cron, action, params, target, message, user_id, next_run, enabled) "
-                "VALUES($1,$2,$3,$4::jsonb,$5,$6,$7,$8,TRUE) RETURNING id",
+                "INSERT INTO schedules(kind, cron, action, params, target, message, user_id, next_run, enabled, tz) "
+                "VALUES($1,$2,$3,$4::jsonb,$5,$6,$7,$8,TRUE,$9) RETURNING id",
                 kind,
                 cron or "",
                 action or "remind",
@@ -2844,6 +2939,7 @@ class PgMemoryStore(BaseMemoryStore):
                 message,
                 user_id,
                 _to_dt(next_run),
+                str(tz or ""),
             )
 
         async with self._pool.acquire() as conn:
@@ -2852,7 +2948,7 @@ class PgMemoryStore(BaseMemoryStore):
             async with conn.transaction():
                 sid = int(replace_expected["id"])
                 row = await conn.fetchrow(
-                    "SELECT id, kind, target, message, user_id, cron, next_run, enabled, created_at, action, params "
+                    "SELECT id, kind, target, message, user_id, cron, next_run, enabled, created_at, action, params, tz "
                     "FROM schedules WHERE id=$1 AND enabled=TRUE FOR UPDATE",
                     sid,
                 )
@@ -2866,7 +2962,7 @@ class PgMemoryStore(BaseMemoryStore):
     async def schedule_list(
         self, user_id: str | None = None, include_disabled: bool = False
     ) -> list[dict]:
-        sql = "SELECT id, kind, target, message, user_id, cron, next_run, enabled, created_at, action, params FROM schedules WHERE 1=1"
+        sql = "SELECT id, kind, target, message, user_id, cron, next_run, enabled, created_at, action, params, tz FROM schedules WHERE 1=1"
         params: list = []
         if not include_disabled:
             sql += " AND enabled=TRUE"
@@ -2879,19 +2975,41 @@ class PgMemoryStore(BaseMemoryStore):
         return [_schedule_row(r) for r in rows]
 
     async def schedule_cancel(
-        self, schedule_id: str, user_id: str | None = None
+        self,
+        schedule_id: str,
+        user_id: str | None = None,
+        expected: dict | None = None,
     ) -> bool:
         try:
             sid = int(schedule_id)
         except (TypeError, ValueError):
             return False
-        sql = "UPDATE schedules SET enabled=FALSE WHERE id=$1 AND enabled=TRUE"
-        params: list = [sid]
-        if user_id is not None:
-            params.append(user_id)
-            sql += f" AND user_id=${len(params)}"
+        if expected is None:
+            sql = "UPDATE schedules SET enabled=FALSE WHERE id=$1 AND enabled=TRUE"
+            params: list = [sid]
+            if user_id is not None:
+                params.append(user_id)
+                sql += f" AND user_id=${len(params)}"
+            async with self._pool.acquire() as conn:
+                return (await conn.execute(sql, *params)).endswith(" 1")
         async with self._pool.acquire() as conn:
-            return (await conn.execute(sql, *params)).endswith(" 1")
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    "SELECT id, kind, target, message, user_id, cron, next_run, enabled, created_at, action, params, tz "
+                    "FROM schedules WHERE id=$1 AND enabled=TRUE FOR UPDATE",
+                    sid,
+                )
+                if row is None:
+                    return False
+                if user_id is not None and (row["user_id"] or "") != user_id:
+                    return False
+                if _schedule_row(row) != expected:
+                    return False
+                result = await conn.execute(
+                    "UPDATE schedules SET enabled=FALSE WHERE id=$1 AND enabled=TRUE",
+                    sid,
+                )
+                return result.endswith(" 1")
 
     async def schedule_due(
         self, now: float, limit: int = 20, action: str | None = None
@@ -2901,7 +3019,7 @@ class PgMemoryStore(BaseMemoryStore):
         async with self._pool.acquire() as conn:
             if action is None:
                 rows = await conn.fetch(
-                    "SELECT id, kind, target, message, user_id, cron, next_run, enabled, created_at, action, params "
+                    "SELECT id, kind, target, message, user_id, cron, next_run, enabled, created_at, action, params, tz "
                     "FROM schedules WHERE enabled=TRUE AND next_run IS NOT NULL AND next_run <= $1 "
                     "ORDER BY next_run LIMIT $2",
                     _to_dt(now),
@@ -2909,7 +3027,7 @@ class PgMemoryStore(BaseMemoryStore):
                 )
             else:
                 rows = await conn.fetch(
-                    "SELECT id, kind, target, message, user_id, cron, next_run, enabled, created_at, action, params "
+                    "SELECT id, kind, target, message, user_id, cron, next_run, enabled, created_at, action, params, tz "
                     "FROM schedules WHERE enabled=TRUE AND next_run IS NOT NULL AND next_run <= $1 "
                     "AND action=$2 ORDER BY next_run LIMIT $3",
                     _to_dt(now),

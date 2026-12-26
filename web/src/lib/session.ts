@@ -2,28 +2,45 @@ export const SESSION_KEY = "agent_web_token";
 export const UNAUTHORIZED_EVENT = "yunbot:unauthorized";
 
 let prefilledToken: string | null = null;
+let memorySession: string | null = null;
+let storageWriteFailed = false;
 
 export function readSession(): string {
+  if (storageWriteFailed && memorySession !== null) {
+    return memorySession;
+  }
   try {
-    return sessionStorage.getItem(SESSION_KEY) ?? "";
-  } catch {
+    const stored = sessionStorage.getItem(SESSION_KEY);
+    if (stored !== null) {
+      memorySession = stored;
+      return stored;
+    }
+    memorySession = null;
     return "";
+  } catch {
+    return memorySession ?? "";
   }
 }
 
 export function writeSession(session: string): void {
+  memorySession = session;
   try {
     sessionStorage.setItem(SESSION_KEY, session);
+    storageWriteFailed = false;
   } catch {
-    // The API still works for this mount; a later reload will require login again.
+    // Keep the in-memory fallback so this tab can keep making authenticated
+    // requests even when sessionStorage is unavailable or over quota.
+    storageWriteFailed = true;
   }
 }
 
 export function clearSession(): void {
+  memorySession = "";
   try {
     sessionStorage.removeItem(SESSION_KEY);
+    storageWriteFailed = false;
   } catch {
-    // Storage can be unavailable in hardened/private browser contexts.
+    storageWriteFailed = true;
   }
 }
 

@@ -2,11 +2,11 @@
 
 用法::
 
-    .venv/bin/python scripts/check_review_docs.py                  # 结构自检（秒级）
-    .venv/bin/python scripts/check_review_docs.py --check-stats    # 追加实跑 pytest 核对 BACKLOG 计数
-    .venv/bin/python scripts/check_review_docs.py --write-stats    # 用当前实测重写 BACKLOG 计数块
+    uv run --no-sync python scripts/check_review_docs.py                  # 结构自检（秒级）
+    uv run --no-sync python scripts/check_review_docs.py --check-stats    # 追加实跑 pytest 核对 BACKLOG 计数
+    uv run --no-sync python scripts/check_review_docs.py --write-stats    # 用当前实测重写 BACKLOG 计数块
 
-（CI 中等价使用 ``uv run --no-sync python scripts/check_review_docs.py``。）
+（CI 使用同一命令；Windows 本地也走 ``uv run`` 以免系统 Python 缺 pytest。）
 
 机械执行 ``review/REVIEW-WORKFLOW.md`` 的硬性约定，抓五类历史上以 M 级复发的问题：
 
@@ -135,7 +135,12 @@ def check_doc_map() -> list[str]:
 
 def _git(*args: str) -> str:
     proc = subprocess.run(
-        ["git", *args], capture_output=True, text=True, cwd=str(REPO_ROOT)
+        ["git", *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        cwd=str(REPO_ROOT),
     )
     return proc.stdout if proc.returncode == 0 else ""
 
@@ -274,6 +279,8 @@ def run_pytest_summary() -> tuple[int, int, int, int, int, int]:
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
     tail = lines[-1] if lines else ""

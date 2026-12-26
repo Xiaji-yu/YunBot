@@ -93,7 +93,7 @@ def _nebula_user_label(uid: str) -> str:
     """与 ``agentcore.memory.nebula._short_hash`` 同一算法：详情里的用户标签
     必须和图上簇标签对得上，否则用户不知道点的是谁。"""
     h = hashlib.blake2b(str(uid).encode("utf-8"), digest_size=8).hexdigest()
-    return "用户 #" + h[:4]
+    return "用户 #" + h[:8]
 
 
 async def build_nebula_item(

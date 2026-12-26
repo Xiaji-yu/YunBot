@@ -3,7 +3,7 @@
   width: 100%;
   min-width: 0;
   flex-direction: column;
-  gap: 16px;
+  gap: 26px;
 }
 
 .page p,
@@ -46,8 +46,6 @@
   grid-template-columns: 32px minmax(0, 1fr) auto;
   align-items: center;
   gap: 10px;
-  border-bottom: 1px solid var(--ink);
-  padding-bottom: 8px;
 }
 
 .sectionIndex {
@@ -55,8 +53,9 @@
   width: 30px;
   height: 30px;
   place-items: center;
-  border: 1px solid var(--ink);
-  background: var(--paper-sunken);
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent);
   font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 700;
@@ -67,7 +66,7 @@
 }
 
 .sectionCopy h2 {
-  font-size: clamp(18px, 1.8vw, 22px);
+  font-size: 18px;
   letter-spacing: -0.02em;
   line-height: 1.25;
 }
@@ -83,47 +82,26 @@
   align-self: center;
 }
 
-.panel {
-  position: relative;
+.panel, .metric {
   min-width: 0;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  padding: 14px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-md);
+  padding: clamp(14px, 1.5vw, 22px);
   background: var(--paper-raised);
-  box-shadow: inset 0 1px rgb(255 255 255 / 0.55);
-  transition:
-    border-color var(--motion-fast) var(--ease),
-    box-shadow var(--motion-normal) var(--ease),
-    transform var(--motion-normal) var(--ease);
+  box-shadow: 0 2px 5px rgb(19 57 45 / 0.035);
 }
 
-.panel::after {
-  position: absolute;
-  top: -1px;
-  right: -1px;
-  width: 14px;
-  height: 14px;
-  border-top: 2px solid var(--accent);
-  border-right: 2px solid var(--accent);
-  opacity: 0.35;
-  content: "";
-  pointer-events: none;
-  transition:
-    width var(--motion-normal) var(--ease),
-    height var(--motion-normal) var(--ease),
-    opacity var(--motion-fast) var(--ease);
+.routeDetails {
+  margin-top: 14px;
+  border-top: 1px solid var(--line-soft);
 }
 
-.panel:hover {
-  border-color: color-mix(in srgb, var(--accent) 46%, var(--line));
-  box-shadow: var(--shadow-panel);
-  transform: translateY(-1px);
-}
-
-.panel:hover::after {
-  width: 22px;
-  height: 22px;
-  opacity: 1;
+.routeDetails summary {
+  padding-top: 12px;
+  cursor: pointer;
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 13px;
 }
 
 .panelHeader {
@@ -139,7 +117,7 @@
   min-width: 0;
 }
 
-.panelHeader .mono {
+.panelHeader :global(.mono), .metricHeading :global(.mono) {
   color: var(--muted);
   font-size: 10px;
 }
@@ -152,12 +130,12 @@
 }
 
 .badge {
+  border-radius: var(--radius-pill);
   display: inline-flex;
   min-height: 24px;
   max-width: 100%;
   align-items: center;
-  border: 1px solid var(--line);
-  padding: 2px 7px;
+  padding: 3px 10px;
   background: var(--paper-sunken);
   color: var(--ink-soft);
   font-size: 11px;
@@ -201,12 +179,14 @@
   display: grid;
   min-width: 0;
   grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
-  gap: 10px;
+  gap: 14px;
+  align-items: start;
 }
 
 .activeModel {
   display: block;
-  margin-top: 10px;
+  margin-top: 16px;
+  color: var(--accent);
   font-family: var(--font-mono);
   font-size: clamp(18px, 2vw, 23px);
   letter-spacing: -0.035em;
@@ -260,12 +240,12 @@
   flex-wrap: wrap;
   align-items: baseline;
   gap: 8px;
-  margin: 18px 0;
+  margin: 16px 0;
 }
 
 .botSummary strong {
   font-family: var(--font-mono);
-  font-size: 38px;
+  font-size: 36px;
   letter-spacing: -0.05em;
   line-height: 1;
 }
@@ -289,37 +269,19 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  border-bottom: 1px solid var(--line-soft);
-  padding: 10px 0;
+  padding: 12px 0 0;
 }
 
 .metricGrid {
   display: grid;
   min-width: 0;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
+  gap: 12px;
 }
 
 .metric {
   display: flex;
-  min-width: 0;
   flex-direction: column;
-  border-top: 3px solid var(--ink);
-  border-right: 1px solid var(--line);
-  border-bottom: 1px solid var(--line);
-  border-left: 1px solid var(--line);
-  padding: 12px;
-  background: var(--paper-raised);
-  transition:
-    border-color var(--motion-fast) var(--ease),
-    box-shadow var(--motion-normal) var(--ease),
-    transform var(--motion-normal) var(--ease);
-}
-
-.metric:hover {
-  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
-  box-shadow: var(--shadow-panel);
-  transform: translateY(-2px);
 }
 
 .metricDanger {
@@ -332,11 +294,6 @@
   min-width: 0;
   flex-direction: column;
   gap: 3px;
-}
-
-.metricHeading .mono {
-  color: var(--muted);
-  font-size: 10px;
 }
 
 .metricHeading h3 {
@@ -373,6 +330,8 @@
 }
 
 .progress {
+  overflow: hidden;
+  border-radius: var(--radius-pill);
   height: 6px;
   margin-top: 8px;
   border: 1px solid var(--line-soft);
@@ -391,6 +350,7 @@
 }
 
 .segmented {
+  border-radius: 10px;
   display: inline-flex;
   min-width: 0;
   border: 1px solid var(--line);
@@ -399,6 +359,7 @@
 }
 
 .segmented button {
+  border-radius: var(--radius-sm);
   min-width: 64px;
   min-height: 44px;
   border: 1px solid transparent;
@@ -454,16 +415,10 @@
 }
 
 .chart {
-  height: 128px;
-  border: 1px solid var(--line-soft);
-  padding: 12px;
-  background-color: var(--paper-sunken);
-  background-image:
-    linear-gradient(to top, var(--line-soft) 1px, transparent 1px),
-    linear-gradient(to right, var(--line-soft) 1px, transparent 1px);
-  background-size:
-    100% 25%,
-    12.5% 100%;
+  height: 154px;
+  padding: 12px 0 0;
+  background-image: linear-gradient(to top, var(--line-soft) 1px, transparent 1px);
+  background-size: 100% 25%;
 }
 
 .chartBars {
@@ -482,13 +437,14 @@
   height: 100%;
   flex: 1 1 0;
   align-items: flex-end;
+  justify-content: center;
 }
 
 .barFill {
   display: block;
-  width: 100%;
-  border: 1px solid var(--accent);
-  background: color-mix(in srgb, var(--accent) 78%, var(--paper-raised));
+  width: min(66%, 64px);
+  border-radius: 5px 5px 0 0;
+  background: linear-gradient(#108969, #72c3a9);
   transition:
     height 0.28s var(--ease),
     background-color var(--motion-fast) var(--ease);
@@ -565,6 +521,7 @@
 }
 
 .pendingSummary > div {
+  border-radius: var(--radius-sm);
   display: flex;
   min-width: 0;
   align-items: baseline;
@@ -842,8 +799,22 @@
   }
 }
 
+@media (max-width: 359px) {
+  .metricGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 @media (max-width: 560px) {
   .metricGrid,
+  .statusGrid {
+    gap: 10px;
+  }
+
+  .metric {
+    padding: 12px;
+  }
+
   .pendingSummary {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -869,12 +840,7 @@
 @media (max-width: 420px) {
   .headerMeta {
     width: 100%;
-    flex-direction: column;
-    align-items: stretch;
-  }
-
-  .headerMeta button {
-    width: 100%;
+    justify-content: space-between;
   }
 
   .panel {
@@ -903,5 +869,62 @@
 
   .sectionHeading {
     gap: 10px;
+  }
+}
+
+.historySummary {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  margin: 12px 0 0;
+  border-top: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.historySummary > div {
+  min-width: 0;
+  border-right: 1px solid var(--line-soft);
+  padding: 10px 12px;
+}
+
+.historySummary > div:first-child {
+  padding-left: 0;
+}
+
+.historySummary > div:last-child {
+  border-right: 0;
+}
+
+.historySummary dt {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.historySummary dd {
+  margin: 3px 0 0;
+  font-family: var(--font-mono);
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.breakdownGrid {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 900px) {
+  .historySummary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .historySummary > div {
+    border-right: 0;
+    padding: 8px 0;
+  }
+
+  .breakdownGrid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }

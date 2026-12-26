@@ -11,6 +11,7 @@ export function Drawer({
   eyebrow = "NAVIGATION",
   closeLabel = "关闭导航",
   size = "regular",
+  side = "right",
   busy = false,
   onClose,
   children,
@@ -20,6 +21,7 @@ export function Drawer({
   eyebrow?: string;
   closeLabel?: string;
   size?: "regular" | "wide";
+  side?: "left" | "right";
   busy?: boolean;
   onClose: () => void;
   children: ReactNode;
@@ -51,12 +53,13 @@ export function Drawer({
 
   return createPortal(
     <DialogStackContext.Provider value={titleId}>
-      <div ref={layer} className={styles.layer}>
+      <div ref={layer} className={`${styles.layer} ${side === "left" ? styles.left : ""}`}>
         <div
-          className={styles.backdrop}
+          className={`${styles.backdrop} ${busy ? styles.backdropBusy : ""}`}
           aria-hidden="true"
           data-drawer-backdrop="true"
-          onClick={() => onCloseRef.current()}
+          data-busy={busy ? "true" : undefined}
+          onClick={busy ? undefined : () => onCloseRef.current()}
         />
         <div
           ref={panel}
@@ -76,7 +79,7 @@ export function Drawer({
               type="button"
               className={styles.close}
               aria-label={closeLabel}
-              onClick={onClose}
+              onClick={busy ? undefined : onClose}
               disabled={busy}
             >
               ×

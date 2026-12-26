@@ -7,14 +7,25 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import secrets
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
+try:
+    from fastapi.responses import StreamingResponse
+except Exception:  # pragma: no cover - 没有 fastapi 的部署
+    StreamingResponse = None  # type: ignore[assignment]
+
+from agentcore.backup.db_backup import (
+    _backup_lock,
+    file_identity_from_fd,
+    open_regular_readonly,
+)
 from plugins.qq_agent_adapter.web_common import (
     Depends,
-    FileResponse,
     HTMLResponse,
     HTTPException,
     JSONResponse,
@@ -22,7 +33,30 @@ from plugins.qq_agent_adapter.web_common import (
     RedirectResponse,
     Request,
 )
+from plugins.qq_agent_adapter.web_logs import open_log_fd
 from plugins.qq_agent_adapter.web_personas import persona_revision
+
+_VERIFY_TIMEOUT_DEFAULT = 60.0
+
+
+def _iter_fd_chunks(fd: int, chunk_size: int = 1 << 20):
+    try:
+        while True:
+            chunk = os.read(fd, chunk_size)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _content_disposition(filename: str) -> str:
+    if filename.isascii() and all(ch not in filename for ch in '"\\\r\n'):
+        return f'attachment; filename="{filename}"'
+    return f"attachment; filename*=utf-8''{quote(filename)}"
 
 
 def mount(app, _auth, ctx) -> None:
@@ -60,9 +94,8 @@ def mount(app, _auth, ctx) -> None:
     async def _login(request: Request) -> JSONResponse:
         from agentcore.diagnostics import record as _record
 
-        peer_ip = ctx._client_ip(request)
         ip = ctx._login_client_ip(request)
-        if not (ctx._ip_allowed(peer_ip) or ctx._ip_allowed(ip)):
+        if not ctx._ip_allowed(ip):
             raise HTTPException(status_code=403, detail="source ip not allowed")
         now = int(time.time())
         # 线3-L3（REVIEW-63f9444..858afcc）：失败 IP 键的过期清理（对照
@@ -122,6 +155,8 @@ def mount(app, _auth, ctx) -> None:
                 payload = await request.json()
             except Exception:
                 payload = {}
+            if not isinstance(payload, dict):
+                raise HTTPException(status_code=422, detail="not_an_object")
             code = str((payload or {}).get("totp_code") or "").strip()
             if not code:
                 # 没填码不算失败尝试（不计数），只提示需要 2FA
@@ -185,14 +220,64 @@ def mount(app, _auth, ctx) -> None:
             raise HTTPException(status_code=404, detail="backup_not_found")
         if ctx._verify_lock.locked():
             raise HTTPException(status_code=409, detail="verify_running")
+        configured_timeout = getattr(ctx, "_VERIFY_TIMEOUT", None)
+        if configured_timeout is None:
+            configured_timeout = (
+                os.getenv("AGENT_WEB_VERIFY_TIMEOUT") or ""
+            ).strip() or _VERIFY_TIMEOUT_DEFAULT
         try:
-            async with ctx._verify_lock:
-                result = await asyncio.to_thread(ctx._verify_backup_cached, path)
+            timeout = float(configured_timeout)
+            if not (timeout > 0):
+                timeout = _VERIFY_TIMEOUT_DEFAULT
+        except (TypeError, ValueError):
+            timeout = _VERIFY_TIMEOUT_DEFAULT
+        await ctx._verify_lock.acquire()
+        release_sync = True
+        lock_cm = None
+        try:
+            directory = ctx._resolve_dir(cfg["dir"])
+            if ctx._backup_job["running"]:
+                raise HTTPException(status_code=409, detail="backup_running")
+            try:
+                lock_cm = _backup_lock(directory)
+                lock_cm.__enter__()
+            except RuntimeError as e:
+                raise HTTPException(status_code=409, detail="backup_running") from e
+            task = asyncio.create_task(
+                asyncio.to_thread(ctx._verify_backup_cached, path)
+            )
+            try:
+                result = await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+            except TimeoutError:
+
+                def _finish(_task, cm=lock_cm):
+                    try:
+                        cm.__exit__(None, None, None)
+                    finally:
+                        try:
+                            ctx._verify_lock.release()
+                        except RuntimeError:
+                            pass
+
+                task.add_done_callback(_finish)
+                release_sync = False
+                lock_cm = None
+                raise HTTPException(status_code=504, detail="verify_timeout") from None
         except ctx.BackupChangedError as e:
             raise HTTPException(status_code=409, detail="backup_changed") from e
+        finally:
+            if lock_cm is not None:
+                lock_cm.__exit__(None, None, None)
+            if release_sync:
+                ctx._verify_lock.release()
         from agentcore.diagnostics import record as _record
 
-        _record("backup_verify", name=name, ok=bool(result.get("ok")))
+        _record(
+            "backup_verify",
+            name=name,
+            ok=bool(result.get("ok")),
+            source_ip=ctx._login_client_ip(request),
+        )
         return JSONResponse({"name": name, **result})
 
     @app.post(f"{ctx.PREFIX}/api/backup/download", dependencies=[Depends(_auth)])
@@ -208,7 +293,9 @@ def mount(app, _auth, ctx) -> None:
         path = ctx._find_backup(ctx._resolve_dir(cfg["dir"]), name)
         if path is None:
             raise HTTPException(status_code=404, detail="backup_not_found")
-        confirm_value = ctx._backup_confirmation_value(cfg, path)
+        confirm_value = await asyncio.to_thread(
+            ctx._backup_confirmation_value, cfg, path
+        )
         token = str(payload.get("confirm_token") or "")
         nonce = str(payload.get("confirm_nonce") or "")
         if not token or not nonce:
@@ -239,14 +326,17 @@ def mount(app, _auth, ctx) -> None:
         path = ctx._find_backup(ctx._resolve_dir(cfg["dir"]), name)
         if path is None:
             raise HTTPException(status_code=404, detail="backup_not_found")
-        if ctx._backup_confirmation_value(cfg, path) != confirm_value:
+        if (
+            await asyncio.to_thread(ctx._backup_confirmation_value, cfg, path)
+            != confirm_value
+        ):
             raise HTTPException(status_code=409, detail="backup_changed")
-        file_identity = ctx._backup_file_identity(path)
+        file_identity = await asyncio.to_thread(ctx._backup_file_identity, path)
         config_identity = ctx._backup_config_identity(cfg)
         # 不再在本响应里回文件体：发一次性票据，由浏览器原生 GET 下载。
         ticket = ctx._issue_download_ticket(
             name,
-            ctx._client_ip(request),
+            ctx._login_client_ip(request),
             file_identity=file_identity,
             config_identity=config_identity,
         )
@@ -281,9 +371,10 @@ def mount(app, _auth, ctx) -> None:
 
         故意不加 ``Depends(_auth)``——导航带不上 Authorization 头。票据本身
         由已鉴权会话内确认过的 POST 下发（HttpOnly/单次/90s/绑定文件名与 IP），
-        这里仍复核 CIDR 白名单。
+        这里仍复核 CIDR 白名单。M51/M52：以 O_RDONLY|O_NOFOLLOW 打开并基于
+        同一 fd 做 fstat/内容身份校验后流式输出，不再按路径重开。
         """
-        ip = ctx._client_ip(request)
+        ip = ctx._login_client_ip(request)
         no_store = {"Cache-Control": "no-store"}
         if not ctx._ip_allowed(ip):
             raise HTTPException(
@@ -329,28 +420,56 @@ def mount(app, _auth, ctx) -> None:
                 detail="backup_not_found",
                 headers=no_store,
             )
-        if item.get("file_identity") != ctx._backup_file_identity(path):
+        try:
+            fd, st = await asyncio.to_thread(open_regular_readonly, path)
+        except FileNotFoundError as e:
+            raise HTTPException(
+                status_code=404,
+                detail="backup_not_found",
+                headers=no_store,
+            ) from e
+        except OSError as e:
             raise HTTPException(
                 status_code=409,
                 detail="backup_changed",
                 headers=no_store,
-            )
-        from agentcore.diagnostics import record as _record
+            ) from e
+        try:
+            identity = await asyncio.to_thread(file_identity_from_fd, fd, st)
+            if item.get("file_identity") != identity:
+                raise HTTPException(
+                    status_code=409,
+                    detail="backup_changed",
+                    headers=no_store,
+                )
+            from agentcore.diagnostics import record as _record
 
-        _record(
-            "backup_download",
-            name=name,
-            bytes=path.stat().st_size,
-            source_ip=ip,
-        )
-        resp = FileResponse(
-            path,
-            media_type="application/octet-stream"
-            if name.endswith(".age")
-            else "application/gzip",
-            filename=name,
-            headers={"Cache-Control": "no-store"},
-        )
+            _record(
+                "backup_download",
+                name=name,
+                bytes=st.st_size,
+                source_ip=ip,
+            )
+            resp = StreamingResponse(
+                _iter_fd_chunks(fd),
+                media_type=(
+                    "application/octet-stream"
+                    if name.endswith(".age")
+                    else "application/gzip"
+                ),
+                headers={
+                    "Cache-Control": "no-store",
+                    "Content-Disposition": _content_disposition(name),
+                    "Content-Length": str(st.st_size),
+                },
+            )
+            fd = -1  # ownership transferred to streaming generator
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         resp.delete_cookie(cookie_name, path=f"{ctx.PREFIX}/api/backup")
         return resp
 
@@ -374,14 +493,17 @@ def mount(app, _auth, ctx) -> None:
         level: str = "",
         module: str = "",
         grep: str = "",
+        generation: str = "",
+        file_identity: str = "",
+        identity: str = "",
     ) -> JSONResponse:
         if len(grep) > ctx._LOG_GREP_MAX:
             raise HTTPException(status_code=400, detail="grep too long")
-        levels = tuple(
-            lv
-            for lv in (x.strip().upper() for x in level.split(","))
-            if lv in ctx._LOG_LEVELS
-        )
+        raw_levels = [x.strip().upper() for x in level.split(",") if x.strip()]
+        invalid = [lv for lv in raw_levels if lv not in ctx._LOG_LEVELS]
+        if invalid:
+            raise HTTPException(status_code=422, detail="invalid_level")
+        levels = tuple(dict.fromkeys(raw_levels))
         return JSONResponse(
             ctx.read_log_window(
                 file,
@@ -390,19 +512,29 @@ def mount(app, _auth, ctx) -> None:
                 levels=levels,
                 module=module.strip()[:80],
                 grep=grep.strip(),
+                generation=generation or file_identity or identity,
             )
         )
 
     @app.get(f"{ctx.PREFIX}/api/logs/download", dependencies=[Depends(_auth)])
-    async def _log_download(file: str = "agent.log"):
+    async def _log_download(request: Request, file: str = "agent.log"):
         safe = ctx._safe_log_name(file)
         if safe is None:
             raise HTTPException(status_code=400, detail="invalid log file name")
         path = ctx._log_dir() / safe
-        if not path.is_file():
-            raise HTTPException(status_code=404, detail="log file not found")
-        size = path.stat().st_size
+        try:
+            fd, st = open_log_fd(path)
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail="log file not found") from e
+        except OSError as e:
+            # symlink/非普通文件/打开瞬间变化：拒绝，不区分细节
+            raise HTTPException(status_code=404, detail="log file not found") from e
+        size = st.st_size
         if size > ctx._LOG_DOWNLOAD_MAX:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
             raise HTTPException(
                 status_code=400,
                 detail=f"log file too large: {size} bytes",
@@ -410,11 +542,20 @@ def mount(app, _auth, ctx) -> None:
         # 下载是显著动作且含消息正文：留审计（只记文件名与字节数）
         from agentcore.diagnostics import record as _record
 
-        _record("logs_downloaded", file=safe, size=size)
-        return FileResponse(
-            path,
-            filename=safe,
+        _record(
+            "logs_downloaded",
+            file=safe,
+            size=size,
+            source_ip=ctx._login_client_ip(request),
+        )
+        return StreamingResponse(
+            _iter_fd_chunks(fd),
             media_type="text/plain; charset=utf-8",
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Disposition": _content_disposition(safe),
+                "Content-Length": str(size),
+            },
         )
 
     @app.get(f"{ctx.PREFIX}/api/personas", dependencies=[Depends(_auth)])

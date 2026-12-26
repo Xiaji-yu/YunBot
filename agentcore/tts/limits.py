@@ -137,7 +137,9 @@ class UsageStore:
         tmp = self.path.with_name(self.path.name + ".part")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW, 0o600)
         try:
-            os.fchmod(fd, 0o600)
+            fchmod = getattr(os, "fchmod", None)
+            if fchmod is not None:
+                fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(data, handle, ensure_ascii=False)
                 handle.flush()
@@ -161,7 +163,9 @@ class UsageStore:
             lock_path = self.path.with_name(self.path.name + ".lock")
             fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | _NOFOLLOW, 0o600)
             try:
-                os.fchmod(fd, 0o600)
+                fchmod = getattr(os, "fchmod", None)
+                if fchmod is not None:
+                    fchmod(fd, 0o600)
                 _fcntl.flock(fd, _fcntl.LOCK_EX)
                 try:
                     yield

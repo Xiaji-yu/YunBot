@@ -15,9 +15,12 @@
    query**（query 会进反代/访问日志）。备份下载是唯一例外：POST 确认后以
    一次性 HttpOnly cookie 下发票据（单次 / 90s / 绑定文件名与来源 IP），
    浏览器原生 GET 用它取文件，票据不进 URL。
-4. 可选 ``AGENT_WEB_ALLOW_CIDRS`` 源 IP 白名单（直连场景；登录同样受其
-   约束）。反代部署下 ``request.client.host`` 是反代地址，那种场景应在
-   反代层做 IP 限制。
+4. 可选 ``AGENT_WEB_ALLOW_CIDRS`` 源 IP 白名单（登录、数据面与写面统一
+   按 ``_login_client_ip`` 的真实客户端 IP 判定）：只有回环或
+   ``AGENT_WEB_TRUSTED_PROXIES`` 中的可信反代会采信其
+   ``X-Forwarded-For``/``X-Real-IP``（从右往左逐跳剥离可信代理）。反代部署
+   时把真实客户端网段写入白名单、把反代地址写入可信代理，二者组合才生效；
+   不要把任意客户端都可达的代理地址放进白名单。
 5. ``/`` 跳转到 ``/agent-beta``；旧版 ``/agent-web/`` 与新版共用 ``/agent-web/api/*``。
 6. **写入**：仅 ``AGENT_WEB_ALLOW_CIDRS`` 已配置 **且** ``AGENT_WEB_WRITE=1``
    时挂载（更严的 fail-closed）。写操作不再逐个收 2FA（2026-10-31 管理员
@@ -595,6 +598,19 @@ def _settings_rev(key: str) -> str:
     except Exception:
         logger.warning("settings rev 计算失败（%s），按未知版本处理", key)
         return "unknown"
+    # M04：secret 项的值摘要用服务端 web token 作 key 的 HMAC，只读会话拿到
+    # rev 也无法离线字典验证低熵凭据；非 secret 保持普通摘要（前端只比较
+    # 相等/不等，行为兼容）。secret 值变化时 rev 必变。
+    secret = False
+    if not key.startswith(cy.YAML_PREFIX):
+        spec = cw.WRITABLE.get(key)
+        secret = bool(getattr(spec, "secret", False))
+    if secret:
+        return hmac.new(
+            _web_token().encode("utf-8"),
+            seed.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()[:16]
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
 
 
@@ -605,7 +621,12 @@ def _stale_revision(key: str, base_rev: str) -> bool:
     省掉管理员白跑一趟私聊取 2FA 码；第二段（写锁内）再挡一次，那才是
     真正无竞态的那道——两次确认之间隔着一个 2FA 往返，值随时可能变。
     """
-    return bool(base_rev) and base_rev != _settings_rev(key)
+    if not base_rev:
+        return False
+    current = _settings_rev(key)
+    # L05：当前版本读不出来（unknown）时，任何 base_rev（包括字面量
+    # "unknown"）都不能视为匹配——没有版本信息时宁可靠管理员重试。
+    return current == "unknown" or base_rev != current
 
 
 async def _context_guard(key: str, file_text: str, request: Request) -> str | None:
@@ -615,8 +636,9 @@ async def _context_guard(key: str, file_text: str, request: Request) -> str | No
     （数据库可达性），不能塞进 ``validate_value`` 里做纯函数。
     """
     if key == "AGENT_WEB_ALLOW_CIDRS":
-        # 写完就生效的访问白名单：新列表不含当前 IP = 保存后本页立刻进不来
-        client = _client_ip(request)
+        # 写完就生效的访问白名单：新列表不含当前真实客户端 IP = 保存后本页
+        # 立刻进不来（M09：与 _auth/登录白名单同一口径）
+        client = _login_client_ip(request)
         try:
             addr = ipaddress.ip_address(client)
             nets = [
@@ -781,7 +803,9 @@ def mount_web(app=None) -> bool:
             return False
 
         async def _auth(request: Request) -> None:
-            if not _ip_allowed(request.client.host if request.client else ""):
+            # M09：数据面与登录/写面统一按真实客户端 IP（可信反代后的 XFF）
+            # 判定白名单，避免反代部署下登录 200、后续数据请求 403 的口径分裂。
+            if not _ip_allowed(_login_client_ip(request)):
                 raise HTTPException(status_code=403, detail="source ip not allowed")
             header = request.headers.get("authorization") or ""
             supplied = header[7:].strip() if header[:7].lower() == "bearer " else ""
@@ -791,17 +815,28 @@ def mount_web(app=None) -> bool:
             if not supplied or not _session_valid(supplied):
                 raise HTTPException(status_code=401, detail="invalid session")
 
+        def _make_write_auth(session_auth):
+            async def _auth(request: Request) -> None:
+                # 写路由挂载后仍可能被运行期设置写面关闭 AGENT_WEB_WRITE：
+                # 每个写请求实时复核门禁，避免「关闭写面后旧会话仍可写」。
+                if not _write_enabled():
+                    raise HTTPException(status_code=403, detail="write_disabled")
+                await session_auth(request)
+
+            return _auth
+
+        _write_auth = _make_write_auth(_auth)
         _mount_core_routes(app, _auth)
         if _write_enabled():
-            _mount_backup_write_routes(app, _auth)
-            _mount_cron_write_routes(app, _auth)
-            _mount_settings_write_routes(app, _auth)
-            _mount_llm_provider_routes(app, _auth)
-            _mount_search_provider_routes(app, _auth)
-            _mount_mcp_routes(app, _auth)
-            _mount_nudge_write_routes(app, _auth)
-            _mount_persona_write_routes(app, _auth)
-            _mount_reboot_routes(app, _auth)
+            _mount_backup_write_routes(app, _write_auth)
+            _mount_cron_write_routes(app, _write_auth)
+            _mount_settings_write_routes(app, _write_auth)
+            _mount_llm_provider_routes(app, _write_auth)
+            _mount_search_provider_routes(app, _write_auth)
+            _mount_mcp_routes(app, _write_auth)
+            _mount_nudge_write_routes(app, _write_auth)
+            _mount_persona_write_routes(app, _write_auth)
+            _mount_reboot_routes(app, _write_auth)
 
         logger.info("Web 已挂载：/agent-beta（默认）、%s/（旧版）", PREFIX)
         return True
