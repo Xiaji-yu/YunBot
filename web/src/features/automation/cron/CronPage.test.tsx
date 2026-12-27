@@ -54,6 +54,8 @@ describe("cron page", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    // Keep one-time reminders in the future without freezing user-event timers.
+    vi.spyOn(Date, "now").mockReturnValue(Date.UTC(2026, 11, 26));
     previewMock = vi.fn();
     confirmMock = vi.fn();
     detailMock = mocks.detail as ReturnType<typeof vi.fn>;
