@@ -1847,3 +1847,349 @@ class TestFullReviewBackupSafety:
         _register_backup_jobs(scheduler, None, {})
         assert scheduler.jobs == ["db_backup"]  # 缺省仍开，但脏值不能再静默
         assert "AGENT_BACKUP_ENABLED" in caplog.text and "不是布尔值" in caplog.text
+
+
+class TestSecurityHardeningBackup:
+    """M51/M52/M54/M55/M56/M57/M58/M61/L12 回归。"""
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX symlink semantics")
+    def test_list_and_verify_reject_symlink(self, tmp_path):
+        target = tmp_path / "outside-secret.txt"
+        target.write_bytes(b"SECRET")
+        link = tmp_path / "yunbot-2026-12-07.sql.gz"
+        link.symlink_to(target)
+        assert db_backup.list_backups(tmp_path) == []
+        check = db_backup.verify_backup(link)
+        assert check["ok"] is False
+        assert check["status"] == "corrupt"
+        assert "SECRET" not in str(check)
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX symlink semantics")
+    def test_verify_rejects_symlink_checksum_sidecar(self, tmp_path):
+        p = tmp_path / "a.sql.gz"
+        with gzip.open(p, "wb") as fh:
+            fh.write(b"SELECT 1;\n")
+        secret = tmp_path / "secret.txt"
+        secret.write_text("deadbeef", encoding="utf-8")
+        Path(f"{p}.sha256").symlink_to(secret)
+        check = db_backup.verify_backup(p)
+        assert check["ok"] is False
+        assert check["status"] == "unreadable"
+        assert check["checksum"] == "unreadable"
+
+    def test_delete_verified_retry_after_sidecar_failure(self, tmp_path, monkeypatch):
+        p = tmp_path / "yunbot-2026-12-07.sql.gz"
+        p.write_bytes(b"payload")
+        sha = Path(f"{p}.sha256")
+        sha.write_text("deadbeef\n", encoding="utf-8")
+        schema = tmp_path / "yunbot-2026-12-07.sql.gz.schema.json"
+        schema.write_text("{}", encoding="utf-8")
+        ident = db_backup.file_identity(p)
+        real_unlink = os.unlink
+
+        def flaky(path, *args, **kwargs):
+            if path == sha.name and kwargs.get("dir_fd") is not None:
+                raise PermissionError("transient unlink failure")
+            return real_unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(db_backup.os, "unlink", flaky)
+        with pytest.raises(PermissionError):
+            db_backup.delete_backup_verified(tmp_path, p.name, ident)
+        assert p.exists() and schema.exists(), (
+            "sidecar 删除失败时数据必须保留，重试不能 404"
+        )
+        monkeypatch.setattr(db_backup.os, "unlink", real_unlink)
+        st = db_backup.delete_backup_verified(tmp_path, p.name, ident)
+        assert st.st_size == len(b"payload")
+        assert not p.exists() and not sha.exists() and not schema.exists()
+
+    def test_delete_verified_rejects_changed_identity(self, tmp_path):
+        p = tmp_path / "yunbot-2026-12-07.sql.gz"
+        p.write_bytes(b"old")
+        ident = db_backup.file_identity(p)
+        p.write_bytes(b"new")  # 同路径换内容（同大小不同内容场景见 Web 测试）
+        sha = Path(f"{p}.sha256")
+        sha.write_text("oldsha", encoding="utf-8")
+        with pytest.raises(db_backup.BackupIdentityChanged):
+            db_backup.delete_backup_verified(tmp_path, p.name, ident)
+        assert p.read_bytes() == b"new" and sha.exists()
+
+    def test_backup_lock_fallback_is_mutually_exclusive(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(db_backup, "_fcntl", None)
+        monkeypatch.setattr(db_backup, "_msvcrt", None)
+        with db_backup._backup_lock(tmp_path):
+            with pytest.raises(RuntimeError, match="已有备份在运行"):
+                with db_backup._backup_lock(tmp_path):
+                    pass
+        with db_backup._backup_lock(tmp_path):
+            pass
+
+    def test_backup_path_atomic_claims_part_placeholder(self, tmp_path):
+        first = db_backup._backup_path(tmp_path, "yunbot", ".sql.gz")
+        second = db_backup._backup_path(tmp_path, "yunbot", ".sql.gz")
+        assert first != second
+        assert Path(f"{first}.part").exists()
+        assert Path(f"{second}.part").exists()
+
+    def test_open_part_and_copy2_without_fchmod_or_nofollow(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.delattr(os, "fchmod", raising=False)
+        monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+        part = tmp_path / "p.part"
+        fh = db_backup._open_part_0600(part)
+        fh.write(b"payload")
+        fh.close()
+        assert part.read_bytes() == b"payload"
+        src = tmp_path / "src"
+        src.write_bytes(b"source")
+        dst = tmp_path / "dst"
+        db_backup._copy2_0600(src, dst)
+        assert dst.read_bytes() == b"source"
+
+    @pytest.mark.asyncio
+    async def test_pg_dump_popen_failure_cleans_part(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(db_backup, "find_pg_dump", lambda: (["pg_dump"], "fake"))
+
+        def boom(*_a, **_k):
+            raise OSError("exec failed")
+
+        monkeypatch.setattr(db_backup.subprocess, "Popen", boom)
+        with pytest.raises(OSError, match="exec failed"):
+            await db_backup._backup_pg_dump(
+                "postgresql://u:x@127.0.0.1:5432/db", tmp_path, "yunbot"
+            )
+        assert list(tmp_path.glob("*.part")) == []
+
+    def test_stderr_tail_reads_only_tail(self):
+        import tempfile
+
+        with tempfile.TemporaryFile() as fh:
+            fh.write(b"X" * (2 * 1024 * 1024) + b"TAIL")
+            fh.flush()
+            assert db_backup._stderr_tail(fh, 4) == "TAIL"
+
+    def test_restore_sql_bounds_large_stdout_memory(self, tmp_path, monkeypatch):
+        import io
+        import tracemalloc
+
+        dump = tmp_path / "big.sql.gz"
+        with gzip.open(dump, "wb") as fh:
+            fh.write(b"SELECT 1;\n")
+
+        class _Stdout:
+            def __init__(self):
+                self.remaining = 22 * 1024 * 1024
+
+            def read(self, n=-1):
+                if self.remaining <= 0:
+                    return b""
+                take = min(1 << 20, self.remaining)
+                if n and n > 0:
+                    take = min(take, n)
+                self.remaining -= take
+                return b"A" * take
+
+        class _Proc:
+            def __init__(self, cmd, **_kwargs):
+                self.cmd = cmd
+                self.stdin = io.BytesIO()
+                self.stdout = _Stdout()
+                self.stderr = None
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+        monkeypatch.setattr(
+            db_backup.shutil,
+            "which",
+            lambda name: "/usr/bin/psql" if name == "psql" else None,
+        )
+        monkeypatch.setattr(db_backup.subprocess, "Popen", _Proc)
+        tracemalloc.start()
+        try:
+            result = db_backup._restore_sql(
+                "postgresql://u:x@127.0.0.1:5432/db", dump, False
+            )
+            _current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert result["restored"] is True
+        assert len(result["stdout_tail"]) == 200
+        assert peak < 8 * 1024 * 1024, f"stdout 全量累积，峰值 {peak}"
+
+    def test_verify_jsonl_line_limit_is_corrupt(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(db_backup, "_JSONL_MAX_LINE_BYTES", 1024)
+        p = tmp_path / "a.jsonl.gz"
+        with gzip.open(p, "wt", encoding="utf-8") as fh:
+            fh.write('{"table":"facts","row":{"id":1}}\n')
+            fh.write(
+                json.dumps({"table": "facts", "row": {"id": 2, "v": "x" * 5000}}) + "\n"
+            )
+        check = db_backup.verify_backup(p)
+        assert check["ok"] is False and check["status"] == "corrupt"
+
+    def test_verify_jsonl_total_limit_is_corrupt(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(db_backup, "_JSONL_MAX_DECOMPRESSED_BYTES", 2048)
+        p = tmp_path / "a.jsonl.gz"
+        with gzip.open(p, "wt", encoding="utf-8") as fh:
+            for i in range(40):
+                fh.write(
+                    json.dumps({"table": "facts", "row": {"id": i, "v": "x" * 100}})
+                    + "\n"
+                )
+        check = db_backup.verify_backup(p)
+        assert check["ok"] is False and check["status"] == "corrupt"
+
+    def test_verify_jsonl_recursion_error_is_corrupt(self, tmp_path, monkeypatch):
+        p = tmp_path / "a.jsonl.gz"
+        with gzip.open(p, "wt", encoding="utf-8") as fh:
+            fh.write('{"table":"facts","row":{"id":1}}\n')
+
+        def boom(_s):
+            raise RecursionError("maximum recursion depth exceeded")
+
+        monkeypatch.setattr(db_backup.json, "loads", boom)
+        check = db_backup.verify_backup(p)
+        assert check["ok"] is False and check["status"] == "corrupt"
+
+    def test_cli_keep_dirty_env_does_not_break_subcommands(self, tmp_path):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "scripts/backup_db.py",
+                "--dir",
+                str(tmp_path),
+                "list",
+            ],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "AGENT_BACKUP_KEEP": "not-a-number"},
+            timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr[-500:]
+        assert "暂无备份" in proc.stdout
+
+    def test_iter_records_skips_non_dict_and_bad_id(self, tmp_path, caplog):
+        import logging
+
+        from agentcore.memory.archive import MessageArchive
+
+        arch = MessageArchive(str(tmp_path))
+        day = tmp_path / "messages-2026-01-01.jsonl"
+        with day.open("w", encoding="utf-8") as fh:
+            fh.write("[1, 2, 3]\n")
+            fh.write('{"id":"abc","user_id":"u1","content":"x"}\n')
+            fh.write(json.dumps({"id": 5, "session_id": "1", "content": "ok"}) + "\n")
+        with caplog.at_level(logging.WARNING):
+            rows = list(arch.iter_records(0))
+        assert [r["id"] for r in rows] == [5]
+        assert "archive" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_archive_restore_dry_and_real_survive_bad_rows(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from agentcore.backup import archive_restore as mod
+
+        class _Tx:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_exc):
+                return False
+
+        class _Conn:
+            def __init__(self):
+                self.closed = False
+
+            def transaction(self):
+                return _Tx()
+
+            async def execute(self, *_a, **_k):
+                return "INSERT 0 1"
+
+            async def close(self):
+                self.closed = True
+
+        rows = [
+            "not-a-dict",
+            {"id": "abc", "user_id": "u", "group_id": None},
+            {"id": 7, "user_id": "u", "group_id": None, "content": "ok"},
+        ]
+
+        class Archive:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def iter_records(self, *_a, **_k):
+                yield from rows
+
+            def days(self, **_k):
+                return ["2026-12-07"]
+
+        conn = _Conn()
+
+        async def connect(_url):
+            return conn
+
+        async def find(_conn, _user, _group, _stats):
+            return 1
+
+        monkeypatch.setattr(mod, "MessageArchive", Archive)
+        monkeypatch.setitem(sys.modules, "asyncpg", SimpleNamespace(connect=connect))
+        monkeypatch.setattr(mod, "_find_or_create_session", find)
+
+        dry = await mod.restore_from_archive("postgresql://x/y", "unused", dry_run=True)
+        assert dry["status"] == "dry-run"
+        assert dry["messages_failed"] == 2 and dry["records"] == 3
+        out = await mod.restore_from_archive(
+            "postgresql://x/y", "unused", dry_run=False
+        )
+        assert out["status"] == "partial"
+        assert out["messages_failed"] == 2
+        assert out["messages_inserted"] == 1
+        assert conn.closed
+
+    def test_cli_restore_archive_partial_exits_nonzero(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        import importlib.util
+        from types import SimpleNamespace
+
+        root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location(
+            "backup_db_cli_partial", root / "scripts" / "backup_db.py"
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        monkeypatch.setenv("DATABASE_URL", "postgresql://u:x@127.0.0.1:1/db")
+
+        async def fake(*_a, **_k):
+            return {
+                "status": "partial",
+                "records": 3,
+                "messages_inserted": 1,
+                "messages_skipped": 0,
+                "messages_failed": 2,
+                "sessions_created": 1,
+                "sessions_reused": 0,
+            }
+
+        monkeypatch.setattr(mod, "restore_from_archive", fake)
+        args = SimpleNamespace(
+            archive_dir=str(tmp_path),
+            since=None,
+            until=None,
+            dry_run=False,
+            yes=True,
+        )
+        with pytest.raises(SystemExit) as ei:
+            mod.cmd_restore_archive(args)
+        assert ei.value.code == 1
+        captured = capsys.readouterr()
+        text = captured.out + captured.err
+        assert "失败 2 条" in text

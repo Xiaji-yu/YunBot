@@ -26,7 +26,7 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
+import errno
 import json
 import math
 import os
@@ -39,6 +39,16 @@ import time
 import tomllib
 import urllib.parse
 from pathlib import Path
+
+try:  # pragma: no cover - Windows 无 fcntl，走 msvcrt 兜底
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
+
+try:  # pragma: no cover
+    import msvcrt
+except ImportError:  # pragma: no cover
+    msvcrt = None  # type: ignore[assignment]
 
 BRANCH = "main"
 REMOTE = "origin"
@@ -282,7 +292,13 @@ def acquire_lock():
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     handle = LOCK_FILE.open("a+")
     try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        elif msvcrt is not None:  # pragma: no cover - Windows
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:  # pragma: no cover
+            raise OSError(errno.ENOSYS, "no file lock backend")
     except OSError:
         handle.close()
         return None

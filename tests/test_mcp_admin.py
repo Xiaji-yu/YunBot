@@ -180,3 +180,154 @@ async def test_non_superuser_cannot_manage_mcp_config(tmp_path, monkeypatch):
         assert "unknown skill" in out
     finally:
         await manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_chat_save_reuses_endpoint_change_credential_guard(tmp_path, monkeypatch):
+    manager, registry, gate, path = _manager(tmp_path, monkeypatch)
+    save_config(
+        MCPConfig(
+            servers=(
+                MCPServerConfig(
+                    id="blog",
+                    name="Blog",
+                    transport="http",
+                    url="http://127.0.0.1:8080/mcp",
+                    token="old-token",
+                    headers={"Authorization": "Bearer old"},
+                ),
+            )
+        ),
+        path,
+    )
+    await manager.start()
+    try:
+        rejected = await registry.execute(
+            "mcp_config_save",
+            user_id="u1",
+            server_id="blog",
+            url="http://127.0.0.1:9090/mcp",
+        )
+        assert "凭据" in rejected
+        assert "old-token" not in rejected
+        assert await gate.get(user_id="u1", chat_key="p:u1") is None
+        saved = load_config(path).by_id("blog")
+        assert saved.url == "http://127.0.0.1:8080/mcp"
+
+        # token 新值不能掩护旧 header
+        rejected = await registry.execute(
+            "mcp_config_save",
+            user_id="u1",
+            server_id="blog",
+            url="http://127.0.0.1:9090/mcp",
+            token="new-token",
+        )
+        assert "header:Authorization" in rejected
+        assert await gate.get(user_id="u1", chat_key="p:u1") is None
+
+        offered = await registry.execute(
+            "mcp_config_save",
+            user_id="u1",
+            server_id="blog",
+            url="http://127.0.0.1:9090/mcp",
+            token="new-token",
+            headers={"Authorization": "Bearer new"},
+        )
+        assert "待确认" in offered
+        result = await gate.confirm(user_id="u1", chat_key="p:u1")
+        assert "已保存" in result
+        saved = load_config(path).by_id("blog")
+        assert saved.url == "http://127.0.0.1:9090/mcp"
+        assert saved.token == "new-token"
+        assert saved.headers == {"Authorization": "Bearer new"}
+    finally:
+        await manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_chat_save_rejects_concurrent_target_change_since_offer(
+    tmp_path, monkeypatch
+):
+    manager, registry, gate, path = _manager(tmp_path, monkeypatch)
+    save_config(
+        MCPConfig(
+            servers=(
+                MCPServerConfig(
+                    id="blog",
+                    name="Blog",
+                    transport="http",
+                    url="http://127.0.0.1:8080/mcp",
+                    token="old-secret",
+                ),
+            )
+        ),
+        path,
+    )
+    await manager.start()
+    try:
+        offered = await registry.execute(
+            "mcp_config_save",
+            user_id="u1",
+            server_id="blog",
+            name="Renamed",
+        )
+        assert "待确认" in offered
+        # 确认期间另一写入者修改了同一 server 的 token
+        current = load_config(path)
+        from dataclasses import replace
+
+        changed = replace(current.by_id("blog"), token="new-secret")
+        save_config(MCPConfig(servers=(changed,)), path)
+        result = await gate.confirm(user_id="u1", chat_key="p:u1")
+        assert "确认期间" in result
+        final = load_config(path).by_id("blog")
+        assert final.token == "new-secret"
+        assert final.name == "Blog"
+    finally:
+        await manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_chat_save_merges_unrelated_concurrent_server_changes(
+    tmp_path, monkeypatch
+):
+    manager, registry, gate, path = _manager(tmp_path, monkeypatch)
+    save_config(
+        MCPConfig(
+            servers=(
+                MCPServerConfig(
+                    id="blog",
+                    name="Blog",
+                    transport="http",
+                    url="http://127.0.0.1:8080/mcp",
+                    token="old-secret",
+                ),
+            )
+        ),
+        path,
+    )
+    await manager.start()
+    try:
+        offered = await registry.execute(
+            "mcp_config_save",
+            user_id="u1",
+            server_id="blog",
+            name="Renamed",
+        )
+        assert "待确认" in offered
+        current = load_config(path)
+        other = MCPServerConfig(
+            id="other",
+            name="Other",
+            transport="http",
+            url="http://127.0.0.1:8081/mcp",
+        )
+        save_config(MCPConfig(servers=(*current.servers, other)), path)
+        result = await gate.confirm(user_id="u1", chat_key="p:u1")
+        assert "已保存" in result
+        cfg = load_config(path)
+        assert cfg.by_id("blog").name == "Renamed"
+        assert cfg.by_id("blog").token == "old-secret"
+        assert cfg.by_id("other").url == "http://127.0.0.1:8081/mcp"
+    finally:
+        await manager.stop()

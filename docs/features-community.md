@@ -192,6 +192,8 @@ AGENT_GROUP_ARCHIVE_BUFFER_MAX=50000     # 内存缓冲行数上限（超了丢�
 - 查看：`/cron list`
 - 新增：`/cron add <JSON>` → 两段确认 → `/cron run <id>` 试跑 → `/cron on <id>` 启用
 - 修改：`/cron update <id> <部分字段JSON>`（别名 `/cron edit`）→ 预览 → `/cron confirm <token>`
+  - 一次性任务修改 cron 或时区后，若原时间不再匹配，须同时提供匹配新排期的 `once_at_ms`（毫秒时间戳）。只改正文会保留原时刻。同 ID 删除重建后，旧确认失效。
+  - `jobs.json` 含无效任务时暂停整表保存，需先修复文件中的无效条目。
 - 启停：`/cron on|off <id>`；删除：`/cron del <id>`；立即试跑：`/cron run <id>`
 
 修改示例（只改内容与投递目标，保留任务 id 和原下次时间）：
@@ -217,7 +219,7 @@ AGENT_GROUP_ARCHIVE_BUFFER_MAX=50000     # 内存缓冲行数上限（超了丢�
 多目标执行**只跑一次 agent**，随后逐目标独立投递，任何目标失败都不会重跑整个任务。`lastRun` 记录
 每个目标的 `sent/failed/uncertain/blocked/not_attempted` 状态（不含正文）：全部成功为 `ok`，至少一个
 成功但不全成功为 `partial`，没有成功但有结果不确定为 `uncertain`，其余为 `failed`。一次性任务遇到
-`ok/uncertain/partial` 都会停用；`partial` 任务禁止手动整轮重跑，避免已成功目标重复收到内容。
+`ok/uncertain/partial` 都会停用；终态回执已落盘但停用失败时，同一排期只重试停用。`partial/uncertain` 任务禁止手动整轮重跑，避免已成功目标重复收到内容。
 崩溃重启后 `sending` 按 `uncertain`、`pending` 按 `not_attempted` 处理，不自动续投。内置
 `render_text_image`、`render_pivot_image`、`send_markdown_file`、`send_workspace_file` 已支持 `delivery_targets`：图片只渲染
 一次、文件只读取一次，再逐目标发送并汇总 `IMAGE_OK/PARTIAL/UNCERTAIN/FAILED` 或

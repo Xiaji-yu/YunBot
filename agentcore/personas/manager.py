@@ -166,6 +166,8 @@ class PersonaManager:
         self.dir = self.dir.resolve()
         self._by_name: dict[str, Persona] | None = None
         self._scan_ts: float = 0.0
+        # 重复逻辑名 → 冲突的物理文件列表（fail-closed，不让后扫到的文件遮蔽）
+        self._conflicts: dict[str, list[str]] = {}
         # 重新扫描的 TTL：热新增 md 后最多此秒数内可见，避免每轮对话都读盘
         self._ttl = 2.0
         # 已报过的故障 key（_warn_once 用）；refresh() 时清空
@@ -198,7 +200,9 @@ class PersonaManager:
 
     def _scan(self) -> dict[str, Persona]:
         personas: dict[str, Persona] = {}
+        conflicts: dict[str, list[str]] = {}
         if not self.dir.is_dir():
+            self._conflicts = conflicts
             self._warn_once(
                 ("dir", str(self.dir)), "personas dir not found: %s", self.dir
             )
@@ -239,6 +243,13 @@ class PersonaManager:
                     md.name,
                 )
                 continue
+            if name in conflicts:
+                conflicts[name].append(str(md))
+                continue
+            if name in personas:
+                # 重复 name：不按文件顺序让后一个覆盖前一个，整名 fail-closed
+                conflicts[name] = [personas.pop(name).file, str(md)]
+                continue
             personas[name] = Persona(
                 name=name,
                 description=description,
@@ -246,6 +257,14 @@ class PersonaManager:
                 default=bool(meta.get("default", False)),
                 file=str(md),
             )
+        for name, files in conflicts.items():
+            self._warn_once(
+                ("duplicate", name),
+                "persona name %r duplicated in %s, skipped",
+                name,
+                ", ".join(Path(f).name for f in files),
+            )
+        self._conflicts = conflicts
         return personas
 
     def list(self) -> builtins.list[Persona]:
@@ -283,6 +302,23 @@ class PersonaManager:
                 return p
         return None
 
+    def persona_file(self, name: str) -> Path:
+        """逻辑 name → 目标物理文件；已加载人格以 ``Persona.file`` 为准（M44）。"""
+        name = (name or "").strip()
+        if not _NAME_RE.match(name or ""):
+            raise ValueError(f"invalid persona name: {name!r}")
+        self._ensure_loaded()
+        personas = self._by_name or {}
+        existing = personas.get(name)
+        if existing is not None and existing.file:
+            return Path(existing.file)
+        return self.dir / f"{name}.md"
+
+    def conflict_for(self, name: str) -> list[str]:
+        """返回与逻辑名 *name* 冲突的物理文件列表（无冲突为空）。"""
+        self._ensure_loaded()
+        return list(self._conflicts.get(name, []))
+
     def save(
         self, name: str, description: str = "", body: str = "", default: bool = False
     ) -> Persona:
@@ -298,6 +334,19 @@ class PersonaManager:
         # tombstone 损坏时必须在写文件前失败；否则同名保存会落盘后才在
         # _discard_tombstone 报错，调用方看到失败但文件已经被覆盖。
         _read_tombstones(self.dir)
+        self.refresh()
+        conflict = self._conflicts.get(name)
+        if conflict:
+            raise ValueError(
+                f"persona name conflict: {name!r} in "
+                + ", ".join(Path(f).name for f in conflict)
+            )
+        existing = (self._by_name or {}).get(name)
+        target = (
+            Path(existing.file)
+            if existing and existing.file
+            else self.dir / f"{name}.md"
+        )
         # 原子替换：半截文件不会留在目录里被 _scan 读成坏人格（name 已过
         # _NAME_RE，tmp 名不含路径字符）
         tmp = self.dir / f".{name}.{os.getpid()}.tmp"
@@ -307,17 +356,17 @@ class PersonaManager:
             # 一步到位（umask 只能去位），O_NOFOLLOW 防符号链接替换。
             fd = os.open(
                 tmp,
-                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
                 0o600,
             )
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(text)
             os.chmod(tmp, 0o600)  # tmp 已存在时保留历史 mode 的兜底
-            os.replace(tmp, self.dir / f"{name}.md")
+            os.replace(tmp, target)
         finally:
             tmp.unlink(missing_ok=True)
         try:
-            _discard_tombstone(self.dir, f"{name}.md")
+            _discard_tombstone(self.dir, target.name)
         except OSError:
             # 文件已原子替换成功，tombstone 清理失败不能再把整次 save 报成失败。
             # 保留响亮告警；现存文件仍会正常扫描，最坏只影响下次删除后的播种语义。
@@ -335,7 +384,16 @@ class PersonaManager:
         name = (name or "").strip()
         if not _NAME_RE.match(name or ""):
             raise ValueError(f"invalid persona name: {name!r}")
-        path = self.dir / f"{name}.md"
+        self.refresh()
+        if self._conflicts.get(name):
+            # 重复名 fail-closed：不确定该删哪个文件，拒绝而不是猜。
+            return False
+        existing = (self._by_name or {}).get(name)
+        path = (
+            Path(existing.file)
+            if existing is not None and existing.file
+            else self.dir / f"{name}.md"
+        )
         if not path.is_file():
             return False
         _add_tombstone(self.dir, path.name)

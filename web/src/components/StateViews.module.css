@@ -1,0 +1,24 @@
+.panel {
+  display: flex;
+  min-height: 180px;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 10px;
+  border: 1px solid var(--line-soft);
+  padding: 16px;
+  background: var(--paper-raised);
+  text-align: center;
+}
+
+.panel > div {
+  width: min(100%, 560px);
+}
+
+.empty {
+  border: 1px dashed var(--line);
+  padding: 22px;
+  background: var(--paper-sunken);
+  color: var(--muted);
+  text-align: center;
+}

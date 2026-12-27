@@ -25,10 +25,11 @@ try:
         FileResponse,
         HTMLResponse,
         JSONResponse,
+        RedirectResponse,
     )
 except Exception:  # pragma: no cover - 没有 fastapi 的部署
     Depends = FastAPI = HTTPException = Query = Request = None  # type: ignore[assignment]
-    FileResponse = HTMLResponse = JSONResponse = None  # type: ignore[assignment]
+    FileResponse = HTMLResponse = JSONResponse = RedirectResponse = None  # type: ignore[assignment]
 
 
 def _write_enabled() -> bool:

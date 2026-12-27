@@ -204,3 +204,38 @@ async def test_pagination_completes_within_limits(tmp_path):
     manager = MCPManager([], SkillRegistry(), ConfirmationGate(), DraftStore(tmp_path))
     state = ServerState(config=SimpleNamespace(id="blog"), client=Client())
     assert [t.name for t in await manager._paginate(state, "tools")] == ["a"]
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "api_key",
+        "X-API-Key",
+        "access_key",
+        "privateKey",
+        "clientSecret",
+        "token",
+        "password",
+        "passwd",
+        "authorization",
+        "authHeader",
+        "credential",
+        "cookie",
+        "signature",
+    ],
+)
+def test_summarize_arguments_redacts_normalized_sensitive_keys(tmp_path, key):
+    manager = MCPManager(
+        [],
+        SkillRegistry(),
+        ConfirmationGate(),
+        DraftStore(tmp_path / "drafts"),
+        output_root=None,
+    )
+    secret_value = "very-sensitive-value"
+    summary = manager.summarize_arguments(
+        {key: secret_value, "entity_id": "light.kitchen"}
+    )
+    assert secret_value not in summary
+    assert f"{key}: <已隐藏>" in summary
+    assert "entity_id: light.kitchen" in summary

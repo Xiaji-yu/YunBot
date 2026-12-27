@@ -548,6 +548,70 @@ class TestBuiltinAssistantTemplate:
         assert "skill" in body
 
 
+class TestPersonaFileIdentityM44:
+    """M44：错名文件按 Persona.file 映射；重复 name fail-closed；非 UTF-8 跳过。"""
+
+    def test_wrong_name_file_delete_uses_logical_mapping(self, tmp_path):
+        pm = PersonaManager(tmp_path)
+        (tmp_path / "custom.md").write_text(
+            "---\nname: foo\ndescription: 错名文件\n---\n正文", encoding="utf-8"
+        )
+        pm.refresh()
+        persona = pm.get("foo")
+        assert persona is not None and persona.file.endswith("custom.md")
+        assert pm.persona_file("foo").name == "custom.md"
+        pm.save("foo", description="改名后", body="新正文")
+        assert (tmp_path / "custom.md").is_file()
+        assert not (tmp_path / "foo.md").exists()
+        assert pm.delete("foo") is True
+        assert not (tmp_path / "custom.md").exists()
+
+    def test_duplicate_name_is_fail_closed(self, tmp_path, caplog):
+        import logging
+
+        from agentcore.personas import manager as mgr
+
+        (tmp_path / "foo.md").write_text(
+            "---\nname: foo\n---\n当前正文", encoding="utf-8"
+        )
+        (tmp_path / "z_old.md").write_text(
+            "---\nname: foo\n---\n旧正文", encoding="utf-8"
+        )
+        with caplog.at_level(logging.WARNING, logger="agentcore.personas.manager"):
+            pm = mgr.PersonaManager(tmp_path)
+            assert pm.get("foo") is None
+            assert "duplicated" in caplog.text
+            assert pm.delete("foo") is False
+            with pytest.raises(ValueError, match="conflict"):
+                pm.save("foo", body="新正文")
+        assert "当前正文" in (tmp_path / "foo.md").read_text(encoding="utf-8")
+        assert "旧正文" in (tmp_path / "z_old.md").read_text(encoding="utf-8")
+
+    def test_non_utf8_file_is_skipped_not_crashing(self, tmp_path, caplog):
+        import logging
+
+        from agentcore.personas import manager as mgr
+
+        (tmp_path / "bad.md").write_bytes(b"\xff\xfe\x00not utf8")
+        (tmp_path / "good.md").write_text(
+            "---\nname: good\n---\n正常", encoding="utf-8"
+        )
+        with caplog.at_level(logging.WARNING, logger="agentcore.personas.manager"):
+            pm = mgr.PersonaManager(tmp_path)
+            assert pm.get("bad") is None
+            assert pm.get("good") is not None
+        assert "cannot read persona file" in caplog.text
+
+    def test_save_works_without_o_nofollow(self, tmp_path, monkeypatch):
+        import os
+
+        monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+        pm = PersonaManager(tmp_path)
+        pm.save("compat", body="正文")
+        assert (tmp_path / "compat.md").is_file()
+        assert pm.get("compat").body == "正文"
+
+
 class TestStartupWiring:
     """2026-11-17 事故回归：装配处曾用裸 ``PersonaManager()``（不播种）。
 

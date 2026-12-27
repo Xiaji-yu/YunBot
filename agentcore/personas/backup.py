@@ -35,7 +35,11 @@ def atomic_copy_0600(src: Path, dst: Path) -> None:
     """复制为 0600：``os.open`` 显式 mode 一步到位（无 write_bytes 的 0644 窗口），
     O_NOFOLLOW 防符号链接替换（上轮遗留 M1）。"""
     data = src.read_bytes()
-    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    fd = os.open(
+        dst,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
     with os.fdopen(fd, "wb") as f:
         f.write(data)
 

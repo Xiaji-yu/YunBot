@@ -76,11 +76,14 @@ function mcpPanel(d) {
       ((p.header_names || []).length ? " · headers " + (p.header_names || []).length : "") +
       ((p.env_names || []).length ? " · env " + (p.env_names || []).length : "") +
       (rt.connected ? " · tools " + num(rt.tools || 0) + " / resources " + num(rt.resources || 0) + " / prompts " + num(rt.prompts || 0) : "");
+    const testBtn = p.enabled
+      ? '<button type="button" class="btn" data-mcp-action="test" data-mid="' + pid + '"><span>测试</span></button>'
+      : '<button type="button" class="btn" data-mcp-action="test" data-mid="' + pid + '" disabled title="请先启用该 Server 并重启后再测试连接"><span>测试</span></button>';
     return '<div class="wrow" data-mid="' + pid + '"><span class="wk"><b>' + esc(p.name) + '</b> ' +
       '<span style="color:var(--muted)">' + pid + '</span> ' + state +
       '<span style="color:var(--muted);font-size:11px">' + meta + '</span></span>' +
       rowActsMenu(
-        '<button type="button" class="btn" data-mcp-action="test" data-mid="' + pid + '"><span>测试</span></button>' +
+        testBtn +
         '<button type="button" class="btn" data-mcp-action="edit" data-mid="' + pid + '"><span>编辑</span></button>' +
         '<button type="button" class="btn btn--danger" data-mcp-action="delete" data-mid="' + pid + '"><span>删除</span></button>') +
       "</div>";
@@ -123,10 +126,17 @@ async function mcpPost(body) {
   }
   if (res.data.need_confirm) {
     const pv = res.data.preview || {};
+    const reqServer = body && body.server;
+    const oldServer = reqServer && ((lastSettings.mcp || {}).servers || []).find(x => x.id === reqServer.id);
+    const transportSwitched = !!(oldServer && reqServer.transport && reqServer.transport !== oldServer.transport);
+    const switchHint = transportSwitched
+      ? '<div class="mfield__hint" style="color:var(--warn)">切换传输类型会清理旧传输类型的配置与凭据（旧凭据将被删除）。</div>'
+      : "";
     const ok = await confirmDialog(
       "确认 " + (res.data.action || "MCP 配置") + "？",
       '<div class="mfield"><span class="mfield__label">' + esc(res.data.action || "MCP 配置") + "</span>" +
         '<div class="mfield__hint">' + esc(JSON.stringify(pv)) + "</div>" +
+        switchHint +
         '<div class="mfield__hint">token / header / env 值不回显；保存后需重启。</div></div>',
       "确认");
     if (!ok) return null;
@@ -142,22 +152,40 @@ async function mcpPost(body) {
   }
   return res.data;
 }
+function mcpExpected(id) {
+  const server = ((lastSettings.mcp || {}).servers || []).find(x => x.id === id);
+  return { expected_exists: !!id, expected_rev: id ? server?.revision : null };
+}
 async function mcpTest(ev, id) {
+  const server = ((lastSettings.mcp || {}).servers || []).find(x => x.id === id);
+  const stdio = !!server && server.transport === "stdio";
+  if (stdio) {
+    const ok = await confirmDialog(
+      "允许测试 stdio Server？",
+      '<div class="mfield"><span class="mfield__label">' + esc(server.name || id) + "</span>" +
+        '<div class="mfield__hint">stdio 测试会按 ' + esc(server.command || "配置的 command") +
+        " 启动临时本地进程、连接并等待 ready 后停止；仅在确认来源可信时继续。</div></div>",
+      "允许并继续");
+    if (!ok) return;
+  }
   const done = setBusy(ev && ev.target && ev.target.closest("button"), "测试中…");
-  const res = await doPost("api/settings/mcp/servers", { action: "test", id: id, allow_stdio_test: true });
+  const body = { action: "test", id: id, ...mcpExpected(id) };
+  if (stdio) body.allow_stdio_test = true;
+  const data = await mcpPost(body);
   done();
-  if (res.status !== 200) { toast("失败：" + (res.data.detail || JSON.stringify(res.data)), "err"); return; }
-  toast(res.data.ok ? res.data.detail : (res.data.detail || "连接失败"), res.data.ok ? "ok" : "err");
+  if (!data) return;
+  toast(data.ok ? data.detail : (data.detail || "连接失败"), data.ok ? "ok" : "err");
 }
 async function mcpAct(ev, action, id) {
   const done = setBusy(ev && ev.target && ev.target.closest("button"), "删除中…");
-  const data = await mcpPost({ action: action, id: id });
+  const data = await mcpPost({ action: action, id: id, ...mcpExpected(id) });
   done();
   if (!data || !data.ok) return;
   await load();
   toast("已删除 MCP server：" + id + "（重启后生效）");
 }
 function mcpEdit(id) {
+  const expected = mcpExpected(id);
   const ps = ((lastSettings.mcp || {}).servers) || [];
   const p = ps.find(x => x.id === id) || {
     id: "", name: "", transport: "http", endpoint: "", token_set: false,
@@ -183,7 +211,8 @@ function mcpEdit(id) {
       '<div class="mfield__hint">现有 header 名：' + esc((p.header_names || []).join(", ") || "无") + '</div>') +
     field("清除 headers", '<label class="logauto mono"><input id="mvClearHeaders" type="checkbox"> 清除全部 headers</label>') +
     field("stdio command", '<input id="mvCommand" class="mfield__input" value="' + esc(p.command || "") + '" placeholder="python">') +
-    field("stdio args（每行一个）", '<textarea id="mvArgs" class="mfield__input" rows="3">' + esc((p.args || []).join("\n")) + "</textarea>") +
+    field("stdio args（JSON 字符串数组）", '<textarea id="mvArgs" class="mfield__input" rows="3">' + esc(JSON.stringify(p.args || [])) + "</textarea>" +
+      '<div class="mfield__hint">JSON 字符串数组；保留空参数、首尾空格与换行</div>') +
     field("stdio env（JSON）", '<textarea id="mvEnv" class="mfield__input" rows="3" placeholder="留空 = 保持不变；值支持 env:NAME"></textarea>' +
       '<div class="mfield__hint">现有 env 名：' + esc((p.env_names || []).join(", ") || "无") + '</div>') +
     field("清除 env", '<label class="logauto mono"><input id="mvClearEnv" type="checkbox"> 清除全部 env</label>') +
@@ -197,14 +226,23 @@ function mcpEdit(id) {
       '<label class="logauto mono"><input id="mvElicitation" type="checkbox"' + checked(p.elicitation_enabled) + "> elicitation</label>" +
       '<label class="logauto mono"><input id="mvEnabled" type="checkbox"' + checked(p.enabled) + "> enabled</label>");
   openModal(id ? "编辑 MCP Server · " + p.name : "新增 MCP Server", body, async () => {
+    const transport = document.getElementById("mvTransport").value;
+    const rawArgs = document.getElementById("mvArgs").value.trim();
+    let args = [];
+    if (rawArgs) {
+      try {
+        const parsed = JSON.parse(rawArgs);
+        if (!Array.isArray(parsed) || parsed.some(x => typeof x !== "string")) throw new Error("not string array");
+        args = parsed;
+      } catch (_e) {
+        toast("stdio args 必须是 JSON 字符串数组", "err");
+        return;
+      }
+    }
     const server = {
       id: document.getElementById("mvId").value.trim(),
       name: document.getElementById("mvName").value.trim(),
-      transport: document.getElementById("mvTransport").value,
-      endpoint: document.getElementById("mvEndpoint").value.trim(),
-      command: document.getElementById("mvCommand").value.trim(),
-      args: document.getElementById("mvArgs").value.split("\n").map(x => x.trim()).filter(Boolean),
-      cwd: document.getElementById("mvCwd").value.trim(),
+      transport: transport,
       allowed_roots: document.getElementById("mvRoots").value.split("\n").map(x => x.trim()).filter(Boolean),
       connect_timeout: Number(document.getElementById("mvConnect").value),
       read_timeout: Number(document.getElementById("mvRead").value),
@@ -214,6 +252,13 @@ function mcpEdit(id) {
       elicitation_enabled: document.getElementById("mvElicitation").checked,
       enabled: document.getElementById("mvEnabled").checked,
     };
+    if (transport === "stdio") {
+      server.command = document.getElementById("mvCommand").value.trim();
+      server.args = args;
+      server.cwd = document.getElementById("mvCwd").value.trim();
+    } else {
+      server.url = document.getElementById("mvEndpoint").value.trim();
+    }
     if (!server.id || !server.name) { toast("ID / 展示名不能为空", "err"); return; }
     const token = document.getElementById("mvToken").value;
     if (token) server.token = token;
@@ -235,7 +280,7 @@ function mcpEdit(id) {
     if (env === undefined) return;
     if (headers !== null) server.headers = headers;
     if (env !== null) server.env = env;
-    const payload = { action: "save", server: server };
+    const payload = { action: "save", server: server, ...expected };
     if (document.getElementById("mvClearToken").checked) payload.clear_token = true;
     if (document.getElementById("mvClearHeaders").checked) payload.clear_headers = true;
     if (document.getElementById("mvClearEnv").checked) payload.clear_env = true;
@@ -355,10 +400,37 @@ function renderPersonaList(d) {
   box.innerHTML = panel("Personas", ps.length + " 个",
     gate + (rows || '<div class="row row__v--muted">目录下没有可用的人格文件</div>'));
 }
+const PERSONA_FILE_MAX_BYTES = (20000 + 500 + 4096) * 4;
 async function personaFillFromFile(input) {
   const f = input.files && input.files[0];
   if (!f) return;
-  const text = await f.text();
+  const resetInput = () => { try { input.value = ""; } catch (_e) {} };
+  if (typeof f.size === "number" && f.size > PERSONA_FILE_MAX_BYTES) {
+    toast("人格文件过大（上限 " + PERSONA_FILE_MAX_BYTES + " 字节）", "err");
+    resetInput();
+    return;
+  }
+  let buf;
+  try {
+    buf = await f.arrayBuffer();
+  } catch (_e) {
+    toast("读取人格文件失败", "err");
+    resetInput();
+    return;
+  }
+  if (!buf || buf.byteLength > PERSONA_FILE_MAX_BYTES) {
+    toast("人格文件过大（上限 " + PERSONA_FILE_MAX_BYTES + " 字节）", "err");
+    resetInput();
+    return;
+  }
+  let text;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+  } catch (_e) {
+    toast("人格文件不是有效的 UTF-8 文本", "err");
+    resetInput();
+    return;
+  }
   let name = "", desc = "", body = text;
   if (text.startsWith("---")) {
     const end = text.indexOf("\n---", 3);

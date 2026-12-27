@@ -1,0 +1,377 @@
+.page {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.page p,
+.page dd,
+.page span,
+.page strong,
+.page pre {
+  overflow-wrap: anywhere;
+}
+
+.meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.section {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sectionHeading {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 12px;
+  border-bottom: 1px solid var(--ink);
+  padding-bottom: 8px;
+}
+
+.sectionHeading > div {
+  min-width: 0;
+}
+
+.sectionHeading .mono {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.sectionHeading h2 {
+  margin-top: 2px;
+  font-size: clamp(18px, 1.8vw, 22px);
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+}
+
+.sectionHeading p {
+  max-width: 780px;
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.count {
+  align-self: center;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.filters {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 10px;
+  background: var(--paper-raised);
+}
+
+.kindFilters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.filterButton {
+  min-height: 36px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 0 13px;
+  background: var(--paper-sunken);
+  color: var(--ink-soft);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.filterButton:hover {
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+.filterButton[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--paper-raised);
+}
+
+.filterRow {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: auto minmax(180px, 1fr) auto minmax(160px, 240px);
+  align-items: center;
+  gap: 10px;
+}
+
+.searchLabel,
+.clusterLabel {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.searchInput,
+.clusterSelect {
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 0 10px;
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+}
+
+.searchInput:focus-visible,
+.clusterSelect:focus-visible,
+.filterButton:focus-visible,
+.pointButton:focus-visible,
+.disclosure summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.pointList {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pointList li {
+  min-width: 0;
+}
+
+.pointButton {
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  min-height: 60px;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 9px 11px;
+  background: var(--paper-raised);
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pointButton:hover {
+  border-color: var(--ink);
+  background: var(--paper-sunken);
+}
+
+.tierCode {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.pointCopy {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.pointTitle {
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.pointMeta {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.arrow {
+  color: var(--muted);
+  font-size: 20px;
+}
+
+.loadMore,
+.end {
+  align-self: center;
+  margin-top: 4px;
+}
+
+.end {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.detailMeta {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0 0 20px;
+  border-top: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--line-soft);
+  padding: 14px 0;
+}
+
+.detailMeta > div {
+  min-width: 0;
+}
+
+.detailMeta dt {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.detailMeta dd {
+  min-width: 0;
+  margin: 4px 0 0;
+  font-size: 13px;
+}
+
+.detailFields {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.detailBlock {
+  min-width: 0;
+}
+
+.detailBlock h3 {
+  margin-bottom: 7px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.detailText {
+  margin: 0;
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+}
+
+.detailJson {
+  max-width: 100%;
+  max-height: 360px;
+  margin: 0;
+  overflow: auto;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+  background: var(--paper-sunken);
+  color: var(--ink-soft);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.disclosure {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--paper-sunken);
+}
+
+.disclosure summary {
+  display: flex;
+  min-height: 44px;
+  align-items: center;
+  padding: 0 12px;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.disclosure .detailJson {
+  border: 0;
+  border-top: 1px solid var(--line-soft);
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+}
+
+@media (max-width: 900px) {
+  .pointList {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .page {
+    gap: 14px;
+  }
+
+  .sectionHeading {
+    gap: 10px;
+  }
+
+  .filters {
+    padding: 12px;
+  }
+
+  .filterRow {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 7px;
+  }
+
+  .filterRow .searchInput,
+  .filterRow .clusterSelect {
+    margin-bottom: 6px;
+  }
+
+  .pointButton {
+    gap: 10px;
+    padding: 12px;
+  }
+
+  .tierCode {
+    max-width: 72px;
+    line-height: 1.4;
+  }
+
+  .detailMeta {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 900px), (hover: none) and (pointer: coarse) {
+  .filterButton,
+  .searchInput,
+  .clusterSelect {
+    min-height: 44px;
+  }
+}

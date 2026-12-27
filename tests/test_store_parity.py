@@ -61,23 +61,26 @@ ABSTRACT = {
 }
 
 IMPLEMENTATIONS = ["InMemoryMemoryStore", "PgMemoryStore"]
+# 允许在基类提供默认实现、但仍要求双实现覆盖的 CAS 方法（L25）。
+CONCRETE_BASE_METHODS = {"set_group_persona_cas", "clear_group_persona_cas"}
 
 
 def test_every_base_method_is_abstract_and_discovered():
     """L6（REVIEW-ee39c8e..e55cab5）：`>=40` 的下限挡不住「某个抽象方法因装饰器
     写法变化被漏识别」——那会让它从下面的覆盖/签名断言里静默消失。BaseMemoryStore
-    目前是纯 ABC（44 个方法全是 abstractmethod），所以要求两者**集合相等**；
-    将来若真的加了具体方法，请同时明确它是否需要双实现覆盖，再更新本守卫。"""
+    除显式列出的带默认实现方法外全部是 abstractmethod；两者集合差必须等于白名单。"""
     declared = set(_methods("BaseMemoryStore"))
-    assert set(ABSTRACT) == declared, (
-        f"BaseMemoryStore 方法未被识别为抽象：{sorted(declared - set(ABSTRACT))}"
+    assert set(ABSTRACT) == declared - CONCRETE_BASE_METHODS, (
+        f"BaseMemoryStore 方法未被识别为抽象："
+        f"{sorted(declared - set(ABSTRACT) - CONCRETE_BASE_METHODS)}"
     )
 
 
 @pytest.mark.parametrize("impl", IMPLEMENTATIONS)
 def test_implementation_covers_every_abstract_method(impl):
-    missing = sorted(set(ABSTRACT) - set(_methods(impl)))
-    assert not missing, f"{impl} 未实现这些抽象方法：{missing}"
+    required = set(ABSTRACT) | CONCRETE_BASE_METHODS
+    missing = sorted(required - set(_methods(impl)))
+    assert not missing, f"{impl} 未实现这些抽象/必需方法：{missing}"
 
 
 @pytest.mark.parametrize("impl", IMPLEMENTATIONS)

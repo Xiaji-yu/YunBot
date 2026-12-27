@@ -103,7 +103,8 @@ def open_part_0600(part: Path) -> IO[bytes]:
         0o600,
     )
     try:
-        os.fchmod(fd, 0o600)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
     except OSError:
         # Windows 无 POSIX 权限语义（只读位除外）：别让写入因此失败
         logger.debug("notify_budget: fchmod 0600 skipped for %s", part, exc_info=True)

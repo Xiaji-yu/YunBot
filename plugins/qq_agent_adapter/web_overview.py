@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from agentcore.diagnostics import recent as _recent_events
+from plugins.qq_agent_adapter.config_write import redact_model_spec
 from plugins.qq_agent_adapter.web_state import _history_cache, _kb_stats_cache
 
 _HISTORY_TTL = 60.0
@@ -145,5 +146,16 @@ async def build_overview(
     except Exception as e:
         out["pending"] = None
         _fail("pending", e)
-    out["recent_events"] = _recent_events(20)
+
+    # L03：历史事件可能携带 LLM_MODEL 的 ``模型@端点``（含旧 QQ /model 写入
+    # 事件），总览与设置页同口径：URL 类端点不回显。
+    def _sanitize_event(event: dict) -> dict:
+        clean = dict(event)
+        if clean.get("key") == "LLM_MODEL" or clean.get("kind") == "model_switch":
+            for field in ("old", "new"):
+                if isinstance(clean.get(field), str):
+                    clean[field] = redact_model_spec(clean[field])
+        return clean
+
+    out["recent_events"] = [_sanitize_event(e) for e in _recent_events(20)]
     return out

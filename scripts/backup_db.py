@@ -44,8 +44,10 @@ def _db_url() -> str:
     return url
 
 
-def _keep_int(raw: str | int) -> int:
+def _keep_int(raw: str | int | None) -> int:
     """--keep 安全解析：脏 env/参数告警回退默认 7（argparse 构造期不炸 --help）。"""
+    if raw is None:
+        raw = os.getenv("AGENT_BACKUP_KEEP", "7")
     try:
         return max(1, int(raw))
     except (TypeError, ValueError):
@@ -132,14 +134,31 @@ def cmd_restore_archive(args) -> None:
     if result["status"] == "empty":
         print(f"归档目录没有记录：{args.archive_dir}")
         return
+    failed = int(result.get("messages_failed") or 0)
     if result["status"] == "dry-run":
         print(
             f"（演练）将回灌 {result['records']} 条消息 / {result['sessions']} 个会话"
         )
         print(f"   日期：{', '.join(result['days']) or '(未知)'}")
         print(f"   消息 id 区间：{result['first_id']} ~ {result['last_id']}")
+        if failed:
+            print(
+                f"⚠ 归档中有 {failed} 条非法/失败记录（回灌时会被跳过）",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
         print("   确认无误后加 --yes 执行")
         return
+    if failed or result.get("status") == "partial":
+        print(
+            f"❌ 归档回灌部分完成：新增消息 {result.get('messages_inserted', 0)} 条"
+            f"（跳过已存在 {result.get('messages_skipped', 0)} 条），"
+            f"失败 {failed} 条"
+            f"，会话新建 {result.get('sessions_created', 0)} 个 / "
+            f"复用 {result.get('sessions_reused', 0)} 个",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
     print(
         f"✅ 归档回灌完成：新增消息 {result['messages_inserted']} 条"
         f"（跳过已存在 {result['messages_skipped']} 条）"
@@ -234,10 +253,11 @@ def main() -> None:
     )
     parser.add_argument("--dir", default=os.getenv("AGENT_BACKUP_DIR", "data/backups"))
     parser.add_argument(
-        # argparse 构造期不解析 env 值：脏值此前连 --help 都会崩
+        # L12：不设 type=int、默认 None——argparse 会把字符串默认值按 type 转换，
+        # 脏 AGENT_BACKUP_KEEP 曾让 --help/list 等所有子命令构造期直接崩溃。
         "--keep",
-        type=int,
-        default=os.getenv("AGENT_BACKUP_KEEP", "7"),
+        default=None,
+        help="保留份数（默认读取 AGENT_BACKUP_KEEP 或 7）",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 

@@ -110,9 +110,15 @@ class SeenStore:
 
     def _connect(self) -> None:
         # 先以 0600 创建普通文件，再让 SQLite 打开；避免继承宽权限的 umask。
-        fd = os.open(self.db_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fd = os.open(
+            self.db_path,
+            os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
         try:
-            os.fchmod(fd, 0o600)
+            fchmod = getattr(os, "fchmod", None)
+            if fchmod is not None:
+                fchmod(fd, 0o600)
         finally:
             os.close(fd)
         db = sqlite3.connect(

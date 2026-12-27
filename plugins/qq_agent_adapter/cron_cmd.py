@@ -43,7 +43,13 @@ async def _cron_handle(event: MessageEvent):
         await deny(cron_cmd, event, "cron 命令仅 superuser 可用")
         return
     action, rest = parse_cron_cmd(str(event.get_message()))
-    await cron_cmd.finish(run_cron_action(action, rest, owner=uid))
+    try:
+        reply = run_cron_action(action, rest, owner=uid)
+    except Exception as exc:
+        _record("cron_failed", by=f"qq:{uid}", action=action, error=type(exc).__name__)
+        await cron_cmd.finish("cron 操作失败：服务端内部错误，请查看日志后重试。")
+        return
+    await cron_cmd.finish(reply)
 
 
 openclaw_cmd = on_command(
@@ -75,6 +81,16 @@ async def _openclaw_handle(event: MessageEvent):
         pm = getattr(get_driver(), "_agent_persona_manager", None)
     except Exception:
         pm = None
-    text = import_openclaw(root, persona_manager=pm)
+    try:
+        text = import_openclaw(root, persona_manager=pm)
+    except Exception as exc:
+        _record(
+            "cron_failed",
+            by=f"qq:{uid}",
+            action="openclaw_import",
+            error=type(exc).__name__,
+        )
+        await openclaw_cmd.finish("导入失败：服务端内部错误，请查看日志后重试。")
+        return
     _record("openclaw_imported", by=f"qq:{uid}", root=root[:120])
     await openclaw_cmd.finish(text)

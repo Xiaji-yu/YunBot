@@ -81,6 +81,56 @@ class TestValidate:
         assert p.format == "stepfun"
 
 
+class TestValidationL14AndRevisionH4:
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            "https://user:pass@api.example/v1",
+            "https://api.example/v1?q=1",
+            "https://api.example/v1#f",
+        ],
+    )
+    def test_rejects_endpoint_userinfo_query_fragment(self, endpoint):
+        with pytest.raises(SearchProviderConfigError, match="base_url"):
+            sp.validate_provider(
+                {
+                    "name": "x",
+                    "format": "bocha",
+                    "api_key": "k",
+                    "base_url": endpoint,
+                }
+            )
+
+    def test_revision_is_keyed_hmac_and_changes_with_secret(self, monkeypatch):
+        import hashlib
+        import json
+        from dataclasses import asdict
+
+        p = SearchProvider(id="a", name="a", format="bocha", api_key="k-secret")
+        monkeypatch.setenv("AGENT_PROVIDER_REVISION_KEY", "secret-one")
+        r1 = p.revision()
+        assert len(r1) == 64
+        raw = json.dumps(
+            asdict(p), sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        )
+        assert r1 != hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        monkeypatch.setenv("AGENT_PROVIDER_REVISION_KEY", "secret-two")
+        assert p.revision() != r1
+
+    def test_save_works_without_o_nofollow(self, providers_file, monkeypatch):
+        import os
+
+        monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+        sp.save(
+            SearchProviderConfig(
+                providers=[
+                    SearchProvider(id="a", name="a", format="bocha", api_key="k")
+                ]
+            )
+        )
+        assert providers_file.is_file()
+
+
 class TestMigrate:
     def test_from_env_with_key(self, monkeypatch):
         monkeypatch.setenv("SEARCH_PROVIDER", "bocha")

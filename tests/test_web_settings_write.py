@@ -102,6 +102,47 @@ class TestSettingsWrite:
             == 404
         )
 
+    def test_disable_write_at_runtime_blocks_existing_and_new_sessions(
+        self, monkeypatch, tmp_path
+    ):
+        """H1：运行中关闭 AGENT_WEB_WRITE 后，已挂载的写路由必须实时拒绝。"""
+        c, envf = self._mount_write(monkeypatch, tmp_path)
+        r1 = self._post(c, {"key": "AGENT_WEB_WRITE", "value": "false"})
+        assert r1.status_code == 200 and r1.json()["need_confirm"] is True, r1.text
+        r2 = self._post(
+            c,
+            {
+                "key": "AGENT_WEB_WRITE",
+                "value": "false",
+                "confirm_token": r1.json()["confirm_token"],
+                "confirm_nonce": r1.json()["confirm_nonce"],
+            },
+        )
+        assert r2.status_code == 200 and r2.json()["ok"] is True, r2.text
+        assert "AGENT_WEB_WRITE=false" in envf.read_text(encoding="utf-8")
+        # 旧会话：任何写路由实时 403
+        denied = self._post(c, {"key": "AGENT_VISION", "value": "true"})
+        assert denied.status_code == 403 and denied.json()["detail"] == "write_disabled"
+        # 新登录跳过 TOTP（写面已关），但仍拿不到写权限
+        raw = TestClient(
+            c.app,
+            headers={"Authorization": "Bearer t0ken"},
+            client=("10.1.2.3", 5000),
+        )
+        login = raw.post(f"{web.PREFIX}/api/login", json={"totp_code": ""})
+        assert login.status_code == 200, login.text
+        fresh = TestClient(
+            c.app,
+            headers={"Authorization": f"Bearer {login.json()['session']}"},
+            client=("10.1.2.3", 5000),
+        )
+        denied2 = fresh.post(self.WRITE, json={"key": "AGENT_VISION", "value": "true"})
+        assert (
+            denied2.status_code == 403 and denied2.json()["detail"] == "write_disabled"
+        )
+        # 只读面仍可用
+        assert fresh.get(f"{web.PREFIX}/api/overview").status_code == 200
+
     def test_happy_path_two_phase(self, monkeypatch, tmp_path):
         class FakeBudget:
             daily_tokens = 0
@@ -1086,7 +1127,7 @@ class TestSettingsWrite:
         r1 = self._post(c, {"key": "LLM_API_KEY", "value": "", "clear": True})
         assert r1.status_code == 200 and r1.json()["need_confirm"] is True
         assert r1.json()["clear"] is True and r1.json()["secret"] is True
-        assert r1.json()["old"] == "***" and r1.json()["new"] == "***"
+        assert r1.json()["old"] == "***" and r1.json()["new"] == ""
         assert "sk-old-secret" not in r1.text
         r2 = self._post(
             c,
@@ -1099,6 +1140,7 @@ class TestSettingsWrite:
             },
         )
         assert r2.status_code == 200 and r2.json()["ok"] is True
+        assert r2.json()["old"] == "***" and r2.json()["new"] == ""
         text = envf.read_text(encoding="utf-8")
         assert re.search(r"^LLM_API_KEY=\s*$", text, re.M), text
         assert "sk-old-secret" not in text

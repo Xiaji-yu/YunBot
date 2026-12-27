@@ -70,10 +70,12 @@ def _clean_changes(changes: dict, actor: str) -> dict:
                 raise jobs_mod.JobsError("once_at_ms 必须是毫秒时间戳")
             try:
                 out[key] = int(value)
-            except (TypeError, ValueError) as e:
+            except (TypeError, ValueError, OverflowError) as e:
                 raise jobs_mod.JobsError("once_at_ms 必须是毫秒时间戳") from e
             if out[key] < 0:
                 raise jobs_mod.JobsError("once_at_ms 不能为负数")
+            if out[key] > jobs_mod._MAX_TIMESTAMP_MS:
+                raise jobs_mod.JobsError("once_at_ms 超出可表示范围")
 
     if "name" in out and not 1 <= len(out["name"]) <= 40:
         raise jobs_mod.JobsError("任务名称长度应为 1–40 字")
@@ -89,8 +91,16 @@ def _clean_changes(changes: dict, actor: str) -> dict:
         out["to"] = f"{parsed[0]}:{parsed[1]}"
     if "cron" in out and not out["cron"]:
         raise jobs_mod.JobsError("cron 表达式不能为空")
-    if "tz" in out and not out["tz"]:
-        out["tz"] = None
+    if "tz" in out:
+        if not out["tz"]:
+            out["tz"] = None
+        else:
+            from zoneinfo import ZoneInfo
+
+            try:
+                ZoneInfo(out["tz"])
+            except Exception as e:
+                raise jobs_mod.JobsError(f"tz 不是有效 IANA 时区：{out['tz']!r}") from e
     if "owner" in out and out["owner"]:
         if not (out["owner"].isascii() and out["owner"].isdigit()):
             raise jobs_mod.JobsError("owner 应为纯数字 QQ 号")
@@ -121,6 +131,11 @@ def _apply_changes(
         and not new.once_at_ms
     ):
         raise jobs_mod.JobsError("一次性任务必须提供 once_at_ms")
+    if new.delete_after_run and _SCHEDULE_FIELDS.intersection(changes):
+        if not jobs_mod._cron_fires_at(new.cron, new.tz, new.once_at_ms):
+            raise jobs_mod.JobsError(
+                "一次性任务改期时请提供与 cron 和时区匹配的 once_at_ms"
+            )
 
     # 用权威解析器复核完整配置，避免各入口各自实现一套校验后逐渐漂移。
     raw = jobs_mod._dump_job(new, jobs_mod._now_ms())
@@ -138,7 +153,7 @@ def _apply_changes(
 
 
 def _public_fields(job: jobs_mod.CronJob) -> dict:
-    return {key: getattr(job, key) for key in _FIELDS}
+    return {**{key: getattr(job, key) for key in _FIELDS}, "revision": job.revision()}
 
 
 def _next_plan(

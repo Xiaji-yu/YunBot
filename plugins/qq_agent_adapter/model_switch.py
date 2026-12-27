@@ -268,14 +268,48 @@ async def reset_active_model(*, by_uid: str) -> SwitchResult:
             detail = await provider_probe_detail(target_provider)
             if detail:
                 return SwitchResult(False, f"默认 provider 探测失败，未改动：{detail}")
+        # L14: 探测是 await；期间文件可能被并发修改。必须基于当前磁盘配置
+        # 重新构造待保存配置，不能拿探测前的旧 provider 列表覆盖新写入。
+        try:
+            latest = store.load()
+        except Exception:
+            latest = client.provider_config()
+        if latest is None or not latest.providers:
+            return SwitchResult(False, "provider 配置为空，未改动")
+        latest_target_id = next(
+            (p.id for p in latest.providers if p.enabled), latest.providers[0].id
+        )
+        latest_target = latest.by_id(latest_target_id)
+        if (
+            latest_target is not None
+            and target_provider is not None
+            and latest_target != target_provider
+        ):
+            detail = await provider_probe_detail(latest_target)
+            if detail:
+                return SwitchResult(False, f"默认 provider 探测失败，未改动：{detail}")
+            try:
+                latest = store.load()
+            except Exception:
+                latest = client.provider_config()
+            if latest is None or not latest.providers:
+                return SwitchResult(False, "provider 配置为空，未改动")
+            latest_target_id = next(
+                (p.id for p in latest.providers if p.enabled),
+                latest.providers[0].id,
+            )
+        target_id = latest_target_id
         # 先在副本上改 active 并落盘；保存失败时运行态完全不动。
         pending = store.ProviderConfig(
-            active=target_id, providers=list(cfg.providers), version=cfg.version
+            active=target_id,
+            providers=list(latest.providers),
+            version=latest.version,
         )
         try:
             store.save(pending)
         except Exception as e:
             return SwitchResult(False, f"写入 provider 配置失败：{e}（未改动）")
+        client.reload_providers()
         pid = client.reset_active_provider()
         from agentcore.diagnostics import record as _record
 

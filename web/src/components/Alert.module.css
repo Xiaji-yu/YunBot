@@ -1,0 +1,53 @@
+.alert {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr);
+  gap: 12px;
+  border: 1px solid var(--line-soft);
+  border-left-width: 4px;
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  background: var(--paper-raised);
+  color: var(--ink-soft);
+  font-size: 14px;
+}
+
+.alert strong {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--ink);
+}
+
+.marker {
+  width: 8px;
+  height: 8px;
+  margin-top: 7px;
+  border: 1px solid currentColor;
+  background: currentColor;
+}
+
+.info {
+  border-left-color: var(--info);
+  color: var(--info);
+}
+
+.warning {
+  border-left-color: var(--warning);
+  color: var(--warning);
+}
+
+.danger {
+  border-left-color: var(--danger);
+  color: var(--danger);
+}
+
+.success {
+  border-left-color: var(--success);
+  color: var(--success);
+}
+
+.info > div,
+.warning > div,
+.danger > div,
+.success > div {
+  color: var(--ink-soft);
+}

@@ -640,3 +640,131 @@ class TestCronJobsWiring:
         assert cron_admin._RUNNER_REF[0] is runner, (
             "set_runner_ref 必须把试跑器挂进全局（曾经的 IndexError 现场）"
         )
+
+
+class TestCmdFixes:
+    def _seed(self, tmp_path):
+        p = tmp_path / "jobs.json"
+        from agentcore.scheduler import jobs as jobs_mod
+
+        jobs_mod.save([], p)
+        return p
+
+    def test_add_preserves_delete_after_run_and_once_at_ms(self, tmp_path):
+        from agentcore.scheduler import jobs as jobs_mod
+
+        p = self._seed(tmp_path)
+        raw = json.loads(_JOB_JSON)
+        raw["deleteAfterRun"] = True
+        # 取整分钟，避免 onceAtMs 的秒位与 5 段 cron 表达式不一致
+        import datetime as dt
+        from zoneinfo import ZoneInfo
+
+        zone = ZoneInfo("Asia/Shanghai")
+        moment = dt.datetime.fromtimestamp(1_999_999_980, zone).replace(
+            second=0, microsecond=0
+        )
+        once_ms = int(moment.timestamp() * 1000)
+        raw["onceAtMs"] = once_ms
+        raw["schedule"]["expr"] = (
+            f"{moment.minute} {moment.hour} {moment.day} {moment.month} *"
+        )
+        reply = run_cron_action("add", json.dumps(raw, ensure_ascii=False), jobs_path=p)
+        token = reply.split("/cron confirm ")[1].strip()
+        assert "已新增" in run_cron_action("confirm", token, jobs_path=p)
+        saved = json.loads(p.read_text(encoding="utf-8"))["jobs"][0]
+        assert saved["deleteAfterRun"] is True
+        assert saved["onceAtMs"] == once_ms
+        jobs, errors = jobs_mod.load(p)
+        assert not errors and jobs[0].delete_after_run is True
+        assert jobs[0].once_at_ms == once_ms
+
+    def test_add_rejects_unsafe_delete_after_run_fields(self, tmp_path):
+        from agentcore.scheduler import jobs as jobs_mod
+
+        p = self._seed(tmp_path)
+
+        def parsed(**over):
+            raw = json.loads(_JOB_JSON)
+            raw.update(over)
+            jobs, errors = jobs_mod.parse_jobs({"jobs": [raw]})
+            assert not errors, errors
+            return jobs[0]
+
+        ok, msg = _apply_add(parsed(deleteAfterRun=True), jobs_path=p)
+        assert ok is False and "onceAtMs" in msg
+        ok, msg = _apply_add(
+            parsed(
+                deleteAfterRun=True,
+                onceAtMs=2_000_000_000_000,
+                schedule={"kind": "cron", "expr": "0 9 * * *", "tz": "Asia/Shanghai"},
+            ),
+            jobs_path=p,
+        )
+        assert ok is False and "不一致" in msg
+
+    @pytest.mark.asyncio
+    async def test_uncertain_job_manual_run_rejected(self, tmp_path):
+        from agentcore.scheduler import jobs as jobs_mod
+
+        p = tmp_path / "jobs.json"
+        jobs, _ = jobs_mod.parse_jobs({"jobs": [json.loads(_JOB_JSON)]})
+        jobs_mod.save(jobs, p)
+        jobs_mod.update_state(
+            "sample",
+            status="uncertain",
+            next_run_ms=jobs_mod._now_ms() + 60_000,
+            path=p,
+        )
+        reply = run_cron_action("run", "sample", jobs_path=p)
+        assert "结果不确定" in reply and "不能整轮重跑" in reply
+
+    def test_write_oserror_is_reported_as_jobs_error(self, tmp_path, monkeypatch):
+        from agentcore.scheduler import jobs as jobs_mod
+
+        p = self._seed(tmp_path)
+
+        def boom(*args, **kwargs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(jobs_mod, "_atomic_write", boom)
+        with pytest.raises(jobs_mod.JobsError):
+            jobs_mod.save([], p)
+
+    def test_del_write_failure_returns_readable_error(self, tmp_path, monkeypatch):
+        p = tmp_path / "jobs.json"
+        from agentcore.scheduler import jobs as jobs_mod
+
+        jobs, _ = jobs_mod.parse_jobs({"jobs": [json.loads(_JOB_JSON)]})
+        jobs_mod.save(jobs, p)
+        monkeypatch.setattr(
+            jobs_mod,
+            "_atomic_write",
+            lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")),
+        )
+        reply = run_cron_action("del", "sample", jobs_path=p)
+        assert "任务配置读写失败" in reply
+
+
+def test_del_failure_records_audit_event(tmp_path, monkeypatch):
+    from agentcore.diagnostics import clear as diag_clear
+    from agentcore.diagnostics import recent
+    from agentcore.scheduler import jobs as jobs_mod
+
+    p = tmp_path / "jobs.json"
+    jobs, _ = jobs_mod.parse_jobs({"jobs": [json.loads(_JOB_JSON)]})
+    jobs_mod.save(jobs, p)
+    monkeypatch.setattr(
+        jobs_mod,
+        "_atomic_write",
+        lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    diag_clear()
+    try:
+        reply = run_cron_action("del", "sample", jobs_path=p, owner="10000")
+    finally:
+        events = recent()
+    assert "任务配置读写失败" in reply
+    failed = [e for e in events if e.get("kind") == "cron_failed"]
+    assert failed and failed[-1].get("action") == "del"
+    assert failed[-1].get("job_id") == "sample"

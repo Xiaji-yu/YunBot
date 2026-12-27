@@ -142,6 +142,16 @@ def _clauses(text: str) -> list[tuple[int, str]]:
     return [(off, c) for off, c in out if c.strip()]
 
 
+def _next_valid_date(start_year: int, month: int, day: int) -> dt.date | None:
+    """从 start_year 起找第一个合法日期（处理 2 月 29 日跨年推进）。"""
+    for year in range(start_year, start_year + 5):
+        try:
+            return dt.date(year, month, day)
+        except ValueError:
+            continue
+    return None
+
+
 def _resolve_day(clause: str, now: dt.datetime) -> dt.date | None:
     """从小句里解析"哪一天"；解析不出返回 None。"""
     for word in _day_words():
@@ -149,7 +159,8 @@ def _resolve_day(clause: str, now: dt.datetime) -> dt.date | None:
             return (now + dt.timedelta(days=_DAY_OFFSET_WORDS[word])).date()
     m = _WEEK_RE.search(clause)
     if m:
-        delta_days = int(m.group(1) in ("下周", "下下周")) * 7
+        # L07：「下下周」不是 7 天而是 14 天。
+        delta_days = {"下下周": 14, "下周": 7}.get(m.group(1), 0)
         target = _WEEK_MAP[m.group(2)]
         base = now + dt.timedelta(days=delta_days)
         days_ahead = (target - base.weekday()) % 7
@@ -171,7 +182,10 @@ def _resolve_day(clause: str, now: dt.datetime) -> dt.date | None:
         except ValueError:
             return None
         if candidate < now.date():
-            candidate = dt.date(year + 1, month, day)
+            # 闰年 2 月 29 日推进到明年会 ValueError；找下一个合法年份。
+            candidate = _next_valid_date(year + 1, month, day)
+            if candidate is None:
+                return None
         return candidate
     return None
 
@@ -326,7 +340,9 @@ def extract_birthday(facts, now_ts: float) -> dict | None:
         except ValueError:
             continue
         if candidate < now.date():
-            candidate = dt.date(now.year + 1, month, day)
+            candidate = _next_valid_date(now.year + 1, month, day)
+            if candidate is None:
+                continue
         when = dt.datetime.combine(candidate, dt.time(9, 0), tzinfo=tz.zoneinfo())
         return {
             "kind": "birthday",

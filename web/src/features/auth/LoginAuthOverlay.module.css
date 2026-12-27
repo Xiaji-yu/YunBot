@@ -1,0 +1,217 @@
+.layer {
+  position: fixed;
+  z-index: 200;
+  inset: 0;
+  display: grid;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  place-items: center;
+  padding:
+    max(16px, env(safe-area-inset-top))
+    max(16px, env(safe-area-inset-right))
+    max(16px, env(safe-area-inset-bottom))
+    max(16px, env(safe-area-inset-left));
+  background:
+    radial-gradient(circle at 50% 42%, rgb(47 111 74 / 0.28), transparent 58%),
+    #050b08;
+  color: #b9ffd0;
+  font-family: var(--font-mono);
+}
+
+.layer::before {
+  position: fixed;
+  inset: 0;
+  background: repeating-linear-gradient(
+    to bottom,
+    rgb(0 0 0 / 0.2) 0 1px,
+    transparent 1px 3px
+  );
+  content: "";
+  pointer-events: none;
+}
+
+.terminal {
+  position: relative;
+  width: min(620px, 100%);
+  border: 2px solid #58d68d;
+  background: #07130c;
+  box-shadow:
+    0 0 0 1px #0c2a19,
+    0 0 32px rgb(88 214 141 / 0.28);
+  font-size: clamp(12px, 2.4vw, 14px);
+  line-height: 1.55;
+  animation: dos-in 0.18s var(--ease);
+}
+
+@keyframes dos-in {
+  from {
+    transform: translateY(8px) scale(0.99);
+    opacity: 0;
+  }
+  to {
+    transform: translateY(0) scale(1);
+    opacity: 1;
+  }
+}
+
+.titleBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 2px solid #58d68d;
+  padding: 7px 12px;
+  background: #1a5c39;
+  color: #ecfff2;
+  font-size: 0.82em;
+  letter-spacing: 0.08em;
+}
+
+.titleMeta {
+  color: #b9ffd0;
+  font-size: 0.85em;
+}
+
+.screen {
+  padding: clamp(14px, 3.6vw, 26px);
+}
+
+.banner {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px dashed #2f7a50;
+  padding-bottom: 10px;
+  color: #7dfaa5;
+  font-size: 0.86em;
+  letter-spacing: 0.1em;
+}
+
+.steps {
+  display: grid;
+  gap: 4px;
+  margin: 16px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.steps li {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: auto minmax(0, auto) minmax(8px, 1fr) auto;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.prompt {
+  color: #58d68d;
+}
+
+.stepLabel {
+  overflow-wrap: anywhere;
+}
+
+.dots {
+  align-self: center;
+  height: 0;
+  border-bottom: 1px dotted currentColor;
+  opacity: 0.35;
+}
+
+.stepState {
+  white-space: pre;
+}
+
+.done {
+  color: #6fcf97;
+}
+
+.active {
+  color: #eafff1;
+  text-shadow: 0 0 8px rgb(185 255 208 / 0.45);
+}
+
+.pending {
+  color: #3f8f61;
+}
+
+.activeStep {
+  margin: 20px 0 8px;
+  color: #eafff1;
+  font-size: 1.18em;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+.cursor {
+  margin-left: 6px;
+  color: #ffd166;
+  animation: dos-blink 0.9s steps(1, end) infinite;
+}
+
+@keyframes dos-blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+.progressRow {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: #7dfaa5;
+  font-size: clamp(11px, 2.6vw, 15px);
+  white-space: nowrap;
+}
+
+.bracket {
+  color: #58d68d;
+}
+
+.bar {
+  min-width: 0;
+  overflow: hidden;
+  color: #b9ffd0;
+  letter-spacing: 0.04em;
+  text-overflow: clip;
+}
+
+.percent {
+  margin-left: 8px;
+  color: #ffd166;
+  white-space: pre;
+}
+
+.foot {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 16px;
+  margin-top: 18px;
+  border-top: 1px dashed #2f7a50;
+  padding-top: 10px;
+  color: #4fa873;
+  font-size: 0.8em;
+  letter-spacing: 0.06em;
+}
+
+@media (max-width: 420px) {
+  .screen {
+    padding: 14px 12px;
+  }
+
+  .steps li {
+    gap: 6px;
+  }
+
+  .foot {
+    margin-top: 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cursor {
+    animation: none;
+  }
+}

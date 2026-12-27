@@ -32,7 +32,9 @@ _TIERS = (
 _TIER_KB = 1
 _TIER_SESSION = 2
 _TIER_USER = 3
-_ORBIT = 4  # points 里 tier=4 表示"会话时间轨道"上的点
+# points 里 tier=4 表示"会话时间轨道"上的点；它们的 clusterIndex 仍指向
+# clusters 数组里对应的会话簇（tier=2），而不是另一个 tier=4 的簇。
+_ORBIT = 4
 # 用户核心星渲染预算：只限制上屏星体，聚合总数与 token 详情不受影响。
 _USER_CORE_MAX = 512
 
@@ -249,6 +251,10 @@ def build_payload(
             pid = (
                 item_id if item_id is not None else (int(ids[i]) if i < len(ids) else 0)
             )
+            # 点协议：[x, y, z, tier, clusterIndex, itemId]。clusterIndex 是
+            # clusters 的全局下标；时间轨道点与所属会话恒星共用同一个
+            # clusterIndex、tier=4 且 itemId 相同，因此客户端必须用坐标/序号
+            # 区分同一会话的多颗轨道点，而不能只用 (tier, clusterIndex, id)。
             points.append([cx + ox, cy + oy, cz + oz, tier, cid, pid])
 
     clusters: list[dict] = []

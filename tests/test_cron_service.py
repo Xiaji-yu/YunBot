@@ -38,6 +38,39 @@ def _seed(tmp_path, *ids: str):
     return p
 
 
+def test_update_keeps_invalid_siblings(tmp_path):
+    p = tmp_path / "jobs.json"
+    raw = {"jobs": [_raw("a"), {"id": "repair"}]}
+    p.write_text(json.dumps(raw))
+    with pytest.raises(jobs_mod.JobsError):
+        apply_update("a", {"name": "new"}, jobs_path=p)
+    assert json.loads(p.read_text()) == raw
+
+
+def test_update_rejects_recreated_job(tmp_path):
+    p = _seed(tmp_path, "a")
+    change = {"name": "new"}
+    preview = preview_update("a", change, jobs_path=p)
+    jobs_mod.save([], p)
+    _seed(tmp_path, "a")
+    with pytest.raises(jobs_mod.JobsError, match="预览"):
+        apply_update("a", change, jobs_path=p, expected_before=preview["before"])
+
+
+def test_once_schedule_requires_matching_instant(tmp_path):
+    p = _seed(tmp_path, "a")
+    ts = (int(time.time() / 86400) + 2) * 86400000
+    apply_update(
+        "a",
+        {"cron": "0 0 * * *", "tz": "UTC", "delete_after_run": True, "once_at_ms": ts},
+        jobs_path=p,
+    )
+    with pytest.raises(jobs_mod.JobsError, match="once_at_ms"):
+        preview_update("a", {"cron": "0 12 * * *"}, jobs_path=p)
+    apply_update("a", {"cron": "0 12 * * *", "once_at_ms": ts + 43200000}, jobs_path=p)
+    assert jobs_mod.load(p)[0][0].next_run_at_ms == ts + 43200000
+
+
 def test_partial_content_update_preserves_next_and_other_jobs(tmp_path):
     p = _seed(tmp_path, "a", "b")
     jobs_mod.set_next_run("a", 9999999999999, p)

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import gzip
 import hashlib
 import json
@@ -32,21 +33,28 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
 import time
 import zlib
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
-from typing import IO, BinaryIO
+from typing import IO
 
 logger = logging.getLogger(__name__)
 
 try:
     import fcntl as _fcntl
-except ImportError:  # pragma: no cover — Windows 无 fcntl，见 _backup_lock 的降级
+except ImportError:  # pragma: no cover — Windows 无 fcntl，见 _backup_lock 的跨进程降级
     _fcntl = None
+
+try:  # pragma: no cover - 仅 Windows 有 msvcrt
+    import msvcrt as _msvcrt
+except ImportError:
+    _msvcrt = None
 
 DEFAULT_KEEP = 7
 DEFAULT_DIR = "data/backups"
@@ -69,7 +77,35 @@ _CONFLICT_TARGET: dict[str, str] = CONFLICT_TARGET
 # 不得借此注入任意 SQL。表名必须在白名单内，列名必须是安全标识符。
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _BACKUP_LOCK_NAME = ".backup.lock"
+_BACKUP_LOCK_EXCL_NAME = ".backup.lock.excl"
+_BACKUP_LOCK_STALE_SECONDS = 6 * 3600
 _PG_DUMP_TIMEOUT = 300  # 秒；pg_dump 整体超时（stdout 流读完 + 进程退出）
+
+
+# M57：JSONL 解压大小/单行上限。防止小 gzip 放大成内存/CPU 炸弹；
+# 合法备份应远低于这些上限（可用环境变量覆盖以适配超大库）。
+def _env_positive_int(name: str, default: int) -> int:
+    try:
+        value = int(os.getenv(name) or default)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+_JSONL_MAX_DECOMPRESSED_BYTES = _env_positive_int(
+    "AGENT_BACKUP_JSONL_MAX_BYTES", 4 * 1024 * 1024 * 1024
+)
+_JSONL_MAX_LINE_BYTES = _env_positive_int(
+    "AGENT_BACKUP_JSONL_MAX_LINE_BYTES", 4 * 1024 * 1024
+)
+_JSONL_READ_CHUNK = 1 << 20
+_SUPPORTS_DIR_FD = (
+    os.name == "posix"
+    and hasattr(os, "O_DIRECTORY")
+    and os.unlink in os.supports_dir_fd
+    and os.open in os.supports_dir_fd
+    and os.stat in os.supports_dir_fd
+)
 _AGE_MAGIC = b"age-encryption.org/v1"
 # pg_dump 刻意排除的表（单一事实源，恢复演练 drill_restore.py 同源引用）：
 # schema_migrations 是部署元数据而非业务数据——随 dump 恢复会让老备份把账本
@@ -225,19 +261,70 @@ def _with_container_env(prefix: list[str], password: str) -> list[str]:
 
 
 # ---------- 备份 ----------
+def _claim_part(part: Path) -> bool:
+    """原子占位：用 O_CREAT|O_EXCL 创建 0600 的 ``.part``。"""
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(part, flags, 0o600)
+    except FileExistsError:
+        return False
+    try:
+        _fchmod_0600(fd, part)
+    finally:
+        os.close(fd)
+    return True
+
+
 def _backup_path(out_dir: Path, tag: str, suffix: str) -> Path:
-    """按天命名；同日第二次起加唯一后缀，绝不覆盖已有备份。"""
+    """按天命名；同日第二次起加唯一后缀，绝不覆盖已有备份。
+
+    M55：仅检查最终路径是否存在会与并发备份竞态（两者选到同一文件名）。
+    这里用 ``.part`` 的 O_CREAT|O_EXCL 原子占位来认领文件名；最终文件在
+    备份成功后由 ``os.replace`` 原子落地，失败时调用方清理 ``.part``。
+    """
     day = time.strftime("%Y-%m-%d")
-    path = out_dir / f"{tag}-{day}{suffix}"
-    if not path.exists():
-        return path
+    base = out_dir / f"{tag}-{day}{suffix}"
+
+    def _try_claim(candidate: Path) -> bool:
+        part = Path(f"{candidate}.part")
+        if candidate.exists() or part.exists():
+            return False
+        if not _claim_part(part):
+            return False
+        if candidate.exists():  # 极窄竞态：占位期间最终文件被别的进程落地
+            with contextlib.suppress(OSError):
+                part.unlink()
+            return False
+        return True
+
+    if _try_claim(base):
+        return base
     stamp = time.strftime("%Y-%m-%d-%H%M%S")
     n = 1
     while True:
         candidate = out_dir / f"{tag}-{stamp}-{n}{suffix}"
-        if not candidate.exists():
+        if _try_claim(candidate):
             return candidate
         n += 1
+
+
+def _fchmod_0600(fd: int, path: Path) -> None:
+    """把已打开文件收敛到 0600；Windows 无 fchmod 时退回 chmod（失败静默）。"""
+    try:
+        fchmod = getattr(os, "fchmod", None)
+        if fchmod is not None:
+            fchmod(fd, 0o600)
+        else:
+            os.chmod(path, 0o600)
+    except (OSError, AttributeError):
+        # Windows 无 POSIX 权限语义（只读位除外）：别让备份因此失败
+        logger.debug("backup: fchmod 0600 skipped for %s", path, exc_info=True)
 
 
 def _open_part_0600(part: Path) -> IO[bytes]:
@@ -255,14 +342,14 @@ def _open_part_0600(part: Path) -> IO[bytes]:
     """
     fd = os.open(
         part,
-        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_TRUNC
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0),
         0o600,
     )
-    try:
-        os.fchmod(fd, 0o600)
-    except OSError:
-        # Windows 无 POSIX 权限语义（只读位除外）：别让备份因此失败
-        logger.debug("backup: fchmod 0600 skipped for %s", part, exc_info=True)
+    _fchmod_0600(fd, part)
     return os.fdopen(fd, "wb")
 
 
@@ -277,6 +364,14 @@ def _harden(path: Path) -> None:
         logger.debug("backup: chmod 0600 skipped for %s", path, exc_info=True)
 
 
+def _harden_dir(path: Path) -> None:
+    """备份目录收紧到 0700（M51：目录内文件即使短暂松权限也不被同机他人列/读）。"""
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        logger.debug("backup: dir chmod 0700 skipped for %s", path, exc_info=True)
+
+
 def _copy2_0600(src: Path, dst: Path) -> None:
     """同目录唯一临时文件复制，失败时保留旧副本。"""
     fd, tmp_name = tempfile.mkstemp(
@@ -285,9 +380,7 @@ def _copy2_0600(src: Path, dst: Path) -> None:
     tmp = Path(tmp_name)
     try:
         try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            logger.debug("backup: fchmod 0600 skipped for %s", tmp, exc_info=True)
+            _fchmod_0600(fd, tmp)
         finally:
             os.close(fd)
         shutil.copy2(src, tmp)
@@ -379,12 +472,29 @@ def _read_schema_sidecar(path: Path) -> str | None:
     存在但损坏/字段不合法时 **raise**：restore 是覆盖性操作，读不到版本就
     无法判断"备份比代码新"，静默跳过等于把版本守卫关掉（L4）。
     """
-    sidecar = next((p for p in _schema_sidecar_candidates(path) if p.is_file()), None)
+    sidecar = None
+    for candidate in _schema_sidecar_candidates(path):
+        try:
+            st = candidate.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            sidecar = candidate
+            break
+        if stat.S_ISLNK(st.st_mode):
+            raise RuntimeError(
+                f"备份的 schema sidecar 是符号链接，拒绝读取：{candidate}"
+            )
     if sidecar is None:
         return None
     try:
-        data = json.loads(sidecar.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        fd, _st = open_regular_readonly(sidecar)
+    except OSError as exc:
+        raise RuntimeError(f"备份的 schema sidecar 无法解析：{sidecar}") from exc
+    try:
+        with os.fdopen(fd, encoding="utf-8") as fh:
+            data = json.loads(fh.read(1 << 20))
+    except (OSError, ValueError, UnicodeError) as exc:
         raise RuntimeError(f"备份的 schema sidecar 无法解析：{sidecar}") from exc
     version = data.get("schema_version") if isinstance(data, dict) else None
     if isinstance(version, str) and version.isdigit():
@@ -392,30 +502,203 @@ def _read_schema_sidecar(path: Path) -> str | None:
     raise RuntimeError(f"备份的 schema sidecar 缺少合法的 schema_version：{sidecar}")
 
 
+# ---------- 普通文件安全打开 / 内容身份 / 校验删除（M51/M52） ----------
+class BackupIdentityChanged(RuntimeError):
+    """备份文件在身份校验之后发生了变化。"""
+
+
+def open_regular_readonly(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    dir_fd: int | None = None,
+    name: str | None = None,
+) -> tuple[int, os.stat_result]:
+    """以 O_RDONLY|O_NOFOLLOW 打开普通文件并校验打开前后是同一 inode。
+
+    ``lstat`` 要求 S_ISREG（符号链接/目录/设备一律拒绝），随后 open 带
+    O_NOFOLLOW（Windows 无此常量时退化为 lstat+身份比较），fstat 再确认
+    dev/ino 未变，避免检查与打开之间的替换。
+    """
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    binary = getattr(os, "O_BINARY", 0)
+    if dir_fd is not None:
+        assert name is not None
+        try:
+            lst = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError:
+            raise
+        if not stat.S_ISREG(lst.st_mode):
+            raise OSError(errno.ELOOP, "not a regular file", name)
+        fd = os.open(name, os.O_RDONLY | nofollow | binary, dir_fd=dir_fd)
+    else:
+        assert path is not None
+        p = os.fspath(path)
+        lst = os.lstat(p)
+        if not stat.S_ISREG(lst.st_mode):
+            raise OSError(errno.ELOOP, "not a regular file", p)
+        fd = os.open(p, os.O_RDONLY | nofollow | binary)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (
+            st.st_dev,
+            st.st_ino,
+        ) != (lst.st_dev, lst.st_ino):
+            raise OSError(errno.ESTALE, "file changed while opening")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, st
+
+
+def _sha256_fd(fd: int) -> str:
+    h = hashlib.sha256()
+    os.lseek(fd, 0, os.SEEK_SET)
+    while True:
+        chunk = os.read(fd, 1 << 20)
+        if not chunk:
+            break
+        h.update(chunk)
+    os.lseek(fd, 0, os.SEEK_SET)
+    return h.hexdigest()
+
+
+def file_identity_from_fd(fd: int, st: os.stat_result | None = None) -> str:
+    """内容绑定的文件身份：inode 元数据 + 全量 SHA-256（M52）。
+
+    不把 ``st_ctime`` 当内容变更时间（Windows 上它是创建时间）；同大小原地
+    改写并恢复 mtime 会改变摘要，从而让确认值/下载票据/删除校验/verify 缓存
+    全部失效。
+    """
+    if st is None:
+        st = os.fstat(fd)
+    digest = _sha256_fd(fd)
+    return ":".join(
+        str(value)
+        for value in (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, digest)
+    )
+
+
+def file_identity(path: str | os.PathLike[str]) -> str:
+    fd, st = open_regular_readonly(path)
+    try:
+        return file_identity_from_fd(fd, st)
+    finally:
+        os.close(fd)
+
+
+def _sha256_stream(stream) -> str:
+    h = hashlib.sha256()
+    while True:
+        chunk = stream.read(1 << 20)
+        if not chunk:
+            break
+        h.update(chunk)
+    return h.hexdigest()
+
+
+def _backup_sidecar_paths(path: Path) -> list[Path]:
+    out: list[Path] = [Path(f"{path}.sha256")]
+    for candidate in _schema_sidecar_candidates(path):
+        if candidate not in out:
+            out.append(candidate)
+    return out
+
+
 @contextlib.contextmanager
 def _backup_lock(out_dir: Path):
     """备份全程互斥（L13）：cron 与手动同时跑会交叉写坏同一当日文件。
 
     LOCK_NB：拿不到锁直接报「已有备份在运行」，绝不排队——排队的备份做完时，
-    前一个的 prune 可能已把它刚写的当日文件轮转掉。Windows 无 fcntl：降级为无锁。
+    前一个的 prune 可能已把它刚写的当日文件轮转掉。M55：Windows 无 fcntl 时
+    用 msvcrt.locking；若连 msvcrt 都不可用（或测试模拟）退回 O_CREAT|O_EXCL
+    锁文件 + 过期清理，保证嵌套/跨进程仍有互斥。
     """
-    if _fcntl is None:
-        logger.debug("backup lock: fcntl unavailable (Windows?), running without lock")
-        yield
-        return
-    lock_path = out_dir / _BACKUP_LOCK_NAME
-    fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY, 0o644)
-    try:
+    out_dir = Path(out_dir)
+    if _fcntl is not None:
+        lock_path = out_dir / _BACKUP_LOCK_NAME
+        fd = os.open(
+            lock_path,
+            os.O_CREAT
+            | os.O_WRONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0),
+            0o600,
+        )
         try:
-            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-        except OSError:
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            except OSError:
+                raise RuntimeError(f"已有备份在运行（拿不到 {lock_path}）") from None
+            try:
+                yield
+            finally:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+        return
+    if _msvcrt is not None:
+        lock_path = out_dir / _BACKUP_LOCK_NAME
+        fd = os.open(
+            lock_path,
+            os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0),
+            0o600,
+        )
+        try:
+            try:
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"\0")
+                os.lseek(fd, 0, os.SEEK_SET)
+                _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)  # pyright: ignore[reportAttributeAccessIssue]
+            except OSError:
+                raise RuntimeError(f"已有备份在运行（拿不到 {lock_path}）") from None
+            try:
+                yield
+            finally:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)  # pyright: ignore[reportAttributeAccessIssue]
+                except OSError:
+                    logger.debug("backup lock: msvcrt unlock failed", exc_info=True)
+        finally:
+            os.close(fd)
+        return
+    # 无 fcntl/msvcrt：O_CREAT|O_EXCL 锁文件（非阻塞 + 过期清理）
+    lock_path = out_dir / _BACKUP_LOCK_EXCL_NAME
+    acquired = False
+    for attempt in range(2):
+        try:
+            fd = os.open(
+                lock_path,
+                os.O_CREAT
+                | os.O_EXCL
+                | os.O_WRONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_BINARY", 0),
+                0o600,
+            )
+        except FileExistsError:
+            try:
+                age = time.time() - lock_path.lstat().st_mtime
+            except OSError:
+                continue
+            if age > _BACKUP_LOCK_STALE_SECONDS and attempt == 0:
+                with contextlib.suppress(OSError):
+                    lock_path.unlink()
+                continue
             raise RuntimeError(f"已有备份在运行（拿不到 {lock_path}）") from None
         try:
-            yield
+            os.write(fd, f"{os.getpid()} {time.time()}\n".encode("ascii"))
         finally:
-            _fcntl.flock(fd, _fcntl.LOCK_UN)
+            os.close(fd)
+        acquired = True
+        break
+    if not acquired:
+        raise RuntimeError(f"已有备份在运行（拿不到 {lock_path}）")
+    try:
+        yield
     finally:
-        os.close(fd)
+        with contextlib.suppress(OSError):
+            lock_path.unlink()
 
 
 async def backup_database(
@@ -435,6 +718,7 @@ async def backup_database(
     """
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    _harden_dir(out)
     encryption = _backup_encryption()
     if encryption and strategy == "jsonl":
         raise RuntimeError(
@@ -504,6 +788,7 @@ def _mirror_backup(
     """把备份复制到镜像目录并轮转。返回 (是否成功, 目标路径)。"""
     try:
         mirror_dir.mkdir(parents=True, exist_ok=True)
+        _harden_dir(mirror_dir)
         dst = mirror_dir / src.name
         _copy2_0600(src, dst)
         # M（REVIEW-a604023..679c9b3）：sidecar 校验和必须同镜像——
@@ -529,12 +814,11 @@ def _mirror_backup(
         return False, None
 
 
-def _pump_pg_dump_stdout(
-    proc: subprocess.Popen, part: Path, age_stdin: IO[bytes] | None = None
-) -> None:
+def _pump_pg_dump_stdout(proc, part, age_stdin: IO[bytes] | None = None) -> None:
     # 注意：不能把 GzipFile 直接交给 subprocess（它只用底层 fd，会绕过压缩层）。
     # 这里流式读取子进程输出并压缩写入，避免整份 dump 进内存。
     # 加密时压缩流直接喂进 age 的 stdin：明文 SQL 不落盘。
+    # L12：``part`` 传已用 O_NOFOLLOW 打开的句柄，不再按路径重新 open（防 symlink 替换）。
     assert proc.stdout is not None
     if age_stdin is not None:
         with gzip.GzipFile(fileobj=age_stdin, mode="wb") as fh:
@@ -544,21 +828,44 @@ def _pump_pg_dump_stdout(
                     break
                 fh.write(chunk)
         return
-    with gzip.open(part, "wb") as fh:
-        # .part 阶段含全量聊天记录：创建即 0600（080_harden 只在改名后跑）
-        while True:
-            chunk = proc.stdout.read(65536)
-            if not chunk:
-                break
-            fh.write(chunk)
+    close_fh = False
+    if isinstance(part, (str, os.PathLike)):
+        part_fh = _open_part_0600(Path(part))
+        close_fh = True
+    else:
+        part_fh = part
+    try:
+        with gzip.GzipFile(fileobj=part_fh, mode="wb") as fh:
+            # .part 阶段含全量聊天记录：创建即 0600（080_harden 只在改名后跑）
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                fh.write(chunk)
+    finally:
+        if close_fh:
+            part_fh.close()
 
 
 def _stderr_tail(err_fh, limit: int = 800) -> str:
+    """只读取 stderr 临时文件末尾 limit 字节（M56：不再全量读入内存）。"""
     try:
-        err_fh.seek(0)
-        return err_fh.read()[-limit:].decode("utf-8", "replace").strip()
-    except OSError:
-        return ""
+        err_fh.seek(0, os.SEEK_END)
+        size = err_fh.tell()
+        start = max(0, size - limit)
+        err_fh.seek(start, os.SEEK_SET)
+        data = err_fh.read(limit)
+    except (OSError, ValueError, AttributeError, TypeError):
+        try:
+            err_fh.seek(0, os.SEEK_END)
+            size = err_fh.tell()
+            err_fh.seek(max(0, size - limit), os.SEEK_SET)
+            data = err_fh.read()
+        except (OSError, ValueError, AttributeError, TypeError):
+            return ""
+    if isinstance(data, bytes):
+        return data[-limit:].decode("utf-8", "replace").strip()
+    return str(data)[-limit:].strip()
 
 
 def _pg_dump_rest_args(p: dict) -> list[str]:
@@ -600,7 +907,8 @@ async def _backup_pg_dump(
     part = Path(f"{path}.part")
     # C1（REVIEW 2026-11-02）：touch(mode=0o600) 修不了陈旧 .part 的权限位，
     # 且 gzip.open 不传 mode；改用 _open_part_0600 把模式写死（见该函数 docstring）
-    _open_part_0600(part).close()
+    # L12/M51：只打开一次，后续 gzip/age 都写同一句柄，不再按路径重开。
+    part_fh = _open_part_0600(part)
     env = dict(os.environ)
     if p["password"]:
         env["PGPASSWORD"] = p["password"]
@@ -610,116 +918,129 @@ async def _backup_pg_dump(
     # stdout 抽水整体包 asyncio.wait_for，pg_dump 卡死时能超时杀掉并把 stderr
     # 尾部带进异常消息。
     loop = asyncio.get_running_loop()
-    with tempfile.TemporaryFile() as err_fh, tempfile.TemporaryFile() as age_err_fh:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=err_fh,
-            env=env,
-            stdin=subprocess.PIPE if stdin_script else None,
-        )
-        age_out: BinaryIO | None = None
-        age_proc: subprocess.Popen | None = None
-        if encryption is not None:
-            age_bin, recipient = encryption
-            age_out = open(part, "wb")
+    proc: subprocess.Popen | None = None
+    age_proc: subprocess.Popen | None = None
+    returncode: int | None = None
+
+    def _abort() -> None:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if age_proc is not None and age_proc.poll() is None:
+            age_proc.kill()
+            age_proc.wait()
+
+    try:
+        with tempfile.TemporaryFile() as err_fh, tempfile.TemporaryFile() as age_err_fh:
             try:
-                # --recipient= 形式：recipient 由管理员配置，不能变成额外 argv
-                age_proc = subprocess.Popen(
-                    [age_bin, f"--recipient={recipient}"],
-                    stdin=subprocess.PIPE,
-                    stdout=age_out,
-                    stderr=age_err_fh,
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=err_fh,
+                    env=env,
+                    stdin=subprocess.PIPE if stdin_script else None,
                 )
-            except Exception:
-                proc.kill()
-                proc.wait()
-                age_out.close()
+            except BaseException:
+                part_fh.close()
                 part.unlink(missing_ok=True)
                 raise
-
-        def _abort() -> None:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-            if age_proc is not None and age_proc.poll() is None:
-                age_proc.kill()
-                age_proc.wait()
-            if age_out is not None and not age_out.closed:
-                age_out.close()
-
-        if stdin_script:
-            # M7：注入脚本很小（<PIPE 缓冲），写完即关、不依赖 pg_dump 消费
-            stdin = proc.stdin
-            assert stdin is not None  # 由上面的 stdin= 参数保证
             try:
-                stdin.write(stdin_script.encode("utf-8"))
-                stdin.close()
-            except (BrokenPipeError, OSError):
-                logger.warning("backup: 容器 pg_dump stdin 注入失败（进程提前退出）")
+                if encryption is not None:
+                    age_bin, recipient = encryption
+                    try:
+                        # --recipient= 形式：recipient 由管理员配置，不能变成额外 argv
+                        age_proc = subprocess.Popen(
+                            [age_bin, f"--recipient={recipient}"],
+                            stdin=subprocess.PIPE,
+                            stdout=part_fh,
+                            stderr=age_err_fh,
+                        )
+                    except BaseException:
+                        _abort()
+                        part_fh.close()
+                        part.unlink(missing_ok=True)
+                        raise
+
+                if stdin_script:
+                    # M7：注入脚本很小（<PIPE 缓冲），写完即关、不依赖 pg_dump 消费
+                    stdin = proc.stdin
+                    assert stdin is not None  # 由上面的 stdin= 参数保证
+                    try:
+                        stdin.write(stdin_script.encode("utf-8"))
+                        stdin.close()
+                    except (BrokenPipeError, OSError):
+                        logger.warning(
+                            "backup: 容器 pg_dump stdin 注入失败（进程提前退出）"
+                        )
+                        with contextlib.suppress(Exception):
+                            stdin.close()
                 try:
-                    stdin.close()
-                except Exception:
-                    pass
-        try:
-            try:
-                await asyncio.wait_for(
-                    loop.run_in_executor(
-                        None,
-                        _pump_pg_dump_stdout,
-                        proc,
-                        part,
-                        age_proc.stdin if age_proc is not None else None,
-                    ),
-                    timeout=_PG_DUMP_TIMEOUT,
-                )
-            except TimeoutError:
-                _abort()
-                raise RuntimeError(
-                    f"pg_dump 超时（>{_PG_DUMP_TIMEOUT}s），已终止：{_stderr_tail(err_fh)}"
-                ) from None
-            if age_proc is not None:
-                assert age_proc.stdin is not None
-                with contextlib.suppress(OSError, ValueError):
-                    age_proc.stdin.close()
-                try:
-                    age_code = age_proc.wait(timeout=60)
-                except subprocess.TimeoutExpired:
-                    _abort()
-                    raise RuntimeError("age 退出超时，已终止") from None
-                if age_code != 0:
+                    await asyncio.wait_for(
+                        loop.run_in_executor(
+                            None,
+                            _pump_pg_dump_stdout,
+                            proc,
+                            part_fh,
+                            age_proc.stdin if age_proc is not None else None,
+                        ),
+                        timeout=_PG_DUMP_TIMEOUT,
+                    )
+                except TimeoutError:
                     _abort()
                     raise RuntimeError(
-                        f"age 加密失败（退出码 {age_code}）：{_stderr_tail(age_err_fh)}"
-                    )
-            try:
-                returncode = proc.wait(timeout=60)
-            except subprocess.TimeoutExpired:
+                        f"pg_dump 超时（>{_PG_DUMP_TIMEOUT}s），已终止："
+                        f"{_stderr_tail(err_fh)}"
+                    ) from None
+                if age_proc is not None:
+                    assert age_proc.stdin is not None
+                    with contextlib.suppress(OSError, ValueError):
+                        age_proc.stdin.close()
+                    try:
+                        age_code = age_proc.wait(timeout=60)
+                    except subprocess.TimeoutExpired:
+                        _abort()
+                        raise RuntimeError("age 退出超时，已终止") from None
+                    if age_code != 0:
+                        _abort()
+                        raise RuntimeError(
+                            f"age 加密失败（退出码 {age_code}）：{_stderr_tail(age_err_fh)}"
+                        )
+                try:
+                    returncode = proc.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    _abort()
+                    raise RuntimeError(
+                        f"pg_dump 退出超时，已终止：{_stderr_tail(err_fh)}"
+                    ) from None
+            except RuntimeError:
                 _abort()
+                if not part_fh.closed:
+                    part_fh.close()
+                part.unlink(missing_ok=True)
+                raise
+            except Exception:
+                _abort()
+                if not part_fh.closed:
+                    part_fh.close()
+                part.unlink(missing_ok=True)
+                if encryption is not None:
+                    # 已承诺加密就绝不回退明文 JSONL；把 age/pg_dump 的 stderr 带出去
+                    raise RuntimeError(
+                        "加密备份流写入失败："
+                        f"{_stderr_tail(age_err_fh) or _stderr_tail(err_fh) or 'stream error'}"
+                    ) from None
+                logger.exception("pg_dump 执行异常，回退 JSONL 导出")
+                return None
+            if returncode != 0:
+                if not part_fh.closed:
+                    part_fh.close()
+                part.unlink(missing_ok=True)
                 raise RuntimeError(
-                    f"pg_dump 退出超时，已终止：{_stderr_tail(err_fh)}"
-                ) from None
-        except RuntimeError:
-            _abort()
-            part.unlink(missing_ok=True)
-            raise
-        except Exception:
-            _abort()
-            part.unlink(missing_ok=True)
-            if encryption is not None:
-                # 已承诺加密就绝不回退明文 JSONL；把 age/pg_dump 的 stderr 带出去
-                raise RuntimeError(
-                    "加密备份流写入失败："
-                    f"{_stderr_tail(age_err_fh) or _stderr_tail(err_fh) or 'stream error'}"
-                ) from None
-            logger.exception("pg_dump 执行异常，回退 JSONL 导出")
-            return None
-        finally:
-            if age_out is not None and not age_out.closed:
-                age_out.close()
-        if returncode != 0:
-            part.unlink(missing_ok=True)
-            raise RuntimeError(f"pg_dump 退出码 {returncode}：{_stderr_tail(err_fh)}")
+                    f"pg_dump 退出码 {returncode}：{_stderr_tail(err_fh)}"
+                )
+    finally:
+        if not part_fh.closed:
+            part_fh.close()
     os.replace(part, path)  # M6：原子改名，绝不留半截文件顶着最终名
     _harden(path)
     _write_checksum(path)
@@ -771,13 +1092,15 @@ async def _backup_jsonl(db_url: str, out: Path, tag: str) -> dict:
     path = _backup_path(out, tag, ".jsonl.gz")
     part = Path(f"{path}.part")
     # C1（REVIEW 2026-11-02）：同上（JSONL 路径原来靠 touch，陈旧 .part 漏修）
-    _open_part_0600(part).close()
-    conn = await asyncpg.connect(db_url)
+    # L12/M51：用同一 0600 句柄写 gzip，避免 .part 窗口按路径重开被 symlink 替换。
+    part_fh = _open_part_0600(part)
+    conn = None
     rows_total = 0
     try:
-        try:
-            with gzip.open(part, "wt", encoding="utf-8") as fh:
-                fh.write(
+        conn = await asyncpg.connect(db_url)
+        with gzip.GzipFile(fileobj=part_fh, mode="wb") as fh:
+            fh.write(
+                (
                     json.dumps(
                         {
                             "__meta__": {
@@ -787,16 +1110,22 @@ async def _backup_jsonl(db_url: str, out: Path, tag: str) -> dict:
                         }
                     )
                     + "\n"
-                )
-                for table in _PGDATA_TABLES:
-                    async for chunk, n in _iter_table_jsonl(conn, table):
-                        fh.write(chunk)
-                        rows_total += n
-        except BaseException:
-            part.unlink(missing_ok=True)
-            raise
+                ).encode("utf-8")
+            )
+            for table in _PGDATA_TABLES:
+                async for chunk, n in _iter_table_jsonl(conn, table):
+                    fh.write(chunk.encode("utf-8"))
+                    rows_total += n
+    except BaseException:
+        if not part_fh.closed:
+            part_fh.close()
+        part.unlink(missing_ok=True)
+        raise
     finally:
-        await conn.close()
+        if conn is not None:
+            await conn.close()
+        if not part_fh.closed:
+            part_fh.close()
     os.replace(part, path)
     _harden(path)
     _write_checksum(path)
@@ -853,7 +1182,13 @@ def list_backups(out_dir: str | Path = DEFAULT_DIR, tag: str = "yunbot") -> list
             seen.add(p)
             if not (p.name.endswith(".gz") or p.name.endswith(".age")):
                 continue  # .sha256 / .schema.json / .part 不算备份
-            stat = p.stat()
+            try:
+                st = p.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                logger.warning("backup: 跳过非普通文件（符号链接/目录等）：%s", p.name)
+                continue
             if p.name.endswith(".sql.gz.age"):
                 kind = "pg_dump_encrypted"
             elif p.name.endswith(".sql.gz"):
@@ -864,12 +1199,64 @@ def list_backups(out_dir: str | Path = DEFAULT_DIR, tag: str = "yunbot") -> list
                 {
                     "path": str(p),
                     "name": p.name,
-                    "bytes": stat.st_size,
-                    "mtime": stat.st_mtime,
+                    "bytes": st.st_size,
+                    "mtime": st.st_mtime,
                     "kind": kind,
                 }
             )
     return sorted(items, key=lambda i: i["mtime"], reverse=True)
+
+
+class JsonlLimitError(ValueError):
+    """JSONL 解压总字节/单行超过安全上限。"""
+
+
+def _iter_jsonl_lines_stream(stream) -> Iterator[bytes]:
+    """分块读取 gzip 解压流并逐行产出（不含换行），受总字节/单行上限约束。
+
+    M57：不再用 ``gzip.open(..., "rt")`` 的 readline 无界累积；每次最多读
+    ``_JSONL_READ_CHUNK``，超限立即抛 JsonlLimitError（caller 判 corrupt）。
+    """
+    total = 0
+    buf = b""
+    while True:
+        chunk = stream.read(_JSONL_READ_CHUNK)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > _JSONL_MAX_DECOMPRESSED_BYTES:
+            raise JsonlLimitError(
+                f"JSONL 解压总大小超过上限 {_JSONL_MAX_DECOMPRESSED_BYTES} 字节"
+            )
+        buf += chunk
+        while True:
+            nl = buf.find(b"\n")
+            if nl == -1:
+                break
+            line = buf[:nl]
+            buf = buf[nl + 1 :]
+            if len(line) > _JSONL_MAX_LINE_BYTES:
+                raise JsonlLimitError(
+                    f"JSONL 单行超过上限 {_JSONL_MAX_LINE_BYTES} 字节"
+                )
+            yield line
+        if len(buf) > _JSONL_MAX_LINE_BYTES:
+            raise JsonlLimitError(f"JSONL 单行超过上限 {_JSONL_MAX_LINE_BYTES} 字节")
+    if buf:
+        if len(buf) > _JSONL_MAX_LINE_BYTES:
+            raise JsonlLimitError(f"JSONL 单行超过上限 {_JSONL_MAX_LINE_BYTES} 字节")
+        yield buf
+
+
+def _iter_jsonl_file_lines(path: Path) -> Iterator[bytes]:
+    """安全打开（拒绝 symlink）并流式产出 JSONL 行。"""
+    fd, _st = open_regular_readonly(path)
+    raw = os.fdopen(fd, "rb")
+    try:
+        with gzip.GzipFile(fileobj=raw, mode="rb") as gz:
+            yield from _iter_jsonl_lines_stream(gz)
+    finally:
+        raw.close()
 
 
 def verify_backup(path: str | Path) -> dict:
@@ -889,10 +1276,28 @@ def verify_backup(path: str | Path) -> dict:
     error = None
     status = "ok"
     try:
+        lst = p.lstat()
+        if not stat.S_ISREG(lst.st_mode):
+            return {
+                "ok": False,
+                "kind": kind,
+                "status": "corrupt",
+                "checksum": "missing",
+                "error": "备份路径不是普通文件（拒绝符号链接/目录）",
+            }
+    except OSError as exc:
+        return {
+            "ok": False,
+            "kind": kind,
+            "status": "unreadable",
+            "checksum": "missing",
+            "error": f"{type(exc).__name__}: {exc}"[:300],
+        }
+    try:
         if kind == "jsonl":
-            with gzip.open(p, "rt", encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
+            with gzip.open(p, "rb") as fh:
+                for raw_line in _iter_jsonl_lines_stream(fh):
+                    line = raw_line.decode("utf-8").strip()
                     if not line:
                         continue
                     rec = json.loads(line)
@@ -916,9 +1321,14 @@ def verify_backup(path: str | Path) -> dict:
         zlib.error,
         json.JSONDecodeError,
         UnicodeError,
+        JsonlLimitError,
+        RecursionError,
     ) as exc:
         error = f"{type(exc).__name__}: {exc}"[:300]
         status = "corrupt"
+    except MemoryError as exc:
+        error = f"{type(exc).__name__}: {exc}"[:300]
+        status = "unreadable"
     except OSError as exc:
         error = f"{type(exc).__name__}: {exc}"[:300]
         status = "unreadable"
@@ -930,6 +1340,15 @@ def verify_backup(path: str | Path) -> dict:
     if error is None:
         sidecar = Path(f"{p}.sha256")
         try:
+            sst = sidecar.lstat()
+            if not stat.S_ISREG(sst.st_mode):
+                return {
+                    "ok": False,
+                    "kind": kind,
+                    "status": "unreadable",
+                    "checksum": "unreadable",
+                    "error": "sha256 sidecar 不是普通文件（拒绝符号链接）",
+                }
             expected = sidecar.read_text(encoding="utf-8").strip()
         except FileNotFoundError:
             expected = None
@@ -978,20 +1397,113 @@ def verify_backup(path: str | Path) -> dict:
 
 
 def _remove_backup(path: Path) -> bool:
-    """删除备份文件及其全部 sidecar；数据文件删掉才算成功。"""
-    try:
-        path.unlink()
-    except OSError:
-        logger.exception("prune backup failed: %s", path)
-        return False
-    for sidecar in (Path(f"{path}.sha256"), *_schema_sidecar_candidates(path)):
+    """删除备份文件及其全部 sidecar；sidecar 先删、数据文件最后删。
+
+    M53：包含 .sha256 与全部 schema sidecar 命名候选；M13：先删 sidecar 再删
+    数据，失败时数据仍在，调用方可安全重试而不是落入「数据没了 sidecar 还在」。
+    """
+    for sidecar in _backup_sidecar_paths(path):
         try:
             sidecar.unlink()
         except FileNotFoundError:
             pass
         except OSError:
             logger.exception("prune sidecar failed: %s", sidecar)
+            return False
+    try:
+        path.unlink()
+    except OSError:
+        logger.exception("prune backup failed: %s", path)
+        return False
     return True
+
+
+def delete_backup_verified(
+    directory: str | Path,
+    name: str,
+    expected_identity: str,
+) -> os.stat_result:
+    """基于目录 fd/O_NOFOLLOW 复核身份后删除备份及全部 sidecar（M51/M53/L13）。
+
+    - 先打开文件 fd 校验内容身份（与确认/ticket 绑定的一致），不一致抛
+      BackupIdentityChanged；
+    - 先删 sidecar（缺失容忍），再删数据文件；sidecar 删除失败时数据仍在，
+      重试不会 404；
+    - POSIX 下用 dir_fd 相对操作，避免路径分量替换。
+    """
+    directory = Path(directory)
+    if not name or Path(name).name != name:
+        raise OSError(errno.EINVAL, "invalid backup name")
+    sidecar_names = [p.name for p in _backup_sidecar_paths(Path(name))]
+    if _SUPPORTS_DIR_FD:
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fd, st = open_regular_readonly(dir_fd=dir_fd, name=name)
+            try:
+                ident = file_identity_from_fd(fd, st)
+                if ident != expected_identity:
+                    raise BackupIdentityChanged(name)
+                try:
+                    current = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    raise
+                if not stat.S_ISREG(current.st_mode) or (
+                    current.st_dev,
+                    current.st_ino,
+                    current.st_size,
+                ) != (st.st_dev, st.st_ino, st.st_size):
+                    raise BackupIdentityChanged(name)
+                for sidecar_name in sidecar_names:
+                    try:
+                        os.unlink(sidecar_name, dir_fd=dir_fd)
+                    except FileNotFoundError:
+                        pass
+                # 删除前最后一次确认路径仍指向已校验的同一 inode
+                try:
+                    current = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    raise
+                if not stat.S_ISREG(current.st_mode) or (
+                    current.st_dev,
+                    current.st_ino,
+                    current.st_size,
+                ) != (st.st_dev, st.st_ino, st.st_size):
+                    raise BackupIdentityChanged(name)
+                os.unlink(name, dir_fd=dir_fd)
+                return st
+            finally:
+                os.close(fd)
+        finally:
+            os.close(dir_fd)
+    path = directory / name
+    fd, st = open_regular_readonly(path)
+    try:
+        ident = file_identity_from_fd(fd, st)
+        if ident != expected_identity:
+            raise BackupIdentityChanged(name)
+        current = os.lstat(path)
+        if not stat.S_ISREG(current.st_mode) or (
+            current.st_dev,
+            current.st_ino,
+            current.st_size,
+        ) != (st.st_dev, st.st_ino, st.st_size):
+            raise BackupIdentityChanged(name)
+        for sidecar_name in sidecar_names:
+            try:
+                (directory / sidecar_name).unlink()
+            except FileNotFoundError:
+                pass
+        current = os.lstat(path)
+        if not stat.S_ISREG(current.st_mode) or (
+            current.st_dev,
+            current.st_ino,
+            current.st_size,
+        ) != (st.st_dev, st.st_ino, st.st_size):
+            raise BackupIdentityChanged(name)
+        path.unlink()
+        return st
+    finally:
+        os.close(fd)
 
 
 def prune_backups(
@@ -1123,6 +1635,32 @@ _CLEAR_MIGRATION_LEDGER_SQL = (
 )
 
 
+_RESTORE_STDOUT_TAIL_LIMIT = 64 * 1024
+_RESTORE_STDOUT_CHUNK = 65536
+
+
+def _read_stream_tail(stream, limit: int = _RESTORE_STDOUT_TAIL_LIMIT) -> bytes:
+    """分块抽干流，只保留最后 ``limit`` 字节（M56：大 stdout 不再 OOM）。"""
+    tail = bytearray()
+    while True:
+        try:
+            chunk = stream.read(_RESTORE_STDOUT_CHUNK)
+        except TypeError:
+            # 兼容只实现无参 read() 的测试替身/旧文件对象
+            chunk = stream.read()
+        if not chunk:
+            break
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8", "replace")
+        if len(chunk) >= limit:
+            tail = bytearray(chunk[-limit:])
+        else:
+            tail.extend(chunk)
+            if len(tail) > limit:
+                del tail[: len(tail) - limit]
+    return bytes(tail)
+
+
 def _restore_sql(db_url: str, path: Path, dry_run: bool) -> dict:
     spec = None
     if shutil.which("psql"):
@@ -1177,11 +1715,11 @@ def _restore_sql(db_url: str, path: Path, dry_run: bool) -> dict:
             daemon=True,
         )
         feeder.start()
-        stdout_parts: list[bytes] = []
+        stdout_tail = [b""]
 
         def _read_stdout() -> None:
             if proc.stdout is not None:
-                stdout_parts.append(proc.stdout.read())
+                stdout_tail[0] = _read_stream_tail(proc.stdout)
 
         # stdout 必须并发抽水；否则 psql 卡住但持有 stdout 时，主线程会永远
         # 阻塞在 read()，后面的 wait(timeout=600) 永远到不了。
@@ -1207,7 +1745,7 @@ def _restore_sql(db_url: str, path: Path, dry_run: bool) -> dict:
         finally:
             with contextlib.suppress(OSError, ValueError):
                 proc.stdin.close()
-    stdout = b"".join(stdout_parts)
+    stdout = stdout_tail[0]
     if code != 0:
         raise RuntimeError(f"恢复失败：{err_tail[:800]}")
     return {
@@ -1288,19 +1826,30 @@ async def _restore_jsonl(db_url: str, path: Path, dry_run: bool) -> dict:
     import asyncpg
 
     counts: dict[str, int] = {}
-    with gzip.open(path, "rt", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
+    try:
+        for raw_line in _iter_jsonl_file_lines(path):
+            line = raw_line.decode("utf-8").strip()
             if not line:
                 continue
             try:
                 rec = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(rec, dict) or "__meta__" in rec:
                 continue
             name = str(rec.get("table") or "<unknown>")
             counts[name] = counts.get(name, 0) + 1
+    except (
+        OSError,
+        gzip.BadGzipFile,
+        EOFError,
+        zlib.error,
+        UnicodeError,
+        JsonlLimitError,
+        RecursionError,
+        MemoryError,
+    ) as exc:
+        raise RuntimeError(f"读取备份 JSONL 失败：{type(exc).__name__}: {exc}") from exc
     if dry_run:
         return {"strategy": "asyncpg jsonl", "dry_run": True, "rows": counts}
 
@@ -1316,14 +1865,15 @@ async def _restore_jsonl(db_url: str, path: Path, dry_run: bool) -> dict:
             await conn.execute(_CLEAR_MIGRATION_LEDGER_SQL)
             for table in _RESTORE_ORDER:
                 restored[table] = 0
-            with gzip.open(path, "rt", encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
+            try:
+                rows_iter = _iter_jsonl_file_lines(path)
+                for raw_line in rows_iter:
+                    line = raw_line.decode("utf-8").strip()
                     if not line:
                         continue
                     try:
                         rec = json.loads(line)
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         failures["<unparseable>"] = failures.get("<unparseable>", 0) + 1
                         continue
                     if not isinstance(rec, dict) or "__meta__" in rec:
@@ -1367,6 +1917,19 @@ async def _restore_jsonl(db_url: str, path: Path, dry_run: bool) -> dict:
                         logger.warning(
                             "restore row failed table=%s: %s", table, str(exc)[:300]
                         )
+            except (
+                OSError,
+                gzip.BadGzipFile,
+                EOFError,
+                zlib.error,
+                UnicodeError,
+                JsonlLimitError,
+                RecursionError,
+                MemoryError,
+            ) as exc:
+                raise RuntimeError(
+                    f"读取备份 JSONL 失败：{type(exc).__name__}: {exc}"
+                ) from exc
             for table in _SEQ_TABLES:
                 try:
                     await conn.execute(

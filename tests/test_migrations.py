@@ -267,8 +267,8 @@ async def schema_pool():
 async def test_fresh_database_applies_baseline(schema_pool):
     pool, schema = schema_pool
     result = await migrate(pool, dim=8)
-    assert result.applied == ("0001",)
-    assert result.current == "0001"
+    assert result.applied == tuple(m.version for m in MIGRATIONS)
+    assert result.current == MIGRATIONS[-1].version
 
     async with pool.acquire() as conn:
         assert await conn.fetchval("SELECT to_regclass('facts') IS NOT NULL")
@@ -294,7 +294,7 @@ async def test_second_run_is_noop(schema_pool):
     await migrate(pool, dim=8)
     again = await migrate(pool, dim=8)
     assert again.applied == ()
-    assert again.current == "0001"
+    assert again.current == MIGRATIONS[-1].version
 
 
 @pytest.mark.asyncio
@@ -304,10 +304,10 @@ async def test_status_reports_applied_and_pending(schema_pool):
     pool, _ = schema_pool
     await migrate(pool, dim=8)
     status = await migration_status(pool, dim=8)
-    assert [a.version for a in status.applied] == ["0001"]
+    assert [a.version for a in status.applied] == [m.version for m in MIGRATIONS]
     assert status.pending == ()
     assert status.checksum_mismatches == ()
-    assert status.current == "0001"
+    assert status.current == MIGRATIONS[-1].version
 
 
 @pytest.mark.asyncio
@@ -318,7 +318,7 @@ async def test_checksum_mismatch_is_fatal(schema_pool, tmp_path):
     await migrate(pool, dim=8)
     forged = _write_migration(tmp_path, "0001", "baseline", "SELECT 1;")
     with pytest.raises(ChecksumMismatchError, match="checksum mismatch"):
-        await migrate(pool, dim=8, migrations=(forged,))
+        await migrate(pool, dim=8, migrations=(forged, *MIGRATIONS[1:]))
 
 
 @pytest.mark.asyncio
@@ -342,8 +342,12 @@ async def test_database_newer_than_code_is_fatal(schema_pool):
 async def test_destructive_migration_requires_explicit_flag(schema_pool, tmp_path):
     pool, _ = schema_pool
     await migrate(pool, dim=8)
+    new_version = f"{int(MIGRATIONS[-1].version) + 1:04d}"
     destructive = _write_migration(
-        tmp_path, "0002", "destructive_probe", "CREATE TABLE destructive_probe(id int);"
+        tmp_path,
+        new_version,
+        "destructive_probe",
+        "CREATE TABLE destructive_probe(id int);",
     )
     destructive = Migration(
         version=destructive.version,
@@ -351,14 +355,14 @@ async def test_destructive_migration_requires_explicit_flag(schema_pool, tmp_pat
         path=destructive.path,
         destructive=True,
     )
-    registry = (BASELINE, destructive)
+    registry = (*MIGRATIONS, destructive)
     with pytest.raises(DestructiveMigrationRequired, match="destructive"):
         await migrate(pool, dim=8, migrations=registry)
     async with pool.acquire() as conn:
         assert await conn.fetchval("SELECT to_regclass('destructive_probe')") is None
 
     result = await migrate(pool, dim=8, migrations=registry, allow_destructive=True)
-    assert result.applied == ("0002",)
+    assert result.applied == (destructive.version,)
     async with pool.acquire() as conn:
         assert await conn.fetchval("SELECT to_regclass('destructive_probe')")
 
@@ -369,23 +373,25 @@ async def test_destructive_migration_requires_explicit_flag(schema_pool, tmp_pat
 async def test_failed_migration_rolls_back_and_releases_lock(schema_pool, tmp_path):
     pool, _ = schema_pool
     await migrate(pool, dim=8)
+    broken_version = f"{int(MIGRATIONS[-1].version) + 1:04d}"
     broken = _write_migration(
         tmp_path,
-        "0002",
+        broken_version,
         "broken",
         "CREATE TABLE rollback_probe(id int); SELECT 1/0;",
     )
     # H1（REVIEW-ee39c8e..e55cab5）：执行期 PG 异常统一包成 MigrationError，
     # 原始异常必须留在 __cause__ 里（排障只看到 "migration failed" 不够）。
     with pytest.raises(MigrationError) as excinfo:
-        await migrate(pool, dim=8, migrations=(BASELINE, broken))
+        await migrate(pool, dim=8, migrations=(*MIGRATIONS, broken))
     assert isinstance(excinfo.value.__cause__, asyncpg.PostgresError)
 
     async with pool.acquire() as conn:
         assert await conn.fetchval("SELECT to_regclass('rollback_probe')") is None
         assert (
             await conn.fetchval(
-                "SELECT count(*) FROM schema_migrations WHERE version='0002'"
+                "SELECT count(*) FROM schema_migrations WHERE version=$1",
+                broken.version,
             )
             == 0
         )
@@ -413,7 +419,7 @@ async def test_concurrent_migration_waits_or_times_out(schema_pool):
                 "SELECT pg_advisory_unlock($1::bigint)", MIGRATION_LOCK_KEY
             )
     # 锁释放后可以正常迁移
-    assert (await migrate(pool, dim=8)).applied == ("0001",)
+    assert (await migrate(pool, dim=8)).applied == tuple(m.version for m in MIGRATIONS)
 
 
 @pytest.mark.asyncio

@@ -503,7 +503,7 @@ class TestConfig:
         assert (cfg.hot_candidate_score, cfg.hot_break_score) == (2, 10)
         assert cfg.max_chars == 500
         assert cfg.tick_seconds == 30
-        assert cfg.hot_tech_queries, "查询词显式空表回退默认（保留可用的热点检索）"
+        assert cfg.hot_tech_queries == [], "L09：显式空表必须可清空 round-trip"
         assert cfg.hot_domain_terms == [], "领域词显式空表是合法配置"
         assert cfg.event_words == []
 
@@ -912,6 +912,30 @@ class TestManagement:
         await svc.run_now("goodbye")
         assert len(sink.sent) == 1
         assert "安静" in engine.calls[0]["instruction"]
+
+    @pytest.mark.asyncio
+    async def test_run_now_rejects_stale_revision_without_sending(self, store):
+        from agentcore.scheduler.nudge import NudgeRunConflict
+
+        svc, sink, _engine = await _service(store)
+        with pytest.raises(NudgeRunConflict, match="stale_revision"):
+            await svc.run_now("normal", target=TARGET, revision="stale")
+        assert sink.sent == []
+
+    @pytest.mark.asyncio
+    async def test_run_now_rejects_changed_target_without_sending(self, store):
+        from agentcore.scheduler.nudge import NudgeRunConflict
+        from agentcore.scheduler.nudge_config import config_revision
+
+        svc, sink, _engine = await _service(store)
+        svc._config.targets = ["private:3333333333"]
+        with pytest.raises(NudgeRunConflict, match="target_changed"):
+            await svc.run_now(
+                "normal",
+                target=TARGET,
+                revision=config_revision(svc._config),
+            )
+        assert sink.sent == []
 
     @pytest.mark.asyncio
     async def test_seed_used_when_file_is_corrupt(self, store, tmp_path):
@@ -2481,3 +2505,215 @@ class TestNotifyBudgetGate:
         assert svc._budget.spent(TARGET) == 2, "被拦那次不占额度"
         snap = svc._budget.blocked_snapshot()
         assert snap["targets"][TARGET] == {"total": 1, "nudge": 1}
+
+
+class TestNudgeAuditFixes:
+    def test_non_finite_floats_and_ints_fall_back_safely(self, tmp_path):
+        path = tmp_path / "nudge.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "hot_tech_weight": float("nan"),
+                    "hot_general_weight": float("inf"),
+                    "tick_seconds": float("inf"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg = load_nudge_config(path, env={})
+        assert cfg.hot_tech_weight == 0.7
+        assert cfg.hot_general_weight == 0.5
+        assert cfg.tick_seconds == 600
+
+    def test_leading_zero_targets_canonicalized_and_deduped(self, tmp_path):
+        path = tmp_path / "nudge.json"
+        path.write_text(
+            json.dumps({"targets": ["private:0010000", "private:10000"]}),
+            encoding="utf-8",
+        )
+        cfg = load_nudge_config(path, env={})
+        assert cfg.targets == ["private:10000"]
+
+    @pytest.mark.asyncio
+    async def test_leading_zero_targets_create_single_schedule_row(self, store):
+        svc, _sink, _eng = await _service(
+            store, cfg=_cfg(targets=["private:0010000", "private:10000"])
+        )
+        rows = await _row(store, "private:10000")
+        assert rows["target"] == "private:10000"
+        all_rows = await store.schedule_list(OWNER, include_disabled=True)
+        assert len(all_rows) == 1
+
+    def test_events_next_next_week_and_leap_birthday(self):
+        # 2026-12-23 周三 10:00 Asia/Shanghai
+        now = dt.datetime(2026, 12, 23, 10, 0, tzinfo=tz.zoneinfo())
+        next_week = extract_events("下周三面试", now.timestamp())
+        next_next = extract_events("下下周三面试", now.timestamp())
+        assert next_week and next_next
+        assert next_next[0]["at"] - next_week[0]["at"] == pytest.approx(7 * 86400)
+
+        leap_now = dt.datetime(2024, 3, 1, 9, 0, tzinfo=tz.zoneinfo()).timestamp()
+        bday = extract_birthday(["用户生日是2月29日"], leap_now)
+        assert bday is not None
+        assert dt.datetime.fromtimestamp(bday["at"], tz.zoneinfo()).year == 2028
+
+    def test_reminder_feb29_cross_leap_year(self):
+        from agentcore.scheduler.reminder import parse_when
+
+        now = dt.datetime(2024, 3, 1, 9, 0, tzinfo=tz.zoneinfo())
+        parsed = parse_when("2月29日 9点", now)
+        assert parsed["ok"] is True
+        assert dt.datetime.fromtimestamp(parsed["run_at"], tz.zoneinfo()).year == 2028
+        assert dt.datetime.fromtimestamp(parsed["run_at"], tz.zoneinfo()).month == 2
+        assert dt.datetime.fromtimestamp(parsed["run_at"], tz.zoneinfo()).day == 29
+
+    @pytest.mark.asyncio
+    async def test_max_unanswered_one_first_normal_is_not_goodbye(self, store):
+        first = _at(9, 0)
+        await _user_said(store, "早", first)
+        svc, sink, engine = await _service(store, cfg=_cfg(max_unanswered=1))
+        out = await svc.run_now("normal")
+        assert out.startswith("已发送（")
+        assert len(sink.sent) == 1
+        row = await _row(store)
+        assert row["params"]["last_kind"] == "normal"
+        assert row["params"]["paused_until_user"] is False
+        assert "告别" not in engine.calls[0]["instruction"]
+
+    @pytest.mark.asyncio
+    async def test_max_unanswered_two_first_normal_then_goodbye(self, store):
+        first = _at(9, 0)
+        await _user_said(store, "早", first)
+        svc, sink, _eng = await _service(store, cfg=_cfg(max_unanswered=2))
+        await svc.tick(now=first + 60)
+        row = await _row(store)
+        await store.schedule_mark_fired(row["id"], row["next_run"])
+        await svc.tick(now=row["next_run"] + 1)
+        assert len(sink.sent) == 1
+        state = (await _row(store))["params"]
+        assert state["last_kind"] == "normal"
+        assert state["unanswered"] == 1
+        row = await _row(store)
+        await store.schedule_mark_fired(row["id"], row["next_run"])
+        await svc.tick(now=row["next_run"] + 1)
+        assert len(sink.sent) == 1, "第二条未回复在等待第 14 天告别"
+        row = await _row(store)
+        await store.schedule_mark_fired(row["id"], row["next_run"])
+        await svc.tick(now=row["next_run"] + 1)
+        assert len(sink.sent) == 2
+        assert (await _row(store))["params"]["last_kind"] == "goodbye"
+
+    @pytest.mark.asyncio
+    async def test_run_now_goodbye_after_paused_is_not_silently_skipped(self, store):
+        await _user_said(store, "早", _at(9, 0))
+        svc, sink, _eng = await _service(store)
+        await svc.run_now("goodbye")
+        assert len(sink.sent) == 1
+        assert (await _row(store))["params"]["paused_until_user"] is True
+        await svc.run_now("goodbye")
+        assert len(sink.sent) == 2
+
+    @pytest.mark.asyncio
+    async def test_tick_seconds_reload_reschedules_interval(self, store):
+        class _Scheduler:
+            def __init__(self):
+                self.calls = []
+
+            def add_interval(self, job_id, seconds, func, *, name=""):
+                self.calls.append((job_id, seconds))
+                return True
+
+        scheduler = _Scheduler()
+        cfg = _cfg(tick_seconds=600)
+        svc = NudgeService(
+            store,
+            _FakeSink(),
+            _FakeEngine(),
+            config=cfg,
+            config_path="/nonexistent/nudge.json",
+            scheduler=scheduler,
+        )
+        svc._config.tick_seconds = 120
+        svc.reload_config()
+        assert ("nudge", 120) in scheduler.calls
+
+    @pytest.mark.asyncio
+    async def test_target_revoked_during_generation_drops_send(self, store):
+        first = _at(9, 0)
+        await _user_said(store, "早", first)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class _BlockingEngine(_FakeEngine):
+            async def generate_proactive(self, *args, **kwargs):
+                started.set()
+                await release.wait()
+                return await super().generate_proactive(*args, **kwargs)
+
+        svc, sink, _eng = await _service(store, engine=_BlockingEngine())
+        await svc.tick(now=first + 60)
+        row = await _row(store)
+        await store.schedule_mark_fired(row["id"], row["next_run"])
+        task = asyncio.create_task(svc.tick(now=row["next_run"] + 1))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        svc._config.targets = ["private:9999999999"]
+        release.set()
+        await task
+        assert sink.sent == [], "生成期间被移除的目标不得再收到旧消息"
+
+    @pytest.mark.asyncio
+    async def test_concurrent_note_user_message_not_lost_during_generation(self, store):
+        first = _at(9, 0)
+        await _user_said(store, "早", first)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class _BlockingEngine(_FakeEngine):
+            async def generate_proactive(self, *args, **kwargs):
+                started.set()
+                await release.wait()
+                return await super().generate_proactive(*args, **kwargs)
+
+        svc, sink, _eng = await _service(store, engine=_BlockingEngine())
+        await svc.tick(now=first + 60)
+        row = await _row(store)
+        await store.schedule_mark_fired(row["id"], row["next_run"])
+        task = asyncio.create_task(svc.tick(now=row["next_run"] + 1))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        new_ts = row["next_run"] + 50
+        await svc.note_user_message(USER_ID, "在吗", ts=new_ts)
+        release.set()
+        await task
+        assert sink.sent == [], "生成期间用户开口不得发送旧消息"
+        state = (await _row(store))["params"]
+        assert state["last_user_seen"] == pytest.approx(new_ts)
+        assert state["unanswered"] == 0
+
+
+@pytest.mark.asyncio
+async def test_reminder_tick_uses_persisted_timezone(store, monkeypatch):
+    from zoneinfo import ZoneInfo
+
+    from agentcore.scheduler import reminder as reminder_mod
+    from agentcore.scheduler.reminder import ReminderService
+
+    zone = ZoneInfo("America/New_York")
+    now = int(dt.datetime(2026, 1, 5, 14, 0, 1, tzinfo=dt.UTC).timestamp())
+    monkeypatch.setattr(reminder_mod.time, "time", lambda: float(now))
+    await store.schedule_add(
+        kind="cron",
+        target="private:1",
+        message="喝水",
+        user_id="1",
+        cron="0 9 * * *",
+        next_run=now - 1,
+        action="remind",
+        tz="America/New_York",
+    )
+    sink = _FakeSink()
+    out = await ReminderService(store, sink).tick()
+    assert out["sent"] == 1
+    row = (await store.schedule_list("1", include_disabled=True))[0]
+    assert row["tz"] == "America/New_York"
+    nxt = dt.datetime.fromtimestamp(row["next_run"], zone)
+    assert (nxt.year, nxt.month, nxt.day, nxt.hour, nxt.minute) == (2026, 1, 6, 9, 0)

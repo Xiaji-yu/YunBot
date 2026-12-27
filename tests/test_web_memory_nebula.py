@@ -252,6 +252,11 @@ class TestMemoryNebulaItem:
         body = r.json()
         assert body["content"] == "CANARY-事实正文"
         assert body["user_label"].startswith("用户 #")
+        assert len(body["user_label"]) == len("用户 #") + 8, (
+            "详情标签必须与图上 8 位短哈希一致"
+        )
+        user_cluster = next(c for c in d["clusters"] if c["tier"] == 3)
+        assert body["user_label"] == user_cluster["label"]
         assert "123456789" not in r.text, "QQ 号不得进响应体"
         assert "user_id" not in body
 
@@ -263,6 +268,7 @@ class TestMemoryNebulaItem:
             f"{web.PREFIX}/api/memory/nebula/item?kind=kb&id={kb_point[5]}"
         ).json()
         assert kb["chunk"] == "CANARY-知识块正文"
+        assert kb["source_id"] == "1", "知识详情必须带来源编号"
 
         sess_point = next(p for p in d["points"] if p[3] == 2)
         sess = client.get(

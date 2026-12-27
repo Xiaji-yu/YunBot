@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import errno
-import fcntl
 import json
 import logging
 import math
@@ -29,6 +28,16 @@ import time
 from asyncio import to_thread as _to_thread
 from contextlib import asynccontextmanager
 from pathlib import Path
+
+try:  # pragma: no cover - Windows 无 fcntl，走 msvcrt/进程内兜底
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
+
+try:  # pragma: no cover
+    import msvcrt
+except ImportError:  # pragma: no cover
+    msvcrt = None  # type: ignore[assignment]
 
 from nonebot import get_bot, get_driver
 from nonebot.adapters.onebot.v11 import MessageEvent
@@ -228,6 +237,37 @@ def _running_reason(now: float | None = None) -> str:
     return ""
 
 
+def _fchmod_0600(fd: int) -> None:
+    fchmod = getattr(os, "fchmod", None)
+    if fchmod is not None:
+        fchmod(fd, 0o600)
+
+
+def _try_lock_exclusive(handle) -> None:
+    """非阻塞独占锁；POSIX 用 flock，Windows 用 msvcrt。"""
+    if fcntl is not None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return
+    if msvcrt is not None:  # pragma: no cover - Windows
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        return
+    raise OSError(errno.ENOSYS, "no file lock backend")
+
+
+def _unlock(handle) -> None:
+    if fcntl is not None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        return
+    if msvcrt is not None:  # pragma: no cover - Windows
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _is_contention(exc: OSError) -> bool:
+    return exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK)
+
+
 def _update_lock_held() -> bool:
     """``update.lock`` 的 flock 是否被占（= 更新脚本还活着）。
 
@@ -249,9 +289,9 @@ def _update_lock_held() -> bool:
         return False
     try:
         try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _try_lock_exclusive(handle)
         except OSError as exc:
-            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            if _is_contention(exc):
                 return True
             logger.warning(
                 "update: 探测更新锁失败（%s），按锁空闲处理，放行重启",
@@ -260,7 +300,7 @@ def _update_lock_held() -> bool:
             )
             return False
         try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            _unlock(handle)
         except OSError:
             pass
         return False
@@ -285,10 +325,10 @@ def try_acquire_update_lock():
             handle.close()
         raise
     try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _try_lock_exclusive(handle)
     except OSError as exc:
         handle.close()
-        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+        if _is_contention(exc):
             return None
         raise
     return handle
@@ -402,12 +442,27 @@ async def _notice_guard():
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
-        os.fchmod(fd, 0o600)
-        await _to_thread(fcntl.flock, fd, fcntl.LOCK_EX)
+        _fchmod_0600(fd)
+
+        def _lock_blocking() -> None:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            elif msvcrt is not None:  # pragma: no cover - Windows
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+
+        def _unlock_fd() -> None:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            elif msvcrt is not None:  # pragma: no cover - Windows
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+        await _to_thread(_lock_blocking)
         try:
             yield
         finally:
-            await _to_thread(fcntl.flock, fd, fcntl.LOCK_UN)
+            await _to_thread(_unlock_fd)
     finally:
         os.close(fd)
 

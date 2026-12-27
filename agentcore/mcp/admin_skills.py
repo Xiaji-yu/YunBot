@@ -10,6 +10,7 @@ from agentcore.diagnostics import record
 from agentcore.mcp.config import (
     MCPConfig,
     MCPConfigError,
+    endpoint_change_missing_credentials,
     load_config,
     parse_config,
     save_config,
@@ -24,6 +25,17 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _WRITE_PERMISSIONS = {"http", "sse"}
+
+
+class _PreparedServer(dict):
+    """带 offer 时磁盘快照的 server dict；键仍是纯配置，不污染落盘 schema。"""
+
+    base_exists: bool
+    base_rev: str | None
+
+
+class MCPConfigChangedError(MCPConfigError):
+    """确认期间磁盘配置已变化，拒绝用旧快照覆盖。"""
 
 
 def _denied(user_id: str) -> str | None:
@@ -73,7 +85,7 @@ def _find_index(servers: list[dict[str, Any]], server_id: str) -> int | None:
     return None
 
 
-def _prepare_save(
+def _prepare_save_with_base(
     server_id: str,
     *,
     url: str | None,
@@ -82,7 +94,7 @@ def _prepare_save(
     token: str | None,
     headers: dict[str, str] | None,
     enabled: bool | None,
-) -> tuple[dict[str, Any], MCPConfig]:
+) -> tuple[dict[str, Any], MCPConfig, Any]:
     current = _load_current()
     existing = current.by_id(server_id)
     if existing is not None and existing.transport == "stdio":
@@ -110,6 +122,22 @@ def _prepare_save(
     if enabled is not None:
         raw["enabled"] = enabled
 
+    target_transport = str(raw.get("transport") or "http")
+    missing = endpoint_change_missing_credentials(
+        existing,
+        target_transport=target_transport,
+        target_url=str(raw.get("url") or "").strip(),
+        token_supplied=token,
+        headers_supplied=headers,
+        clear_token=token is not None and not token.strip(),
+        clear_headers=headers is not None and len(headers) == 0,
+    )
+    if missing:
+        raise MCPConfigError(
+            "更换端点时必须重新填写或清除旧凭据，避免旧 secret 发往新端点："
+            + "、".join(missing)
+        )
+
     servers = _raw_servers(current)
     index = _find_index(servers, server_id)
     if index is None:
@@ -117,12 +145,58 @@ def _prepare_save(
     else:
         servers[index] = raw
     cfg = parse_config({"version": 1, "servers": servers})
+    prepared = _PreparedServer(raw)
+    prepared.base_exists = existing is not None
+    prepared.base_rev = existing.revision() if existing is not None else None
+    return prepared, cfg, existing
+
+
+def _prepare_save(
+    server_id: str,
+    *,
+    url: str | None,
+    transport: str | None,
+    name: str | None,
+    token: str | None,
+    headers: dict[str, str] | None,
+    enabled: bool | None,
+) -> tuple[dict[str, Any], MCPConfig]:
+    raw, cfg, _existing = _prepare_save_with_base(
+        server_id,
+        url=url,
+        transport=transport,
+        name=name,
+        token=token,
+        headers=headers,
+        enabled=enabled,
+    )
     return raw, cfg
 
 
-def _apply_save(server_id: str, raw: dict[str, Any]) -> MCPConfig:
-    """在执行确认时重读磁盘，避免覆盖期间新增的其它 server。"""
+def _apply_save(
+    server_id: str,
+    raw: dict[str, Any],
+    *,
+    expected_exists: bool | None = None,
+    expected_rev: str | None = None,
+) -> MCPConfig:
+    """在执行确认时重读磁盘，合并其它 server 并拒绝覆盖已变化的同一目标。"""
+    if expected_exists is None:
+        expected_exists = getattr(raw, "base_exists", None)
+        expected_rev = getattr(raw, "base_rev", None)
     current = _load_current()
+    current_existing = current.by_id(server_id)
+    if expected_exists is not None:
+        exists_now = current_existing is not None
+        if exists_now != expected_exists or (
+            expected_exists
+            and (
+                expected_rev is None
+                or current_existing is None
+                or current_existing.revision() != expected_rev
+            )
+        ):
+            raise MCPConfigChangedError("MCP 配置在确认期间已被修改，请重新发起保存。")
     servers = _raw_servers(current)
     index = _find_index(servers, server_id)
     if index is None:
@@ -226,6 +300,8 @@ def register_admin_skills(manager: MCPManager) -> None:
             try:
                 new_cfg = _apply_save(server_id, raw)
                 await manager.reload(new_cfg.servers)
+            except MCPConfigChangedError as exc:
+                return str(exc)
             except Exception as exc:
                 logger.exception("MCP config save failed")
                 return f"MCP 配置保存失败（{type(exc).__name__}）"

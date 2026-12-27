@@ -126,6 +126,18 @@ def _record(kind: str, **kw) -> None:
     record(kind, **kw)
 
 
+def _record_failure(
+    action: str, error: object, *, job_id: str = "", owner: str = ""
+) -> None:
+    _record(
+        "cron_failed",
+        by=owner or "qq",
+        action=action,
+        job_id=job_id,
+        reason=str(error)[:200],
+    )
+
+
 def _fmt_list(manager, jobs_path=None) -> str:
     from agentcore.scheduler import jobs as jobs_mod
 
@@ -196,6 +208,21 @@ def _apply_add(job_payload: Any, jobs_path=None, owner: str = "") -> tuple[bool,
                 )
             new = dict(job_payload)
             new["enabled"] = False  # 新任务先停用：/cron run 试跑后再 on
+            delete_after_run = env_flag(
+                "cron.add.deleteAfterRun", new.get("delete_after_run", False), False
+            )
+            once_at_ms = int(new.get("once_at_ms") or 0)
+            # M16：一次性声明透传并校验绝对时刻与 cron 一致，不能静默降级成周期任务。
+            if delete_after_run:
+                if once_at_ms <= 0 or once_at_ms > jobs_mod._MAX_TIMESTAMP_MS:
+                    return (
+                        False,
+                        "deleteAfterRun=true 时 onceAtMs 必须为有效的毫秒时间戳",
+                    )
+                if not jobs_mod._cron_fires_at(
+                    str(new.get("cron") or ""), new.get("tz") or None, once_at_ms
+                ):
+                    return False, "onceAtMs 与 cron 表达式/时区不一致"
             raw_payload = {
                 "id": new["id"],
                 "name": new["name"],
@@ -219,6 +246,8 @@ def _apply_add(job_payload: Any, jobs_path=None, owner: str = "") -> tuple[bool,
                         else {"to": new["to"]}
                     ),
                 },
+                "deleteAfterRun": delete_after_run,
+                **({"onceAtMs": once_at_ms} if once_at_ms else {}),
             }
             parsed, errors = jobs_mod.parse_jobs({"jobs": [raw_payload]})
             if errors or not parsed:
@@ -226,6 +255,7 @@ def _apply_add(job_payload: Any, jobs_path=None, owner: str = "") -> tuple[bool,
             jobs.append(parsed[0])
             jobs_mod.save(jobs, jobs_path)
     except jobs_mod.JobsError as e:
+        _record_failure("add", e, job_id=str(new.get("id") or ""), owner=owner)
         return False, f"任务配置读写失败：{e}"
     _record("cron_updated", by=owner or "qq", action="add", job_id=new["id"])
     return True, (
@@ -301,6 +331,12 @@ def run_cron_action(action: str, rest: str, jobs_path=None, owner: str = "") -> 
                     expected_before=payload.get("expected_before"),
                 )
             except jobs_mod.JobsError as e:
+                _record_failure(
+                    "update",
+                    e,
+                    job_id=payload.get("job_id", ""),
+                    owner=payload.get("owner", ""),
+                )
                 return f"修改失败：{e}"
             _record(
                 "cron_updated",
@@ -328,6 +364,7 @@ def run_cron_action(action: str, rest: str, jobs_path=None, owner: str = "") -> 
         try:
             preview = preview_update(jid, changes, actor=owner, jobs_path=jobs_path)
         except jobs_mod.JobsError as e:
+            _record_failure("update", e, job_id=jid, owner=owner)
             return f"修改预览失败：{e}"
         token = _confirm_token()
         now = time.time()
@@ -360,7 +397,9 @@ def run_cron_action(action: str, rest: str, jobs_path=None, owner: str = "") -> 
                 if len(kept) == len(jobs):
                     return f"没有 id 为 {jid} 的任务。"
                 jobs_mod.save(kept, jobs_path)
+                jobs_mod.remove_state(jid, jobs_path)
         except jobs_mod.JobsError as e:
+            _record_failure("del", e, job_id=jid, owner=owner)
             return f"任务配置读写失败：{e}"
         _record("cron_updated", by=owner or "qq", action="del", job_id=jid)
         return f"已删除：{jid}"
@@ -371,6 +410,7 @@ def run_cron_action(action: str, rest: str, jobs_path=None, owner: str = "") -> 
         try:
             jobs_mod.set_enabled(jid, action == "on", jobs_path)
         except jobs_mod.JobsError as e:
+            _record_failure(action, e, job_id=jid, owner=owner)
             return f"任务配置读写失败：{e}"
         _record("cron_updated", by=owner or "qq", action=action, job_id=jid)
         return f"已{'启用' if action == 'on' else '停用'}：{jid}"
@@ -379,27 +419,60 @@ def run_cron_action(action: str, rest: str, jobs_path=None, owner: str = "") -> 
         try:
             # 线1-L1（REVIEW-6867995..e079b8d）：六个读写动作里这里曾是唯一
             # 漏透传 jobs_path 的——测试/多实例部署下会去读默认路径
-            jobs, _ = jobs_mod.load(jobs_path)
-        except jobs_mod.JobsError as e:
-            return f"读取失败：{e}"
-        hit = next((j for j in jobs if j.id == jid), None)
-        if hit is None:
-            return f"没有 id 为 {jid} 的任务。"
-        if hit.last_status == "partial":
-            return (
-                "该任务上次仅部分目标投递成功，不能整轮重跑（会重复给已成功目标发内容）；"
-                "请检查 lastRun 后重新配置或新建任务。"
-            )
-        runner = _RUNNER_REF[0]
-        if runner is None:
-            return "试跑器未接线（bot 尚未完成启动）。"
-        # 后台试跑（run_job 可能要几十秒），立即回执；结果投递到配置的目标，
-        # 状态看 /cron 列表。L3：保存 task 引用（与 web 试跑共用引用集合）。
-        import asyncio
+            with jobs_mod.write_lock(jobs_path):
+                jobs, _ = jobs_mod.load(jobs_path)
+                hit = next((j for j in jobs if j.id == jid), None)
+                if hit is None:
+                    return f"没有 id 为 {jid} 的任务。"
+                if hit.last_status == "partial":
+                    return (
+                        "该任务上次仅部分目标投递成功，不能整轮重跑（会重复给已成功目标发内容）；"
+                        "请检查 lastRun 后重新配置或新建任务。"
+                    )
+                if hit.last_status == "uncertain":
+                    return (
+                        "该任务上次投递结果不确定，不能整轮重跑（可能重复投递）；"
+                        "请检查 lastRun 后重新配置或新建任务。"
+                    )
+                runner = _RUNNER_REF[0]
+                if runner is None:
+                    return "试跑器未接线（bot 尚未完成启动）。"
+                if hit.last_status == "running" or (
+                    hasattr(runner, "is_running") and runner.is_running(hit.id)
+                ):
+                    return "该任务正在运行，不能重复试跑；请等待当前轮次结束。"
+                claim_token = secrets.token_hex(16)
+                claimed = bool(
+                    hasattr(runner, "try_claim")
+                    and runner.try_claim(hit.id, claim_token)
+                )
+                if hasattr(runner, "try_claim") and not claimed:
+                    return "该任务正在运行，不能重复试跑；请等待当前轮次结束。"
+                # 后台试跑（run_job 可能要几十秒），立即回执；结果投递到配置的目标，
+                # 状态看 /cron 列表。L3：保存 task 引用（与 web 试跑共用引用集合）。
+                import asyncio
 
-        task = asyncio.get_running_loop().create_task(runner.run_job(hit))
-        _BG_TASKS.add(task)
-        task.add_done_callback(_BG_TASKS.discard)
+                try:
+                    task = asyncio.get_running_loop().create_task(
+                        runner.run_job(hit, run_id=claim_token)
+                        if claimed
+                        else runner.run_job(hit)
+                    )
+                except Exception:
+                    if claimed:
+                        runner.release_claim(hit.id, claim_token)
+                    raise
+                _BG_TASKS.add(task)
+
+                def _done(done) -> None:
+                    _BG_TASKS.discard(done)
+                    if claimed:
+                        runner.release_claim(hit.id, claim_token)
+
+                task.add_done_callback(_done)
+        except jobs_mod.JobsError as e:
+            _record_failure("run", e, job_id=jid, owner=owner)
+            return f"读取失败：{e}"
         hints = []
         if hit.delete_after_run:
             hints.append("一次性任务，成功投递后停用（不删除）")

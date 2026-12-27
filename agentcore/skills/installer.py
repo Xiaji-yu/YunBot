@@ -48,7 +48,9 @@ class SkillInstaller:
         )
         tmp = Path(tmp_name)
         try:
-            os.fchmod(fd, 0o600)
+            fchmod = getattr(os, "fchmod", None)
+            if fchmod is not None:
+                fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(manifest.to_yaml())
                 handle.flush()

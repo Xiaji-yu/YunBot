@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import math
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from agentcore.scheduler.events import DEFAULT_EVENT_WORDS
@@ -141,9 +143,12 @@ def _minutes(hhmm: str) -> int:
 
 
 def _clamp_int(value, default: int, *, minimum: int, maximum: int, name: str) -> int:
+    if isinstance(value, float) and not math.isfinite(value):
+        logger.warning("nudge: %s=%r 不是有限数字，回退 %s", name, value, default)
+        return default
     try:
         out = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         if value not in (None, ""):
             logger.warning("nudge: %s=%r 不是整数，回退 %s", name, value, default)
         return default
@@ -272,6 +277,14 @@ class NudgeConfig:
         return _minutes(self.quiet_start), _minutes(self.quiet_end)
 
 
+def config_revision(cfg: NudgeConfig) -> str:
+    """有效配置的稳定指纹，用于 Web 两段确认的乐观并发校验。"""
+    text = json.dumps(
+        asdict(cfg), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
 _KNOWN_KEYS = set(NudgeConfig().__dataclass_fields__)
 
 
@@ -293,9 +306,12 @@ def _coerce_list(raw, name: str, *, limit: int = 20, max_len: int = 40) -> list[
 def _coerce_float(raw, default: float, *, low: float, high: float, name: str) -> float:
     try:
         value = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         if raw not in (None, ""):
             logger.warning("nudge: %s=%r 不是数字，回退 %s", name, raw, default)
+        return default
+    if not math.isfinite(value):
+        logger.warning("nudge: %s=%r 不是有限数字，回退 %s", name, raw, default)
         return default
     if not (low <= value <= high):
         logger.warning("nudge: %s=%s 超出 [%s,%s]，已钳制", name, value, low, high)
@@ -379,9 +395,11 @@ def _coerce_scalars(cfg: NudgeConfig, raw: dict) -> None:
 
 def _coerce_lists(cfg: NudgeConfig, raw: dict) -> None:
     for name, limit, max_len, keep_default_on_empty in _LIST_SPECS:
+        # L09：缺省/None 保留默认；显式 [] 必须尊重为空（可清空 round-trip）。
+        if keep_default_on_empty and (name not in raw or raw.get(name) is None):
+            setattr(cfg, name, list(getattr(cfg, name)))
+            continue
         value = _coerce_list(raw.get(name), name, limit=limit, max_len=max_len)
-        if keep_default_on_empty and not value:
-            value = list(getattr(cfg, name))
         setattr(cfg, name, value)
 
 
@@ -423,10 +441,13 @@ def _coerce_targets(raw: dict) -> list[str]:
             # v1 只做私聊：群主动发言是另一套 ACL 与体验问题，先不做
             logger.warning("nudge: 暂不支持群目标 %r，已跳过", target)
             continue
-        if target in seen:
+        # M27：按解析后的规范身份去重（前导零与无前导零视为同一 QQ），
+        # 存储/建行也使用规范身份，避免同一 QQ 建出两条调度行。
+        canonical = f"{kind}:{_ident}"
+        if canonical in seen:
             continue
-        seen.add(target)
-        targets.append(target)
+        seen.add(canonical)
+        targets.append(canonical)
     return targets
 
 
@@ -497,6 +518,12 @@ def load_nudge_config(
                 logger.warning("nudge: %s 顶层不是对象，已忽略", cfg_path)
 
     cfg = _coerce(raw)
+    return apply_env_overrides(cfg, env)
+
+
+def apply_env_overrides(cfg: NudgeConfig, env=None) -> NudgeConfig:
+    """把 AGENT_NUDGE_ENABLED / AGENT_NUDGE_TICK 叠加到配置（effective 视图）。"""
+    env = os.environ if env is None else env
     tick = _env_str(env, "AGENT_NUDGE_TICK")
     if tick:
         # 运维旋钮：检查间隔与 enabled 一样走 env（其余参数在配置文件里）
