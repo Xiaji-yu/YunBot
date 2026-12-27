@@ -57,6 +57,40 @@ def _isolate_totp(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_web_password(monkeypatch, tmp_path_factory):
+    """Web 访问密码状态与哈希迭代关进独立 tmp 目录，并预置既有用例默认凭据 ``t0ken``。
+
+    否则所有 Web 回归都会被首次登录强制改密拦住，且测试可能写脏仓库
+    ``data/state/web-password.json``。独立目录避免污染使用 ``tmp_path`` 的
+    备份回归。强制改密用例自行删除该文件进入初始态。
+    """
+    import base64
+    import hashlib
+    import json
+
+    from plugins.qq_agent_adapter import web_password
+
+    path = tmp_path_factory.mktemp("web-password") / "web-password.json"
+    monkeypatch.setattr(web_password, "PASSWORD_FILE", path)
+    monkeypatch.setattr(web_password, "PBKDF2_ITERATIONS", 1000)
+    salt = b"test-salt-16byte"
+    digest = hashlib.pbkdf2_hmac("sha256", b"t0ken", salt, 1000, dklen=32)
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "algorithm": "pbkdf2_sha256",
+                "iterations": 1000,
+                "salt": base64.b64encode(salt).decode("ascii"),
+                "hash": base64.b64encode(digest).decode("ascii"),
+                "updated_at": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+@pytest.fixture(autouse=True)
 def _isolate_docs(monkeypatch, tmp_path):
     """把文档临时区与按次配额关进 tmp。
 

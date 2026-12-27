@@ -9,7 +9,7 @@
 .backdrop {
   position: absolute;
   inset: 0;
-  background: rgb(24 32 29 / 0.38);
+  background: var(--backdrop);
   cursor: pointer;
   animation: backdrop-in 0.18s var(--ease);
 }
@@ -117,4 +117,17 @@
       calc(20px + env(safe-area-inset-bottom))
       max(16px, env(safe-area-inset-left));
   }
+}
+
+:global(html[data-theme="classic"]) .panel {
+  border-color: var(--line-soft);
+  box-shadow: 0 24px 64px -34px rgb(20 42 38 / 0.5);
+}
+
+:global(html[data-theme="classic"]) .close {
+  border-radius: 50%;
+}
+
+:global(html[data-theme="classic"]) .backdrop {
+  backdrop-filter: blur(3px);
 }

@@ -10,6 +10,7 @@ import {
 import { QueryClientProvider } from "@tanstack/react-query";
 import { ToastProvider } from "../components/Toast";
 import { AuthProvider, useAuth } from "../features/auth/AuthProvider";
+import { ChangePasswordPage } from "../features/auth/ChangePasswordPage";
 import { LoginPage } from "../features/auth/LoginPage";
 import { ModelsPage } from "../features/models/ModelsPage";
 import { OverviewPage } from "../features/overview/OverviewPage";
@@ -35,16 +36,27 @@ import { PlaceholderPage } from "./PlaceholderPage";
 import { queryClient } from "./queryClient";
 
 function RequireAuth() {
-  const { session } = useAuth();
+  const { session, mustChangePassword } = useAuth();
   const location = useLocation();
-  if (session) return <Outlet />;
-  return (
-    <Navigate
-      to="/login"
-      replace
-      state={{ from: `${location.pathname}${location.search}` }}
-    />
-  );
+  if (!session) {
+    return (
+      <Navigate
+        to="/login"
+        replace
+        state={{ from: `${location.pathname}${location.search}` }}
+      />
+    );
+  }
+  if (mustChangePassword && location.pathname !== "/change-password") {
+    return (
+      <Navigate
+        to="/change-password"
+        replace
+        state={{ from: `${location.pathname}${location.search}` }}
+      />
+    );
+  }
+  return <Outlet />;
 }
 
 function pageFor(path: string) {
@@ -84,6 +96,7 @@ export const appRoutes: RouteObject[] = [
     element: <RequireAuth />,
     children: [
       { index: true, element: <Navigate to="/overview" replace /> },
+      { path: "change-password", element: <ChangePasswordPage /> },
       {
         element: <AppShell />,
         children: [

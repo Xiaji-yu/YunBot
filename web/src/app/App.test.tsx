@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { StrictMode } from "react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { appRoutes } from "./App";
@@ -8,11 +9,29 @@ import { ToastProvider } from "../components/Toast";
 import { SESSION_KEY } from "../lib/session";
 
 vi.mock("../features/overview/OverviewPage", () => ({
-  OverviewPage: () => <h1>运行总览</h1>,
+  OverviewPage: () => (
+    <div>
+      <header>
+        <h1>运行总览</h1>
+      </header>
+      <section>
+        <p>总览面板</p>
+      </section>
+    </div>
+  ),
 }));
 
 vi.mock("../features/logs/LogsPage", () => ({
-  LogsPage: () => <h1>日志</h1>,
+  LogsPage: () => (
+    <div>
+      <header>
+        <h1>日志</h1>
+      </header>
+      <section>
+        <p>日志面板</p>
+      </section>
+    </div>
+  ),
 }));
 
 vi.mock("../features/memory/MemoryPage", () => ({
@@ -20,7 +39,16 @@ vi.mock("../features/memory/MemoryPage", () => ({
 }));
 
 vi.mock("../features/settings/SettingsPage", () => ({
-  SettingsPage: () => <h1>全部设置</h1>,
+  SettingsPage: () => (
+    <div>
+      <header>
+        <h1>全部设置</h1>
+      </header>
+      <section>
+        <p>设置面板</p>
+      </section>
+    </div>
+  ),
 }));
 
 const settingsQuery = vi.hoisted(() => vi.fn());
@@ -46,20 +74,23 @@ beforeEach(() => {
   });
 });
 
-function renderApp(path = "/") {
+function renderApp(path = "/", options: { strict?: boolean } = {}) {
   sessionStorage.setItem(SESSION_KEY, "session-value");
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const router = createMemoryRouter(appRoutes, { initialEntries: [path] });
-  render(
+  const tree = (
     <QueryClientProvider client={client}>
       <ToastProvider>
         <AuthProvider>
           <RouterProvider router={router} />
         </AuthProvider>
       </ToastProvider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
-  return { router };
+  const result = render(
+    options.strict ? <StrictMode>{tree}</StrictMode> : tree,
+  );
+  return { router, container: result.container };
 }
 
 describe("beta navigation", () => {
@@ -98,6 +129,86 @@ describe("beta navigation", () => {
     expect(document.title).toBe("日志 · YunBot 控制台");
     expect(screen.getByRole("heading", { name: "日志" })).toBeInTheDocument();
     expect(document.getElementById("main-content")).toHaveFocus();
+  });
+
+  it("staggers route content blocks and only re-triggers on pathname changes", async () => {
+    const { router, container } = renderApp("/overview");
+    const main = container.querySelector("#main-content");
+    expect(main).not.toBeNull();
+    const initialItems = Array.from(
+      main!.querySelectorAll<HTMLElement>(".page-reveal-item"),
+    );
+    expect(initialItems.map((item) => item.tagName)).toEqual(["HEADER", "SECTION"]);
+    expect(
+      initialItems.map((item) =>
+        item.style.getPropertyValue("--page-reveal-index"),
+      ),
+    ).toEqual(["0", "1"]);
+    expect(screen.getByRole("heading", { name: "运行总览" })).toBeVisible();
+
+    // 仅查询参数变化不改变 pathname，不应重新触发进入动画。
+    const overviewSection = initialItems[1];
+    overviewSection.classList.remove("page-reveal-item");
+    await act(async () => {
+      await router.navigate("/overview?refresh=1");
+    });
+    expect(overviewSection).not.toHaveClass("page-reveal-item");
+
+    // 切换 pathname 后旧内容卸载，新页面重新按 DOM 顺序分配延迟。
+    await act(async () => {
+      await router.navigate("/system/logs");
+    });
+    expect(screen.getByRole("heading", { name: "日志" })).toBeVisible();
+    const nextItems = Array.from(
+      container.querySelectorAll<HTMLElement>("#main-content .page-reveal-item"),
+    );
+    expect(nextItems.map((item) => item.tagName)).toEqual(["HEADER", "SECTION"]);
+    expect(
+      nextItems.map((item) =>
+        item.style.getPropertyValue("--page-reveal-index"),
+      ),
+    ).toEqual(["0", "1"]);
+    expect(overviewSection).not.toBeInTheDocument();
+  });
+
+  it("replays page reveal when switching settings clusters but not for search-only changes", async () => {
+    const { router, container } = renderApp("/settings?cluster=messaging");
+    const initialItems = Array.from(
+      container.querySelectorAll<HTMLElement>("#main-content .page-reveal-item"),
+    );
+    expect(initialItems.map((item) => item.tagName)).toEqual(["HEADER", "SECTION"]);
+    initialItems.forEach((item) => item.classList.remove("page-reveal-item"));
+
+    await act(async () => {
+      await router.navigate("/settings?cluster=vision");
+    });
+    const clusterItems = Array.from(
+      container.querySelectorAll<HTMLElement>("#main-content .page-reveal-item"),
+    );
+    expect(clusterItems.map((item) => item.tagName)).toEqual(["HEADER", "SECTION"]);
+    expect(
+      clusterItems.map((item) => item.style.getPropertyValue("--page-reveal-delay")),
+    ).toEqual(["0ms", "50ms"]);
+    clusterItems.forEach((item) => item.classList.remove("page-reveal-item"));
+
+    await act(async () => {
+      await router.navigate("/settings?cluster=vision&q=token");
+    });
+    expect(
+      container.querySelectorAll<HTMLElement>("#main-content .page-reveal-item"),
+    ).toHaveLength(0);
+  });
+
+  it("keeps staggered reveal state after StrictMode effect double-invoke", () => {
+    const { container } = renderApp("/system/logs", { strict: true });
+    const items = Array.from(
+      container.querySelectorAll<HTMLElement>("#main-content .page-reveal-item"),
+    );
+    expect(items.map((item) => item.tagName)).toEqual(["HEADER", "SECTION"]);
+    expect(
+      items.map((item) => item.style.getPropertyValue("--page-reveal-delay")),
+    ).toEqual(["0ms", "50ms"]);
+    expect(screen.getByRole("heading", { name: "日志" })).toBeVisible();
   });
 
   it("promotes setting groups to top-level collapsible menus", () => {
@@ -185,6 +296,21 @@ describe("beta navigation", () => {
     expect(within(dialog).getByRole("link", { name: "返回旧版" })).toHaveAttribute(
       "href",
       "/agent-web/",
+    );
+  });
+
+  it("lets the mobile drawer switch to the archived classic theme", () => {
+    renderApp("/overview");
+    fireEvent.click(screen.getByLabelText("打开导航"));
+    const dialog = screen.getByRole("dialog", { name: "导航" });
+    const group = within(dialog).getByRole("group", { name: "界面主题" });
+
+    fireEvent.click(within(group).getByRole("button", { name: "经典墨绿" }));
+
+    expect(document.documentElement.dataset.theme).toBe("classic");
+    expect(within(group).getByRole("button", { name: "经典墨绿" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
     );
   });
 

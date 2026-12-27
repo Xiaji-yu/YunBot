@@ -1,7 +1,8 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { Button } from "../components/Button";
 import { Drawer } from "../components/Drawer";
+import { ThemeToggle } from "../components/ThemeToggle";
 import { Tooltip } from "../components/Tooltip";
 import { useToast } from "../components/Toast";
 import { useAuth } from "../features/auth/AuthProvider";
@@ -16,6 +17,7 @@ import {
 import styles from "./AppShell.module.css";
 import { NavIcon } from "./NavIcon";
 import { NavigationGuard } from "../lib/navigationGuard";
+import { bindPageReveal, resetPageReveal } from "../lib/pageReveal";
 
 function ConfigSettingsNav({ onNavigate }: { onNavigate?: () => void }) {
   const location = useLocation();
@@ -147,7 +149,7 @@ function NavGroups({ onNavigate }: { onNavigate?: () => void }) {
                 `${styles.navItem} ${isActive ? styles.active : ""}`
               }
             >
-              <NavIcon code={item.code} />
+              <span className={styles.code} aria-hidden="true">{item.code}</span>
               <span>{item.label}</span>
             </NavLink>
           ))}
@@ -207,6 +209,13 @@ export function AppShell() {
   const [loggingOut, setLoggingOut] = useState(false);
   const meta = PAGE_META.get(location.pathname);
   const mounted = useRef(false);
+  const routeViewRef = useRef<HTMLDivElement>(null);
+  // 功能簇切换只改变 /settings 的查询参数；把它纳入进入动效的重放键，
+  // 其余查询参数（如搜索词、刷新参数）变化仍不重复播放。
+  const revealKey =
+    location.pathname === "/settings"
+      ? `${location.pathname}?cluster=${new URLSearchParams(location.search).get("cluster") ?? ""}`
+      : location.pathname;
 
   useEffect(() => {
     document.title = meta
@@ -219,6 +228,16 @@ export function AppShell() {
     const main = document.getElementById("main-content");
     main?.focus({ preventScroll: true });
   }, [location.pathname, meta]);
+
+  useLayoutEffect(() => {
+    const view = routeViewRef.current;
+    if (!view) return;
+    const stopReveal = bindPageReveal(view);
+    return () => {
+      stopReveal();
+      resetPageReveal(view);
+    };
+  }, [revealKey]);
 
   async function onLogout() {
     if (loggingOut) return;
@@ -249,6 +268,7 @@ export function AppShell() {
           <span className={styles.statusDot} aria-hidden="true" />
           <div>
             <strong>安全会话已建立</strong>
+            <span>沿用旧版 API 鉴权契约</span>
           </div>
         </div>
       </aside>
@@ -264,10 +284,16 @@ export function AppShell() {
             >
               <NavIcon code="menu" />
             </button>
-            <span className={styles.breadcrumb}>YunBot /</span>
-            <strong>{meta?.title ?? "控制台"}</strong>
+            <div className={styles.topbarCopy}>
+              <span className={`${styles.breadcrumb} mono`}>YunBot /</span>
+              <span className={styles.topbarMeta}>{meta?.code ?? "00"} / BETA</span>
+              <strong>{meta?.title ?? "控制台"}</strong>
+            </div>
           </div>
           <div className={styles.topbarActions}>
+            <div className={styles.themeSlot}>
+              <ThemeToggle />
+            </div>
             <Tooltip
               label="新版 beta 与旧版并行，不自动替换旧入口。"
               placement="bottom"
@@ -276,6 +302,13 @@ export function AppShell() {
                 新版 beta
               </button>
             </Tooltip>
+            <Link
+              className={styles.passwordLink}
+              to="/change-password"
+              state={{ from: `${location.pathname}${location.search}` }}
+            >
+              修改密码
+            </Link>
             <a className={styles.oldLink} href="/agent-web/">返回旧版</a>
             <Button variant="ghost" onClick={onLogout} disabled={loggingOut}>
               {loggingOut ? "退出中…" : "退出登录"}
@@ -284,7 +317,22 @@ export function AppShell() {
         </header>
 
         <main id="main-content" className={styles.main} tabIndex={-1}>
-          <div key={location.pathname} className={styles.routeView}>
+          <div className={styles.cadFrame} data-cad="true" aria-hidden="true">
+            <span className={styles.cadRulerTop} />
+            <span className={styles.cadRulerRight} />
+            <span className={styles.cadRulerBottom} />
+            <span className={styles.cadRulerLeft} />
+            <span className={styles.cadLabelX}>
+              DWG {meta?.code ?? "00"} · SCALE 1:1 · GRID 32
+            </span>
+            <span className={styles.cadLabelY}>Y / REV A</span>
+            <span className={styles.cadOrigin} />
+          </div>
+          <div
+            key={location.pathname}
+            ref={routeViewRef}
+            className={styles.routeView}
+          >
             <Outlet />
           </div>
         </main>
@@ -304,6 +352,17 @@ export function AppShell() {
         onClose={() => setDrawerOpen(false)}
       >
         <NavGroups onNavigate={() => setDrawerOpen(false)} />
+        <Link
+          className={styles.drawerLink}
+          to="/change-password"
+          state={{ from: `${location.pathname}${location.search}` }}
+          onClick={() => setDrawerOpen(false)}
+        >
+          修改密码
+        </Link>
+        <div className={styles.drawerTheme}>
+          <ThemeToggle />
+        </div>
         <div className={styles.drawerFooter}>
           <a href="/agent-web/" aria-label="返回旧版">← 返回旧版</a>
           <Button variant="ghost" onClick={onLogout} disabled={loggingOut}>

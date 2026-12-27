@@ -16,6 +16,11 @@ export function PageHeader({
     <header className={styles.header}>
       <div className={styles.copy}>
         <span className="visually-hidden">BETA / {code}</span>
+        <div className={styles.draftRef} data-cad="true" aria-hidden="true">
+          <span>DWG {code}</span>
+          <span>SCALE 1:1</span>
+          <span>REV A</span>
+        </div>
         <h1>{title}</h1>
         <p>{description}</p>
       </div>

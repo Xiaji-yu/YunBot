@@ -1,8 +1,14 @@
-import type { LoginResponse, LogoutResponse } from "./types";
+import type {
+  ChangePasswordResponse,
+  LoginResponse,
+  LogoutResponse,
+} from "./types";
 import {
   clearSession,
+  notifyPasswordChangeRequired,
   notifyUnauthorized,
   readSession,
+  writeMustChangePassword,
   writeSession,
 } from "../session";
 
@@ -260,6 +266,13 @@ async function request<T>(
         ? extractErrorDetail(source)
         : "";
     const fields = structuredFields(payload);
+    if (
+      response.status === 403 &&
+      (detail === "password_change_required" ||
+        fields.reason === "password_change_required")
+    ) {
+      notifyPasswordChangeRequired();
+    }
     throw new ApiError(response.status, detail, {
       ...fields,
       code: detail || fields.reason || fields.serverMessage,
@@ -296,6 +309,32 @@ export const api = {
         throw new ApiError(502, "登录响应缺少有效的会话凭证。");
       }
       writeSession(result.session);
+      writeMustChangePassword(result.must_change_password === true);
+      return result;
+    });
+  },
+  changePassword(
+    currentPassword: string,
+    newPassword: string,
+    signal?: AbortSignal,
+  ) {
+    return request<ChangePasswordResponse>("/account/password", {
+      method: "POST",
+      body: {
+        current_password: currentPassword,
+        new_password: newPassword,
+      },
+      signal,
+    }).then((result) => {
+      if (
+        !isRecord(result) ||
+        typeof result.session !== "string" ||
+        result.session.trim().length === 0
+      ) {
+        throw new ApiError(502, "改密响应缺少有效的会话凭证。");
+      }
+      writeSession(result.session);
+      writeMustChangePassword(false);
       return result;
     });
   },
@@ -339,7 +378,7 @@ export function loginErrorMessage(error: unknown): string {
   if (error.status === 429) return "尝试次数过多，已锁定 15 分钟，稍后再试。";
   switch (error.detail) {
     case "invalid token":
-      return "token 不正确。";
+      return "访问密码不正确。";
     case "totp_required":
       return "需要 2FA 验证码：私聊 bot 发「/2fa」获取 6 位滚动码。";
     case "totp_invalid":
@@ -348,5 +387,37 @@ export function loginErrorMessage(error: unknown): string {
       return error.detail
         ? `登录失败：${error.detail}`
         : `登录失败（HTTP ${error.status}）。`;
+  }
+}
+
+export function passwordErrorMessage(error: unknown): string {
+  if (!(error instanceof ApiError)) {
+    return "修改密码失败，请稍后重试。";
+  }
+  if (error.status === 429) return "尝试次数过多，请稍后再试。";
+  if (error.status === 403) {
+    if (error.detail === "password_change_required") {
+      return "请先修改初始密码后再继续。";
+    }
+    return "来源 IP 不在允许列表内。";
+  }
+  if (error.status === 401) return "会话已失效，请重新登录。";
+  switch (error.detail) {
+    case "current_password_invalid":
+      return "当前密码不正确。";
+    case "password_too_short":
+      return "新密码至少需要 12 个字符。";
+    case "password_too_long":
+      return "新密码不能超过 128 个字符。";
+    case "password_invalid_chars":
+      return "新密码只能包含 ASCII 可见字符，不能含空白或控制字符。";
+    case "password_unchanged":
+      return "新密码不能与当前密码相同。";
+    case "password_write_failed":
+      return "密码保存失败，请检查服务端 data/state 目录是否可写。";
+    case "current_password_required":
+      return "请输入当前密码。";
+    default:
+      return error.detail ? `修改密码失败：${error.detail}` : "修改密码失败，请稍后重试。";
   }
 }

@@ -107,6 +107,24 @@ button:disabled {
   border: 0;
 }
 
+/* 页面进入过渡：由 pageReveal 按 DOM 顺序写入延迟变量，结束后回落到普通文档流。 */
+.page-reveal-item {
+  animation: page-reveal-rise 340ms var(--ease) var(--page-reveal-delay, 0ms)
+    backwards;
+}
+
+@keyframes page-reveal-rise {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 16px, 0);
+  }
+
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
 @media (max-width: 600px), (hover: none) and (pointer: coarse) {
   :is(input, select, textarea):not([type="checkbox"]):not([type="radio"]) {
     font-size: 16px;
@@ -116,10 +134,18 @@ button:disabled {
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
- ::after {
+  *::after {
     scroll-behavior: auto !important;
     animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+  }
+
+  .page-reveal-item {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
   }
 }

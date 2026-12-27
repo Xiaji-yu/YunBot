@@ -31,6 +31,8 @@
   `http`/`https` 且带 netloc；结构路径必须绝对、无 NUL、最近的已存在祖先可创建；CIDR 列表必须
   可解析；ACL 类 CSV 必须 ASCII 数字；`SUPERUSERS` 拒 `*` 与空值且至少 1 个；
   `AGENT_PERMISSION_LEVEL` 仅 `low/medium/high`；`AGENT_WEB_TOKEN` 至少 16 位。
+  该键只作首次登录初始密码；网页设置里的「修改密码」优先使用，新密码摘要位于
+  `data/state/web-password.json`（0600，gitignore），不会随 `/update` 覆盖或回滚清理。
 - **上下文校验**（`web._context_guard`，写入第一段与第二段各跑一次）：
   `AGENT_WEB_ALLOW_CIDRS` 的新值必须包含**当前请求的 IP**，否则 400
   `guard_current_ip_required`；`DATABASE_URL` 先 `asyncpg.connect(timeout=3)` 测通才放行，
@@ -41,7 +43,7 @@
 | 症状 | 原因 | 恢复 |
 |---|---|---|
 | 页面直接 403 / 登录口都进不去 | `AGENT_WEB_ALLOW_CIDRS` 改成了不含自己的网段（写入当时会被护栏拒，但 `.env` 被 SSH 或脚本改过就会生效） | SSH 改回 `AGENT_WEB_ALLOW_CIDRS` 并重启 |
-| 登录提示 token 无效 | `AGENT_WEB_TOKEN` 改错或忘了新值 | SSH 读 `.env` 里的 `AGENT_WEB_TOKEN`（至少 16 位），用新值重登 |
+| 登录提示密码无效 | 初始 `AGENT_WEB_TOKEN` 或已改密码都不可用 | 若 `data/state/web-password.json` 存在，请用改后的密码；SSH 删除该文件可恢复用 `.env` 的 `AGENT_WEB_TOKEN` 首次登录并强制改密 |
 | 写面整体消失（只剩只读） | `AGENT_WEB_WRITE` 被置 0 / `false` | SSH 改回 `1` 并重启 |
 | bot 起不来 / 记忆库连不上 | `DATABASE_URL` 写错（写时有连通性护栏，但重启前被外部改动即失守） | SSH 改回原 DSN 并重启 |
 

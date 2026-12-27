@@ -2,7 +2,140 @@
 
 _CORE = r"""
 const KEY = "agent_web_token";
+const THEME_KEY = "yunbot_ui_theme";
 function tok() { return sessionStorage.getItem(KEY) || ""; }
+/* 主题切换：与新版 /agent-beta 共用 localStorage 键，storage 事件跨标签同步 */
+function applyTheme(theme, persist) {
+  const next = theme === "classic" ? "classic" : "blueprint";
+  document.documentElement.dataset.theme = next;
+  if (persist) {
+    try { localStorage.setItem(THEME_KEY, next); } catch (e) {}
+  }
+  syncThemeButtons();
+}
+function syncThemeButtons() {
+  const current = document.documentElement.dataset.theme === "classic" ? "classic" : "blueprint";
+  document.querySelectorAll("[data-theme-set]").forEach(function (btn) {
+    btn.setAttribute("aria-pressed", btn.getAttribute("data-theme-set") === current ? "true" : "false");
+  });
+}
+function setTheme(theme) {
+  if (theme !== "classic" && theme !== "blueprint") return;
+  applyTheme(theme, true);
+}
+window.addEventListener("storage", function (ev) {
+  if (ev.key === THEME_KEY) applyTheme(ev.newValue, false);
+});
+(function initThemeControls() {
+  let stored = null;
+  try { stored = localStorage.getItem(THEME_KEY); } catch (e) {}
+  applyTheme(stored === "classic" ? "classic" : "blueprint", false);
+})();
+
+/* 修改密码 / 首次登录强制改密 */
+let pwdForced = false;
+let pwdBusy = false;
+const PWD_ERRORS = {
+  "current_password_invalid": "当前密码不正确。",
+  "password_too_short": "新密码至少需要 12 个字符。",
+  "password_too_long": "新密码不能超过 128 个字符。",
+  "password_invalid_chars": "新密码只能包含 ASCII 可见字符，不能含空白或控制字符。",
+  "password_unchanged": "新密码不能与当前密码相同。",
+  "password_write_failed": "密码保存失败，请检查服务端 data/state 目录是否可写。",
+  "current_password_required": "请输入当前密码。",
+};
+function pwdErr(msg) { document.getElementById("pwdErr").textContent = msg || ""; }
+function pwdReset() {
+  ["pwdCur", "pwdNew", "pwdConfirm"].forEach(function (id) {
+    const el = document.getElementById(id);
+    if (el) el.value = "";
+  });
+}
+function showPwdModal(forced) {
+  pwdForced = Boolean(forced);
+  const modal = document.getElementById("pwdModal");
+  modal.hidden = false;
+  document.getElementById("pwdCancel").hidden = pwdForced;
+  document.getElementById("pwdModalTitle").textContent = pwdForced ? "首次登录 · 修改初始密码" : "修改访问密码";
+  document.getElementById("pwdModalMode").textContent = pwdForced ? "必须修改" : "ACCOUNT";
+  document.getElementById("pwdModalWelcome").textContent = pwdForced ? "首次登录，请修改初始密码" : "修改访问密码";
+  document.getElementById("pwdModalSub").textContent = pwdForced
+    ? "初始密码仅用于首次登录。请设置新的访问密码，完成后才能进入控制台；密码保存在本机 data/state，不随更新覆盖。"
+    : "输入当前密码并设置新密码；新密码至少 12 位，保存在服务端 data/state，不随更新覆盖。";
+  document.getElementById("pwdSubmit").textContent = pwdForced ? "保存新密码并进入控制台" : "保存新密码";
+  pwdReset();
+  pwdErr("");
+  playViewEnter(document.getElementById("pwdForm"));
+  const cur = document.getElementById("pwdCur");
+  if (cur) cur.focus();
+}
+function openPasswordModal() { showPwdModal(false); }
+function closePwdModal() {
+  if (pwdForced || pwdBusy) return;
+  document.getElementById("pwdModal").hidden = true;
+  clearViewEnter(document.getElementById("pwdForm"));
+  pwdErr("");
+  pwdReset();
+}
+async function savePassword(ev) {
+  if (ev) ev.preventDefault();
+  if (pwdBusy) return false;
+  const cur = document.getElementById("pwdCur").value;
+  const next = document.getElementById("pwdNew").value;
+  const confirm = document.getElementById("pwdConfirm").value;
+  if (!cur) { pwdErr("请输入当前密码。"); return false; }
+  if (next.length < 12) { pwdErr("新密码至少需要 12 个字符。"); return false; }
+  if (next.length > 128) { pwdErr("新密码不能超过 128 个字符。"); return false; }
+  if (!/^[\x21-\x7e]+$/.test(next)) { pwdErr("新密码只能包含 ASCII 可见字符，不能含空白或控制字符。"); return false; }
+  if (next === cur) { pwdErr("新密码不能与当前密码相同。"); return false; }
+  if (next !== confirm) { pwdErr("两次输入的新密码不一致。"); return false; }
+  pwdBusy = true;
+  const btn = document.getElementById("pwdSubmit");
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "保存中…";
+  pwdErr("");
+  try {
+    const r = await fetch("api/account/password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + tok() },
+      body: JSON.stringify({ current_password: cur, new_password: next }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const detail = String((d && d.detail) || "");
+      if (r.status === 429) pwdErr("尝试次数过多，请稍后再试。");
+      else if (r.status === 401) pwdErr("会话已失效，请重新登录。");
+      else if (r.status === 403) pwdErr(detail === "password_change_required" ? "请先修改初始密码。" : "来源 IP 不在允许列表内。");
+      else pwdErr(PWD_ERRORS[detail] || ("修改失败：" + (detail || r.status)));
+      return false;
+    }
+    if (!d || typeof d.session !== "string" || !d.session.trim()) {
+      pwdErr("响应缺少有效的会话凭证，请刷新后重试。");
+      return false;
+    }
+    sessionStorage.setItem(KEY, d.session);
+    document.getElementById("pwdModal").hidden = true;
+    clearViewEnter(document.getElementById("pwdForm"));
+    const wasForced = pwdForced;
+    pwdForced = false;
+    pwdReset();
+    if (wasForced) {
+      document.getElementById("login").hidden = true;
+      document.getElementById("app").hidden = true;
+      await load();
+    } else {
+      toast("访问密码已修改，其他旧会话已失效", "ok");
+    }
+  } catch (e) {
+    pwdErr("请求失败：" + e);
+  } finally {
+    pwdBusy = false;
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+  return false;
+}
 function gateErr(msg) { document.getElementById("lerr").textContent = msg || ""; }
 /* token 不对：输入条抖一下、底线变红（gate__field--error 挂上后由 animationend 摘掉） */
 function gateShake() {
@@ -37,16 +170,17 @@ async function save(ev) {
   if (ev) ev.preventDefault();
   if (gateBusy) return false;
   const t = document.getElementById("tok").value.trim();
-  if (!t) { gateErr("请输入访问 token。"); gateShake(); return false; }
+  if (!t) { gateErr("请输入访问密码。"); gateShake(); return false; }
   gateBusy = true;
   const btn = document.getElementById("gateSubmit");
   const label = btn.textContent;
   btn.disabled = true;
   btn.textContent = "验证中…";
   sessionStorage.removeItem(KEY); // 清旧会话，避免半失效凭证残留
+  let mustChangeNow = false;
   try {
-    // 登录 = token（头）+ 2FA（体）→ 服务端签发会话凭证；之后所有请求
-    // 都带它。原始 token 不落 sessionStorage：登录后它就完成了使命。
+    // 登录 = 访问密码（头）+ 2FA（体）→ 服务端签发会话凭证；之后所有请求
+    // 都带它。原始密码不落 sessionStorage：登录后它就完成了使命。
     const r = await fetch("api/login", {
       method: "POST",
       headers: { "Content-Type": "application/json", "Authorization": "Bearer " + t },
@@ -56,7 +190,7 @@ async function save(ev) {
       const d = await r.json().catch(() => ({ detail: "" }));
       const detail = String((d && d.detail) || "");
       if (r.status === 403) gateErr("来源 IP 不在允许列表内。");
-      else if (detail === "invalid token") gateErr("token 不正确。");
+      else if (detail === "invalid token") gateErr("访问密码不正确。");
       else gateErr(LOGIN_ERRORS[detail] || ("登录失败：" + (detail || r.status)));
       gateShake();
       const codeInp = document.getElementById("totp");
@@ -65,13 +199,29 @@ async function save(ev) {
       return false;
     }
     const d = await r.json();
+    if (!d || typeof d.session !== "string" || !d.session.trim()) {
+      gateErr("登录响应缺少有效的会话凭证。");
+      gateShake();
+      return false;
+    }
     sessionStorage.setItem(KEY, d.session);
-    await load();
+    if (d.must_change_password) mustChangeNow = true;
+    else await load();
   } finally {
     gateBusy = false;
     btn.disabled = false;
     btn.textContent = label;
     gateInput(); // 与输入框当前内容对齐
+  }
+  if (mustChangeNow) {
+    gateErr("");
+    document.getElementById("login").hidden = true;
+    document.getElementById("app").hidden = true;
+    document.getElementById("betaLink").hidden = true;
+    document.getElementById("logoutBtn").hidden = true;
+    document.getElementById("pwdBtn").hidden = true;
+    showPwdModal(true);
+    return false;
   }
   // load() 失败时登录门仍可见：抖一下提示，焦点放回输入框并全选方便重输
   if (!document.getElementById("login").hidden) {
@@ -98,10 +248,14 @@ async function logout() {
   }
   sessionStorage.removeItem(KEY);
   if (btn) btn.disabled = false;
+  pwdForced = false;
+  document.getElementById("pwdModal").hidden = true;
   setView("overview"); // 从任意标签退出都回到总览，避免再登录时 load 停在日志视图的「不取数」分支
   document.getElementById("login").hidden = false;
   document.getElementById("app").hidden = true;
+  document.getElementById("betaLink").hidden = true;
   document.getElementById("logoutBtn").hidden = true;
+  document.getElementById("pwdBtn").hidden = true;
   const t = document.getElementById("tok");
   t.value = "";
   t.type = "password";
@@ -270,7 +424,80 @@ function syncTabsHint() {
   if (!bar) return;
   bar.classList.toggle("tabs--more", bar.scrollWidth - bar.clientWidth - bar.scrollLeft > 4);
 }
+/* 页面进入动画：子元素依次由下向上归位（staggered translateY + opacity）。
+   JS 负责给当前视图的直接子块（单层包装如下钻）写 [data-enter-item] 和 --enter-i；
+   CSS 的 .view--enter 才播放，不会改动 hidden / 事件，也避开星云等自带 transform 的容器。 */
+const ENTER_STAGGER_MS = 45;
+const ENTER_MAX_INDEX = 8;
+const ENTER_DURATION_MS = 340;
+let viewEnterPending = false;
+function enterItems(root) {
+  if (!root) return [];
+  let items = Array.from(root.children || []);
+  // 有的视图把内容包在一层 #nebOut/#cronOut/#statsOut 里：下钻一层才能逐块上浮
+  while (items.length === 1 && items[0].children && items[0].children.length > 1) {
+    items = Array.from(items[0].children);
+  }
+  return items.filter(function (el) {
+    return !el.hidden && el.getAttribute("aria-hidden") !== "true";
+  });
+}
+function clearViewEnter(root) {
+  if (!root) return;
+  if (root._enterTimer) {
+    clearTimeout(root._enterTimer);
+    root._enterTimer = 0;
+  }
+  root.classList.remove("view--enter");
+  if (root.querySelectorAll) {
+    root.querySelectorAll("[data-enter-item]").forEach(function (el) {
+      el.removeAttribute("data-enter-item");
+      if (el.style && el.style.removeProperty) el.style.removeProperty("--enter-i");
+    });
+  }
+}
+function playViewEnter(root) {
+  if (!root) return;
+  clearViewEnter(root);
+  const reduced = typeof window !== "undefined" && window.matchMedia &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (reduced) return;
+  const items = enterItems(root);
+  if (!items.length) return;
+  items.forEach(function (el, i) {
+    const idx = Math.min(i, ENTER_MAX_INDEX);
+    el.setAttribute("data-enter-item", "");
+    if (el.style && el.style.setProperty) el.style.setProperty("--enter-i", String(idx));
+  });
+  void root.offsetWidth; // 重排以重启动画
+  root.classList.add("view--enter");
+  const maxIdx = Math.min(items.length - 1, ENTER_MAX_INDEX);
+  root._enterTimer = setTimeout(function () {
+    root._enterTimer = 0;
+    clearViewEnter(root);
+  }, ENTER_DURATION_MS + maxIdx * ENTER_STAGGER_MS + 30);
+}
+function currentViewPane() {
+  const panes = {
+    overview: "overviewView", settings: "settingsView", model: "modelView", tts: "ttsView",
+    mcp: "mcpView", persona: "personaView", memory: "memoryView", backup: "backupView",
+    stats: "statsView", nudge: "nudgeView", cron: "cronView", logs: "logsView",
+  };
+  return document.getElementById(panes[view] || "overviewView");
+}
+function flushViewEnter() {
+  if (!viewEnterPending) return;
+  viewEnterPending = false;
+  const pane = currentViewPane();
+  if (!pane) return;
+  const items = enterItems(pane);
+  // 首屏渲染只改了子内容（如总览的 hero/sections 内部）且入口动画仍在播时不要重启
+  if (pane.classList.contains("view--enter") && items.length &&
+      items.every(function (el) { return el.hasAttribute("data-enter-item"); })) return;
+  playViewEnter(pane);
+}
 function setView(v) {
+  const changed = v !== view;
   view = v;
   // 切 tab 前收起「⋯」菜单：留在隐藏面板里的展开态会让新视图的轮询一直跳过
   // （doLoad 的 rowActsOpen 守卫只看文档里有没有展开菜单，不看可见性）
@@ -282,17 +509,16 @@ function setView(v) {
     const pane = document.getElementById(div);
     pane.hidden = v !== key;
     if (v === key) target = pane;
+    else clearViewEnter(pane);
   }
   // 当前 tab 滚进可视区（block:'nearest' 不动页面纵向位置，避免吸顶条把页面拽走）
   const hit = tabs.find(t => t[0] === v);
   const onTab = hit ? document.getElementById("tab" + hit[1]) : null;
   if (onTab && onTab.scrollIntoView) onTab.scrollIntoView({ inline: "center", block: "nearest" });
   syncTabsHint();
-  if (target) {
-    target.classList.remove("view--enter");
-    void target.offsetWidth; // 重排以重启动画
-    target.classList.add("view--enter");
-    setTimeout(() => target.classList.remove("view--enter"), 300);
+  if (target && changed) {
+    playViewEnter(target);
+    viewEnterPending = true;
   }
   if (v === "logs") logState.dirty = true; // 进入日志视图强制首刷
   if (v === "memory") nebState.dirty = true; // 星云只在进入/手刷时取数
@@ -318,6 +544,7 @@ async function load() {
   }
 }
 async function doLoad() {
+  const afterRender = () => { if (typeof flushViewEnter === "function") flushViewEnter(); };
   // 行操作菜单展开期间不轮询：各视图渲染是整体重写 innerHTML，展开的「⋯」菜单
   // 会连同展开态一起被换掉（实测：点开后什么都不做，5s 后菜单自己关掉）；重渲染
   // 落在 mousedown/mouseup 之间还会吞掉那一下点击。菜单收起后下个 tick 自会补刷。
@@ -336,11 +563,24 @@ async function doLoad() {
     nebState.force = false;
     const r = await fetch(url, { headers: { "Authorization": "Bearer " + tok() } });
     if (r.status === 401 || r.status === 403) {
+      let detail = "";
+      try { const j = await r.json(); detail = String((j && j.detail) || ""); } catch (e) {}
+      if (r.status === 403 && detail === "password_change_required") {
+        document.getElementById("login").hidden = true;
+        document.getElementById("app").hidden = true;
+        document.getElementById("betaLink").hidden = true;
+        document.getElementById("logoutBtn").hidden = true;
+        document.getElementById("pwdBtn").hidden = true;
+        showPwdModal(true);
+        return;
+      }
       // 没输过 token 的首访保持安静（401 是常态而非错误）；带 token 被拒才提示
       const had = Boolean(tok());
       document.getElementById("login").hidden = false;
       document.getElementById("app").hidden = true;
+      document.getElementById("betaLink").hidden = true;
       document.getElementById("logoutBtn").hidden = true;
+      document.getElementById("pwdBtn").hidden = true;
       gateErr(r.status === 403 ? "来源 IP 不在允许列表内。" : (had ? "会话已过期或失效，请重新登录。" : ""));
       return;
     }
@@ -349,24 +589,28 @@ async function doLoad() {
     gateErr("请求失败：" + e);
     return;
   }
+  const enteringConsole = document.getElementById("app").hidden;
   document.getElementById("login").hidden = true;
   document.getElementById("app").hidden = false;
+  document.getElementById("betaLink").hidden = false;
   document.getElementById("logoutBtn").hidden = false;
+  document.getElementById("pwdBtn").hidden = false;
+  if (enteringConsole && typeof viewEnterPending !== "undefined") viewEnterPending = true; // 登录进入控制台 / 强制改密完成后补播进入动画
   const when = new Date(d.generated_at * 1000);
   document.getElementById("ts").textContent = when.toLocaleString();
   // 登录页的「上次校验」：成功一次记一次，退出/过期后回到登录页能看到
   document.getElementById("gateLastCheck").textContent = when.toLocaleTimeString();
-  if (view === "settings") { renderSettings(d); return; }
-  if (view === "model") { renderModelView(d); return; }
-  if (view === "tts") { renderTtsView(d); return; }
-  if (view === "mcp") { renderMcpView(d); return; }
-  if (view === "persona") { renderPersonaView(d); return; }
-  if (view === "backup") { renderBackup(d); return; }
-  if (view === "logs") { await renderLogs(d); return; }
-  if (view === "stats") { statsState.at = Date.now(); renderStats(d); return; }
-  if (view === "nudge") { renderNudge(d); return; }
-  if (view === "cron") { renderCron(d); return; }
-  if (view === "memory") { renderMemory(d); return; }
+  if (view === "settings") { renderSettings(d); afterRender(); return; }
+  if (view === "model") { renderModelView(d); afterRender(); return; }
+  if (view === "tts") { renderTtsView(d); afterRender(); return; }
+  if (view === "mcp") { renderMcpView(d); afterRender(); return; }
+  if (view === "persona") { renderPersonaView(d); afterRender(); return; }
+  if (view === "backup") { renderBackup(d); afterRender(); return; }
+  if (view === "logs") { await renderLogs(d); afterRender(); return; }
+  if (view === "stats") { statsState.at = Date.now(); renderStats(d); afterRender(); return; }
+  if (view === "nudge") { renderNudge(d); afterRender(); return; }
+  if (view === "cron") { renderCron(d); afterRender(); return; }
+  if (view === "memory") { renderMemory(d); afterRender(); return; }
 
   const l = d.llm || {};
   const degraded = l.line === "fallback";
@@ -584,5 +828,6 @@ async function doLoad() {
       '<div class="sec__grid">' + s4 + "</div></section>" +
     '<section class="sec">' + secHead("05", "待决定区", "PENDING") +
       '<div class="sec__grid">' + s5 + "</div></section>";
+  afterRender();
 }
 """

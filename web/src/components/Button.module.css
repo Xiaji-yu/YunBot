@@ -68,9 +68,62 @@
   justify-content: center;
 }
 
+/* 工程图纸 主题：暖纸墨绿主按钮、轻微抬升与直角边角 */
+.button:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--paper-sunken);
+  box-shadow: 0 3px 8px rgb(24 32 29 / 0.09);
+  transform: translateY(-1px);
+}
+
+.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--paper-raised);
+}
+
+.primary:hover:not(:disabled) {
+  border-color: var(--ink);
+  background: var(--ink);
+  box-shadow: 0 3px 8px rgb(24 32 29 / 0.16);
+}
+
+.ghost:hover:not(:disabled) {
+  border-color: var(--line);
+  background: var(--paper-sunken);
+  box-shadow: none;
+  transform: none;
+}
+
 @media (max-width: 900px), (hover: none) and (pointer: coarse) {
   .button {
     min-height: 44px;
     padding: 0 14px;
   }
+}
+
+/* ===== 经典墨绿：更圆的按钮、柔和抬升与果冻按压 ===== */
+:global(html[data-theme="classic"]) .button:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--paper-sunken);
+  box-shadow: 0 10px 22px -12px rgb(8 116 92 / 0.45);
+  transform: translateY(-2px) scale(1.01);
+}
+
+:global(html[data-theme="classic"]) .primary:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 86%, var(--ink));
+  box-shadow: 0 12px 24px -12px rgb(8 116 92 / 0.55);
+}
+
+:global(html[data-theme="classic"]) .ghost:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--accent-soft);
+  box-shadow: none;
+  transform: translateY(-1px);
+}
+
+:global(html[data-theme="classic"]) .button:active:not(:disabled) {
+  box-shadow: none;
+  transform: translateY(0) scale(0.98);
 }

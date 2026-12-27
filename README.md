@@ -1,7 +1,7 @@
 # YunBot
 
 ![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue)
-![Version](https://img.shields.io/badge/version-2.2.0-blue)
+![Version](https://img.shields.io/badge/version-2.2.1-blue)
 ![Status](https://img.shields.io/badge/status-stable-green)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -271,7 +271,7 @@ B 步的 `os.execve` 只带启动时抓的出生环境快照，不会重读文�
 
 按主题分散在各文档的「配置一览」表中（含**必配/选配**标注与默认值），例如：
 `AGENT_WAKE_WORDS`（唤醒词）、`EMBEDDING_*`（语义向量，留空降级本地 hash）、
-`AGENT_PERMISSION_LEVEL`（权限级别）、`AGENT_WEB_TOKEN`（挂载 Web 总览）、
+`AGENT_PERMISSION_LEVEL`（权限级别）、`AGENT_WEB_TOKEN`（Web 首次登录初始密码；首次登录强制改密，新密码摘要保存在 `data/state/web-password.json`，不随 `/update` 覆盖）、
 `AGENT_BACKUP_MIRROR_DIR`（异地镜像，推荐）、`AGENT_MUSIC_API_URL`（点歌）、`AGENT_TTS_*`（文字转语音，默认关闭）、
 `AGENT_MCP_CONFIG_FILE` / `AGENT_MCP_READ_ONLY_TOOLS`（MCP 配置文件 / 管理员显式只读免确认名单，默认空，需重启）——
 完整清单见 [docs/configuration.md](docs/configuration.md) 的「选配项去向」。
