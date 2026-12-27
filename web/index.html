@@ -9,6 +9,14 @@
     <meta name="color-scheme" content="light" />
     <meta name="referrer" content="no-referrer" />
     <title>YunBot 控制台 · Beta</title>
+    <script>
+      try {
+        document.documentElement.dataset.theme =
+          localStorage.getItem("yunbot_ui_theme") === "classic" ? "classic" : "blueprint";
+      } catch (error) {
+        document.documentElement.dataset.theme = "blueprint";
+      }
+    </script>
   </head>
   <body>
     <div id="root"></div>

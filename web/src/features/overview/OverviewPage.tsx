@@ -71,7 +71,7 @@ export function OverviewPage() {
     <PageHeader
       code="01"
       title="运行总览"
-      description="查看机器人状态、今日用量与待处理事项。"
+      description="在工程图纸上核对运行状态、今日用量与待处理事项。"
       actions={
         <div className={styles.headerMeta}>
           <span className={styles.sync}>

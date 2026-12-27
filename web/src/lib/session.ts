@@ -1,9 +1,12 @@
 export const SESSION_KEY = "agent_web_token";
+export const MUST_CHANGE_KEY = "agent_web_must_change_password";
 export const UNAUTHORIZED_EVENT = "yunbot:unauthorized";
+export const PASSWORD_CHANGE_REQUIRED_EVENT = "yunbot:password-change-required";
 
 let prefilledToken: string | null = null;
 let memorySession: string | null = null;
 let storageWriteFailed = false;
+let memoryMustChange = false;
 
 export function readSession(): string {
   if (storageWriteFailed && memorySession !== null) {
@@ -36,12 +39,41 @@ export function writeSession(session: string): void {
 
 export function clearSession(): void {
   memorySession = "";
+  memoryMustChange = false;
   try {
     sessionStorage.removeItem(SESSION_KEY);
+    sessionStorage.removeItem(MUST_CHANGE_KEY);
     storageWriteFailed = false;
   } catch {
     storageWriteFailed = true;
   }
+}
+
+export function readMustChangePassword(): boolean {
+  if (storageWriteFailed) return memoryMustChange;
+  try {
+    const stored = sessionStorage.getItem(MUST_CHANGE_KEY);
+    memoryMustChange = stored === "1";
+    return memoryMustChange;
+  } catch {
+    return memoryMustChange;
+  }
+}
+
+export function writeMustChangePassword(required: boolean): void {
+  memoryMustChange = required;
+  if (storageWriteFailed) return;
+  try {
+    if (required) sessionStorage.setItem(MUST_CHANGE_KEY, "1");
+    else sessionStorage.removeItem(MUST_CHANGE_KEY);
+  } catch {
+    storageWriteFailed = true;
+  }
+}
+
+export function notifyPasswordChangeRequired(): void {
+  writeMustChangePassword(true);
+  window.dispatchEvent(new Event(PASSWORD_CHANGE_REQUIRED_EVENT));
 }
 
 /**

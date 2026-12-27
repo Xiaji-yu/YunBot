@@ -1,0 +1,95 @@
+.root {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.label {
+  color: var(--muted);
+}
+
+.segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 1px;
+  background: var(--paper);
+}
+
+.option {
+  min-height: 28px;
+  border: 0;
+  border-radius: calc(var(--radius-sm) - 1px);
+  padding: 0 8px;
+  background: transparent;
+  color: var(--ink-soft);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.option:hover {
+  background: var(--paper-sunken);
+  color: var(--ink);
+}
+
+.option.active {
+  background: var(--ink);
+  color: var(--paper);
+}
+
+.option:focus-visible {
+  outline-offset: -2px;
+}
+
+@media (max-width: 900px), (hover: none) and (pointer: coarse) {
+  .option {
+    min-height: 44px;
+    padding: 0 12px;
+  }
+}
+
+@media (max-width: 420px) {
+  .label {
+    display: none;
+  }
+}
+
+/* ===== 经典墨绿：药丸分段开关与柔和选中光晕 ===== */
+:global(html[data-theme="classic"]) .segmented {
+  border-color: var(--line-soft);
+  border-radius: var(--radius-pill);
+  background: var(--paper-sunken);
+  box-shadow: inset 0 1px 2px rgb(20 42 38 / 0.05);
+}
+
+:global(html[data-theme="classic"]) .option {
+  border-radius: var(--radius-pill);
+  transition:
+    background-color 0.18s var(--ease),
+    color 0.18s var(--ease),
+    box-shadow 0.18s var(--ease),
+    transform 0.18s var(--ease);
+}
+
+:global(html[data-theme="classic"]) .option:hover {
+  background: var(--paper-raised);
+  color: var(--ink);
+  transform: translateY(-1px);
+}
+
+:global(html[data-theme="classic"]) .option.active {
+  background: var(--accent);
+  color: var(--paper-raised);
+  box-shadow: 0 5px 14px -7px rgb(8 116 92 / 0.6);
+}

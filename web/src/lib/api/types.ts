@@ -1,6 +1,14 @@
 export interface LoginResponse {
   session: string;
   expires_in: number;
+  must_change_password?: boolean;
+}
+
+export interface ChangePasswordResponse {
+  ok: boolean;
+  session: string;
+  expires_in: number;
+  must_change_password?: boolean;
 }
 
 export interface LogoutResponse {

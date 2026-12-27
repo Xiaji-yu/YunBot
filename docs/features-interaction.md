@@ -24,7 +24,7 @@
 | `AGENT_TTS_GROUP_DAILY_CHARS` / `_GLOBAL_DAILY_CHARS` | 选配 | `3000` / `10000` | 每群 / 全局每日字符配额；0=不限 |
 | `AGENT_TTS_PROVIDER_TIMEOUT` / `_DEADLINE` / `_MAX_AUDIO_MB` | 选配 | `30` / `60` / `5` | provider 超时 / 总截止时间 / 音频大小上限 |
 | `AGENT_TTS_USAGE_FILE` | 选配 | `data/state/tts-usage.json` | 跨进程用量账本；0600 原子写，损坏 fail-closed |
-| `AGENT_WEB_TOKEN` | **必配**（挂载 Web 总览） | 空 = 整个面不挂载 | 登录口令（与 2FA 码一起在登录页输入换会话凭证，详见下文） |
+| `AGENT_WEB_TOKEN` | **必配**（挂载 Web 总览） | 空 = 整个面不挂载 | 首次登录初始密码；首次登录强制在 Web 修改，新密码摘要存 `data/state/web-password.json`（不随 `/update` 覆盖）；改后初始 token 失效 |
 | `AGENT_WEB_WRITE` / `AGENT_WEB_ALLOW_CIDRS` | 选配（受控写入面） | 空 | 缺一不可才挂载写面（写面开启时登录需 2FA） |
 | `AGENT_WEB_SESSION_TTL_MIN` | 选配 | `720`（12 小时，下限 5） | 登录会话有效期，过期重新登录；改后重启生效 |
 | `AGENT_DASHBOARD_URL` / `AGENT_DASHBOARD_TOKEN` / `AGENT_DASHBOARD_TIMEOUT` | 选配（看板部署在别处时必改 `_URL`；`_TOKEN` **必配**（本机概览出图）） | `http://127.0.0.1:8282` / 空 / `8` | 看板地址与只读令牌（`_URL` 不设置回落同机默认地址） |
@@ -319,8 +319,9 @@ AGENT_WEB_ALLOW_CIDRS=127.0.0.1/32  # 可选：源 IP 白名单；不配则只�
 输入框）。
 
 **双线入口**：两版共用 `PORT`（默认 8080）。`/` 临时重定向到 `/agent-beta`，
-新版提供“返回旧版”入口。`/agent-web` 自动补齐尾斜杠至 `/agent-web/`。两条线共用 `/agent-web/api/*`，
+新版在登录页、顶栏和移动端抽屉提供“返回旧版”入口；旧版 `/agent-web/` 在登录门与登录后页头提供“新版 / 切换到新版”入口，两版可互切。`/agent-web` 自动补齐尾斜杠至 `/agent-web/`。两条线共用 `/agent-web/api/*`，
 登录、会话、2FA、凭据不回显、两段确认、审计与改前备份沿用同一套后端契约。
+新版各路由页面与修改密码页、旧版登录门和各标签视图在进入时采用主要区块依次从下方上浮归位的过渡动画（总时长控制在约 0.8 秒内），并在 `prefers-reduced-motion: reduce` 时禁用动画、保持内容直接可见。
 重构范围与页面映射见 [plan-web-refactor.md](plan-web-refactor.md)，接口细节见
 [web-api-contract.md](web-api-contract.md)。
 
@@ -335,9 +336,13 @@ AGENT_WEB_ALLOW_CIDRS=127.0.0.1/32  # 可选：源 IP 白名单；不配则只�
 设置、Provider、任务等较长编辑也使用右侧 Drawer，保留列表上下文，支持焦点陷阱、
 ESC 与未保存修改保护，移动端全屏。Toast 用于保存成功等短暂结果反馈，错误提示延长
 显示；Tooltip 只作控件辅助说明并支持键盘/触摸触发，关键错误、风险与生效时机仍以
-Alert、确认框等持久内容呈现。旧版 `/agent-web/` 的布局与行为不变，仍可完整使用。
+Alert、确认框等持久内容呈现。新版默认「工程图纸」暖纸工程风（工程网格、墨绿强调与几何装饰），可切换「经典墨绿」备案主题；新版两套主题共用工程图纸 的布局与元素坐标，经典墨绿可保留圆角、柔和阴影和差异化微动效，但切换不移动元素。新版单文件内联项目内置「屏显臻宋」WOFF2（`web/src/assets/fonts/pingxian-song.woff2`，与 `data/fonts/屏显臻宋-瘦金风格.ttf` 同源），`--font-sans` 与 `--font-mono` 均优先使用它并保留系统回退，不请求外部字体 CDN，两套主题共用该字体；旧版 `/agent-web/` 目前仍只声明 Inter / JetBrains Mono 字体栈，未加载 `@font-face`。旧版 `/agent-web/` 同样提供蓝图线条/经典墨绿主题切换与「修改密码」入口（与新版共用 localStorage 主题键和服务端密码），原有功能与路由保持可用。
 
-**登录（2026-10-31 起）= 访问口令 + 2FA 一步完成**：登录页同时填「访问 token」
+**登录（2026-10-31 起）= 访问密码 + 2FA 一步完成**：初始密码来自 `AGENT_WEB_TOKEN`；
+首次登录后必须先在网页端修改初始密码（新密码至少 12 位、仅 ASCII 可见字符），
+之后使用自设密码登录。新密码只保存加盐 PBKDF2 摘要到
+`data/state/web-password.json`（0600，gitignore，`/update` 不覆盖），改密后旧会话
+全部失效；网页顶栏与移动端抽屉提供「修改密码」入口。登录页同时填「访问密码」
 与「2FA 验证码」（私聊 bot 发 `/2fa` 获取 6 位滚动码，只读部署可留空），
 `POST /api/login` 验证通过后签发**会话凭证**（默认 12 小时，
 `AGENT_WEB_SESSION_TTL_MIN` 可调）。之后所有请求（读 + 写）都带这张会话凭证

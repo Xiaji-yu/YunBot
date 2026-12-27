@@ -320,11 +320,11 @@ def _session_ttl_s() -> float:
     return max(minutes, _SESSION_TTL_MIN_MIN) * 60
 
 
-def _create_session(ip: str) -> tuple[str, int]:
+def _create_session(ip: str, *, must_change: bool = False) -> tuple[str, int]:
     sid = secrets.token_urlsafe(32)
     now = time.time()
     ttl = _session_ttl_s()
-    _sessions[sid] = {"at": now, "ip": ip}
+    _sessions[sid] = {"at": now, "ip": ip, "must_change": bool(must_change)}
     for stale in [k for k, v in _sessions.items() if now - v["at"] > ttl]:
         del _sessions[stale]
     return sid, int(ttl)
@@ -338,6 +338,17 @@ def _session_valid(supplied: str) -> bool:
         _sessions.pop(supplied, None)
         return False
     return True
+
+
+def _session_requires_password_change(supplied: str) -> bool:
+    """会话是否仍处于首次登录强制改密窗口；过期会话顺便清理。"""
+    ent = _sessions.get(supplied)
+    if ent is None:
+        return False
+    if time.time() - ent["at"] > _session_ttl_s():
+        _sessions.pop(supplied, None)
+        return False
+    return bool(ent.get("must_change"))
 
 
 def _login_client_ip(request) -> str:
@@ -814,6 +825,14 @@ def mount_web(app=None) -> bool:
             # 持 token 者绕过 2FA 直连写面，登录门形同虚设。
             if not supplied or not _session_valid(supplied):
                 raise HTTPException(status_code=401, detail="invalid session")
+            # 首次登录（尚未设置自设密码）只允许改密与登出：登录响应已带
+            # must_change_password，后端仍逐请求复核，防前端漏跳/直接调 API。
+            if _session_requires_password_change(
+                supplied
+            ) and not request.url.path.endswith(
+                ("/api/account/password", "/api/logout")
+            ):
+                raise HTTPException(status_code=403, detail="password_change_required")
 
         def _make_write_auth(session_auth):
             async def _auth(request: Request) -> None:

@@ -250,6 +250,7 @@ class TestRouteInventory:
         ("GET", "/agent-beta/{path:path}"),
         ("POST", "/agent-web/api/login"),
         ("POST", "/agent-web/api/logout"),
+        ("POST", "/agent-web/api/account/password"),
         ("GET", "/agent-web/api/overview"),
         ("GET", "/agent-web/api/memory/nebula"),
         ("GET", "/agent-web/api/memory/nebula/item"),

@@ -24,6 +24,7 @@ from agentcore.backup.db_backup import (
     file_identity_from_fd,
     open_regular_readonly,
 )
+from plugins.qq_agent_adapter import web_password
 from plugins.qq_agent_adapter.web_common import (
     Depends,
     HTMLResponse,
@@ -129,12 +130,10 @@ def mount(app, _auth, ctx) -> None:
         header = request.headers.get("authorization") or ""
         supplied = header[7:].strip() if header[:7].lower() == "bearer " else ""
         token = ctx._web_token()
-        token_ok = bool(
-            supplied
-            and supplied.isascii()
-            and token
-            and secrets.compare_digest(supplied, token)
-        )
+        if token:
+            token_ok, must_change = web_password.verify_login(supplied, token)
+        else:
+            token_ok, must_change = False, False
         # 线3-L2：无效 token 也计数限速（旧实现可线速刷且逐笔进 recent 面板
         # 刷屏）；锁定（15 分钟 5 次）后统一 429，不再逐笔 record。
         # M10：登录失败/锁定审计必须带来源 IP——锁定本按 IP 记账，事件不带
@@ -173,8 +172,85 @@ def mount(app, _auth, ctx) -> None:
         # 后哪怕改对了也会被自己的残留计数锁进 429）。
         ctx._login_fails.pop(ip, None)
         ctx._login_lock_notified.discard(ip)
-        sid, ttl = ctx._create_session(ip)
-        return JSONResponse({"session": sid, "expires_in": ttl})
+        sid, ttl = ctx._create_session(ip, must_change=must_change)
+        return JSONResponse(
+            {
+                "session": sid,
+                "expires_in": ttl,
+                "must_change_password": must_change,
+            }
+        )
+
+    @app.post(f"{ctx.PREFIX}/api/account/password", dependencies=[Depends(_auth)])
+    async def _change_password(request: Request) -> JSONResponse:
+        """修改 Web 访问密码；首次登录（must_change）也走这里。"""
+
+        from agentcore.diagnostics import record as _record
+
+        ip = ctx._login_client_ip(request)
+        if not ctx._ip_allowed(ip):
+            raise HTTPException(status_code=403, detail="source ip not allowed")
+        now = int(time.time())
+        fails = [
+            t
+            for t in ctx._login_fails.get(ip, [])
+            if t > now - ctx._LOGIN_FAIL_WINDOW_S
+        ]
+        if len(fails) >= ctx._LOGIN_FAIL_LIMIT:
+            if ip not in ctx._login_lock_notified:
+                ctx._login_lock_notified.add(ip)
+                _record("web_password_change", ok=False, reason="locked", source_ip=ip)
+            raise HTTPException(status_code=429, detail="too_many_attempts")
+        try:
+            payload = await request.json()
+        except Exception as e:
+            raise HTTPException(status_code=422, detail="invalid json") from e
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="not_an_object")
+        current = payload.get("current_password")
+        new = payload.get("new_password")
+        if not isinstance(current, str) or not current:
+            raise HTTPException(status_code=422, detail="current_password_required")
+        ok, _was_initial = web_password.verify_login(current, ctx._web_token())
+        if not ok:
+            fails.append(now)
+            ctx._login_fails[ip] = fails
+            _record(
+                "web_password_change",
+                ok=False,
+                reason="current_password_invalid",
+                source_ip=ip,
+            )
+            if len(fails) >= ctx._LOGIN_FAIL_LIMIT:
+                ctx._login_lock_notified.add(ip)
+                raise HTTPException(status_code=429, detail="too_many_attempts")
+            raise HTTPException(status_code=400, detail="current_password_invalid")
+        error = web_password.validate_new_password(new)
+        if error:
+            raise HTTPException(status_code=422, detail=error)
+        assert isinstance(new, str)
+        if secrets.compare_digest(new, current):
+            raise HTTPException(status_code=422, detail="password_unchanged")
+        try:
+            web_password.set_password(new)
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e)) from e
+        except OSError as e:
+            raise HTTPException(status_code=500, detail="password_write_failed") from e
+        # 改密成功后让全部旧会话失效，只给当前请求签发新会话。
+        ctx._sessions.clear()
+        ctx._login_fails.pop(ip, None)
+        ctx._login_lock_notified.discard(ip)
+        sid, ttl = ctx._create_session(ip, must_change=False)
+        _record("web_password_changed", ok=True, source_ip=ip)
+        return JSONResponse(
+            {
+                "ok": True,
+                "session": sid,
+                "expires_in": ttl,
+                "must_change_password": False,
+            }
+        )
 
     @app.post(f"{ctx.PREFIX}/api/logout", dependencies=[Depends(_auth)])
     async def _logout(request: Request) -> JSONResponse:

@@ -36,6 +36,107 @@ async function mockGetJson(page: Page, pattern: string | RegExp, payload: unknow
   });
 }
 
+type ElementGeometry = {
+  key: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
+async function readVisibleGeometry(page: Page) {
+  await page.evaluate(() => document.fonts.ready);
+  return page.evaluate(() => {
+    const elements = Array.from(document.body.querySelectorAll<HTMLElement>("*"));
+    const geometry: ElementGeometry[] = [];
+    elements.forEach((element, index) => {
+      if (element.closest("[data-cad]")) return;
+      const style = getComputedStyle(element);
+      if (style.display === "none" || style.visibility === "hidden") return;
+      const rect = element.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      geometry.push({
+        key: `${index}:${element.tagName}`,
+        x: Number(rect.x.toFixed(2)),
+        y: Number(rect.y.toFixed(2)),
+        width: Number(rect.width.toFixed(2)),
+        height: Number(rect.height.toFixed(2)),
+      });
+    });
+    return {
+      geometry,
+      scrollWidth: document.documentElement.scrollWidth,
+      scrollHeight: document.documentElement.scrollHeight,
+      clientWidth: document.documentElement.clientWidth,
+    };
+  });
+}
+
+async function expectThemeGeometryParity(page: Page) {
+  await page.mouse.move(0, 0);
+  const before = await readVisibleGeometry(page);
+  const current = await page.locator("html").getAttribute("data-theme");
+  expect(["blueprint", "classic"]).toContain(current);
+  if (current !== "blueprint" && current !== "classic") {
+    throw new Error(`Unexpected theme: ${current}`);
+  }
+  const next = current === "blueprint" ? "classic" : "blueprint";
+  const nextLabel = next === "classic" ? "经典墨绿" : "工程图纸";
+  const currentLabel = current === "blueprint" ? "工程图纸" : "经典墨绿";
+
+  await page
+    .getByRole("button", { name: nextLabel, exact: true })
+    .evaluate((element) => (element as HTMLElement).click());
+  await expect(page.locator("html")).toHaveAttribute("data-theme", next);
+  if (next === "classic") {
+    const visibleCad = await page.evaluate(
+      () =>
+        Array.from(document.querySelectorAll<HTMLElement>("[data-cad]")).filter(
+          (element) => {
+            const style = getComputedStyle(element);
+            const rect = element.getBoundingClientRect();
+            return (
+              style.display !== "none" &&
+              style.visibility !== "hidden" &&
+              rect.width > 0 &&
+              rect.height > 0
+            );
+          },
+        ).length,
+    );
+    expect(visibleCad).toBe(0);
+  }
+  await page.mouse.move(0, 0);
+  const after = await readVisibleGeometry(page);
+
+  expect(after.scrollWidth).toBe(before.scrollWidth);
+  expect(after.scrollHeight).toBe(before.scrollHeight);
+  expect(after.clientWidth).toBe(before.clientWidth);
+  expect(after.geometry.map((item) => item.key)).toEqual(
+    before.geometry.map((item) => item.key),
+  );
+  before.geometry.forEach((item, index) => {
+    const other = after.geometry[index]!;
+    for (const dimension of ["x", "y", "width", "height"] as const) {
+      expect(
+        Math.abs(other[dimension] - item[dimension]),
+        `${item.key} ${dimension}: ${item[dimension]} -> ${other[dimension]}`,
+      ).toBeLessThanOrEqual(0.5);
+    }
+  });
+
+  await page
+    .getByRole("button", { name: currentLabel, exact: true })
+    .evaluate((element) => (element as HTMLElement).click());
+  await expect(page.locator("html")).toHaveAttribute("data-theme", current);
+  await page.mouse.move(0, 0);
+}
+
+async function expectReducedMotionRevealToSettle(page: Page) {
+  await expect(page.locator("[data-page-loading]")).toHaveCount(0);
+  await page.evaluate(() => document.fonts.ready);
+}
+
 test.beforeEach(async ({ page }) => {
   await mockGetJson(page, "**/agent-web/api/overview", overviewFixture);
   await mockGetJson(page, "**/agent-web/api/settings", settings);
@@ -124,7 +225,7 @@ test("login flow stores a session and opens the beta shell", async ({ page }) =>
     });
   });
   await page.goto(`${BASE}/login`);
-  await page.getByLabel("访问 token").fill("e2e-token");
+  await page.getByLabel("访问密码").fill("e2e-token");
   await page.getByRole("button", { name: "登录控制台" }).click();
   await expect(page.getByRole("progressbar", { name: "登录验证进度" })).toBeVisible();
   await expect(page.getByText("正在验证秘钥").first()).toBeVisible();
@@ -164,10 +265,10 @@ test("login requires 2FA and retries with a TOTP code", async ({ page }) => {
   });
 
   await page.goto(`${BASE}/login`);
-  await page.getByLabel("访问 token").fill("e2e-token");
+  await page.getByLabel("访问密码").fill("e2e-token");
   await page.getByRole("button", { name: "登录控制台" }).click();
   await expect(page.getByRole("alert")).toContainText("需要 2FA 验证码");
-  await expect(page.getByLabel("访问 token")).toBeEnabled();
+  await expect(page.getByLabel("访问密码")).toBeEnabled();
   await page.getByLabel("2FA 验证码").fill("123456");
   await page.getByRole("button", { name: "登录控制台" }).click();
   await expect(page).toHaveURL(new RegExp(`${BASE}/overview$`), { timeout: 10_000 });
@@ -209,7 +310,7 @@ test("401 session expiry returns to login and restores the deep link after login
   await expect(page).toHaveURL(new RegExp(`${BASE}/login$`));
   expect(await page.evaluate(() => sessionStorage.getItem("agent_web_token"))).toBeNull();
 
-  await page.getByLabel("访问 token").fill("e2e-token");
+  await page.getByLabel("访问密码").fill("e2e-token");
   await page.getByRole("button", { name: "登录控制台" }).click();
   await expect(page).toHaveURL(`${BASE}/data/memory?kind=fact`, { timeout: 10_000 });
   await expect(page.getByRole("heading", { name: "记忆星云" })).toBeVisible();
@@ -238,7 +339,7 @@ test("logout revokes the session and returns to login", async ({ page }) => {
 test("token fragment prefills the login form and is removed from history", async ({ page }) => {
   const fragmentValue = ["one", "time", "token"].join("-");
   await page.goto(`${BASE}/login#token=${fragmentValue}`);
-  await expect(page.getByLabel("访问 token")).toHaveValue(fragmentValue);
+  await expect(page.getByLabel("访问密码")).toHaveValue(fragmentValue);
   await expect(page).toHaveURL(new RegExp(`${BASE}/login$`));
   const storedValues = await page.evaluate(() =>
     Object.keys(sessionStorage).map((key) => sessionStorage.getItem(key)),
@@ -570,6 +671,75 @@ test("route changes update the document title and move focus to main", async ({ 
   await expect(page.locator("#main-content")).toBeFocused();
 });
 
+test("config pages share the workbench stagger and replay on cluster switch", async ({ page }) => {
+  await page.addInitScript(() => sessionStorage.setItem("agent_web_token", "e2e-session"));
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(`${BASE}/overview`);
+  await expect(page.getByRole("heading", { name: "运行总览" })).toBeVisible();
+
+  const readReveal = () =>
+    page.evaluate(() =>
+      Array.from(document.querySelectorAll<HTMLElement>("#main-content .page-reveal-item")).map(
+        (item) => ({
+          tag: item.tagName,
+          delay: item.style.getPropertyValue("--page-reveal-delay"),
+          animation: getComputedStyle(item).animationName,
+        }),
+      ),
+    );
+  const expectStagger = async () => {
+    await expect
+      .poll(async () => (await readReveal()).length)
+      .toBeGreaterThan(1);
+    const items = await readReveal();
+    expect(items[0].delay).toBe("0ms");
+    expect(items[0].animation).toBe("page-reveal-rise");
+    expect(new Set(items.map((item) => item.delay)).size).toBeGreaterThan(1);
+  };
+
+  for (const [menu, heading] of [
+    ["模型与检索", "模型与检索"],
+    ["语音", "语音"],
+    ["MCP", "MCP"],
+  ] as const) {
+    await page.getByRole("link", { name: menu, exact: true }).click();
+    await expect(page.getByRole("heading", { name: heading, exact: true })).toBeVisible();
+    await expectStagger();
+  }
+
+  await page.goto(`${BASE}/settings?cluster=memory`);
+  await expect(page.getByRole("heading", { name: "设置详情" })).toBeVisible();
+  await expect(page.locator('[aria-label="当前功能簇"]')).toContainText("记忆");
+  const navigation = page.getByRole("navigation", { name: "主导航" });
+  await navigation.getByRole("button", { name: "其他" }).click();
+  const clusterLink = navigation.getByRole("link", { name: "Agent 运行", exact: true });
+  await expect(clusterLink).toBeVisible();
+  await page.evaluate(() => {
+    document
+      .querySelectorAll("#main-content .page-reveal-item")
+      .forEach((item) => item.classList.remove("page-reveal-item"));
+  });
+  await clusterLink.click();
+  await expect(page.locator('[aria-label="当前功能簇"]')).toContainText("Agent 运行");
+  await expectStagger();
+});
+
+test("config page reveal is not blocked by persistent warning alerts", async ({ page }) => {
+  await page.addInitScript(() => sessionStorage.setItem("agent_web_token", "e2e-session"));
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.unroute("**/agent-web/api/settings");
+  await mockGetJson(page, "**/agent-web/api/settings", { ...settings, write_enabled: false });
+  await page.goto(`${BASE}/settings/models`);
+  await expect(page.getByText("写面当前关闭", { exact: true })).toBeVisible();
+  await expect
+    .poll(() =>
+      page.locator("#main-content .page-reveal-item").evaluateAll((items) =>
+        items.map((item) => item.style.getPropertyValue("--page-reveal-delay")),
+      ),
+    )
+    .toEqual(expect.arrayContaining(["0ms", "50ms", "100ms", "150ms"]));
+});
+
 const p3Pages = [
   { path: "/settings/speech", heading: "语音", content: "运行状态" },
   { path: "/settings/mcp", heading: "MCP", content: "Blog" },
@@ -602,6 +772,195 @@ for (const item of p3Pages) {
   });
 }
 
+test("new console loads the bundled PingXian font for both themes without external requests", async ({ page }) => {
+  const fontRequests: string[] = [];
+  page.on("request", (request) => {
+    if (request.resourceType() === "font") fontRequests.push(request.url());
+  });
+  await page.addInitScript(() => {
+    localStorage.setItem("yunbot_ui_theme", "blueprint");
+  });
+  await page.goto(`${BASE}/login`);
+  await expect(page.getByRole("heading", { name: "登录 YunBot 控制台" })).toBeVisible();
+
+  const info = await page.evaluate(async () => {
+    await document.fonts.ready;
+    const rootStyle = getComputedStyle(document.documentElement);
+    const probe = document.createElement("span");
+    probe.className = "mono";
+    probe.textContent = "font-probe";
+    document.body.appendChild(probe);
+    const monoFamily = getComputedStyle(probe).fontFamily;
+    probe.remove();
+    return {
+      sansVar: rootStyle.getPropertyValue("--font-sans").trim(),
+      monoVar: rootStyle.getPropertyValue("--font-mono").trim(),
+      bodyFamily: getComputedStyle(document.body).fontFamily,
+      monoFamily,
+      faces: Array.from(document.fonts).map((face) => ({
+        family: face.family.replace(/["']/g, ""),
+        status: face.status,
+      })),
+      loaded: document.fonts.check('16px "屏显臻宋"'),
+    };
+  });
+
+  expect(info.sansVar).toMatch(/^"?屏显臻宋"?/);
+  expect(info.monoVar).toMatch(/^"?屏显臻宋"?/);
+  expect(info.bodyFamily).toContain("屏显臻宋");
+  expect(info.monoFamily).toContain("屏显臻宋");
+  expect(info.loaded).toBe(true);
+  expect(info.faces).toContainEqual({ family: "屏显臻宋", status: "loaded" });
+  const pageOrigin = new URL(page.url()).origin;
+  expect(
+    fontRequests.filter(
+      (url) => /^https?:/i.test(url) && new URL(url).origin !== pageOrigin,
+    ),
+  ).toEqual([]);
+
+  await page.getByRole("button", { name: "经典墨绿", exact: true }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "classic");
+  const classicBodyFamily = await page.evaluate(
+    () => getComputedStyle(document.body).fontFamily,
+  );
+  expect(classicBodyFamily).toBe(info.bodyFamily);
+});
+
+for (const viewport of [
+  { width: 1280, height: 900 },
+  { width: 390, height: 844 },
+]) {
+  test(`initial-beta and classic themes keep identical login coordinates at ${viewport.width}px`, async ({ page }) => {
+    await page.addInitScript(() => {
+      localStorage.setItem("yunbot_ui_theme", "blueprint");
+    });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.setViewportSize(viewport);
+    await page.goto(`${BASE}/login`);
+    await expect(page.getByRole("heading", { name: "登录 YunBot 控制台" })).toBeVisible();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "blueprint");
+    if (viewport.width >= 900) {
+      await expect(page.getByText("420 × AUTO", { exact: true })).toBeVisible();
+    }
+    await expectThemeGeometryParity(page);
+  });
+}
+
+test("login verification loader keeps identical coordinates in both themes", async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem("yunbot_ui_theme", "blueprint");
+  });
+  await page.route("**/agent-web/api/login", async (route) => {
+    expect(route.request().method()).toBe("POST");
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ session: "e2e-session", expires_in: 7200 }),
+    });
+  });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(`${BASE}/login`);
+  await page.getByLabel("访问密码").fill("e2e-token");
+  await page.getByRole("button", { name: "登录控制台" }).click();
+  await expect(page.getByRole("progressbar", { name: "登录验证进度" })).toBeVisible();
+
+  const parity = await page.evaluate(() => {
+    const collect = () => {
+      const geometry: ElementGeometry[] = [];
+      const elements = Array.from(document.body.querySelectorAll<HTMLElement>("*"));
+      elements.forEach((element, index) => {
+        if (element.closest("[data-cad]")) return;
+        const style = getComputedStyle(element);
+        if (style.display === "none" || style.visibility === "hidden") return;
+        const rect = element.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        geometry.push({
+          key: `${index}:${element.tagName}`,
+          x: Number(rect.x.toFixed(2)),
+          y: Number(rect.y.toFixed(2)),
+          width: Number(rect.width.toFixed(2)),
+          height: Number(rect.height.toFixed(2)),
+        });
+      });
+      return geometry;
+    };
+    const root = document.documentElement;
+    const before = collect();
+    root.dataset.theme = "classic";
+    const after = collect();
+    const visibleCad = Array.from(
+      document.querySelectorAll<HTMLElement>("[data-cad]"),
+    )
+      .filter((element) => {
+        const style = getComputedStyle(element);
+        const rect = element.getBoundingClientRect();
+        return (
+          style.display !== "none" &&
+          style.visibility !== "hidden" &&
+          rect.width > 0 &&
+          rect.height > 0
+        );
+      })
+      .map((element) => `${element.tagName}.${element.className}`);
+    root.dataset.theme = "blueprint";
+    return { before, after, visibleCad };
+  });
+  expect(parity.visibleCad).toEqual([]);
+  expect(parity.after.map((item) => item.key)).toEqual(
+    parity.before.map((item) => item.key),
+  );
+  parity.before.forEach((item, index) => {
+    const other = parity.after[index]!;
+    for (const dimension of ["x", "y", "width", "height"] as const) {
+      expect(
+        Math.abs(other[dimension] - item[dimension]),
+        `${item.key} ${dimension}: ${item[dimension]} -> ${other[dimension]}`,
+      ).toBeLessThanOrEqual(0.5);
+    }
+  });
+});
+
+test("initial-beta and classic themes keep identical shell and config page coordinates", async ({ page }) => {
+  await page.addInitScript(() => {
+    sessionStorage.setItem("agent_web_token", "e2e-session");
+    localStorage.setItem("yunbot_ui_theme", "blueprint");
+  });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.setViewportSize({ width: 1280, height: 900 });
+
+  const pages = [
+    { path: "/overview", heading: "运行总览" },
+    { path: "/settings/models", heading: "模型与检索" },
+    { path: "/settings/speech", heading: "语音" },
+    { path: "/settings/mcp", heading: "MCP" },
+    { path: "/change-password", heading: "修改访问密码" },
+  ];
+  for (const item of pages) {
+    await page.goto(`${BASE}${item.path}`);
+    await expect(page.getByRole("heading", { name: item.heading, exact: true })).toBeVisible();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "blueprint");
+    if (item.path === "/change-password") {
+      await expect(page.getByText("账户安全 · DWG 02", { exact: true })).toBeVisible();
+    } else {
+      await expect(page.getByText(/DWG \d+ · SCALE 1:1 · GRID 32/)).toBeVisible();
+    }
+    if (item.path === "/overview") {
+      await expect(page.getByText("REV A", { exact: true })).toBeVisible();
+    }
+    await expectReducedMotionRevealToSettle(page);
+    await expectThemeGeometryParity(page);
+  }
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${BASE}/overview`);
+  await expect(page.getByRole("heading", { name: "运行总览" })).toBeVisible();
+  await page.getByRole("button", { name: "打开导航" }).click();
+  await expect(page.getByRole("dialog", { name: "导航" })).toBeVisible();
+  await expectReducedMotionRevealToSettle(page);
+  await expectThemeGeometryParity(page);
+});
+
 for (const size of [
   { width: 390, height: 844 },
   { width: 768, height: 1024 },
@@ -619,7 +978,7 @@ for (const size of [
     }));
     expect(sizes.scroll).toBeLessThanOrEqual(sizes.client);
     if (size.height >= 390) {
-      await expect(page.getByLabel("访问 token")).toBeInViewport();
+      await expect(page.getByLabel("访问密码")).toBeInViewport();
     }
   });
 }

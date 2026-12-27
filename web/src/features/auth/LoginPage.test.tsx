@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   createMemoryRouter,
@@ -14,6 +14,7 @@ import { api, ApiError } from "../../lib/api/client";
 import { AuthProvider } from "./AuthProvider";
 import { SESSION_KEY } from "../../lib/session";
 import { ToastProvider } from "../../components/Toast";
+import loginCss from "./LoginPage.module.css?raw";
 
 vi.mock("../../features/overview/OverviewPage", () => ({
   OverviewPage: () => <h1>工作台</h1>,
@@ -68,6 +69,76 @@ describe("beta login", () => {
   });
   afterEach(() => vi.unstubAllGlobals());
 
+  it("switches between blueprint and the archived classic login theme", async () => {
+    const user = userEvent.setup();
+    renderLogin();
+    expect(document.documentElement.dataset.theme).toBe("blueprint");
+
+    const group = screen.getByRole("group", { name: "界面主题" });
+    await user.click(within(group).getByRole("button", { name: "经典墨绿" }));
+
+    expect(document.documentElement.dataset.theme).toBe("classic");
+    expect(screen.getByRole("region", { name: "把机器人管理，画进一张工程图纸。" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "登录控制台" })).toBeInTheDocument();
+    expect(within(group).getByRole("button", { name: "经典墨绿" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+  });
+
+  it("keeps the blueprint intro and form as visible accessible landmarks", () => {
+    renderLogin();
+    expect(document.documentElement.dataset.theme).toBe("blueprint");
+
+    const intro = screen.getByRole("region", { name: "把机器人管理，画进一张工程图纸。" });
+    expect(
+      within(intro).getByRole("heading", {
+        level: 1,
+        name: "把机器人管理，画进一张工程图纸。",
+      }),
+    ).toBeInTheDocument();
+    expect(within(intro).getByText("新版 beta")).toBeInTheDocument();
+    expect(
+      within(intro).getByText(
+        "新版控制台用侧边索引、工程网格与稳定的数据交互，把运行状态、模型配置和自动化任务收进同一张图纸。旧版继续并行，不改变现有入口。",
+      ),
+    ).toBeInTheDocument();
+    expect(within(intro).getByText("/agent-beta")).toBeInTheDocument();
+    expect(intro.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
+
+    const formPanel = screen.getByRole("region", { name: "登录 YunBot 控制台" });
+    expect(within(formPanel).getByLabelText(/访问密码/)).toBeInTheDocument();
+    expect(within(formPanel).getByLabelText(/2FA 验证码/)).toBeInTheDocument();
+    expect(
+      within(formPanel).getByRole("button", { name: "登录控制台" }),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps the shared two-column initial-beta geometry with staggered reduced-motion-safe entrance", () => {
+    expect(loginCss).toMatch(
+      /grid-template-columns:\s*minmax\(0,\s*1\.05fr\)\s+minmax\(420px,\s*0\.95fr\)/,
+    );
+    expect(loginCss).toMatch(
+      /@keyframes rise-in\s*\{[\s\S]*?translateY\(14px\)[\s\S]*?opacity:\s*0/,
+    );
+    const timings = Array.from(
+      loginCss.matchAll(/animation:\s*rise-in\s+([\d.]+)s\s+([\d.]+)s/g),
+      (match) => Number(match[1]) + Number(match[2]),
+    );
+    expect(timings.length).toBeGreaterThan(4);
+    expect(Math.max(...timings)).toBeLessThanOrEqual(0.8);
+    expect(loginCss).toMatch(
+      /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?animation:\s*none\s*!important/,
+    );
+    const classicSkin = loginCss.match(/\/\* ===== 经典墨绿皮肤[\s\S]*/)?.[0];
+    expect(classicSkin).toBeDefined();
+    expect(classicSkin).toContain("#103e36");
+    expect(classicSkin).toMatch(/border-radius:\s*var\(--radius/);
+    expect(classicSkin).not.toMatch(
+      /(?<!max-)(?:grid-template-columns|padding:|margin:|min-height:|min-width:|width:|height:|font-size:|line-height:|gap:)/,
+    );
+  });
+
   it("describes the root entry and keeps the legacy link relative", () => {
     renderLogin();
 
@@ -89,7 +160,7 @@ describe("beta login", () => {
     const user = userEvent.setup();
     renderLogin();
 
-    await user.type(screen.getByLabelText(/访问 token/), "raw-token");
+    await user.type(screen.getByLabelText(/访问密码/), "raw-token");
     await user.type(screen.getByLabelText(/2FA 验证码/), "123456");
     await user.click(screen.getByRole("button", { name: "登录控制台" }));
 
@@ -124,7 +195,7 @@ describe("beta login", () => {
     expect(screen.getByRole("heading", { name: "登录 YunBot 控制台" })).toBeInTheDocument();
     expect(router.state.location.pathname).toBe("/login");
 
-    await user.type(screen.getByLabelText(/访问 token/), "raw-token");
+    await user.type(screen.getByLabelText(/访问密码/), "raw-token");
     await user.click(screen.getByRole("button", { name: "登录控制台" }));
 
     await waitFor(
@@ -155,12 +226,41 @@ describe("beta login", () => {
     const user = userEvent.setup();
     renderLogin();
 
-    await user.type(screen.getByLabelText(/访问 token/), "wrong-token");
+    await user.type(screen.getByLabelText(/访问密码/), "wrong-token");
     await user.click(screen.getByRole("button", { name: "登录控制台" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("token 不正确");
+    expect(await screen.findByRole("alert")).toHaveTextContent("访问密码不正确");
     expect(sessionStorage.getItem(SESSION_KEY)).toBeNull();
-    expect(screen.getByLabelText(/访问 token/)).toHaveValue("wrong-token");
+    expect(screen.getByLabelText(/访问密码/)).toHaveValue("wrong-token");
+  });
+
+  it("routes first login with must_change_password to forced password change", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          session: "initial-session",
+          expires_in: 7200,
+          must_change_password: true,
+        }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const user = userEvent.setup();
+    renderLogin();
+
+    await user.type(screen.getByLabelText(/访问密码/), "initial-token");
+    await user.click(screen.getByRole("button", { name: "登录控制台" }));
+
+    await waitFor(
+      () =>
+        expect(screen.getByTestId("location")).toHaveTextContent("/change-password"),
+      { timeout: 3500 },
+    );
+    expect(
+      await screen.findByRole("heading", { name: "首次登录需修改密码" }),
+    ).toBeInTheDocument();
+    expect(sessionStorage.getItem(SESSION_KEY)).toBe("initial-session");
   });
 
   it("shows the DOS-style verification overlay with progress while login is in flight", async () => {
@@ -174,12 +274,12 @@ describe("beta login", () => {
     const user = userEvent.setup();
     renderLogin();
 
-    await user.type(screen.getByLabelText(/访问 token/), "raw-token");
+    await user.type(screen.getByLabelText(/访问密码/), "raw-token");
     await user.click(screen.getByRole("button", { name: "登录控制台" }));
 
     const progressbar = await screen.findByRole("progressbar", { name: "登录验证进度" });
     expect(screen.getAllByText("正在验证秘钥").length).toBeGreaterThan(0);
-    expect(screen.getByLabelText(/访问 token/)).toBeDisabled();
+    expect(screen.getByLabelText(/访问密码/)).toBeDisabled();
     await waitFor(() => {
       expect(Number(progressbar.getAttribute("aria-valuenow"))).toBeGreaterThan(0);
     });

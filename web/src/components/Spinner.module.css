@@ -20,3 +20,20 @@
     transform: rotate(360deg);
   }
 }
+
+/* 工程图纸 结构基线（两套主题共用） */
+.spinner > span {
+  border: 1.5px solid var(--line-soft);
+  border-top-color: var(--accent);
+  border-right-color: var(--accent);
+  border-radius: 1px;
+}
+
+:global(html[data-theme="classic"]) .spinner > span {
+  border-color: color-mix(in srgb, var(--line-soft) 60%, transparent);
+  border-top-color: var(--accent);
+  border-right-color: var(--accent-soft);
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 8%, transparent);
+  animation: spin 0.65s cubic-bezier(0.55, 0.15, 0.45, 0.85) infinite;
+}

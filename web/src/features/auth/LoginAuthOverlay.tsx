@@ -38,15 +38,23 @@ export function LoginAuthOverlay({
         aria-label="登录验证"
       >
         <div className={styles.titleBar} aria-hidden="true">
-          <span>C:\YUNBOT\AUTH.EXE</span>
-          <span className={styles.titleMeta}>SECURE GATE</span>
+          <span className={styles.titleBlueprint}>YUNBOT / 身份校验</span>
+          <span className={styles.titleClassic}>{"C:\\YUNBOT\\AUTH.EXE"}</span>
+          <span className={styles.titleMeta}>
+            <span className={styles.metaBlueprint}>会话确认</span>
+            <span className={styles.metaClassic}>SECURE GATE</span>
+          </span>
         </div>
 
         <div className={styles.screen}>
           <div className={styles.banner} aria-hidden="true">
-            <span>YUNBOT SECURITY GATE</span>
-            <span>v2.6</span>
+            <span className={styles.bannerTitle}>
+              <span className={styles.bannerBlueprint}>YUNBOT / 登录验证</span>
+              <span className={styles.bannerClassic}>YUNBOT SECURITY GATE</span>
+            </span>
+            <span>P1 / 工程图纸</span>
           </div>
+          <span className={styles.cadRuler} data-cad="true" aria-hidden="true" />
 
           <ol className={styles.steps}>
             {AUTH_STEPS.map((label, index) => {
@@ -59,7 +67,12 @@ export function LoginAuthOverlay({
                   <span className={styles.stepLabel}>{label}</span>
                   <span className={styles.dots} aria-hidden="true" />
                   <span className={styles.stepState}>
-                    {complete ? "[ OK ]" : done || active ? "[ .. ]" : "[    ]"}
+                    <span className={styles.stateBlueprint}>
+                      {complete || done ? "DONE" : active ? "ACTIVE" : "WAIT"}
+                    </span>
+                    <span className={styles.stateClassic}>
+                      {complete ? "[ OK ]" : done || active ? "[ .. ]" : "[    ]"}
+                    </span>
                   </span>
                 </li>
               );
@@ -83,7 +96,14 @@ export function LoginAuthOverlay({
             <span className={styles.bracket} aria-hidden="true">[</span>
             <span className={styles.bar} aria-hidden="true">{bar}</span>
             <span className={styles.bracket} aria-hidden="true">]</span>
-            <span className={styles.percent}>{String(clamped).padStart(3, " ")}%</span>
+            <span className={styles.lineTrack} aria-hidden="true">
+              <span
+                className={styles.lineFill}
+                style={{ transform: `scaleX(${clamped / 100})` }}
+              />
+            </span>
+            <span className={styles.percentBlueprint}>{String(clamped).padStart(3, "0")}%</span>
+            <span className={styles.percentClassic}>{String(clamped).padStart(3, " ")}%</span>
           </div>
 
           <div className={styles.foot} aria-hidden="true">

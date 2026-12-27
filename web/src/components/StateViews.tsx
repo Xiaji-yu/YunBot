@@ -6,7 +6,7 @@ import styles from "./StateViews.module.css";
 
 export function LoadingPanel({ label = "正在读取数据" }: { label?: string }) {
   return (
-    <div className={styles.panel} role="status">
+    <div className={styles.panel} role="status" data-page-loading="true">
       <Spinner label={label} />
       <span>{label}…</span>
     </div>

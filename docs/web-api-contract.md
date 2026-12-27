@@ -5,7 +5,7 @@
 
 ## 1. 范围与通用约定
 
-- 现有 API 共 **37 个**，路径均为 `/agent-web/api/*`。同端口 `GET /` 返回 307 到 `/agent-beta`；`GET /agent-web` 返回 307 到 `/agent-web/`。两版登录页和 beta 深链公开。
+- 现有 API 共 **38 个**，路径均为 `/agent-web/api/*`。同端口 `GET /` 返回 307 到 `/agent-beta`；`GET /agent-web` 返回 307 到 `/agent-web/`。两版登录页和 beta 深链公开。
 - 请求/响应默认 JSON；文件下载返回二进制流。时间戳口径：`generated_at`、备份 `mtime`、nudge 时间通常为 **Unix 秒**；cron 的 `next_run_at_ms`、`last_run_at_ms` 为 **Unix 毫秒**；日志行 `ts` 是字符串。
 - 鉴权标记：
   - `T`：`Authorization: Bearer <AGENT_WEB_TOKEN>`，仅用于换会话；写面开启时还需 JSON 体中的 `totp_code`。
@@ -21,12 +21,13 @@
 
 ## 2. 端点清单
 
-### 2.1 登录与只读面（17 个 API）
+### 2.1 登录与只读面（18 个 API）
 
 | Method / Path | 鉴权 | 请求参数 / 体 | 响应关键字段 | 写面专属 | 两段确认 |
 |---|---|---|---|---|---|
-| POST `/agent-web/api/login` | `T` + IP | Header 原始 token；JSON `{ totp_code?: string }`，写面开启时必填 | `session`、`expires_in`（秒） | 否 | 否 |
+| POST `/agent-web/api/login` | `T` + IP | Header 初始密码/自设密码；JSON `{ totp_code?: string }`，写面开启时必填 | `session`、`expires_in`（秒）、`must_change_password` | 否 | 否 |
 | POST `/agent-web/api/logout` | `S` | 无体 | `ok` | 否 | 否 |
+| POST `/agent-web/api/account/password` | `S`（含强制改密会话） | JSON `{ current_password, new_password }`；新密码 12–128 位 ASCII 可见字符 | `ok`、新 `session`、`expires_in`、`must_change_password:false`；旧会话全部失效 | 否 | 否 |
 | GET `/agent-web/api/overview` | `S` | 无 | `generated_at`、`errors`、`llm`、`bots`、`budget`、`memory_backend`、`skills`、`persona_default`、`kb`、`flags`、`pending`、`recent_events` | 否 | 否 |
 | GET `/agent-web/api/memory/nebula` | `S` | query `refresh?: int=0`，非 0 绕过 60s 缓存 | `generated_at`、`cache_ttl`、`tiers`、`clusters`、`points`、`sampling`、`db`、`errors` | 否 | 否 |
 | GET `/agent-web/api/memory/nebula/item` | `S` | query `kind=fact\|kb\|session\|user`、`id` | 单条正文详情：fact 为 `content/user_label/source/created_at`；kb 为 `chunk` 等；session 为 `summary/scope/messages/recent`；user 为 `persona/persona_growth/facts/sessions/messages/chat_count/user_label` | 否 | 否 |
@@ -74,7 +75,15 @@
 
 ## 3. 登录、登出与浏览器凭证行为
 
-- 登录页 `GET /agent-web/` 公开且不含 token；所有数据 API 强制会话鉴权。
+- **登录口令 + 首次强制改密**：初始密码来自 `AGENT_WEB_TOKEN`。首次登录成功会返回
+  `must_change_password: true`，会话在调用 `POST /agent-web/api/account/password`
+  设置新密码前只能登出/改密；其他数据面返回 403 `password_change_required`。
+  新密码以 PBKDF2-SHA256 加盐摘要保存到 `data/state/web-password.json`（0600，
+  原子写、拒绝符号链接），之后初始 token 不再能登录。该状态在 `data/state/`
+  （gitignore）下，`/update` 不会覆盖或清理。网页右上/抽屉提供「修改密码」入口，
+  改密会要求当前密码并作废全部旧会话，返回新 `session`。锁定/重置恢复：删除
+  `data/state/web-password.json` 后用 `AGENT_WEB_TOKEN` 重新首次登录改密。
+- 登录页 `GET /agent-web/` 公开且不含密码；所有数据 API 强制会话鉴权。
 - 原始 token 只能调用 `/api/login`，直接调用数据面返回 401；query 传 token 不被接受。
 - 登录成功返回 `session` 与 `expires_in`。会话保存在服务端内存，默认 TTL 720 分钟，`AGENT_WEB_SESSION_TTL_MIN` 可调且最低 5 分钟；会话不绑 IP，但每次请求仍独立过 IP 白名单。
 - 前端使用 `sessionStorage["agent_web_token"]` 保存**会话凭证**，不是原始 token；原始 token 登录后即丢弃。该存储随标签页生命周期销毁，但服务端会话仍会保留到 TTL 或显式登出。
@@ -87,7 +96,7 @@
 
 | 页面 / 标签 | 读取 | 写入 / 动作 |
 |---|---|---|
-| 登录门 | — | `/api/login`、`/api/logout` |
+| 登录门 | — | `/api/login`、`/api/logout`、`/api/account/password` |
 | Overview | `/api/overview` | — |
 | Settings | `/api/settings` | `/api/settings/preview`、`/api/settings/write`、`/api/reboot` |
 | Model | `/api/settings` | `/api/settings/llm/providers`、`/api/settings/search/providers`；Embedding 逐键走 `/api/settings/write` |
