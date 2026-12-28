@@ -20,10 +20,14 @@ Anthropic 的工具调用语义差异最大：tool_use / tool_result 是 content
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import uuid
 from typing import Any
+from urllib.parse import urlsplit
 
+from agentcore import build_info
 from agentcore.boolenv import env_bool
 
 logger = logging.getLogger(__name__)
@@ -39,6 +43,40 @@ ANTHROPIC_DEFAULT_MAX_TOKENS = 8192
 # （prompt_cache_key / cache_control），打开前需按实际线路验证过再开。
 PROMPT_CACHE_KEY = "agent-system"
 CACHE_CONTROL_TYPE = "ephemeral"
+
+# OpenCode Go 的路由要求请求头 ``x-opencode-session``，缺失时推理接口返回
+# 400 MissingSessionID（模型列表 GET 不需要该头）。User-Agent 要能标识客户端，
+# 不能用通用 HTTP 库默认名。
+OPENCODE_HOST = "opencode.ai"
+
+
+def _is_opencode_host(base_url: str) -> bool:
+    try:
+        host = (urlsplit(str(base_url or "")).hostname or "").lower()
+    except ValueError:
+        return False
+    return host == OPENCODE_HOST or host.endswith(f".{OPENCODE_HOST}")
+
+
+def opencode_headers(base_url: str, session_id: str | None = None) -> dict[str, str]:
+    """OpenCode Go 端点需要的额外请求头；其它 host 返回空 dict。
+
+    ``session_id`` 是 YunBot 的会话标识（可能含 QQ/群号），先哈希再发给上游，
+    避免把内部标识直接带出去；同一会话得到稳定值，未提供时生成临时值
+    （探测请求用）。
+    """
+    if not _is_opencode_host(base_url):
+        return {}
+    if session_id:
+        digest = hashlib.sha256(str(session_id).encode("utf-8")).hexdigest()[:32]
+        session = f"yunbot-{digest}"
+    else:
+        session = f"yunbot-{uuid.uuid4().hex}"
+    version = build_info.version() or "unknown"
+    return {
+        "x-opencode-session": session,
+        "User-Agent": f"YunBot/{version}",
+    }
 
 
 def prompt_cache_enabled() -> bool:
@@ -94,6 +132,7 @@ class Protocol:
         *,
         default_temperature: float,
         default_max_tokens: int | None,
+        session_id: str | None = None,
     ) -> tuple[str, dict, dict]:
         raise NotImplementedError
 
@@ -187,6 +226,7 @@ class OpenAIProtocol(Protocol):
         *,
         default_temperature,
         default_max_tokens,
+        session_id=None,
     ):
         body: dict[str, Any] = {
             "model": provider.model,
@@ -210,6 +250,7 @@ class OpenAIProtocol(Protocol):
         headers = {
             "Authorization": f"Bearer {provider.api_key}",
             "Content-Type": "application/json",
+            **opencode_headers(provider.base_url, session_id),
         }
         return url, headers, body
 
@@ -397,6 +438,7 @@ class AnthropicProtocol(Protocol):
         *,
         default_temperature,
         default_max_tokens,
+        session_id=None,
     ):
         base = provider.base_url.rstrip("/")
         url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
@@ -437,6 +479,7 @@ class AnthropicProtocol(Protocol):
             "x-api-key": provider.api_key,
             "anthropic-version": ANTHROPIC_VERSION,
             "Content-Type": "application/json",
+            **opencode_headers(provider.base_url, session_id),
         }
         return url, headers, body
 
@@ -754,6 +797,7 @@ class GeminiProtocol(Protocol):
         *,
         default_temperature,
         default_max_tokens,
+        session_id=None,
     ):
         base = _gemini_base(provider.base_url)
         model = str(provider.model or "").strip()
@@ -781,6 +825,7 @@ class GeminiProtocol(Protocol):
         headers = {
             "x-goog-api-key": provider.api_key,
             "Content-Type": "application/json",
+            **opencode_headers(provider.base_url, session_id),
         }
         return url, headers, body
 
@@ -986,6 +1031,7 @@ class OllamaProtocol(Protocol):
         *,
         default_temperature,
         default_max_tokens,
+        session_id=None,
     ):
         base = provider.base_url.rstrip("/")
         url = f"{base}/api/chat"
@@ -1011,6 +1057,7 @@ class OllamaProtocol(Protocol):
         headers = {"Content-Type": "application/json"}
         if provider.api_key:  # 本地 Ollama 不需要 key；反代/网关要鉴权时可选带
             headers["Authorization"] = f"Bearer {provider.api_key}"
+        headers.update(opencode_headers(provider.base_url, session_id))
         return url, headers, body
 
     def parse(self, data):

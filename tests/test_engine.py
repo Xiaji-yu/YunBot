@@ -277,6 +277,52 @@ class TestAgentEngine:
         budget.release_chat(handle)
 
     @pytest.mark.asyncio
+    async def test_llm_chat_receives_session_context(self):
+        """工具循环里的每次 LLM 调用都带上同一会话标识（OpenCode Go 路由用）。"""
+        from agentcore.llm.client import current_llm_session
+
+        seen = []
+
+        class _CaptureLLM:
+            def __init__(self):
+                self.responses = [
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_1",
+                                            "function": {
+                                                "name": "calc",
+                                                "arguments": '{"expr": "1+1"}',
+                                            },
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    },
+                    {"choices": [{"message": {"content": "2"}}]},
+                ]
+
+            async def chat(self, messages, tools=None, max_tokens=None):
+                seen.append(current_llm_session.get())
+                return self.responses.pop(0)
+
+        async def calc(expr=""):
+            return "2"
+
+        memory = InMemoryMemoryStore()
+        skills = _superuser_registry("111")
+        skills.register("calc", "计算", {"type": "object"}, permission="public")(calc)
+        engine = AgentEngine(_CaptureLLM(), skills, memory, {"extract_facts": False})
+        sid = await memory.resolve_session("111", None)
+        reply = await engine.run({"user_id": "111"}, "算一下 1+1")
+        assert reply == "2"
+        assert seen == [sid, sid]
+
+    @pytest.mark.asyncio
     async def test_tool_call_loop(self, engine):
         engine.llm.responses.extend(
             [

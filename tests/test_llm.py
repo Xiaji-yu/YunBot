@@ -1195,6 +1195,125 @@ class TestProviderRouting:
         assert client.provider_config().active == "a"
 
 
+class TestOpenCodeGoProvider:
+    """client 层把会话标识稳定地带到 OpenCode Go 请求头。"""
+
+    BASE = "https://opencode.ai/inference/go/openai/v1"
+
+    def _client(self, monkeypatch, providers=None, active="go"):
+        from agentcore.llm import providers as ps
+        from agentcore.llm.providers import Provider
+
+        if providers is None:
+            providers = [
+                Provider("go", "OpenCode Go", "openai", self.BASE, "gpt-6-luna", "k-go")
+            ]
+        ps.save(
+            ps.ProviderConfig(active=active, providers=providers), ps.providers_path()
+        )
+        import agentcore.llm.client as lc
+
+        return lc.LLMClient(clock=lambda: 1000.0), lc
+
+    @pytest.mark.asyncio
+    async def test_chat_keeps_session_stable_within_context(self, monkeypatch):
+        from agentcore.llm.client import llm_session_context
+
+        client, _lc = self._client(monkeypatch)
+        seen = []
+
+        async def fake(self, url, headers, payload, client=None):
+            seen.append(headers)
+            return {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+
+        monkeypatch.setattr(client.__class__, "_post_raw", fake)
+        with llm_session_context("qq:group:123"):
+            await client.chat(_MSG)
+            await client.chat(_MSG)
+        with llm_session_context("qq:group:456"):
+            await client.chat(_MSG)
+        assert seen[0]["x-opencode-session"].startswith("yunbot-")
+        assert seen[0]["x-opencode-session"] == seen[1]["x-opencode-session"]
+        assert seen[0]["x-opencode-session"] != seen[2]["x-opencode-session"]
+        assert seen[0]["User-Agent"].startswith("YunBot/")
+
+    @pytest.mark.asyncio
+    async def test_retry_reuses_same_session(self, monkeypatch):
+        from agentcore.llm.client import llm_session_context
+
+        client, _lc = self._client(monkeypatch)
+        seen = []
+        attempts = [0]
+
+        async def fake(self, url, headers, payload, client=None):
+            seen.append(headers)
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise httpx.ReadTimeout("retry me")
+            return {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+
+        monkeypatch.setattr(client.__class__, "_post_raw", fake)
+        with llm_session_context("qq:group:123"):
+            await client.chat(_MSG)
+        assert len(seen) == 2
+        assert seen[0]["x-opencode-session"] == seen[1]["x-opencode-session"]
+
+    @pytest.mark.asyncio
+    async def test_probe_provider_uses_temporary_session(self, monkeypatch):
+        client, lc = self._client(monkeypatch)
+        seen = []
+        monkeypatch.setattr(lc, "record_chat_usage", lambda u, model=None: None)
+
+        async def fake(self, url, headers, payload, client=None):
+            seen.append(headers)
+            return {"choices": [{"message": {"content": "pong"}}], "usage": {}}
+
+        monkeypatch.setattr(client.__class__, "_post_raw", fake)
+        provider = client.provider_config().providers[0]
+        await client.probe_provider(provider, timeout=0)
+        await client.probe_provider(provider, timeout=0)
+        assert seen[0]["x-opencode-session"].startswith("yunbot-")
+        assert seen[0]["x-opencode-session"] != seen[1]["x-opencode-session"]
+        assert seen[0]["User-Agent"].startswith("YunBot/")
+
+    @pytest.mark.asyncio
+    async def test_legacy_env_path_adds_headers(self, monkeypatch):
+        from agentcore.llm.client import llm_session_context
+
+        client, lc = _client(monkeypatch, fallback=False, events=[])
+        lc._CFG.base_url = self.BASE
+        seen = []
+
+        async def fake(self, url, headers, payload, client=None):
+            seen.append(headers)
+            return {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+
+        monkeypatch.setattr(client.__class__, "_post_raw", fake)
+        with llm_session_context("qq:group:123"):
+            await client.chat(_MSG)
+        assert seen[0]["x-opencode-session"].startswith("yunbot-")
+        assert seen[0]["User-Agent"].startswith("YunBot/")
+
+    @pytest.mark.asyncio
+    async def test_non_opencode_provider_gets_no_extra_headers(self, monkeypatch):
+        from agentcore.llm.providers import Provider
+
+        client, _lc = self._client(
+            monkeypatch,
+            providers=[Provider("o", "OpenAI", "openai", "http://o", "m", "k")],
+            active="o",
+        )
+        seen = []
+
+        async def fake(self, url, headers, payload, client=None):
+            seen.append(headers)
+            return {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+
+        monkeypatch.setattr(client.__class__, "_post_raw", fake)
+        await client.chat(_MSG)
+        assert set(seen[0]) == {"Authorization", "Content-Type"}
+
+
 class TestProviderFallbackNotify:
     """provider 模式的主备切换通知：模型名必须取自 provider 链（权威值）。
 

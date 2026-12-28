@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from agentcore import tz
 from agentcore.boolenv import env_bool
 from agentcore.budget import current_route, get_budget
-from agentcore.llm.client import LLMClient
+from agentcore.llm.client import LLMClient, llm_session_context
 from agentcore.logging_setup import log_text
 from agentcore.memory.store import BaseMemoryStore
 from agentcore.platform_ids import is_feishu_user_id, normalize_feishu_user
@@ -1966,7 +1966,10 @@ class AgentEngine:
             logger.warning("summary backlog fetch failed", exc_info=True)
             to_summarize = []
         if to_summarize:
-            merged, fed_upto = await self._summarize_messages(old_summary, to_summarize)
+            with llm_session_context(session_id):
+                merged, fed_upto = await self._summarize_messages(
+                    old_summary, to_summarize
+                )
             if merged and fed_upto is not None:
                 merged = merged[: self.summary_max_chars]
                 try:
@@ -2100,7 +2103,8 @@ class AgentEngine:
             )
             return ""
         try:
-            data = await self.llm.chat(messages, max_tokens=budget)
+            with llm_session_context(session_id):
+                data = await self.llm.chat(messages, max_tokens=budget)
         except Exception:
             logger.exception("nudge: generation failed")
             return ""
@@ -2502,7 +2506,8 @@ class AgentEngine:
             if retry_max_tokens is not None:
                 chat_kwargs["max_tokens"] = retry_max_tokens
             try:
-                response = await self.llm.chat(messages, **chat_kwargs)
+                with llm_session_context(session_id):
+                    response = await self.llm.chat(messages, **chat_kwargs)
             except Exception:
                 logger.exception(
                     "LLM call failed at step %s (%s)",
@@ -3080,7 +3085,8 @@ class AgentEngine:
                     final_kwargs: dict[str, Any] = {"tools": None}
                     if retry_max_tokens is not None:
                         final_kwargs["max_tokens"] = retry_max_tokens
-                    final = await self.llm.chat(messages, **final_kwargs)
+                    with llm_session_context(session_id):
+                        final = await self.llm.chat(messages, **final_kwargs)
                     choices = final.get("choices") or []
                     if choices:
                         choice = choices[0].get("message") or {}
