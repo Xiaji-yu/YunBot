@@ -76,6 +76,77 @@ class TestOpenAI:
         assert proto.get_protocol("openai").parse(data) is data
 
 
+class TestOpenCodeGoHeaders:
+    """OpenCode Go 路由要求 ``x-opencode-session`` 与可识别的 User-Agent。
+
+    上游缺 session 时推理请求会返回 400 MissingSessionID（模型列表 GET 不需要
+    该头，所以「能获取模型 ID 但测试连接 400」）。只在 opencode.ai 主机上附加，
+    不能影响其它 provider。
+    """
+
+    BASE = "https://opencode.ai/inference/go/openai/v1"
+
+    def _build(self, base=BASE, *, session_id=None):
+        return proto.get_protocol("openai").build(
+            _p(base=base),
+            [{"role": "user", "content": "hi"}],
+            None,
+            16,
+            default_temperature=0,
+            default_max_tokens=16,
+            session_id=session_id,
+        )
+
+    def test_adds_session_and_identifying_user_agent(self):
+        from agentcore import build_info
+
+        _u, headers, _b = self._build(session_id="qq:group:123")
+        assert headers["Authorization"] == "Bearer sk-x"
+        assert headers["x-opencode-session"].startswith("yunbot-")
+        assert "qq:group:123" not in headers["x-opencode-session"]
+        assert headers["User-Agent"] == f"YunBot/{build_info.version()}"
+
+    def test_session_stable_per_conversation_and_distinct_across(self):
+        _u, h1, _b = self._build(session_id="s1")
+        _u, h2, _b = self._build(session_id="s1")
+        _u, h3, _b = self._build(session_id="s2")
+        assert h1["x-opencode-session"] == h2["x-opencode-session"]
+        assert h1["x-opencode-session"] != h3["x-opencode-session"]
+
+    def test_subdomain_is_also_opencode(self):
+        _u, headers, _b = self._build(
+            base="https://go.opencode.ai/inference/go/openai/v1", session_id="s1"
+        )
+        assert "x-opencode-session" in headers
+
+    @pytest.mark.parametrize(
+        "base",
+        [
+            "http://api",
+            "https://opencode.ai.evil.example/v1",
+            "https://notopencode.ai/v1",
+        ],
+    )
+    def test_other_hosts_untouched(self, base):
+        _u, headers, _b = self._build(base=base, session_id="s1")
+        assert set(headers) == {"Authorization", "Content-Type"}
+
+    def test_probe_body_uses_temporary_session(self):
+        p = _p(base=self.BASE)
+        _u, h1, _b = proto.get_protocol("openai").probe_body(p, default_max_tokens=16)
+        _u, h2, _b = proto.get_protocol("openai").probe_body(p, default_max_tokens=16)
+        assert h1["x-opencode-session"].startswith("yunbot-")
+        assert h2["x-opencode-session"].startswith("yunbot-")
+        assert h1["x-opencode-session"] != h2["x-opencode-session"]
+        assert "User-Agent" in h1
+
+    def test_models_request_unchanged(self):
+        p = _p(base=self.BASE)
+        _url, headers = proto.get_protocol("openai").models_request(p)
+        assert "x-opencode-session" not in headers
+        assert "User-Agent" not in headers
+
+
 class TestAnthropicBuild:
     def test_url_and_headers(self):
         url, headers, body = proto.get_protocol("anthropic").build(

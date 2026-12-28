@@ -1,9 +1,12 @@
 import asyncio
+import contextlib
 import copy
 import logging
 import os
 import time
+import uuid
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -16,11 +19,27 @@ from agentcore.llm import providers as provider_store
 from agentcore.llm.protocols import (
     apply_prompt_cache,
     get_protocol,
+    opencode_headers,
     resolve_max_tokens,
 )
 from agentcore.logging_setup import log_text
 
 logger = logging.getLogger(__name__)
+
+# 当前对话的稳定会话标识（由引擎在工具循环里设置）。OpenCode Go 路由要求
+# ``x-opencode-session``；同一对话的多步/重试必须复用同一值，后台作业没有
+# 会话上下文时由客户端生成一次性临时值。
+current_llm_session: ContextVar[str | None] = ContextVar("llm_session", default=None)
+
+
+@contextlib.contextmanager
+def llm_session_context(session_id: str | None):
+    token = current_llm_session.set(session_id)
+    try:
+        yield
+    finally:
+        current_llm_session.reset(token)
+
 
 # 主模型的瞬时故障重试（评审 C1）：一次抖动（超时/限流/网关 5xx）此前直接
 # 降级到备用线路或失败给用户。只重试 1 次、退避 0.5s——再多就会叠加请求
@@ -422,6 +441,7 @@ class LLMClient:
             else ""
         )
         last_err: Exception | None = None
+        session_id = current_llm_session.get() or uuid.uuid4().hex
         for idx, provider in enumerate(providers):
             proto = get_protocol(provider.protocol)
             attempts = _PRIMARY_ATTEMPTS if idx == 0 else 1
@@ -435,6 +455,7 @@ class LLMClient:
                         max_tokens,
                         default_temperature=_CFG.temperature,
                         default_max_tokens=_CFG.max_tokens,
+                        session_id=session_id,
                     )
                     effective, source = resolve_max_tokens(
                         provider,
@@ -594,15 +615,17 @@ class LLMClient:
             "temperature": 0,
         }
         seconds = self._probe_timeout if timeout is None else timeout
-        if seconds and seconds > 0:
-            # 独立短超时客户端：共享池是 60s，一个探测不该把命令挂那么久。
-            # 每次新建的握手成本由"管理员才触发"摊掉。
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(seconds, connect=min(10.0, seconds))
-            ) as client:
-                await self._post(cfg, payload, client=client)
-            return
-        await self._post(cfg, payload)
+        # 探测不属于任何对话：清空会话上下文，让 opencode 请求用临时 session。
+        with llm_session_context(None):
+            if seconds and seconds > 0:
+                # 独立短超时客户端：共享池是 60s，一个探测不该把命令挂那么久。
+                # 每次新建的握手成本由"管理员才触发"摊掉。
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(seconds, connect=min(10.0, seconds))
+                ) as client:
+                    await self._post(cfg, payload, client=client)
+                return
+            await self._post(cfg, payload)
 
     def _payload(
         self,
@@ -655,6 +678,10 @@ class LLMClient:
             {
                 "Authorization": f"Bearer {cfg.api_key}",
                 "Content-Type": "application/json",
+                **opencode_headers(
+                    cfg.base_url,
+                    current_llm_session.get() or uuid.uuid4().hex,
+                ),
             },
             payload,
             client=client,
@@ -736,6 +763,11 @@ class LLMClient:
     ) -> dict:
         """一次对话补全。max_tokens 可覆盖默认值——推理型模型会把预算耗在
         reasoning 上，输出 JSON/长文本时需要更大的上限（见 RAG 蒸馏）。"""
+        if not current_llm_session.get():
+            # 没有引擎会话上下文（后台作业/直接调用）时，本次 chat 的重试与
+            # 降级仍共享同一个临时会话标识。
+            with llm_session_context(uuid.uuid4().hex):
+                return await self.chat(messages, tools=tools, max_tokens=max_tokens)
         providers = self.provider_chain()
         if providers:
             return await self._chat_providers(providers, messages, tools, max_tokens)
