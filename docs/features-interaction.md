@@ -404,6 +404,8 @@ fragment 不进服务器日志，页面读到手**预填** token 输入框（2FA
 
 - 新增 / 编辑 / 删除 / 设为主 / 上下移 / 测试连接，全部走
   `POST /api/settings/llm/providers` 两段确认（HMAC 绑定最终 provider，key 不回显）
+- **列表强制按 active 置顶**：设为主、删除、重排或读取旧配置后都归一化为 active 在首位，
+  其余 standby 保持原相对顺序；active 不参与上下移，首个 standby 也不能上移越过 active
 - 写面未开启时列表照常展示，操作按钮点击后报错（与设置页口径一致）
 - **M3 Embedding / M4 搜索**（2026-10-21 新增；2026-10-29 搜索格式扩到 8 种）：embedding
   端点/key/模型/维度（单源）与**多搜索源**（`data/search-providers.json`，0600）的 CRUD 面板。

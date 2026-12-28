@@ -165,6 +165,13 @@ const protocolValues = () => {
     panelHtml.includes("OpenAI 兼容 / Anthropic Messages / Google Gemini / Ollama 原生"));
   const panelFallback = providerPanel({ llm: { providers: [] } });
   check("1e 面板提示回退两项", panelFallback.includes("OpenAI 兼容 / Anthropic Messages；key 只写不回显"));
+  const orderedPanel = providerPanel({ llm: { active_id: "act", providers: [
+    { id: "act", name: "Act", protocol: "openai", endpoint: "", model: "m", key_set: true, enabled: true },
+    { id: "s1", name: "S1", protocol: "openai", endpoint: "", model: "m", key_set: true, enabled: true },
+    { id: "s2", name: "S2", protocol: "openai", endpoint: "", model: "m", key_set: true, enabled: true },
+  ] } });
+  check("1f active 行不显示移动按钮", !orderedPanel.includes('data-provider-action="move" data-pid="act"'));
+  check("1g 首个 standby 不能上移越过 active", !orderedPanel.includes('data-provider-action="move" data-pid="s1" data-dir="-1"'));
 
   // 2) 新增 provider：表单元素在场，且不会自动打上游
   posts = []; responses = []; busyCalls = [];

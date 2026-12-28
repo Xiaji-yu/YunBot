@@ -125,6 +125,18 @@ def _unique_id(base: str, used: set[str]) -> str:
     return cand
 
 
+def active_first(providers: list[Provider], active: str) -> list[Provider]:
+    """返回 active 在首位、其余保持原序的新列表（找不到 active 时原样返回）。
+
+    LLM provider 列表按数组顺序展示与故障转移；active 必须固定在首位，
+    其余 standby 的相对顺序保持不变。
+    """
+    idx = next((i for i, p in enumerate(providers) if p.id == active), -1)
+    if idx <= 0:
+        return list(providers)
+    return [providers[idx], *providers[:idx], *providers[idx + 1 :]]
+
+
 def validate_provider(raw: dict) -> Provider:
     """校验并归一化一个 provider 条目（不含"保留旧 key"的合并逻辑）。"""
     if not isinstance(raw, dict):
@@ -300,7 +312,7 @@ def load(path: Path | None = None) -> ProviderConfig:
     by_id = {p.id: p for p in providers}
     if active not in by_id:
         active = next((p.id for p in providers if p.enabled), providers[0].id)
-    return ProviderConfig(active=active, providers=providers)
+    return ProviderConfig(active=active, providers=active_first(providers, active))
 
 
 def save(cfg: ProviderConfig, path: Path | None = None) -> None:
@@ -311,10 +323,11 @@ def save(cfg: ProviderConfig, path: Path | None = None) -> None:
         raise ProviderConfigError("active 不在 provider 列表里")
     if len(ids) != len(cfg.providers):
         raise ProviderConfigError("provider id 重复")
+    ordered = active_first(cfg.providers, cfg.active)
     payload = {
         "version": 1,
         "active": cfg.active,
-        "providers": [asdict(x) for x in cfg.providers],
+        "providers": [asdict(x) for x in ordered],
     }
     text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     if p.is_symlink():

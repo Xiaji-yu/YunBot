@@ -1,5 +1,6 @@
 """多 provider 存储：迁移 / 校验 / 0600 / 永不回显 key / 写后校验回滚。"""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -315,6 +316,20 @@ class TestStore:
         blob = str([p.public() for p in loaded.providers])
         assert "secret-a" not in blob and "secret-b" not in blob
         assert loaded.providers[0].public()["key_set"] is True
+
+    def test_active_is_forced_first_on_load_and_save(self, tmp_path):
+        path = tmp_path / "p.json"
+        cfg = self._cfg()
+        cfg.active = "b"
+        ps.save(cfg, path)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert [p["id"] for p in data["providers"]] == ["b", "a"]
+        # 旧文件 active 不在首位时 load 也归一化
+        data["providers"] = sorted(data["providers"], key=lambda p: p["id"])
+        path.write_text(json.dumps(data), encoding="utf-8")
+        loaded = ps.load(path)
+        assert loaded.active == "b"
+        assert [p.id for p in loaded.providers] == ["b", "a"]
 
     def test_backup_written(self, tmp_path):
         path = tmp_path / "p.json"

@@ -84,6 +84,12 @@ function previewValue(key: string, value: unknown): string {
   return String(value);
 }
 
+function orderProvidersByActive(providers: LlmProvider[], activeId: string): LlmProvider[] {
+  const active = providers.find((provider) => provider.id === activeId);
+  if (!active || providers[0]?.id === activeId) return providers;
+  return [active, ...providers.filter((provider) => provider.id !== activeId)];
+}
+
 export function ModelsPage() {
   const settings = useSettingsQuery(15_000);
   const llmMutation = useLlmProviderMutation();
@@ -236,10 +242,14 @@ export function ModelsPage() {
   }
 
   function moveProvider(kind: "llm" | "search", id: string, direction: -1 | 1) {
-    const providers = kind === "llm" ? llm?.providers ?? [] : modelConfig?.search.providers ?? [];
+    const activeId = llm?.active_id ?? "";
+    const providers = kind === "llm"
+      ? orderProvidersByActive(llm?.providers ?? [], activeId)
+      : modelConfig?.search.providers ?? [];
     const index = providers.findIndex((provider) => provider.id === id);
     const target = index + direction;
     if (index < 0 || target < 0 || target >= providers.length) return;
+    if (kind === "llm" && activeId && (providers[index].id === activeId || providers[target].id === activeId)) return;
     const ids = providers.map((provider) => provider.id);
     [ids[index], ids[target]] = [ids[target], ids[index]];
     const meta = { title: "线路顺序已更新", summary: "故障转移将按新顺序执行。", tone: "primary" as const };
@@ -257,7 +267,8 @@ export function ModelsPage() {
 
   const data = settings.data;
   const activeId = llm?.active_id ?? "";
-  const providers = llm?.providers ?? [];
+  const providers = orderProvidersByActive(llm?.providers ?? [], activeId);
+  const firstMovableIndex = providers.some((provider) => provider.id === activeId) ? 1 : 0;
   const searchProviders = modelConfig?.search.providers ?? [];
 
   return (
@@ -341,8 +352,9 @@ export function ModelsPage() {
                 key={provider.id}
                 provider={provider}
                 active={provider.id === activeId}
-                index={index}
                 total={providers.length}
+                canMoveUp={provider.id !== activeId && index > firstMovableIndex}
+                canMoveDown={provider.id !== activeId && index < providers.length - 1}
                 busy={busy}
                 writeEnabled={data.write_enabled}
                 onEdit={() => { setError(""); setEditor({ mode: "llm", provider }); }}
@@ -449,8 +461,9 @@ export function ModelsPage() {
 function ProviderCard({
   provider,
   active,
-  index,
   total,
+  canMoveUp,
+  canMoveDown,
   busy,
   writeEnabled,
   onEdit,
@@ -462,8 +475,9 @@ function ProviderCard({
 }: {
   provider: LlmProvider;
   active: boolean;
-  index: number;
   total: number;
+  canMoveUp: boolean;
+  canMoveDown: boolean;
   busy: string;
   writeEnabled: boolean;
   onEdit: () => void;
@@ -496,8 +510,8 @@ function ProviderCard({
         <Button variant="ghost" onClick={onSetActive} disabled={!writeEnabled || active || !provider.enabled || Boolean(busy)}>设为活跃</Button>
         <Button variant="ghost" onClick={onTest} disabled={!writeEnabled || Boolean(busy)}>{busy === "test" ? <Spinner label="正在测试" /> : null}测试</Button>
         <Button variant="ghost" onClick={onModels} disabled={!writeEnabled || Boolean(busy)}>模型列表</Button>
-        <Button variant="ghost" onClick={() => onMove(-1)} disabled={!writeEnabled || index === 0 || Boolean(busy)} aria-label={`上移 ${provider.name}`}>↑</Button>
-        <Button variant="ghost" onClick={() => onMove(1)} disabled={!writeEnabled || index === total - 1 || Boolean(busy)} aria-label={`下移 ${provider.name}`}>↓</Button>
+        <Button variant="ghost" onClick={() => onMove(-1)} disabled={!writeEnabled || !canMoveUp || Boolean(busy)} aria-label={`上移 ${provider.name}`}>↑</Button>
+        <Button variant="ghost" onClick={() => onMove(1)} disabled={!writeEnabled || !canMoveDown || Boolean(busy)} aria-label={`下移 ${provider.name}`}>↓</Button>
         <Button variant="danger" onClick={onDelete} disabled={!writeEnabled || total <= 1 || Boolean(busy)}>删除</Button>
       </div>
     </article>

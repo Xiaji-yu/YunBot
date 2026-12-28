@@ -162,7 +162,34 @@ class TestLLMProviders:
             },
         )
         assert r2.status_code == 200 and r2.json()["active"] == "b"
-        assert c.get(f"{web.PREFIX}/api/settings").json()["llm"]["active_id"] == "b"
+        assert [p["id"] for p in r2.json()["providers"]] == ["b", "base", "a"]
+        llm = c.get(f"{web.PREFIX}/api/settings").json()["llm"]
+        assert llm["active_id"] == "b"
+        assert [p["id"] for p in llm["providers"]] == ["b", "base", "a"]
+        from agentcore.llm import providers as store
+
+        assert [p.id for p in store.load().providers] == ["b", "base", "a"]
+
+    def test_reorder_keeps_active_first(self, monkeypatch, tmp_path):
+        c, _envf = self._mount(monkeypatch, tmp_path)
+        self._save(c, self._provider(id="a", name="A", model="m-a"))
+        self._save(c, self._provider(id="b", name="B", model="m-b", api_key="k-b"))
+        body = {"action": "reorder", "ids": ["a", "b", "base"]}
+        r1 = self._post(c, body)
+        d = r1.json()
+        r2 = self._post(
+            c,
+            {
+                **body,
+                "confirm_token": d["confirm_token"],
+                "confirm_nonce": d["confirm_nonce"],
+            },
+        )
+        assert r2.status_code == 200
+        assert [p["id"] for p in r2.json()["providers"]] == ["base", "a", "b"]
+        from agentcore.llm import providers as store
+
+        assert [p.id for p in store.load().providers] == ["base", "a", "b"]
 
     def test_delete_last_refused(self, monkeypatch, tmp_path):
         c, _envf = self._mount(monkeypatch, tmp_path)

@@ -172,8 +172,11 @@ function providerPanel(d) {
   const l = d.llm || {};
   const ps = l.providers || [];
   const activeId = l.active_id || "";
+  const activeAtTop = ps.length > 0 && ps[0].id === activeId;
   const rows = ps.map((p, i) => {
     const cur = p.id === activeId;
+    const canUp = !cur && i > (activeAtTop ? 1 : 0);
+    const canDown = !cur && i < ps.length - 1;
     const pid = esc(p.id);
     const meta = esc(p.protocol) + " · " + esc(p.endpoint || "") + " · " + esc(p.model) +
       (p.key_set ? " · key 已设置" : " · 无 key") + (p.enabled ? "" : " · 已停用");
@@ -187,8 +190,8 @@ function providerPanel(d) {
             : chip("已停用", "chip--muted"))) +
         '<button type="button" class="btn" data-provider-action="test" data-pid="' + pid + '"><span>测试</span></button>' +
         '<button type="button" class="btn" data-provider-action="edit" data-pid="' + pid + '"><span>编辑</span></button>' +
-        (i > 0 ? '<button type="button" class="btn" data-provider-action="move" data-pid="' + pid + '" data-dir="-1"><span>↑</span></button>' : '') +
-        (i < ps.length - 1 ? '<button type="button" class="btn" data-provider-action="move" data-pid="' + pid + '" data-dir="1"><span>↓</span></button>' : '') +
+        (canUp ? '<button type="button" class="btn" data-provider-action="move" data-pid="' + pid + '" data-dir="-1"><span>↑</span></button>' : '') +
+        (canDown ? '<button type="button" class="btn" data-provider-action="move" data-pid="' + pid + '" data-dir="1"><span>↓</span></button>' : '') +
         '<button type="button" class="btn btn--danger" data-provider-action="delete" data-pid="' + pid + '"><span>删除</span></button>') +
       "</div>";
   }).join("");
