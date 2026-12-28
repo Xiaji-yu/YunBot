@@ -79,6 +79,51 @@ describe("settings page", () => {
     expect(screen.getByTestId("location")).toHaveTextContent("q=8");
   });
 
+  it("supports fuzzy matching and shows result paths in settings search", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    const search = screen.getByRole("searchbox", { name: "搜索配置" });
+
+    await user.type(search, "历史预算");
+    expect(screen.getByText(/1 项匹配/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /历史 Token 预算/ })).toBeInTheDocument();
+    expect(screen.getByText("路径：配置 / 记忆与知识 / 记忆")).toBeInTheDocument();
+  });
+
+  it("waits for IME composition before committing Chinese search text", () => {
+    renderPage();
+    const search = screen.getByRole("searchbox", { name: "搜索配置" });
+
+    fireEvent.compositionStart(search);
+    fireEvent.change(search, { target: { value: "lishi" } });
+    fireEvent.change(search, { target: { value: "历史" } });
+    expect(search).toHaveValue("历史");
+    expect(screen.getByTestId("location")).not.toHaveTextContent("q=");
+    expect(screen.queryByText(/1 项匹配/)).not.toBeInTheDocument();
+
+    fireEvent.compositionEnd(search);
+    expect(search).toHaveValue("历史");
+    expect(screen.getByTestId("location")).toHaveTextContent("q=%E5%8E%86%E5%8F%B2");
+    expect(screen.getByText(/1 项匹配/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /历史 Token 预算/ })).toBeInTheDocument();
+  });
+
+  it("marks setting clusters and rows for sequential reveal", () => {
+    const { container } = renderPage("/settings?cluster=agent");
+    const content = container.querySelector("[data-page-reveal-expand]");
+    expect(content).not.toBeNull();
+    const cluster = container.querySelector("section[aria-labelledby]");
+    expect(cluster).toHaveAttribute("data-page-reveal-expand", "");
+    const rows = cluster?.querySelectorAll("button[data-page-reveal-leaf]") ?? [];
+    expect(rows.length).toBeGreaterThan(1);
+  });
+
+  it("opens the setting addressed by the key query parameter", () => {
+    renderPage("/settings?cluster=memory&key=yaml%3Aagent.history_token_budget");
+
+    expect(screen.getByRole("dialog", { name: "历史 Token 预算" })).toBeInTheDocument();
+  });
+
   it("keeps search focus and value after ten seconds", async () => {
     vi.useFakeTimers();
     renderPage();

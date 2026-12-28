@@ -311,7 +311,7 @@ FastAPI 服务上（不新开端口），路径前缀 `/agent-web`，避开 OneB
 ```bash
 # .env
 AGENT_WEB_TOKEN=换成一串长随机值     # 留空 = 整个 web 面不挂载（fail-closed）
-AGENT_WEB_ALLOW_CIDRS=127.0.0.1/32  # 可选：源 IP 白名单；不配则只靠 token
+AGENT_WEB_ALLOW_CIDRS=127.0.0.1/32  # 可选：源 IP 白名单；支持 * 通配符（如 192.168.*.*）；不配则只靠 token
 ```
 
 访问 `/agent-web/` —— **页面本身是公开的**（它只是登录表单 + JS，零机密；
@@ -326,11 +326,11 @@ AGENT_WEB_ALLOW_CIDRS=127.0.0.1/32  # 可选：源 IP 白名单；不配则只�
 [web-api-contract.md](web-api-contract.md)。
 
 **新版 beta 导航与反馈**：桌面端使用左侧分组侧边栏，按“工作台 / 配置 / 自动化 /
-数据与维护 / 系统”组织。配置区保留模型与检索、语音、MCP、人格四个专用页，并按
-“对话与内容 / 记忆与知识 / 数据与归档 / 推送与出站 / 系统与高级”折叠归纳其余
+数据与维护 / 系统”组织。配置区保留模型与检索、语音、MCP、人格、高级五个专用页，并按
+“对话与内容 / 记忆与知识 / 数据与归档 / 推送与出站”折叠归纳其余
 配置簇；功能簇默认折叠，点击分组展开，子项进入设置详情并按簇筛选。“全部设置”
 不再作为常驻菜单项，`/settings` 保留为设置详情直达路由；专用页提供对应原始配置
-入口，避免模型、语音、人格、主动联系等设置簇在菜单中重复。自动化、数据与维护、
+入口，避免模型、语音、人格、主动联系、高级等设置簇在菜单中重复。自动化、数据与维护、
 系统分组继续提供定时任务、主动触发、记忆、群统计、备份、日志页面。
 移动端使用底部主导航 + “更多”，完整导航收进右侧 Drawer，点击遮罩或关闭按钮退出；
 设置、Provider、任务等较长编辑也使用右侧 Drawer，保留列表上下文，支持焦点陷阱、
@@ -351,7 +351,8 @@ Alert、确认框等持久内容呈现。新版默认「工程图纸」暖纸工
 服务端会话）后回到登录页重新验证。
 
 安全要点：原始 `AGENT_WEB_TOKEN` **只能**调 `/api/login`，不能直接访问任何数据面
-（否则 2FA 等于被绕过）；登录的 2FA 失败按源 IP 限速（15 分钟 5 次锁定）；
+（否则 2FA 等于被绕过）；登录的 2FA 失败按源 IP 限速（15 分钟 5 次锁定），
+被锁后可由管理员在消息通道发送 `/webunlock` 清除全部 IP 失败计数立即解锁；
 写操作的两段确认（防手滑 + 「确认框显示的值 = 实际写入的值」）与审计、改前备份
 全部保留。脚本/curl 场景：`POST /api/login`（头带 Bearer token、体带
 `{"totp_code": "…"}`）拿 `session`，再以 `-H "Authorization: Bearer <session>"`
@@ -626,7 +627,7 @@ QQ 侧同名 `/reboot`（superuser 直接执行，无二次确认；web 重启�
 
   | 键 | 护栏 | 失败码 |
   |---|---|---|
-  | `AGENT_WEB_ALLOW_CIDRS` | 新列表必须包含当前请求 IP（否则保存即自锁） | 400 `guard_current_ip_required` |
+  | `AGENT_WEB_ALLOW_CIDRS` | 支持 IP/CIDR 及 `*` 通配符（如 `192.168.*.*`）；新列表必须包含当前请求 IP（否则保存即自锁） | 422 `guard_cidr_invalid` / 400 `guard_current_ip_required` |
   | `DATABASE_URL` | 先 `asyncpg.connect(timeout=3)` 测通才放行（否则 bot 起不来） | 400 `guard_database_unreachable` |
   | `SUPERUSERS` | 拒 `*` 与空值，每项必须 ASCII 数字，至少 1 个 | 422 `guard_superusers_wildcard` / `guard_superusers_empty` / `guard_csv_not_numeric` |
   | `ALLOWED_GROUPS` / `BLOCKED_USERS` 等 ACL CSV | 每项 ASCII 数字；空值允许 | 422 `guard_csv_not_numeric` |

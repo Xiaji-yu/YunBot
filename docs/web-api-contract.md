@@ -13,7 +13,7 @@
   - `D`：唯一合法 `download_id` query + 一次性 HttpOnly cookie `agent_backup_dl_<download_id>` + 源 IP 白名单；不带 Bearer。
 - 挂载门禁：
   - `AGENT_WEB_TOKEN` 未配置、空白、含非 ASCII 或控制字符/空白时整个 Web 面不挂载；设置写面同样拒绝这类 token。
-  - 源 IP 白名单按真实客户端 IP 判定：可信代理（loopback 或 `AGENT_WEB_TRUSTED_PROXIES`）的 `X-Forwarded-For`/`X-Real-IP` 优先，登录、数据面、审计与 CIDR 护栏使用同一口径。
+  - 源 IP 白名单按真实客户端 IP 判定：支持 IP/CIDR 及 `*` 通配符（如 `192.168.*.*`）；可信代理（loopback 或 `AGENT_WEB_TRUSTED_PROXIES`）的 `X-Forwarded-For`/`X-Real-IP` 优先，登录、数据面、审计与 CIDR 护栏使用同一口径。
   - 写面仅在 `AGENT_WEB_ALLOW_CIDRS` 非空且 `AGENT_WEB_WRITE=1` 时挂载；否则写面端点为 404。
   - 写面开启时登录需要 TOTP；只读部署登录只需原始 token。
 - 常见错误：FastAPI 风格 `{ "detail": "..." }`；JSON 端点收到数组/`null`/非对象请求体返回 422 `not_an_object`。401 表示会话缺失/无效，403 表示 IP 或票据不允许，404 也表示写面未挂载或对象不存在。env 写面只读时 409 响应还可能带 `reason`、`scope`、`read_only`、`message`。
@@ -89,7 +89,7 @@
 - 前端使用 `sessionStorage["agent_web_token"]` 保存**会话凭证**，不是原始 token；原始 token 登录后即丢弃。该存储随标签页生命周期销毁，但服务端会话仍会保留到 TTL 或显式登出。
 - `#token=...` 仅预填 token 输入框，随后立即 `history.replaceState` 从地址栏抹除；它不直接建立登录态。支持 `?view=settings` 等深链。
 - 登出必须先让服务端撤销成功，再清本地 sessionStorage；失败时保留本地凭证并提示重试。
-- 登录失败按客户端 IP 限速：15 分钟内 5 次失败后锁定；缺少 TOTP 码不计数，成功登录清零。
+- 登录失败按客户端 IP 限速：15 分钟内 5 次失败后锁定；缺少 TOTP 码不计数，成功登录清零。`AGENT_WEB_LOGIN_FAIL_COUNT=0` 可关闭失败计数与锁定（测试环境使用；默认开启）。管理员可在消息通道发送 `/webunlock`（superuser，medium 写命令）清除全部 IP 的失败/锁定计数，立即恢复登录。
 - 备份下载是例外：确认后的 POST 只签发 90 秒、单次、绑定文件名/来源 IP/文件身份/备份配置身份的 HttpOnly cookie；cookie 名为 `agent_backup_dl_<download_id>`。随后原生 GET 下载，URL 只含 `download_id`，不含 session/token。
 
 ## 4. 页面与 API 映射

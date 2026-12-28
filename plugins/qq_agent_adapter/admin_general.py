@@ -15,6 +15,7 @@ from . import _get_driver, help_menu
 from .acl import deny, is_allowed
 from .admin_common import _not_self_message, logger
 from .command_levels import LOW, MEDIUM, on_command
+from .web_state import clear_login_lockouts
 
 reset = on_command(
     "reset",
@@ -84,6 +85,29 @@ async def handle_2fa(event: MessageEvent):
     await twofa_cmd.finish(
         f"web 写操作验证码：{code}\n（5 分钟内有效，请在网页确认框填入）"
     )
+
+
+webunlock_cmd = on_command(
+    "webunlock",
+    priority=5,
+    block=True,
+    rule=_not_self_message,
+    min_level=MEDIUM,
+    read_only=False,
+)
+
+
+@webunlock_cmd.handle()
+async def handle_webunlock(event: MessageEvent):
+    """消息通道解除 Web 登录失败锁定（清除所有源 IP 的失败计数）。"""
+    if not is_superuser(str(event.get_user_id())):
+        await webunlock_cmd.finish("只有管理员能解锁 web 登录。")
+    cleared = clear_login_lockouts()
+    if cleared:
+        await webunlock_cmd.finish(
+            f"web 登录锁定已解除（已清除 {cleared} 个 IP 的失败记录）。"
+        )
+    await webunlock_cmd.finish("web 登录当前没有失败锁定记录。")
 
 
 help_cmd = on_command(

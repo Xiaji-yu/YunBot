@@ -651,15 +651,13 @@ async def _context_guard(key: str, file_text: str, request: Request) -> str | No
         # 立刻进不来（M09：与 _auth/登录白名单同一口径）
         client = _login_client_ip(request)
         try:
-            addr = ipaddress.ip_address(client)
-            nets = [
-                ipaddress.ip_network(c.strip(), strict=False)
-                for c in file_text.split(",")
-                if c.strip()
-            ]
+            ipaddress.ip_address(client)
         except ValueError:
             return "guard_cidr_invalid"
-        if not any(addr in n for n in nets):
+        rules = [c.strip() for c in file_text.split(",") if c.strip()]
+        if not all(cw.is_valid_ip_rule(rule) for rule in rules):
+            return "guard_cidr_invalid"
+        if not any(cw.ip_rule_matches(client, rule) for rule in rules):
             return "guard_current_ip_required"
     if key == "DATABASE_URL":
         # 写错 DSN 会让 bot 起不来（记忆与知识库全不可用），先连一次再说

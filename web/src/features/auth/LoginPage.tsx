@@ -7,12 +7,28 @@ import { ThemeToggle } from "../../components/ThemeToggle";
 import { Tooltip } from "../../components/Tooltip";
 import { loginErrorMessage } from "../../lib/api/client";
 import { clearPrefilledToken, takePrefilledToken } from "../../lib/session";
+import { useTheme } from "../../lib/theme";
 import { useAuth } from "./AuthProvider";
 import { LoginAuthOverlay } from "./LoginAuthOverlay";
 import styles from "./LoginPage.module.css";
 
 const MIN_AUTH_MS = 1300;
 const COMPLETE_HOLD_MS = 280;
+
+const INTRO_COPY = {
+  blueprint: {
+    title: "把机器人管理，画进一张工程图纸。",
+    description:
+      "新版控制台用侧边索引、工程网格与稳定的数据交互，把运行状态、模型配置和自动化任务收进同一张图纸。旧版继续并行，不改变现有入口。",
+    stage: "P1 / 工程图纸",
+  },
+  classic: {
+    title: "把机器人管理，收进一块墨绿面板。",
+    description:
+      "新版控制台用侧边索引、清晰分区与稳定的数据交互，把运行状态、模型配置和自动化任务集中到同一面板。旧版继续并行，不改变现有入口。",
+    stage: "P1 / 经典墨绿",
+  },
+} as const;
 
 function safeReturnPath(state: unknown): string {
   const raw = (state as { from?: unknown } | null)?.from;
@@ -35,6 +51,8 @@ function delay(ms: number) {
 
 export function LoginPage() {
   const { session, mustChangePassword, login } = useAuth();
+  const { theme } = useTheme();
+  const introCopy = INTRO_COPY[theme];
   const navigate = useNavigate();
   const location = useLocation();
   const [token, setToken] = useState(takePrefilledToken);
@@ -167,10 +185,8 @@ export function LoginPage() {
               <circle cx="210" cy="210" r="6" fill="currentColor" stroke="none" />
             </svg>
             <p className={styles.kicker}>运行状态 · 配置管理 · 自动化 · 数据维护</p>
-            <h1 id="beta-title">把机器人管理，画进一张工程图纸。</h1>
-            <p className={styles.lede}>
-              新版控制台用侧边索引、工程网格与稳定的数据交互，把运行状态、模型配置和自动化任务收进同一张图纸。旧版继续并行，不改变现有入口。
-            </p>
+            <h1 id="beta-title">{introCopy.title}</h1>
+            <p className={styles.lede}>{introCopy.description}</p>
           </div>
           <dl className={styles.specs}>
             <div>
@@ -183,7 +199,7 @@ export function LoginPage() {
             </div>
             <div>
               <dt>阶段</dt>
-              <dd>P1 / 工程图纸</dd>
+              <dd>{introCopy.stage}</dd>
             </div>
           </dl>
         </section>

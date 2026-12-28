@@ -20,10 +20,12 @@
 
 from __future__ import annotations
 
+import fnmatch
 import ipaddress
 import logging
 import math
 import os
+import re
 import shutil
 import stat
 import time
@@ -153,6 +155,41 @@ _REQUIRE_NON_EMPTY = {"SUPERUSERS": "guard_superusers_empty"}
 
 _PERMISSION_LEVELS = frozenset({"low", "medium", "high"})
 _WEB_TOKEN_MIN_LEN = 16
+# AGENT_WEB_ALLOW_CIDRS 允许在 IP 文本中使用 * 通配符（如 192.168.*.*）；
+# 只接受 IP 字面量字符与 *，不接受 fnmatch 的 ?/[] 等扩展语法。
+_IP_WILDCARD_RE = re.compile(r"[0-9A-Fa-f:.*]+")
+
+
+def is_valid_ip_rule(rule: str) -> bool:
+    """IP/CIDR 或仅含 ``*`` 的 IP 通配符规则是否合法。"""
+    text = rule.strip()
+    if not text:
+        return False
+    try:
+        ipaddress.ip_network(text, strict=False)
+        return True
+    except ValueError:
+        pass
+    return "*" in text and _IP_WILDCARD_RE.fullmatch(text) is not None
+
+
+def ip_rule_matches(host: str, rule: str) -> bool:
+    """源 IP 是否命中 IP/CIDR 或 ``*`` 通配符规则。"""
+    text = rule.strip()
+    if not text:
+        return False
+    try:
+        addr = ipaddress.ip_address(host.strip())
+    except ValueError:
+        return False
+    if "*" in text:
+        if not is_valid_ip_rule(text):
+            return False
+        return fnmatch.fnmatchcase(addr.compressed.lower(), text.lower())
+    try:
+        return addr in ipaddress.ip_network(text, strict=False)
+    except ValueError:
+        return False
 
 
 def can_clear(spec: KeySpec) -> bool:
@@ -202,6 +239,12 @@ def _guard_key(key: str, s: str) -> None:
     if key in _CIDR_KEYS:
         for item in (x.strip() for x in s.split(",")):
             if not item:
+                continue
+            if key == "AGENT_WEB_ALLOW_CIDRS":
+                # 访问白名单支持 IP 通配符（如 192.168.*.*）；可信代理与 SSRF
+                # 放行段仍只接受严格 IP/CIDR，避免扩大信任边界。
+                if not is_valid_ip_rule(item):
+                    raise ValueValidationError("guard_cidr_invalid") from None
                 continue
             try:
                 ipaddress.ip_network(item, strict=False)

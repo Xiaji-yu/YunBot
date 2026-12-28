@@ -408,7 +408,7 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         "str",
         "Web 面",
         "AGENT_WEB_ALLOW_CIDRS",
-        "可选：真实客户端源 IP 白名单（逗号分隔 CIDR/IP；反代部署需配合 AGENT_WEB_TRUSTED_PROXIES）。不配 = 只靠 token。",
+        "可选：真实客户端源 IP 白名单（逗号分隔 CIDR/IP，支持 * 通配符，如 192.168.*.*；反代部署需配合 AGENT_WEB_TRUSTED_PROXIES）。不配 = 只靠 token。",
         "",
         writable=False,
         cluster="advanced",

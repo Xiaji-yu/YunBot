@@ -737,7 +737,7 @@ test("config page reveal is not blocked by persistent warning alerts", async ({ 
         items.map((item) => item.style.getPropertyValue("--page-reveal-delay")),
       ),
     )
-    .toEqual(expect.arrayContaining(["0ms", "50ms", "100ms", "150ms"]));
+    .toEqual(expect.arrayContaining(["0ms", "35ms", "70ms", "105ms"]));
 });
 
 const p3Pages = [

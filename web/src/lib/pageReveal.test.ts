@@ -108,6 +108,34 @@ describe("staggerReveal", () => {
     );
   });
 
+  it("expands marked card containers into individually staggered leaf items", () => {
+    const root = createRoot(`
+      <div class="page" data-page-reveal-expand="">
+        <section class="cluster" style="border: 1px solid #111; background-color: #fff" data-page-reveal-expand="">
+          <header class="cluster-header">分组标题</header>
+          <div class="items">
+            <button type="button" class="item" data-page-reveal-leaf="">设置一</button>
+            <button type="button" class="item" data-page-reveal-leaf="">设置二</button>
+            <button type="button" class="item" data-page-reveal-leaf="">设置三</button>
+          </div>
+        </section>
+      </div>
+    `);
+
+    const items = staggerReveal(root);
+    expect(items.map((item) => item.tagName)).toEqual([
+      "HEADER",
+      "BUTTON",
+      "BUTTON",
+      "BUTTON",
+    ]);
+    expect(
+      items.map((item) => item.style.getPropertyValue(PAGE_REVEAL_DELAY_VAR)),
+    ).toEqual(["0ms", "50ms", "100ms", "150ms"]);
+    expect(root.querySelector(".cluster")?.classList.contains(PAGE_REVEAL_CLASS)).toBe(false);
+    expect(root.querySelector(".items")?.classList.contains(PAGE_REVEAL_CLASS)).toBe(false);
+  });
+
   it("skips hidden, aria-hidden, fixed/sticky overlays and dialog/menu containers", () => {
     const root = createRoot(`
       <div class="page">

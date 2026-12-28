@@ -73,6 +73,8 @@ function pageFor(path: string) {
       return <McpPage />;
     case "/settings/persona":
       return <PersonaPage />;
+    case "/settings/advanced":
+      return <SettingsPage />;
     case "/automation/cron":
       return <CronPage />;
     case "/automation/nudge":

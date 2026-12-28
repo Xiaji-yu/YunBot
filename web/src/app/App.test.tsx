@@ -188,7 +188,7 @@ describe("beta navigation", () => {
     expect(clusterItems.map((item) => item.tagName)).toEqual(["HEADER", "SECTION"]);
     expect(
       clusterItems.map((item) => item.style.getPropertyValue("--page-reveal-delay")),
-    ).toEqual(["0ms", "50ms"]);
+    ).toEqual(["0ms", "35ms"]);
     clusterItems.forEach((item) => item.classList.remove("page-reveal-item"));
 
     await act(async () => {
@@ -239,6 +239,19 @@ describe("beta navigation", () => {
       "false",
     );
     expect(screen.queryByRole("link", { name: "消息与交互" })).not.toBeInTheDocument();
+  });
+
+  it("shows advanced as a top-level config menu after persona without system group", () => {
+    renderApp("/overview");
+    const persona = screen.getByRole("link", { name: "人格" });
+    const advanced = screen.getByRole("link", { name: "高级" });
+    expect(advanced).toHaveAttribute("href", "/settings/advanced");
+    expect(advanced).toHaveTextContent("06");
+    expect(
+      persona.compareDocumentPosition(advanced) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "系统与高级" })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "定时任务" })).toHaveTextContent("07");
   });
 
   it("keeps an expanded settings group open when the search query changes", async () => {

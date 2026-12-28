@@ -432,6 +432,19 @@ class TestAuth:
         c = _client_ip(app)
         assert c.get(f"{web.PREFIX}/api/overview").status_code == 200
 
+    def test_ip_allowlist_supports_wildcard_patterns(self, monkeypatch):
+        app = _mount(monkeypatch, cidrs="192.168.*.*,10.*")
+        c = _client_ip(app, addr=("192.168.7.9", 5000))
+        assert c.get(f"{web.PREFIX}/api/overview").status_code == 200
+        c2 = _client_ip(app, addr=("10.9.8.7", 5000))
+        assert c2.get(f"{web.PREFIX}/api/overview").status_code == 200
+        denied = TestClient(
+            app,
+            headers={"Authorization": "Bearer t0ken"},
+            client=("172.16.0.1", 5000),
+        ).post(f"{web.PREFIX}/api/login", json={})
+        assert denied.status_code == 403
+
     def test_no_allowlist_means_token_only(self, monkeypatch):
         """不配白名单时任何源地址都可过（登录是唯一门），别默认拒掉自己。"""
         app = _mount(monkeypatch)
@@ -664,6 +677,36 @@ class TestLoginSession:
         assert r.status_code == 429
         assert r.json()["detail"] == "too_many_attempts"
         assert not web._sessions
+
+    def test_webunlock_clears_login_lockout(self, monkeypatch):
+        """登录被锁后，/webunlock 的清理动作可立即恢复登录。"""
+        from plugins.qq_agent_adapter import web_state
+
+        app = self._write_app(monkeypatch)
+        c = self._c(app)
+        for _ in range(5):
+            r = c.post(f"{web.PREFIX}/api/login", json={"totp_code": "000000"})
+            assert r.status_code == 401
+        assert (
+            c.post(f"{web.PREFIX}/api/login", json={"totp_code": _totp()}).status_code
+            == 429
+        )
+        assert web_state.clear_login_lockouts() == 1
+        r = c.post(f"{web.PREFIX}/api/login", json={"totp_code": _totp()})
+        assert r.status_code == 200
+        assert r.json()["session"]
+
+    def test_login_failures_not_counted_when_disabled(self, monkeypatch):
+        """AGENT_WEB_LOGIN_FAIL_COUNT=0 时错误登录不累计、不锁定（测试环境）。"""
+        monkeypatch.setenv("AGENT_WEB_LOGIN_FAIL_COUNT", "0")
+        app = self._write_app(monkeypatch)
+        c = self._c(app, "bad-token")
+        for _ in range(6):
+            r = c.post(f"{web.PREFIX}/api/login", json={"totp_code": ""})
+            assert r.status_code == 401
+        assert not web._login_fails
+        r = self._c(app).post(f"{web.PREFIX}/api/login", json={"totp_code": _totp()})
+        assert r.status_code == 200
 
     def test_login_failures_audited_with_source_ip(self, monkeypatch):
         """M10（REVIEW-63f9444..858afcc）：登录失败审计必须带来源 IP。
