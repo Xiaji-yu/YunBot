@@ -105,7 +105,7 @@ _PAGE = r"""<!doctype html>
             placeholder="6 位滚动码" autocomplete="one-time-code" spellcheck="false"
             oninput="gateInput()">
         </div>
-        <p class="gate__caps mono">开启写面（AGENT_WEB_WRITE=1）时必填 &middot; 私聊 bot 发「/2fa」获取 &middot; 只读部署可留空</p>
+        <p class="gate__caps mono">开启写面（AGENT_WEB_WRITE=1）且 2FA 开启时必填 &middot; 私聊 bot 发「/2fa」获取或「/2fa off」关闭 &middot; 只读部署可留空</p>
         <div id="lerr" class="gate__err" role="alert"></div>
 
         <button class="gate__submit" id="gateSubmit" type="submit" disabled>进入控制台</button>

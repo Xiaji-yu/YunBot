@@ -310,10 +310,6 @@ export function staggerReveal(
 }
 
 export interface BindPageRevealOptions extends StaggerRevealOptions {
-  /** 等待 DOM 安静后再重放的防抖时间。 */
-  settleMs?: number;
-  /** 首次同步渲染后，监听短暂异步填充（查询结果）的窗口。 */
-  mutationWindowMs?: number;
   /** 加载态迟迟不结束时，最终仍给可见内容播放一次动画的兜底时间。 */
   loadingTimeoutMs?: number;
 }
@@ -332,22 +328,13 @@ export function bindPageReveal(
     (typeof window !== "undefined" ? window : null);
   if (!view) return () => {};
 
-  const settleMs = Math.max(0, options.settleMs ?? 70);
-  const mutationWindowMs = Math.max(0, options.mutationWindowMs ?? 1200);
   const loadingTimeoutMs = Math.max(0, options.loadingTimeoutMs ?? 8000);
   const MutationObserverCtor = view.MutationObserver;
   let disposed = false;
-  let applyTimer: number | undefined;
   let stopTimer: number | undefined;
   let observer: MutationObserver | undefined;
 
   const hasLoading = () => Boolean(root.querySelector(PAGE_LOADING_SELECTOR));
-  const clearApplyTimer = () => {
-    if (applyTimer !== undefined) {
-      view.clearTimeout(applyTimer);
-      applyTimer = undefined;
-    }
-  };
   const stopObserving = () => {
     observer?.disconnect();
     observer = undefined;
@@ -356,29 +343,19 @@ export function bindPageReveal(
       stopTimer = undefined;
     }
   };
-  const scheduleApply = (disconnectAfter: boolean) => {
-    clearApplyTimer();
-    applyTimer = view.setTimeout(() => {
-      applyTimer = undefined;
-      if (disposed || hasLoading()) return;
-      staggerReveal(root, options);
-      if (disconnectAfter) stopObserving();
-    }, settleMs);
-  };
-
-  const observe = () => {
-    if (!MutationObserverCtor) return;
-    observer = new MutationObserverCtor(() => {
-      if (disposed || hasLoading()) return;
-      scheduleApply(initialLoading);
-    });
-    observer.observe(root, { childList: true, subtree: true });
-  };
 
   const initialLoading = hasLoading();
   if (initialLoading) {
-    // 加载态阶段先不播放，等最终页面内容出现后统一按区块顺序上浮。
-    observe();
+    // 加载态阶段先不播放；加载态被最终内容替换时，在 MutationObserver
+    // 微任务中同步标记（绘制前），避免内容先完整显示再重播一次动画。
+    if (MutationObserverCtor) {
+      observer = new MutationObserverCtor(() => {
+        if (disposed || hasLoading()) return;
+        staggerReveal(root, options);
+        stopObserving();
+      });
+      observer.observe(root, { childList: true, subtree: true });
+    }
     stopTimer = view.setTimeout(() => {
       stopTimer = undefined;
       if (disposed) return;
@@ -386,18 +363,12 @@ export function bindPageReveal(
       stopObserving();
     }, loadingTimeoutMs);
   } else {
+    // 首帧已有最终内容时只播放一次，后续异步局部更新不重放整页动画。
     staggerReveal(root, options);
-    observe();
-    stopTimer = view.setTimeout(() => {
-      stopTimer = undefined;
-      clearApplyTimer();
-      stopObserving();
-    }, mutationWindowMs);
   }
 
   return () => {
     disposed = true;
-    clearApplyTimer();
     stopObserving();
   };
 }

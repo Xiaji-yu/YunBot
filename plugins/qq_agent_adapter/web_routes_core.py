@@ -25,7 +25,7 @@ from agentcore.backup.db_backup import (
     open_regular_readonly,
 )
 from agentcore.boolenv import env_bool
-from plugins.qq_agent_adapter import web_password
+from plugins.qq_agent_adapter import web_password, web_twofa
 from plugins.qq_agent_adapter.web_common import (
     Depends,
     HTMLResponse,
@@ -159,7 +159,7 @@ def mount(app, _auth, ctx) -> None:
                 _fail_list().append(now)
             _record("web_login", ok=False, reason="invalid_token", source_ip=ip)
             raise HTTPException(status_code=401, detail="invalid token")
-        if ctx._write_enabled():
+        if ctx._write_enabled() and web_twofa.is_enabled():
             try:
                 payload = await request.json()
             except Exception:

@@ -335,6 +335,68 @@ describe("models page", () => {
     );
   });
 
+  it("fetches model IDs in the drawer and selects one via radio", async () => {
+    llmMock.mockResolvedValueOnce({
+      ok: true,
+      models: ["primary-model", "gpt-4o-mini"],
+      detail: "",
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(within(providerCard("主力供应商")).getByRole("button", { name: "编辑" }));
+    const dialog = screen.getByRole("dialog", { name: "编辑 LLM Provider" });
+    const keyInput = within(dialog).getByLabelText(/新 API key/);
+    const modelInput = within(dialog).getByRole("textbox", { name: "模型" });
+    expect(
+      keyInput.compareDocumentPosition(modelInput) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    await user.click(within(dialog).getByRole("button", { name: "获取模型ID" }));
+
+    expect(llmMock).toHaveBeenCalledWith({
+      action: "models",
+      id: "primary",
+      provider: {
+        id: "primary",
+        protocol: "openai",
+        endpoint: "https://llm.example.test/v1",
+      },
+    });
+    expect(await within(dialog).findByText(/已获取 2 个模型 ID/)).toBeInTheDocument();
+    const radio = within(dialog).getByRole("radio", { name: "gpt-4o-mini" });
+    expect(within(dialog).getByRole("radio", { name: "primary-model" })).toBeChecked();
+
+    await user.click(radio);
+    expect(radio).toBeChecked();
+    expect(within(dialog).getByRole("textbox", { name: "模型" })).toHaveValue("gpt-4o-mini");
+  });
+
+  it("uses the form endpoint and key when fetching models for a new provider", async () => {
+    llmMock.mockResolvedValueOnce({
+      ok: false,
+      models: [],
+      detail: "获取模型列表失败：HTTP 401",
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(screen.getByRole("button", { name: "新增 Provider" }));
+    const dialog = screen.getByRole("dialog", { name: "新增 LLM Provider" });
+    await user.type(within(dialog).getByLabelText(/^端点/), "https://new.example/v1");
+    await user.type(within(dialog).getByLabelText(/新 API key/), "sk-new");
+    await user.click(within(dialog).getByRole("button", { name: "获取模型ID" }));
+
+    expect(llmMock).toHaveBeenCalledWith({
+      action: "models",
+      provider: {
+        protocol: "openai",
+        endpoint: "https://new.example/v1",
+        api_key: "sk-new",
+      },
+    });
+    expect(await within(dialog).findByText("获取模型列表失败：HTTP 401")).toBeInTheDocument();
+  });
+
   it("keeps the LLM endpoint required", async () => {
     const user = userEvent.setup();
     renderPage();

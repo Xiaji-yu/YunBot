@@ -8,16 +8,16 @@
 - 现有 API 共 **38 个**，路径均为 `/agent-web/api/*`。同端口 `GET /` 返回 307 到 `/agent-beta`；`GET /agent-web` 返回 307 到 `/agent-web/`。两版登录页和 beta 深链公开。
 - 请求/响应默认 JSON；文件下载返回二进制流。时间戳口径：`generated_at`、备份 `mtime`、nudge 时间通常为 **Unix 秒**；cron 的 `next_run_at_ms`、`last_run_at_ms` 为 **Unix 毫秒**；日志行 `ts` 是字符串。
 - 鉴权标记：
-  - `T`：`Authorization: Bearer <AGENT_WEB_TOKEN>`，仅用于换会话；写面开启时还需 JSON 体中的 `totp_code`。
+  - `T`：`Authorization: Bearer <AGENT_WEB_TOKEN>`，仅用于换会话；写面开启且 2FA 开启时还需 JSON 体中的 `totp_code`。
   - `S`：`Authorization: Bearer <session>`，并受源 IP 白名单约束（若配置）。
   - `D`：唯一合法 `download_id` query + 一次性 HttpOnly cookie `agent_backup_dl_<download_id>` + 源 IP 白名单；不带 Bearer。
 - 挂载门禁：
   - `AGENT_WEB_TOKEN` 未配置、空白、含非 ASCII 或控制字符/空白时整个 Web 面不挂载；设置写面同样拒绝这类 token。
   - 源 IP 白名单按真实客户端 IP 判定：支持 IP/CIDR 及 `*` 通配符（如 `192.168.*.*`）；可信代理（loopback 或 `AGENT_WEB_TRUSTED_PROXIES`）的 `X-Forwarded-For`/`X-Real-IP` 优先，登录、数据面、审计与 CIDR 护栏使用同一口径。
   - 写面仅在 `AGENT_WEB_ALLOW_CIDRS` 非空且 `AGENT_WEB_WRITE=1` 时挂载；否则写面端点为 404。
-  - 写面开启时登录需要 TOTP；只读部署登录只需原始 token。
+  - 写面开启时登录需要 TOTP（可用 superuser 私聊 `/2fa off` 关闭，状态文件 `data/state/web-2fa.json`，默认开启）；只读部署登录只需原始 token。
 - 常见错误：FastAPI 风格 `{ "detail": "..." }`；JSON 端点收到数组/`null`/非对象请求体返回 422 `not_an_object`。401 表示会话缺失/无效，403 表示 IP 或票据不允许，404 也表示写面未挂载或对象不存在。env 写面只读时 409 响应还可能带 `reason`、`scope`、`read_only`、`message`。
-- 两段确认：第一段返回 `need_confirm: true`、`confirm_token`、`confirm_nonce`、`expires_in: 300`；第二段重发同一语义请求并附带这两个确认字段。challenge 绑定操作、键/规范化值和时间，nonce 单次消费。**TOTP 只在登录时要求，写请求不再收 `totp_code`。**
+- 两段确认：第一段返回 `need_confirm: true`、`confirm_token`、`confirm_nonce`、`expires_in: 300`；第二段重发同一语义请求并附带这两个确认字段。challenge 绑定操作、键/规范化值和时间，nonce 单次消费。**TOTP 只在登录时要求（且仅在写面与 2FA 开关同时开启时），写请求不再收 `totp_code`。**
 
 ## 2. 端点清单
 
@@ -25,7 +25,7 @@
 
 | Method / Path | 鉴权 | 请求参数 / 体 | 响应关键字段 | 写面专属 | 两段确认 |
 |---|---|---|---|---|---|
-| POST `/agent-web/api/login` | `T` + IP | Header 初始密码/自设密码；JSON `{ totp_code?: string }`，写面开启时必填 | `session`、`expires_in`（秒）、`must_change_password` | 否 | 否 |
+| POST `/agent-web/api/login` | `T` + IP | Header 初始密码/自设密码；JSON `{ totp_code?: string }`，写面与 2FA 均开启时必填 | `session`、`expires_in`（秒）、`must_change_password` | 否 | 否 |
 | POST `/agent-web/api/logout` | `S` | 无体 | `ok` | 否 | 否 |
 | POST `/agent-web/api/account/password` | `S`（含强制改密会话） | JSON `{ current_password, new_password }`；新密码 12–128 位 ASCII 可见字符 | `ok`、新 `session`、`expires_in`、`must_change_password:false`；旧会话全部失效 | 否 | 否 |
 | GET `/agent-web/api/overview` | `S` | 无 | `generated_at`、`errors`、`llm`、`bots`、`budget`、`memory_backend`、`skills`、`persona_default`、`kb`、`flags`、`pending`、`recent_events` | 否 | 否 |

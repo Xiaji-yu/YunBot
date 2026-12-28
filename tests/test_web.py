@@ -619,6 +619,37 @@ class TestAuth:
         assert "t0ken" not in web._BETA_PAGE
 
 
+class TestWebTwoFaState:
+    def test_defaults_enabled_and_persists_toggle(self):
+        from plugins.qq_agent_adapter import web_twofa
+
+        assert web_twofa.is_enabled() is True
+        web_twofa.set_enabled(False)
+        assert web_twofa.is_enabled() is False
+        assert web_twofa.STATE_FILE.stat().st_mode & 0o777 == 0o600
+        web_twofa.set_enabled(True)
+        assert web_twofa.is_enabled() is True
+
+    def test_corrupt_or_symlink_falls_back_to_enabled(self, tmp_path, monkeypatch):
+        import json
+
+        from plugins.qq_agent_adapter import web_twofa
+
+        bad = tmp_path / "bad.json"
+        bad.write_text("{", encoding="utf-8")
+        monkeypatch.setattr(web_twofa, "STATE_FILE", bad)
+        assert web_twofa.is_enabled() is True
+
+        target = tmp_path / "target.json"
+        target.write_text(
+            json.dumps({"version": 1, "enabled": False}), encoding="utf-8"
+        )
+        link = tmp_path / "link.json"
+        link.symlink_to(target)
+        monkeypatch.setattr(web_twofa, "STATE_FILE", link)
+        assert web_twofa.is_enabled() is True
+
+
 class TestLoginSession:
     """登录门（token + 2FA → 会话）：2FA 从写路径前移到登录后的核心回归面。"""
 
@@ -642,6 +673,17 @@ class TestLoginSession:
         assert r.status_code == 401
         assert r.json()["detail"] == "totp_required"
         assert not web._sessions
+
+    def test_login_without_2fa_when_toggle_disabled(self, monkeypatch):
+        """写面开启但 /2fa off：只校验访问密码，不再要求 totp_code。"""
+        from plugins.qq_agent_adapter import web_twofa
+
+        app = self._write_app(monkeypatch)
+        web_twofa.set_enabled(False)
+        r = self._c(app).post(f"{web.PREFIX}/api/login", json={"totp_code": ""})
+        assert r.status_code == 200
+        assert r.json()["session"]
+        assert web_twofa.is_enabled() is False
 
     def test_login_wrong_token_never_reaches_2fa(self, monkeypatch):
         """token 错直接 401，不进 TOTP 流程（不泄漏；计失败并参与限速——线3-L2）。"""

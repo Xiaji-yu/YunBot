@@ -95,7 +95,7 @@ SECTIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         ADMIN_SECTION,
         (
-            ("/2fa", "web 登录验证码（私聊，5 分钟有效）"),
+            ("/2fa", "web 登录验证码与 2FA 开关（私聊；on/off，5 分钟有效）"),
             ("/webunlock", "解除 web 登录失败锁定（清除全部 IP 失败计数）"),
             (
                 "/cron",

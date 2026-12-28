@@ -343,7 +343,7 @@ Alert、确认框等持久内容呈现。新版默认「工程图纸」暖纸工
 之后使用自设密码登录。新密码只保存加盐 PBKDF2 摘要到
 `data/state/web-password.json`（0600，gitignore，`/update` 不覆盖），改密后旧会话
 全部失效；网页顶栏与移动端抽屉提供「修改密码」入口。登录页同时填「访问密码」
-与「2FA 验证码」（私聊 bot 发 `/2fa` 获取 6 位滚动码，只读部署可留空），
+与「2FA 验证码」（私聊 bot 发 `/2fa` 获取 6 位滚动码；superuser 私聊发 `/2fa off` 可关闭写面登录 2FA，状态保存到 `data/state/web-2fa.json`（0600，默认开启），发 `/2fa on` 恢复；只读部署可留空），
 `POST /api/login` 验证通过后签发**会话凭证**（默认 12 小时，
 `AGENT_WEB_SESSION_TTL_MIN` 可调）。之后所有请求（读 + 写）都带这张会话凭证
 （存当前标签页 sessionStorage，关闭标签页即失效）；**会话内后台编辑不再要求

@@ -250,7 +250,7 @@ export function LoginPage() {
                   <div className={styles.fieldTop}>
                     <div className={styles.labelRow}>
                       <label htmlFor="login-totp">2FA 验证码</label>
-                      <Tooltip label="启用写入面时必填。私聊 bot 发送 /2fa 可获取 6 位滚动码。">
+                      <Tooltip label="启用写入面且开启 2FA 时必填。私聊 bot 发送 /2fa 获取 6 位滚动码，/2fa off 可关闭。">
                         <button type="button" className={styles.help} aria-label="2FA 帮助">?</button>
                       </Tooltip>
                       <em>{totpRequired ? "必填" : "如启用"}</em>

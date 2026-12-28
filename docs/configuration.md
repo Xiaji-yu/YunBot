@@ -76,6 +76,7 @@ AGENT_WEB_ALLOW_CIDRS=
 # 不要把所有客户端 CIDR 填这里。
 AGENT_WEB_TRUSTED_PROXIES=
 # 登录（token + 2FA）签发的会话有效期（分钟，下限 5）；会话内编辑不再逐个收 2FA
+# 写面登录 2FA 默认开启，可用 superuser 私聊 /2fa on|off 切换（状态 data/state/web-2fa.json）
 AGENT_WEB_SESSION_TTL_MIN=720
 # 可选：备份完整性校验超时（秒，默认 60）；超时返回 504 verify_timeout
 AGENT_WEB_VERIFY_TIMEOUT=60

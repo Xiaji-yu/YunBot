@@ -17,6 +17,7 @@ import type {
   LlmProvider,
   LlmProviderMutationResult,
   ProviderConfirmation,
+  ProviderModelsResult,
   SearchProvider,
   SearchProviderMutationResult,
 } from "../../lib/api/types";
@@ -165,6 +166,18 @@ export function ModelsPage() {
       busyRef.current = false;
       setBusy("");
     }
+  }
+
+  async function fetchEditorModels(
+    provider: Partial<LlmProvider> & { api_key?: string },
+  ): Promise<ProviderModelsResult> {
+    const input: LlmProviderInput = { action: "models", provider };
+    if (provider.id) input.id = provider.id;
+    const result = await llmMutation.mutateAsync(input);
+    if (!("models" in result)) {
+      throw new Error("模型列表结果异常，请稍后重试。");
+    }
+    return result;
   }
 
   async function runSearch(input: SearchProviderInput, meta: ActionMeta) {
@@ -402,6 +415,7 @@ export function ModelsPage() {
           error={error}
           onClose={() => { if (!busyRef.current) setEditor(null); }}
           onSave={saveEditor}
+          onFetchModels={fetchEditorModels}
         />
       ) : null}
 

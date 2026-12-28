@@ -57,6 +57,15 @@ def _isolate_totp(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_web_twofa(monkeypatch, tmp_path_factory):
+    """Web 写面 2FA 开关状态关进独立 tmp，避免测试写脏仓库 data/state/web-2fa.json。"""
+    from plugins.qq_agent_adapter import web_twofa
+
+    path = tmp_path_factory.mktemp("web-2fa") / "web-2fa.json"
+    monkeypatch.setattr(web_twofa, "STATE_FILE", path)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_web_password(monkeypatch, tmp_path_factory):
     """Web 访问密码状态与哈希迭代关进独立 tmp 目录，并预置既有用例默认凭据 ``t0ken``。
 

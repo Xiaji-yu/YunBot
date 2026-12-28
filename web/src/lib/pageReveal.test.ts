@@ -243,11 +243,11 @@ describe("staggerReveal", () => {
     expect(() => resetPageReveal(null)).not.toThrow();
   });
 
-  it("waits for asynchronous page loading to finish before staggering final blocks", async () => {
+  it("marks final blocks as soon as loading disappears without waiting for a settle timer", async () => {
     const root = createRoot(`
       <div class="panel" role="status" data-page-loading="true"><span>正在加载…</span></div>
     `);
-    const stop = bindPageReveal(root, { settleMs: 0 });
+    const stop = bindPageReveal(root);
     expect(root.querySelector(`.${PAGE_REVEAL_CLASS}`)).toBeNull();
 
     root.innerHTML = `
@@ -257,7 +257,8 @@ describe("staggerReveal", () => {
         <section><article class="panel" style="border: 1px solid #111">面板</article></section>
       </div>
     `;
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    // MutationObserver 在微任务中触发；不应等待防抖/稳定计时器。
+    await Promise.resolve();
 
     const items = Array.from(root.querySelectorAll<HTMLElement>(`.${PAGE_REVEAL_CLASS}`));
     expect(items.map((item) => item.tagName)).toEqual(["DIV", "HEADER", "SECTION"]);
@@ -266,6 +267,14 @@ describe("staggerReveal", () => {
       "1",
       "2",
     ]);
+
+    // 动画已开始后的局部 DOM 更新不应重放整页进入动画。
+    const late = document.createElement("div");
+    late.className = "late";
+    root.querySelector(".page")?.appendChild(late);
+    await Promise.resolve();
+    expect(late.classList.contains(PAGE_REVEAL_CLASS)).toBe(false);
+    expect(items.every((item) => item.classList.contains(PAGE_REVEAL_CLASS))).toBe(true);
     stop();
   });
 
@@ -278,9 +287,8 @@ describe("staggerReveal", () => {
         <section><article class="panel" style="border: 1px solid #111">面板</article></section>
       </div>
     `);
-    const stop = bindPageReveal(root, { settleMs: 0 });
+    const stop = bindPageReveal(root);
 
-    await new Promise((resolve) => setTimeout(resolve, 20));
     const items = Array.from(root.querySelectorAll<HTMLElement>(`.${PAGE_REVEAL_CLASS}`));
     expect(items.map((item) => item.tagName)).toEqual(["DIV", "HEADER", "SECTION"]);
     expect(items.map((item) => item.style.getPropertyValue(PAGE_REVEAL_DELAY_VAR))).toEqual([
@@ -288,6 +296,14 @@ describe("staggerReveal", () => {
       "50ms",
       "100ms",
     ]);
+
+    // 首帧没有加载态时只播放一次，后续异步填充不应触发重播。
+    const late = document.createElement("div");
+    late.className = "late";
+    root.querySelector(".page")?.appendChild(late);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(late.classList.contains(PAGE_REVEAL_CLASS)).toBe(false);
+    expect(items.every((item) => item.classList.contains(PAGE_REVEAL_CLASS))).toBe(true);
     stop();
   });
 });
