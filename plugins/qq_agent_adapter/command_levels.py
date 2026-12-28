@@ -12,7 +12,8 @@
 
 每个 ``on_command`` 必须声明 ``min_level`` 与 ``read_only``。工厂在 matcher
 分发前包裹 handler，权限判断先于任何副作用；直接调用原始 handler 的既有
-单元测试不受影响。拒绝文案统一且不透露命令能力，黑名单仍静默拒绝。
+单元测试不受影响。拒绝文案统一且不透露命令能力；黑名单与群友越权使用 / 命令
+静默拒绝（只留日志），superuser 自身被拒仍提示。
 
 trusted cron 的身份由本层按事件判定；任务数据身份仍由 cron handler 显式
 传入 ``owner=uid``，两层不互相替代。
@@ -143,9 +144,11 @@ def on_command(
             @wraps(callback)
             async def guarded(event, *handler_args, **handler_kwargs):
                 if not command_allowed(event, spec):
-                    # deny 对黑名单静默，对其余身份使用统一文案；finish 抛
+                    # 群友越权使用 / 命令时静默（只留 WARNING 日志）；superuser
+                    # 自身被拒（非白名单群/级别不足）仍提示。finish 抛
                     # FinishedException，保证副作用 handler 不会继续执行。
-                    await deny(matcher, event, DENY_MESSAGE)
+                    silent = not is_superuser_id(str(event.get_user_id()))
+                    await deny(matcher, event, DENY_MESSAGE, silent=silent)
                     return
                 return await callback(event, *handler_args, **handler_kwargs)
 

@@ -138,11 +138,15 @@ def is_strict_allowed(event) -> bool:
     return _is_qq_id(gid) and gid in ALLOWED_GROUPS
 
 
-async def deny(matcher, event, message: str = DENY_MESSAGE) -> None:
+async def deny(
+    matcher, event, message: str = DENY_MESSAGE, *, silent: bool = False
+) -> None:
     """``is_allowed`` 拒绝后的统一出口（主聊天路径与 admin 命令共用）。
 
     - 命中黑名单：**静默**——不回复任何内容，只记 WARNING 日志。不告诉对方
       他被拉黑（避免激化，也不给探测者确认信号）。
+    - ``silent=True``：调用方明确要求静默（如群友越权使用 / 命令）——同样不回复
+      任何内容，只记 WARNING 日志。
     - 其余越界（不在白名单群 / 非 superuser 私聊）：维持调用方原有文案明说。
 
     matcher.finish 的 FinishedException（nonebot 流程控制）必须原样抛出，
@@ -152,6 +156,14 @@ async def deny(matcher, event, message: str = DENY_MESSAGE) -> None:
         group_id = getattr(event, "group_id", None)
         logger.warning(
             "[acl] 黑名单命中 user=%s group=%s，已静默拒绝",
+            event.get_user_id(),
+            group_id,
+        )
+        await matcher.finish()
+    if silent:
+        group_id = getattr(event, "group_id", None)
+        logger.warning(
+            "[acl] 非授权身份命令越权，已静默拒绝 user=%s group=%s",
             event.get_user_id(),
             group_id,
         )

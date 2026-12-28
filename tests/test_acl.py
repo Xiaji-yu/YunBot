@@ -284,3 +284,14 @@ class TestDeny:
         with pytest.raises(_FinishSentinel):
             asyncio.run(self.acl.deny(m, FakeGroupEvent(222, 333), "无权限"))
         assert m.finished_with == "无权限"
+
+    def test_explicit_silent_deny_finishes_without_message(self, caplog):
+        m = _StubMatcher()
+        with caplog.at_level(logging.WARNING, logger="plugins.qq_agent_adapter.acl"):
+            with pytest.raises(_FinishSentinel):
+                asyncio.run(
+                    self.acl.deny(m, FakeGroupEvent(777, 444), "无权限", silent=True)
+                )
+        assert m.finished_with is None
+        assert "静默" in caplog.text
+        assert "777" in caplog.text
