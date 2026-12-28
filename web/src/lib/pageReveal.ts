@@ -9,6 +9,9 @@
 export const PAGE_REVEAL_CLASS = "page-reveal-item";
 export const PAGE_REVEAL_INDEX_VAR = "--page-reveal-index";
 export const PAGE_REVEAL_DELAY_VAR = "--page-reveal-delay";
+// 页面可显式声明把卡片容器展开为多个进入单元，避免整个设置簇作为一个整体播放。
+export const PAGE_REVEAL_EXPAND_ATTR = "data-page-reveal-expand";
+export const PAGE_REVEAL_LEAF_ATTR = "data-page-reveal-leaf";
 
 export const PAGE_REVEAL_STEP_MS = 50;
 export const PAGE_REVEAL_MAX_DELAY_MS = 400;
@@ -132,8 +135,20 @@ function isUnitElement(element: Element): boolean {
   return role !== null && UNIT_ROLES.has(role);
 }
 
+function isExpandElement(element: Element): boolean {
+  return element.hasAttribute(PAGE_REVEAL_EXPAND_ATTR);
+}
+
+function isLeafElement(element: Element): boolean {
+  return element.hasAttribute(PAGE_REVEAL_LEAF_ATTR);
+}
+
 function isEligibleElement(element: Element): boolean {
-  return isUnitElement(element) || CONTAINER_TAGS.has(element.tagName);
+  return (
+    isLeafElement(element) ||
+    isUnitElement(element) ||
+    CONTAINER_TAGS.has(element.tagName)
+  );
 }
 
 function looksLikeCard(
@@ -185,7 +200,10 @@ function countRevealCandidates(
     const display = style?.display ?? "";
     if (display === "contents") {
       count += countRevealCandidates(child, root, view, limit - count);
-    } else if (!display.startsWith("inline") && isEligibleElement(child)) {
+    } else if (
+      (!display.startsWith("inline") || isLeafElement(child)) &&
+      isEligibleElement(child)
+    ) {
       count += 1;
     }
     if (count >= limit) break;
@@ -207,12 +225,20 @@ function collectRevealItems(
     const style = safeComputedStyle(child, view);
     if (isExcluded(child, root, view, style)) continue;
     const display = style?.display ?? "";
-    if (display.startsWith("inline")) continue;
+    if (display.startsWith("inline") && !isLeafElement(child)) continue;
     if (display === "contents") {
       collectRevealItems(child, root, view, out, maxItems);
       continue;
     }
     if (!isEligibleElement(child)) continue;
+    if (isExpandElement(child)) {
+      collectRevealItems(child, root, view, out, maxItems);
+      continue;
+    }
+    if (isLeafElement(child)) {
+      out.push(child);
+      continue;
+    }
     if (isUnitElement(child) || looksLikeCard(child, style)) {
       out.push(child);
       continue;
@@ -284,10 +310,6 @@ export function staggerReveal(
 }
 
 export interface BindPageRevealOptions extends StaggerRevealOptions {
-  /** 等待 DOM 安静后再重放的防抖时间。 */
-  settleMs?: number;
-  /** 首次同步渲染后，监听短暂异步填充（查询结果）的窗口。 */
-  mutationWindowMs?: number;
   /** 加载态迟迟不结束时，最终仍给可见内容播放一次动画的兜底时间。 */
   loadingTimeoutMs?: number;
 }
@@ -306,22 +328,13 @@ export function bindPageReveal(
     (typeof window !== "undefined" ? window : null);
   if (!view) return () => {};
 
-  const settleMs = Math.max(0, options.settleMs ?? 70);
-  const mutationWindowMs = Math.max(0, options.mutationWindowMs ?? 1200);
   const loadingTimeoutMs = Math.max(0, options.loadingTimeoutMs ?? 8000);
   const MutationObserverCtor = view.MutationObserver;
   let disposed = false;
-  let applyTimer: number | undefined;
   let stopTimer: number | undefined;
   let observer: MutationObserver | undefined;
 
   const hasLoading = () => Boolean(root.querySelector(PAGE_LOADING_SELECTOR));
-  const clearApplyTimer = () => {
-    if (applyTimer !== undefined) {
-      view.clearTimeout(applyTimer);
-      applyTimer = undefined;
-    }
-  };
   const stopObserving = () => {
     observer?.disconnect();
     observer = undefined;
@@ -330,29 +343,19 @@ export function bindPageReveal(
       stopTimer = undefined;
     }
   };
-  const scheduleApply = (disconnectAfter: boolean) => {
-    clearApplyTimer();
-    applyTimer = view.setTimeout(() => {
-      applyTimer = undefined;
-      if (disposed || hasLoading()) return;
-      staggerReveal(root, options);
-      if (disconnectAfter) stopObserving();
-    }, settleMs);
-  };
-
-  const observe = () => {
-    if (!MutationObserverCtor) return;
-    observer = new MutationObserverCtor(() => {
-      if (disposed || hasLoading()) return;
-      scheduleApply(initialLoading);
-    });
-    observer.observe(root, { childList: true, subtree: true });
-  };
 
   const initialLoading = hasLoading();
   if (initialLoading) {
-    // 加载态阶段先不播放，等最终页面内容出现后统一按区块顺序上浮。
-    observe();
+    // 加载态阶段先不播放；加载态被最终内容替换时，在 MutationObserver
+    // 微任务中同步标记（绘制前），避免内容先完整显示再重播一次动画。
+    if (MutationObserverCtor) {
+      observer = new MutationObserverCtor(() => {
+        if (disposed || hasLoading()) return;
+        staggerReveal(root, options);
+        stopObserving();
+      });
+      observer.observe(root, { childList: true, subtree: true });
+    }
     stopTimer = view.setTimeout(() => {
       stopTimer = undefined;
       if (disposed) return;
@@ -360,18 +363,12 @@ export function bindPageReveal(
       stopObserving();
     }, loadingTimeoutMs);
   } else {
+    // 首帧已有最终内容时只播放一次，后续异步局部更新不重放整页动画。
     staggerReveal(root, options);
-    observe();
-    stopTimer = view.setTimeout(() => {
-      stopTimer = undefined;
-      clearApplyTimer();
-      stopObserving();
-    }, mutationWindowMs);
   }
 
   return () => {
     disposed = true;
-    clearApplyTimer();
     stopObserving();
   };
 }

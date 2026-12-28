@@ -3,8 +3,14 @@ import { Alert } from "../../components/Alert";
 import { Button } from "../../components/Button";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { Drawer } from "../../components/Drawer";
+import { Spinner } from "../../components/Spinner";
 import type { LlmProviderInput, SearchProviderInput } from "../../lib/api/providers";
-import type { LlmProvider, SearchProvider } from "../../lib/api/types";
+import { apiErrorMessage } from "../../lib/api/settings";
+import type {
+  LlmProvider,
+  ProviderModelsResult,
+  SearchProvider,
+} from "../../lib/api/types";
 import { useUnsavedChangesGuard } from "../../lib/navigationGuard";
 import styles from "./ProviderEditor.module.css";
 
@@ -25,6 +31,7 @@ export function ProviderEditor({
   error,
   onClose,
   onSave,
+  onFetchModels,
 }: {
   state: ProviderEditorState;
   protocols: Array<{ value: string; label: string }>;
@@ -34,6 +41,9 @@ export function ProviderEditor({
   error: string;
   onClose: () => void;
   onSave: (input: LlmProviderInput | SearchProviderInput) => void;
+  onFetchModels: (
+    provider: Partial<LlmProvider> & { api_key?: string },
+  ) => Promise<ProviderModelsResult>;
 }) {
   const initial = state.provider;
   const isLlm = state.mode === "llm";
@@ -57,6 +67,10 @@ export function ProviderEditor({
   const [maxTokens, setMaxTokens] = useState(initialMaxTokens);
   const [validation, setValidation] = useState("");
   const [discardOpen, setDiscardOpen] = useState(false);
+  const [modelOptions, setModelOptions] = useState<string[]>([]);
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const [modelsNotice, setModelsNotice] = useState("");
+  const [modelsError, setModelsError] = useState("");
 
   const endpointChanged = Boolean(
     initial && endpoint.trim().replace(/\/+$/, "") !== initial.endpoint.replace(/\/+$/, ""),
@@ -102,6 +116,61 @@ export function ProviderEditor({
   function changeClearKey(checked: boolean) {
     setClearKey(checked);
     if (checked) setApiKey("");
+  }
+
+  function changeProtocol(value: string) {
+    setProtocol(value);
+    setModelOptions([]);
+    setModelsNotice("");
+    setModelsError("");
+  }
+
+  function changeEndpoint(value: string) {
+    setEndpoint(value);
+    setModelOptions([]);
+    setModelsNotice("");
+    setModelsError("");
+  }
+
+  async function fetchModels() {
+    if (busy || stale || modelsLoading) return;
+    setModelsNotice("");
+    setModelsError("");
+    if (!endpoint.trim()) {
+      setModelsError("请先填写端点再获取模型 ID。");
+      return;
+    }
+    if (!protocol) {
+      setModelsError("请先选择协议。");
+      return;
+    }
+    if (clearKey && !apiKey.trim()) {
+      setModelsError("已选择清除旧密钥，请先填写新 API key 再获取模型 ID。");
+      return;
+    }
+    const provider: Partial<LlmProvider> & { api_key?: string } = {
+      protocol,
+      endpoint: endpoint.trim(),
+    };
+    if (initial) provider.id = initial.id;
+    if (apiKey) provider.api_key = apiKey;
+    setModelsLoading(true);
+    try {
+      const result = await onFetchModels(provider);
+      setModelOptions(result.models);
+      if (!result.ok) {
+        setModelsError(result.detail || "获取模型 ID 失败。");
+      } else if (!result.models.length) {
+        setModelsError(result.detail || "没有返回可用模型。");
+      } else {
+        setModelsNotice(`已获取 ${result.models.length} 个模型 ID，点击单选即可填入。`);
+      }
+    } catch (cause) {
+      setModelOptions([]);
+      setModelsError(apiErrorMessage(cause));
+    } finally {
+      setModelsLoading(false);
+    }
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -223,18 +292,104 @@ export function ProviderEditor({
             <input value={name} onChange={(event) => setName(event.target.value)} autoComplete="off" required disabled={busy || stale} />
           </label>
 
-          {llmProvider !== null || state.mode === "llm" ? (
+          {isLlm ? (
+            <label className={styles.field}>
+              <span>协议</span>
+              <select value={protocol} onChange={(event) => changeProtocol(event.target.value)} disabled={busy || stale}>
+                {protocols.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
+              </select>
+            </label>
+          ) : (
+            <label className={styles.field}>
+              <span>搜索格式</span>
+              <select value={format} onChange={(event) => setFormat(event.target.value)} disabled={busy || stale}>
+                {formats.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
+              </select>
+            </label>
+          )}
+
+          <label className={styles.field}>
+            <span>{isLlm ? "端点" : "端点（可选）"}</span>
+            <input
+              value={endpoint}
+              onChange={(event) => changeEndpoint(event.target.value)}
+              autoComplete="off"
+              required={isLlm}
+              disabled={busy || stale}
+            />
+            {!isLlm ? <small>留空使用所选格式的默认端点。</small> : null}
+          </label>
+
+          <label className={styles.field}>
+            <span>新 API key</span>
+            <input
+              type="password"
+              value={apiKey}
+              onChange={(event) => changeApiKey(event.target.value)}
+              autoComplete="new-password"
+              disabled={busy || stale || (isLlm && clearKey)}
+            />
+            <small>仅在本轮请求中使用；保存成功后立即从组件状态清除。</small>
+          </label>
+
+          {isLlm ? (
             <>
-              <label className={styles.field}>
-                <span>协议</span>
-                <select value={protocol} onChange={(event) => setProtocol(event.target.value)} disabled={busy || stale}>
-                  {protocols.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-                </select>
+              <label className={styles.check}>
+                <input
+                  type="checkbox"
+                  checked={clearKey}
+                  onChange={(event) => changeClearKey(event.target.checked)}
+                  disabled={busy || stale}
+                />
+                <span>清除已存密钥（与填写新 key 互斥）</span>
               </label>
-              <label className={styles.field}>
-                <span>模型</span>
-                <input value={model} onChange={(event) => setModel(event.target.value)} autoComplete="off" required disabled={busy || stale} />
-              </label>
+              <div className={styles.field}>
+                <label htmlFor="provider-model-input">模型</label>
+                <div className={styles.modelRow}>
+                  <input
+                    id="provider-model-input"
+                    value={model}
+                    onChange={(event) => setModel(event.target.value)}
+                    autoComplete="off"
+                    required
+                    disabled={busy || stale}
+                  />
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    onClick={() => void fetchModels()}
+                    disabled={busy || stale || modelsLoading}
+                  >
+                    {modelsLoading ? <Spinner label="正在获取模型" /> : null}
+                    {modelsLoading ? "获取中…" : "获取模型ID"}
+                  </Button>
+                </div>
+                <small>可手动填写，或从当前 Provider 获取模型列表后单选填入。</small>
+              </div>
+              {modelsError ? (
+                <Alert tone="danger" title="获取模型 ID 失败">{modelsError}</Alert>
+              ) : null}
+              {modelsNotice ? <p className={styles.modelNotice} role="status">{modelsNotice}</p> : null}
+              {modelOptions.length ? (
+                <fieldset className={styles.modelPicker}>
+                  <legend>获取到的模型 ID（单选）</legend>
+                  <div className={styles.modelOptions}>
+                    {modelOptions.map((option) => (
+                      <label key={option} className={styles.modelOption}>
+                        <input
+                          type="radio"
+                          name="provider-model-id"
+                          value={option}
+                          checked={model === option}
+                          onChange={() => setModel(option)}
+                          disabled={busy || stale}
+                        />
+                        <code>{option}</code>
+                      </label>
+                    ))}
+                  </div>
+                </fieldset>
+              ) : null}
               <div className={styles.grid}>
                 <label className={styles.field}>
                   <span>温度</span>
@@ -265,49 +420,6 @@ export function ProviderEditor({
                 </label>
               </div>
             </>
-          ) : (
-            <label className={styles.field}>
-              <span>搜索格式</span>
-              <select value={format} onChange={(event) => setFormat(event.target.value)} disabled={busy || stale}>
-                {formats.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-              </select>
-            </label>
-          )}
-
-          <label className={styles.field}>
-            <span>{isLlm ? "端点" : "端点（可选）"}</span>
-            <input
-              value={endpoint}
-              onChange={(event) => setEndpoint(event.target.value)}
-              autoComplete="off"
-              required={isLlm}
-              disabled={busy || stale}
-            />
-            {!isLlm ? <small>留空使用所选格式的默认端点。</small> : null}
-          </label>
-
-          <label className={styles.field}>
-            <span>新 API key</span>
-            <input
-              type="password"
-              value={apiKey}
-              onChange={(event) => changeApiKey(event.target.value)}
-              autoComplete="new-password"
-              disabled={busy || stale || (isLlm && clearKey)}
-            />
-            <small>仅在本轮请求中使用；保存成功后立即从组件状态清除。</small>
-          </label>
-
-          {isLlm ? (
-            <label className={styles.check}>
-              <input
-                type="checkbox"
-                checked={clearKey}
-                onChange={(event) => changeClearKey(event.target.checked)}
-                disabled={busy || stale}
-              />
-              <span>清除已存密钥（与填写新 key 互斥）</span>
-            </label>
           ) : null}
           <label className={styles.check}>
             <input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} disabled={busy || stale} />

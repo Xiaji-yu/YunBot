@@ -252,6 +252,7 @@ class TestSuperuserGatedReverseLock:
 
     WHOLE_COMMAND_ONLY = {
         "/2fa",
+        "/webunlock",
         "/cron",
         "/openclaw",
         "/push",

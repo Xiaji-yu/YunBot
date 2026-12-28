@@ -1193,6 +1193,34 @@ class TestSettingsWrite:
         assert r4.json()["detail"] == "guard_current_ip_required"
         assert envf.read_text(encoding="utf-8") == before
 
+    def test_cidr_guard_supports_wildcards_but_keeps_other_cidr_keys_strict(
+        self, monkeypatch, tmp_path
+    ):
+        c, envf = self._mount_write(monkeypatch, tmp_path)
+        before = envf.read_text(encoding="utf-8")
+
+        # 通配符未覆盖当前源 IP（10.1.2.3）仍按自锁护栏拒绝
+        r = self._post(c, {"key": "AGENT_WEB_ALLOW_CIDRS", "value": "192.168.*.*"})
+        assert r.status_code == 400, r.text
+        assert r.json()["detail"] == "guard_current_ip_required"
+        assert envf.read_text(encoding="utf-8") == before
+
+        # 覆盖当前源 IP 的通配符放行第一段确认
+        ok = self._post(
+            c, {"key": "AGENT_WEB_ALLOW_CIDRS", "value": "10.*,192.168.*.*"}
+        )
+        assert ok.status_code == 200 and ok.json()["need_confirm"] is True, ok.text
+
+        # 非法通配符仍拒绝
+        bad = self._post(c, {"key": "AGENT_WEB_ALLOW_CIDRS", "value": "10.*.x"})
+        assert bad.status_code == 422, bad.text
+        assert bad.json()["detail"] == "guard_cidr_invalid"
+
+        # 可信代理由只接受严格 IP/CIDR，不接受通配符
+        strict = self._post(c, {"key": "AGENT_WEB_TRUSTED_PROXIES", "value": "10.*"})
+        assert strict.status_code == 422, strict.text
+        assert strict.json()["detail"] == "guard_cidr_invalid"
+
     def test_superusers_guard_rejects_wildcard_and_empty(self, monkeypatch, tmp_path):
         """P3 权限护栏：SUPERUSERS 不接受通配/空值/非 ASCII 数字。"""
         c, envf = self._mount_write(monkeypatch, tmp_path)

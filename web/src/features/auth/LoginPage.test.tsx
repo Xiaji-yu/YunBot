@@ -13,6 +13,7 @@ import { appRoutes } from "../../app/App";
 import { api, ApiError } from "../../lib/api/client";
 import { AuthProvider } from "./AuthProvider";
 import { SESSION_KEY } from "../../lib/session";
+import { setTheme } from "../../lib/theme";
 import { ToastProvider } from "../../components/Toast";
 import loginCss from "./LoginPage.module.css?raw";
 
@@ -78,7 +79,14 @@ describe("beta login", () => {
     await user.click(within(group).getByRole("button", { name: "经典墨绿" }));
 
     expect(document.documentElement.dataset.theme).toBe("classic");
-    expect(screen.getByRole("region", { name: "把机器人管理，画进一张工程图纸。" })).toBeInTheDocument();
+    const intro = screen.getByRole("region", { name: "把机器人管理，收进一块墨绿面板。" });
+    expect(
+      within(intro).getByText(
+        "新版控制台用侧边索引、清晰分区与稳定的数据交互，把运行状态、模型配置和自动化任务集中到同一面板。旧版继续并行，不改变现有入口。",
+      ),
+    ).toBeInTheDocument();
+    expect(within(intro).getByText("P1 / 经典墨绿")).toBeInTheDocument();
+    expect(screen.queryByText("把机器人管理，画进一张工程图纸。")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "登录控制台" })).toBeInTheDocument();
     expect(within(group).getByRole("button", { name: "经典墨绿" })).toHaveAttribute(
       "aria-pressed",
@@ -261,6 +269,37 @@ describe("beta login", () => {
       await screen.findByRole("heading", { name: "首次登录需修改密码" }),
     ).toBeInTheDocument();
     expect(sessionStorage.getItem(SESSION_KEY)).toBe("initial-session");
+  });
+
+  it("shows the classic stage label in the verification overlay", async () => {
+    setTheme("classic");
+    let resolveLogin!: (value: unknown) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockReturnValue(
+        new Promise((resolve) => {
+          resolveLogin = resolve;
+        }),
+      ),
+    );
+    const user = userEvent.setup();
+    renderLogin();
+
+    await user.type(screen.getByLabelText(/访问密码/), "raw-token");
+    await user.click(screen.getByRole("button", { name: "登录控制台" }));
+
+    const overlay = await screen.findByRole("status", { name: "登录验证" });
+    expect(within(overlay).getByText("P1 / 经典墨绿")).toBeInTheDocument();
+
+    resolveLogin({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ session: "session-value", expires_in: 7200 }),
+    });
+    await waitFor(
+      () => expect(screen.getByTestId("location")).toHaveTextContent("/overview"),
+      { timeout: 3500 },
+    );
   });
 
   it("shows the DOS-style verification overlay with progress while login is in flight", async () => {

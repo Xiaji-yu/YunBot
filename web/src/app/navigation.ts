@@ -52,6 +52,12 @@ export const NAV_GROUPS: NavGroup[] = [
         code: "05",
         description: "机器人身份与行为设定",
       },
+      {
+        to: "/settings/advanced",
+        label: "高级",
+        code: "06",
+        description: "协议端、数据库、Web 与运维配置",
+      },
     ],
   },
   {
@@ -115,6 +121,7 @@ export const DEDICATED_SETTING_CLUSTERS = new Set([
   "tts",
   "persona",
   "nudge",
+  "advanced",
 ]);
 
 // 其余设置簇按业务域归纳，避免侧栏成为平铺长列表。
@@ -123,8 +130,29 @@ export const SETTING_CLUSTER_GROUPS: Array<{ label: string; ids: string[] }> = [
   { label: "记忆与知识", ids: ["memory", "history", "kb"] },
   { label: "数据与归档", ids: ["stats", "archive", "backup", "group_archive"] },
   { label: "推送与出站", ids: ["outbound", "push"] },
-  { label: "系统与高级", ids: ["advanced"] },
 ];
+
+// 独立设置页与设置簇的导航路径（用于搜索结果展示选项所在位置）。
+const DEDICATED_SETTING_PATHS: Record<string, string[]> = {
+  llm: ["配置", "模型与检索"],
+  embedding: ["配置", "模型与检索"],
+  search: ["配置", "模型与检索"],
+  tts: ["配置", "语音"],
+  persona: ["配置", "人格"],
+  nudge: ["自动化", "主动触发"],
+  advanced: ["配置", "高级"],
+};
+
+export function settingClusterPath(clusterId: string, clusterTitle: string): string {
+  const dedicated = DEDICATED_SETTING_PATHS[clusterId];
+  if (dedicated) return dedicated.join(" / ");
+  const group = SETTING_CLUSTER_GROUPS.find((entry) => entry.ids.includes(clusterId));
+  return ["配置", group?.label, clusterTitle].filter(Boolean).join(" / ");
+}
+
+export function navPagePath(groupLabel: string, itemLabel: string): string {
+  return groupLabel === itemLabel ? itemLabel : `${groupLabel} / ${itemLabel}`;
+}
 
 export const PAGE_META = new Map(
   NAV_GROUPS.flatMap((group) =>
@@ -151,7 +179,7 @@ export const PAGE_META = new Map(
 PAGE_META.set("/settings", {
   title: "设置详情",
   description: "按功能簇筛选并编辑配置项",
-  code: "06",
+  code: "13",
 });
 
 export const MOBILE_PRIMARY = [

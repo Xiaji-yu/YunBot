@@ -87,21 +87,20 @@ def _allow_cidrs() -> list[str]:
 
 
 def _ip_allowed(host: str) -> bool:
-    """未配置白名单 = 只靠 token；配置了则源 IP 必须在任一网段内。"""
+    """未配置白名单 = 只靠 token；配置了则源 IP 必须在任一网段/通配规则内。"""
     cidrs = _allow_cidrs()
     if not cidrs:
         return True
     if not host:
         return False
     try:
-        addr = ipaddress.ip_address(host)
+        ipaddress.ip_address(host)
     except ValueError:
         return False
     for c in cidrs:
-        try:
-            if addr in ipaddress.ip_network(c, strict=False):
-                return True
-        except ValueError:
+        if cw.ip_rule_matches(host, c):
+            return True
+        if not cw.is_valid_ip_rule(c):
             logger.warning("AGENT_WEB_ALLOW_CIDRS 含非法网段：%r", c)
     return False
 

@@ -11,6 +11,7 @@ import type {
   UsagePoint,
 } from "../../lib/api/types";
 import { useOverviewQuery } from "./queries";
+import { QuickSearch } from "./QuickSearch";
 import styles from "./OverviewPage.module.css";
 
 type TrendDays = 7 | 15;
@@ -94,6 +95,7 @@ export function OverviewPage() {
     return (
       <div className={styles.page} data-testid="overview-page">
         {header}
+        <QuickSearch />
         {query.isError ? (
           <ErrorPanel
             title="总览读取失败"
@@ -135,6 +137,7 @@ export function OverviewPage() {
       <PendingSection pending={data.pending} />
       <RuntimeComponents data={data} />
       <RecentEvents events={data.recent_events ?? []} />
+      <QuickSearch />
     </div>
   );
 }

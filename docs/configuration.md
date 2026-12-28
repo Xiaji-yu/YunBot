@@ -68,12 +68,15 @@ LLM_FALLBACK_NOTIFY_COOLDOWN=1800
 # 写面开启后 .env 的 232 个键与 config.yaml 的 36 个标量**全部可编辑**：凭据只写不回显，
 # 危险键（自锁 web / ACL / 数据库 / 结构路径等 77 个）保存前先看影响说明，改错只能经 SSH 改回 .env
 AGENT_WEB_TOKEN=
+# 可选：真实客户端源 IP 白名单（逗号分隔 CIDR/IP，支持 * 通配符，如 192.168.*.*；
+# 反代部署需配合 AGENT_WEB_TRUSTED_PROXIES）。不配 = 只靠 token。
 AGENT_WEB_ALLOW_CIDRS=
 # 可选：可信反向代理 CIDR/IP（逗号分隔）。仅这些代理的 X-Forwarded-For/X-Real-IP
 # 会用于真实客户端 IP 判定（登录、数据面、审计与源 IP 白名单）；loopback 始终可信。
 # 不要把所有客户端 CIDR 填这里。
 AGENT_WEB_TRUSTED_PROXIES=
 # 登录（token + 2FA）签发的会话有效期（分钟，下限 5）；会话内编辑不再逐个收 2FA
+# 写面登录 2FA 默认开启，可用 superuser 私聊 /2fa on|off 切换（状态 data/state/web-2fa.json）
 AGENT_WEB_SESSION_TTL_MIN=720
 # 可选：备份完整性校验超时（秒，默认 60）；超时返回 504 verify_timeout
 AGENT_WEB_VERIFY_TIMEOUT=60

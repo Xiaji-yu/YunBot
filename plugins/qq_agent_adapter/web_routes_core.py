@@ -24,7 +24,8 @@ from agentcore.backup.db_backup import (
     file_identity_from_fd,
     open_regular_readonly,
 )
-from plugins.qq_agent_adapter import web_password
+from agentcore.boolenv import env_bool
+from plugins.qq_agent_adapter import web_password, web_twofa
 from plugins.qq_agent_adapter.web_common import (
     Depends,
     HTMLResponse,
@@ -38,6 +39,11 @@ from plugins.qq_agent_adapter.web_logs import open_log_fd
 from plugins.qq_agent_adapter.web_personas import persona_revision
 
 _VERIFY_TIMEOUT_DEFAULT = 60.0
+
+
+def _login_fail_counting_enabled() -> bool:
+    """是否累计登录失败并触发锁定；AGENT_WEB_LOGIN_FAIL_COUNT=0 可关闭（测试环境）。"""
+    return env_bool("AGENT_WEB_LOGIN_FAIL_COUNT", True)
 
 
 def _iter_fd_chunks(fd: int, chunk_size: int = 1 << 20):
@@ -99,24 +105,27 @@ def mount(app, _auth, ctx) -> None:
         if not ctx._ip_allowed(ip):
             raise HTTPException(status_code=403, detail="source ip not allowed")
         now = int(time.time())
+        count_fails = _login_fail_counting_enabled()
         # 线3-L3（REVIEW-63f9444..858afcc）：失败 IP 键的过期清理（对照
         # _used_confirms 的 stale 清理），防 IPv6 轮换/伪造源下键无界增长
-        stale = [
-            k
-            for k, v in ctx._login_fails.items()
-            if v and max(v) <= now - ctx._LOGIN_FAIL_WINDOW_S
-        ]
-        for k in stale:
-            ctx._login_fails.pop(k, None)
-            ctx._login_lock_notified.discard(k)
-        if len(ctx._login_fails) > ctx._LOGIN_FAIL_MAX_KEYS:
-            overflow = len(ctx._login_fails) - ctx._LOGIN_FAIL_MAX_KEYS
-            oldest = sorted(
-                ctx._login_fails.items(), key=lambda kv: max(kv[1]) if kv[1] else 0
-            )[:overflow]
-            for k, _v in oldest:
+        if count_fails:
+            stale = [
+                k
+                for k, v in ctx._login_fails.items()
+                if v and max(v) <= now - ctx._LOGIN_FAIL_WINDOW_S
+            ]
+            for k in stale:
                 ctx._login_fails.pop(k, None)
                 ctx._login_lock_notified.discard(k)
+            if len(ctx._login_fails) > ctx._LOGIN_FAIL_MAX_KEYS:
+                overflow = len(ctx._login_fails) - ctx._LOGIN_FAIL_MAX_KEYS
+                oldest = sorted(
+                    ctx._login_fails.items(),
+                    key=lambda kv: max(kv[1]) if kv[1] else 0,
+                )[:overflow]
+                for k, _v in oldest:
+                    ctx._login_fails.pop(k, None)
+                    ctx._login_lock_notified.discard(k)
 
         def _fail_list() -> list:
             fails = [
@@ -138,7 +147,7 @@ def mount(app, _auth, ctx) -> None:
         # 刷屏）；锁定（15 分钟 5 次）后统一 429，不再逐笔 record。
         # M10：登录失败/锁定审计必须带来源 IP——锁定本按 IP 记账，事件不带
         # IP 等于取证断链。
-        if len(_fail_list()) >= ctx._LOGIN_FAIL_LIMIT:
+        if count_fails and len(_fail_list()) >= ctx._LOGIN_FAIL_LIMIT:
             # 已在锁定态：静默 429（线3-L2）。首次进入锁定态的那一次记取证
             # 事件（H4 语义不变），后续尝试不再逐笔 record。
             if ip not in ctx._login_lock_notified:
@@ -146,10 +155,11 @@ def mount(app, _auth, ctx) -> None:
                 _record("web_login", ok=False, reason="locked", source_ip=ip)
             raise HTTPException(status_code=429, detail="too_many_attempts")
         if not token_ok:
-            _fail_list().append(now)
+            if count_fails:
+                _fail_list().append(now)
             _record("web_login", ok=False, reason="invalid_token", source_ip=ip)
             raise HTTPException(status_code=401, detail="invalid token")
-        if ctx._write_enabled():
+        if ctx._write_enabled() and web_twofa.is_enabled():
             try:
                 payload = await request.json()
             except Exception:
@@ -163,7 +173,8 @@ def mount(app, _auth, ctx) -> None:
             from agentcore import totp
 
             if not totp.verify(totp.load_or_create_secret(), code):
-                _fail_list().append(now)
+                if count_fails:
+                    _fail_list().append(now)
                 _record("web_login", ok=False, reason="totp_invalid", source_ip=ip)
                 raise HTTPException(status_code=401, detail="totp_invalid")
         # 成功登录不进事件流：每次打开页面都会登一次，recent() 面板容量
@@ -191,12 +202,13 @@ def mount(app, _auth, ctx) -> None:
         if not ctx._ip_allowed(ip):
             raise HTTPException(status_code=403, detail="source ip not allowed")
         now = int(time.time())
+        count_fails = _login_fail_counting_enabled()
         fails = [
             t
             for t in ctx._login_fails.get(ip, [])
             if t > now - ctx._LOGIN_FAIL_WINDOW_S
         ]
-        if len(fails) >= ctx._LOGIN_FAIL_LIMIT:
+        if count_fails and len(fails) >= ctx._LOGIN_FAIL_LIMIT:
             if ip not in ctx._login_lock_notified:
                 ctx._login_lock_notified.add(ip)
                 _record("web_password_change", ok=False, reason="locked", source_ip=ip)
@@ -213,15 +225,16 @@ def mount(app, _auth, ctx) -> None:
             raise HTTPException(status_code=422, detail="current_password_required")
         ok, _was_initial = web_password.verify_login(current, ctx._web_token())
         if not ok:
-            fails.append(now)
-            ctx._login_fails[ip] = fails
+            if count_fails:
+                fails.append(now)
+                ctx._login_fails[ip] = fails
             _record(
                 "web_password_change",
                 ok=False,
                 reason="current_password_invalid",
                 source_ip=ip,
             )
-            if len(fails) >= ctx._LOGIN_FAIL_LIMIT:
+            if count_fails and len(fails) >= ctx._LOGIN_FAIL_LIMIT:
                 ctx._login_lock_notified.add(ip)
                 raise HTTPException(status_code=429, detail="too_many_attempts")
             raise HTTPException(status_code=400, detail="current_password_invalid")

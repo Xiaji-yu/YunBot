@@ -37,6 +37,7 @@ EXPECTED_COMMANDS = {
     "memory",
     "export",
     "2fa",
+    "webunlock",
     "cron",
     "openclaw",
     "push",
@@ -57,6 +58,7 @@ MEDIUM_WRITE_COMMANDS = {
     "skillinstall",
     "skilluninstall",
     "openclaw",
+    "webunlock",
 }
 LOW_READ_ONLY = {
     "help",
@@ -160,11 +162,13 @@ def test_sensitive_and_read_only_classification(registered):
         ("10000", None, "help", True),
         ("10000", None, "reboot", True),
         ("10000", None, "2fa", True),
+        ("10000", None, "webunlock", True),
         ("10000", None, "export", True),
         ("10000", "456", "help", True),
         ("10000", "456", "reboot", True),
         ("10000", "456", "cron", True),
         ("10000", "456", "2fa", False),
+        ("10000", "456", "webunlock", True),
         ("10000", "456", "export", True),
         ("20002", "456", "cron", False),
         ("20002", "456", "2fa", False),
@@ -172,6 +176,8 @@ def test_sensitive_and_read_only_classification(registered):
         ("10000", "999", "help", False),
         ("10000", "999", "reboot", False),
         ("10000", "999", "2fa", False),
+        ("10000", "999", "webunlock", False),
+        ("20002", "456", "webunlock", False),
     ],
 )
 def test_identity_scene_level_matrix(registered, user_id, group_id, name, expected):
@@ -301,6 +307,39 @@ def test_group_high_read_only_is_allowed(registered, monkeypatch):
     assert command_levels.command_allowed(_event("10000", "456"), spec)
     monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "medium")
     assert not command_levels.command_allowed(_event("10000", "456"), spec)
+
+
+@pytest.mark.asyncio
+async def test_webunlock_handler_clears_lockouts_and_checks_admin(
+    registered, monkeypatch
+):
+    from plugins.qq_agent_adapter import admin_general, web_state
+
+    web_state._login_fails.clear()
+    web_state._login_lock_notified.clear()
+    web_state._login_fails["10.0.0.1"] = [1, 2, 3, 4, 5]
+    web_state._login_lock_notified.add("10.0.0.1")
+    finished = []
+
+    async def finish(message=None):
+        finished.append(message)
+        raise FinishedException(message)
+
+    monkeypatch.setattr(admin_general.webunlock_cmd, "finish", finish)
+    monkeypatch.setattr(admin_general, "is_superuser", lambda uid: uid == "10000")
+    try:
+        with pytest.raises(FinishedException):
+            await admin_general.handle_webunlock(_event("20002", "456"))
+        assert finished[-1] == "只有管理员能解锁 web 登录。"
+        assert "10.0.0.1" in web_state._login_fails
+        with pytest.raises(FinishedException):
+            await admin_general.handle_webunlock(_event("10000", None))
+        assert "已清除 1 个 IP" in finished[-1]
+        assert not web_state._login_fails
+        assert not web_state._login_lock_notified
+    finally:
+        web_state._login_fails.clear()
+        web_state._login_lock_notified.clear()
 
 
 @pytest.mark.asyncio

@@ -20,6 +20,16 @@ _kb_stats_cache: dict[str, Any] = {"at": 0.0, "kb": None, "value": None}
 _sessions: dict[str, dict[str, Any]] = {}
 _login_fails: dict[str, list[int]] = {}
 _login_lock_notified: set[str] = set()
+
+
+def clear_login_lockouts() -> int:
+    """清除全部源 IP 的 Web 登录失败/锁定计数，返回清除的 IP 桶数量。"""
+    cleared = len(_login_fails)
+    _login_fails.clear()
+    _login_lock_notified.clear()
+    return cleared
+
+
 _used_confirms: dict[str, int] = {}
 _confirm_bases: dict[str, tuple[int, str]] = {}
 

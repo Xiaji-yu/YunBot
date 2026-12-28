@@ -2143,13 +2143,13 @@ class TestTwoFaCommandPrivacy:
     SUPERUSER = "9001"
 
     @staticmethod
-    def _event(group: bool, user_id: str = "9001"):
+    def _event(group: bool, user_id: str = "9001", text: str = "/2fa"):
         from nonebot.adapters.onebot.v11 import (
             GroupMessageEvent,
             PrivateMessageEvent,
         )
 
-        segs = [{"type": "text", "data": {"text": "/2fa"}}]
+        segs = [{"type": "text", "data": {"text": text}}]
         base = {
             "time": 0,
             "self_id": 1,
@@ -2157,7 +2157,7 @@ class TestTwoFaCommandPrivacy:
             "user_id": int(user_id),
             "message": segs,
             "original_message": segs,
-            "raw_message": "/2fa",
+            "raw_message": text,
             "font": 0,
             "sender": {"user_id": int(user_id), "nickname": "", "card": ""},
             "to_me": False,
@@ -2198,17 +2198,38 @@ class TestTwoFaCommandPrivacy:
     @pytest.mark.asyncio
     async def test_group_trigger_refused(self, monkeypatch):
         calls = await self._run(monkeypatch, self._event(group=True))
-        assert calls == ["验证码只通过私聊发送：请私聊 bot 发 /2fa。"]
+        assert calls == ["2FA 管理只通过私聊：请私聊 bot 发 /2fa。"]
 
     @pytest.mark.asyncio
     async def test_private_trigger_returns_code(self, monkeypatch):
         calls = await self._run(monkeypatch, self._event(group=False))
         assert calls and "web 写操作验证码：" in calls[0]
+        assert "2FA 状态：已开启" in calls[0]
 
     @pytest.mark.asyncio
     async def test_non_superuser_refused_everywhere(self, monkeypatch):
         calls = await self._run(monkeypatch, self._event(group=True, user_id="20002"))
-        assert calls == ["只有管理员能获取验证码。"]
+        assert calls == ["只有管理员能管理 2FA。"]
+
+    @pytest.mark.asyncio
+    async def test_private_toggle_on_off(self, monkeypatch):
+        from plugins.qq_agent_adapter import web_twofa
+
+        assert web_twofa.is_enabled() is True
+        calls = await self._run(monkeypatch, self._event(group=False, text="/2fa off"))
+        assert "2FA 已关闭" in calls[0]
+        assert web_twofa.is_enabled() is False
+
+        calls = await self._run(monkeypatch, self._event(group=False, text="/2fa on"))
+        assert "2FA 已开启" in calls[0]
+        assert web_twofa.is_enabled() is True
+
+    @pytest.mark.asyncio
+    async def test_invalid_argument_shows_usage(self, monkeypatch):
+        calls = await self._run(
+            monkeypatch, self._event(group=False, text="/2fa maybe")
+        )
+        assert "用法：" in calls[0]
 
 
 class TestGroupExtraSkills:

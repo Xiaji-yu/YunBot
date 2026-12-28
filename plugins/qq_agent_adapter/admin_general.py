@@ -11,10 +11,11 @@ from agentcore import totp
 from agentcore.boolenv import env_bool
 from agentcore.workspace.utils import is_superuser
 
-from . import _get_driver, help_menu
+from . import _get_driver, help_menu, web_twofa
 from .acl import deny, is_allowed
 from .admin_common import _not_self_message, logger
 from .command_levels import LOW, MEDIUM, on_command
+from .web_state import clear_login_lockouts
 
 reset = on_command(
     "reset",
@@ -68,22 +69,66 @@ twofa_cmd = on_command(
 
 @twofa_cmd.handle()
 async def handle_2fa(event: MessageEvent):
-    """web 写面 2FA：superuser 私聊获取当前 5 分钟滚动码，填入网页确认修改。
+    """web 写面 2FA：superuser 私聊获取滚动码，或用 on/off 开启/关闭登录 2FA。
 
     与两段确认叠加：challenge（HMAC 绑定操作）防篡改/重放，TOTP 码是门禁
     （证明持有者刚从 bot 拿到码）——web token 泄漏后，攻击者还得能私聊 bot。
     """
     if not is_superuser(str(event.get_user_id())):
-        await twofa_cmd.finish("只有管理员能获取验证码。")
+        await twofa_cmd.finish("只有管理员能管理 2FA。")
     # REVIEW-1b16fa7..9c2d3c1 M1：admin 响应器 priority=5 独立于群聊唤醒词
     # 纪律——群聊触发会把滚动码发进群（叠加 2FA 爆破面），只许私聊。
     if event.get_session_id().split("_", 1)[0] == "group":
-        await twofa_cmd.finish("验证码只通过私聊发送：请私聊 bot 发 /2fa。")
+        await twofa_cmd.finish("2FA 管理只通过私聊：请私聊 bot 发 /2fa。")
+
+    parts = event.get_plaintext().strip().split()
+    action = parts[1].lower() if len(parts) > 1 else ""
+    if action == "on":
+        web_twofa.set_enabled(True)
+        logger.info("web 2fa enabled by %s", event.get_user_id())
+        await twofa_cmd.finish("web 写操作 2FA 已开启。")
+    if action == "off":
+        web_twofa.set_enabled(False)
+        logger.info("web 2fa disabled by %s", event.get_user_id())
+        await twofa_cmd.finish(
+            "web 写操作 2FA 已关闭；写面登录不再要求验证码，"
+            "可随时私聊发 /2fa on 重新开启。"
+        )
+    if action:
+        await twofa_cmd.finish(
+            "用法：/2fa 获取验证码；/2fa on 开启 2FA；/2fa off 关闭 2FA。"
+        )
+
     secret = totp.load_or_create_secret()
     code = totp.current_code(secret)
+    status = "已开启" if web_twofa.is_enabled() else "已关闭（发 /2fa on 开启）"
     await twofa_cmd.finish(
-        f"web 写操作验证码：{code}\n（5 分钟内有效，请在网页确认框填入）"
+        f"web 写操作验证码：{code}\n（5 分钟内有效，请在网页确认框填入）\n"
+        f"2FA 状态：{status}"
     )
+
+
+webunlock_cmd = on_command(
+    "webunlock",
+    priority=5,
+    block=True,
+    rule=_not_self_message,
+    min_level=MEDIUM,
+    read_only=False,
+)
+
+
+@webunlock_cmd.handle()
+async def handle_webunlock(event: MessageEvent):
+    """消息通道解除 Web 登录失败锁定（清除所有源 IP 的失败计数）。"""
+    if not is_superuser(str(event.get_user_id())):
+        await webunlock_cmd.finish("只有管理员能解锁 web 登录。")
+    cleared = clear_login_lockouts()
+    if cleared:
+        await webunlock_cmd.finish(
+            f"web 登录锁定已解除（已清除 {cleared} 个 IP 的失败记录）。"
+        )
+    await webunlock_cmd.finish("web 登录当前没有失败锁定记录。")
 
 
 help_cmd = on_command(

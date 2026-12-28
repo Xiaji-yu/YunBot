@@ -1,7 +1,9 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { OverviewPayload } from "../../lib/api/types";
+import { settingsFixture } from "../../test/fixtures";
 import {
   createOverviewFixture,
   emptyOverviewFixture,
@@ -9,10 +11,26 @@ import {
 import { OverviewPage } from "./OverviewPage";
 import styles from "./OverviewPage.module.css";
 import { useOverviewQuery } from "./queries";
+import { useSettingsQuery } from "../settings/queries";
 
 vi.mock("./queries", () => ({ useOverviewQuery: vi.fn() }));
+vi.mock("../settings/queries", () => ({ useSettingsQuery: vi.fn() }));
 
 const refetch = vi.fn();
+
+function LocationProbe() {
+  const location = useLocation();
+  return <output data-testid="location">{location.pathname}{location.search}</output>;
+}
+
+function renderOverview() {
+  return render(
+    <MemoryRouter initialEntries={["/overview"]}>
+      <OverviewPage />
+      <LocationProbe />
+    </MemoryRouter>,
+  );
+}
 
 function mockOverview(
   data: OverviewPayload | undefined,
@@ -32,11 +50,19 @@ function mockOverview(
 describe("OverviewPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(useSettingsQuery).mockReturnValue({
+      data: settingsFixture,
+      isPending: false,
+      isError: false,
+      isFetching: false,
+      error: null,
+      refetch: vi.fn(),
+    } as unknown as ReturnType<typeof useSettingsQuery>);
   });
 
   it("renders the runtime, usage, pending and event sections from one snapshot", () => {
     mockOverview(createOverviewFixture());
-    render(<OverviewPage />);
+    renderOverview();
 
     expect(screen.getByRole("heading", { name: "运行总览" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "运行链路" })).toBeInTheDocument();
@@ -96,7 +122,7 @@ describe("OverviewPage", () => {
   it("switches between 7 and 15 days using the existing series only", async () => {
     const user = userEvent.setup();
     mockOverview(createOverviewFixture());
-    render(<OverviewPage />);
+    renderOverview();
 
     const usage = screen.getByRole("region", { name: "用量与成本" });
     const table = within(usage).getByRole("table", { name: "近 7 天每日 Token 与请求数" });
@@ -124,7 +150,7 @@ describe("OverviewPage", () => {
       isError: true,
       error: new Error("network unavailable"),
     });
-    render(<OverviewPage />);
+    renderOverview();
 
     expect(screen.getByRole("alert")).toHaveTextContent("总览读取失败");
     expect(screen.getByRole("alert")).toHaveTextContent("network unavailable");
@@ -137,7 +163,7 @@ describe("OverviewPage", () => {
       ...emptyOverviewFixture,
       errors: ["budget: RuntimeError"],
     });
-    render(<OverviewPage />);
+    renderOverview();
 
     expect(screen.getByRole("alert")).toHaveTextContent("部分运行数据不可用");
     expect(screen.getByRole("alert")).toHaveTextContent("budget: RuntimeError");
@@ -164,7 +190,7 @@ describe("OverviewPage", () => {
         one_shot_jobs_errors: 0,
       },
     }));
-    render(<OverviewPage />);
+    renderOverview();
 
     expect(screen.getByText("部分待处理状态读取失败 · 1 项")).toBeInTheDocument();
     expect(screen.getByText("pending.budget_blocked: RuntimeError")).toBeInTheDocument();
@@ -184,16 +210,59 @@ describe("OverviewPage", () => {
         },
       },
     }));
-    render(<OverviewPage />);
+    renderOverview();
 
     expect(screen.getByText("历史累计预算暂不可用")).toBeInTheDocument();
     expect(screen.getAllByText("今日暂无调用")).toHaveLength(2);
     expect(screen.queryByRole("table", { name: "今日按模型用量" })).not.toBeInTheDocument();
   });
 
+  it("searches settings and pages from the corner quick search and navigates on click", async () => {
+    const user = userEvent.setup();
+    mockOverview(createOverviewFixture());
+    renderOverview();
+
+    const search = screen.getByRole("searchbox", { name: "快捷搜索" });
+    fireEvent.compositionStart(search);
+    fireEvent.change(search, { target: { value: "lishi" } });
+    expect(screen.queryByRole("region", { name: "快捷搜索结果" })).not.toBeInTheDocument();
+    fireEvent.change(search, { target: { value: "历史" } });
+    fireEvent.compositionEnd(search);
+    expect(search).toHaveValue("历史");
+
+    const settingResult = await screen.findByRole("button", { name: /历史 Token 预算/ });
+    await user.click(settingResult);
+    expect(search).toHaveValue("");
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "/settings?cluster=memory&q=yaml%3Aagent.history_token_budget&key=yaml%3Aagent.history_token_budget",
+    );
+
+    await user.type(search, "日志");
+    await user.click(await screen.findByRole("button", { name: /^日志/ }));
+    expect(screen.getByTestId("location")).toHaveTextContent("/system/logs");
+  });
+
+  it("uses fuzzy matching and shows full paths in quick search results", async () => {
+    const user = userEvent.setup();
+    mockOverview(createOverviewFixture());
+    renderOverview();
+
+    const search = screen.getByRole("searchbox", { name: "快捷搜索" });
+    await user.type(search, "历史预算");
+    const settingResult = await screen.findByRole("button", { name: /历史 Token 预算/ });
+    expect(within(settingResult).getByText(/配置 \/ 记忆与知识 \/ 记忆/)).toBeInTheDocument();
+
+    await user.clear(search);
+    await user.type(search, "高级");
+    const advanced = await screen.findByRole("button", { name: /^高级/ });
+    expect(within(advanced).getByText("配置 / 高级")).toBeInTheDocument();
+    await user.click(advanced);
+    expect(screen.getByTestId("location")).toHaveTextContent("/settings/advanced");
+  });
+
   it("keeps the mobile layout in one semantic flow with named controls", () => {
     mockOverview(createOverviewFixture());
-    const { container } = render(<OverviewPage />);
+    const { container } = renderOverview();
 
     expect(container.firstElementChild).toHaveClass(styles.page);
     expect(container.querySelector(`.${styles.statusGrid}`)).toBeInTheDocument();

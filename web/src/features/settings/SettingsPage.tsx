@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { settingClusterPath } from "../../app/navigation";
 import { Alert } from "../../components/Alert";
 import { Button } from "../../components/Button";
 import { PageHeader } from "../../components/PageHeader";
 import { EmptyPanel, ErrorPanel, LoadingPanel } from "../../components/StateViews";
 import type { SettingItem } from "../../lib/api/types";
+import { matchesSearchTerms, useComposedInput } from "../../lib/useComposedInput";
 import { SettingEditor } from "./SettingEditor";
 import { normalizeBool } from "./boolean";
 import { useSettingsQuery } from "./queries";
@@ -26,27 +28,31 @@ function displayValue(item: SettingItem): string {
 
 function matches(item: SettingItem, clusterTitle: string, query: string) {
   if (!query) return true;
-  return [
-    item.key,
-    item.label,
-    item.description,
-    item.group,
-    clusterTitle,
-    displayValue(item),
-    item.live ? "live 即时生效" : "boot 重启生效",
-  ]
-    .join(" ")
-    .toLowerCase()
-    .includes(query);
+  return matchesSearchTerms(
+    [
+      item.key,
+      item.label,
+      item.description,
+      item.group,
+      clusterTitle,
+      displayValue(item),
+      item.live ? "live 即时生效" : "boot 重启生效",
+    ].join(" "),
+    query,
+  );
 }
 
 export function SettingsPage() {
   const [params, setParams] = useSearchParams();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const isAdvancedRoute = location.pathname === "/settings/advanced";
   const query = params.get("q") ?? "";
-  const cluster = params.get("cluster") ?? "";
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const cluster = params.get("cluster") ?? (isAdvancedRoute ? "advanced" : "");
+  const [selectedKey, setSelectedKey] = useState<string | null>(() => params.get("key"));
   const searchRef = useRef<HTMLInputElement>(null);
   const settings = useSettingsQuery();
+  const searchInput = useComposedInput(query, (value) => updateParam("q", value));
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -62,7 +68,7 @@ export function SettingsPage() {
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [selectedKey]);
 
-  const needle = query.trim().toLowerCase();
+  const needle = query.trim();
   const filtered = useMemo(() => {
     return (settings.data?.clusters ?? [])
       // M11：有搜索词时跨簇搜索（不再被 ?cluster= 隐式限制），无搜索词时保留
@@ -84,11 +90,21 @@ export function SettingsPage() {
     return null;
   }, [selectedKey, settings.data]);
 
-  function updateParam(key: "q" | "cluster", value: string) {
+  function updateParam(key: "q" | "cluster" | "key", value: string) {
     const next = new URLSearchParams(params);
     if (value) next.set(key, value);
     else next.delete(key);
+    if (isAdvancedRoute && key === "cluster") {
+      const search = next.toString();
+      navigate({ pathname: "/settings", search: search ? `?${search}` : "" }, { replace: true });
+      return;
+    }
     setParams(next, { replace: true });
+  }
+
+  function closeEditor() {
+    setSelectedKey(null);
+    if (params.get("key")) updateParam("key", "");
   }
 
   if (settings.isPending && !settings.data) return <LoadingPanel label="正在读取配置…" />;
@@ -165,24 +181,33 @@ export function SettingsPage() {
           <input
             ref={searchRef}
             type="search"
-            value={query}
-            onChange={(event) => updateParam("q", event.target.value)}
             placeholder="键名、说明或功能簇；按 / 聚焦"
             autoComplete="off"
+            {...searchInput}
           />
         </label>
         <span className={styles.resultCount}>{filtered.reduce((sum, entry) => sum + entry.items.length, 0)} 项匹配</span>
       </div>
 
-      <div className={styles.content}>
+      <div className={styles.content} data-page-reveal-expand="">
         {filtered.length === 0 ? (
           <EmptyPanel title="没有匹配的配置" message="试试键名、说明或功能簇名称。" />
         ) : filtered.map((entry) => (
-          <section key={entry.id} className={styles.cluster} aria-labelledby={`cluster-${entry.id}`}>
+          <section
+            key={entry.id}
+            className={styles.cluster}
+            aria-labelledby={`cluster-${entry.id}`}
+            data-page-reveal-expand=""
+          >
             <header className={styles.clusterHeader}>
               <div>
                 <span className="mono">{entry.enabled ? "ENABLED" : "DISABLED"}</span>
                 <h2 id={`cluster-${entry.id}`}>{entry.title}</h2>
+                {needle ? (
+                  <small className={styles.clusterPath}>
+                    路径：{settingClusterPath(entry.id, entry.title)}
+                  </small>
+                ) : null}
                 <p>{entry.description}</p>
               </div>
               <div className={styles.clusterStats}>
@@ -198,6 +223,7 @@ export function SettingsPage() {
                   type="button"
                   className={styles.item}
                   onClick={() => setSelectedKey(item.key)}
+                  data-page-reveal-leaf=""
                 >
                   <span className={styles.itemMain}>
                     <strong>{item.label}</strong>
@@ -222,8 +248,8 @@ export function SettingsPage() {
           key={selectedItem.key}
           item={selectedItem}
           writeEnabled={settings.data.write_enabled}
-          onClose={() => setSelectedKey(null)}
-          onSaved={() => setSelectedKey(null)}
+          onClose={closeEditor}
+          onSaved={closeEditor}
         />
       ) : null}
     </div>

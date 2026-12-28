@@ -232,7 +232,12 @@ export function AppShell() {
   useLayoutEffect(() => {
     const view = routeViewRef.current;
     if (!view) return;
-    const stopReveal = bindPageReveal(view);
+    const stopReveal = bindPageReveal(
+      view,
+      revealKey.startsWith("/settings")
+        ? { stepMs: 35, maxDelayMs: 900 }
+        : undefined,
+    );
     return () => {
       stopReveal();
       resetPageReveal(view);

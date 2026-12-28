@@ -1,3 +1,4 @@
+import { useTheme } from "../../lib/theme";
 import styles from "./LoginAuthOverlay.module.css";
 
 export const AUTH_STEPS = [
@@ -23,7 +24,9 @@ export function LoginAuthOverlay({
   progress: number;
   complete: boolean;
 }) {
+  const { theme } = useTheme();
   const clamped = Math.max(0, Math.min(100, Math.round(progress)));
+  const stageLabel = theme === "classic" ? "P1 / 经典墨绿" : "P1 / 工程图纸";
   const stepIndex = authStepForProgress(clamped);
   const filled = Math.round((clamped / 100) * TOTAL_CELLS);
   const bar = `${"█".repeat(filled)}${"░".repeat(TOTAL_CELLS - filled)}`;
@@ -52,7 +55,7 @@ export function LoginAuthOverlay({
               <span className={styles.bannerBlueprint}>YUNBOT / 登录验证</span>
               <span className={styles.bannerClassic}>YUNBOT SECURITY GATE</span>
             </span>
-            <span>P1 / 工程图纸</span>
+            <span>{stageLabel}</span>
           </div>
           <span className={styles.cadRuler} data-cad="true" aria-hidden="true" />
 
