@@ -2,7 +2,7 @@
 
 > **基线**：`main @ ba0b33f`（A2 已提交）+ DDL 笔误修复；M0–M5 已落地；M6 仍为空壳；
 > **M7 已全部落地**（调度面五个 job + 成本预算 + 日志归档 + 定时内容推送）
-> **规模**：<!-- DOCS-STATS:BEGIN（机器生成勿手改：scripts/check_review_docs.py --write-stats 维护 / --check-stats 核对） -->测试 181 个文件（**6801 收集：6673 通过 + 127 跳过 + 1 xfailed + 0 xpassed**——`pytest -q` 实测 2026-12-28）<!-- DOCS-STATS:END -->；上一基线 2026-10-07 REVIEW-de09478..workdir 全量修复
+> **规模**：<!-- DOCS-STATS:BEGIN（机器生成勿手改：scripts/check_review_docs.py --write-stats 维护 / --check-stats 核对） -->测试 181 个文件（**6820 收集：6692 通过 + 127 跳过 + 1 xfailed + 0 xpassed**——`pytest -q` 实测 2026-12-28）<!-- DOCS-STATS:END -->；上一基线 2026-10-07 REVIEW-de09478..workdir 全量修复
 > （Windows 本地与 Linux CI 的环境差异只影响平台相关跳过/失败项（O_NOFOLLOW/fcntl/docker 等），
 > 不再维护过期的固定收集数；请以当前平台实测和 CI 输出为准。`--write-stats` 在失败非 0 时拒写。）
 > （CI 的 Test 步因 `TEST_DATABASE_URL` 存在会比本块多收 24 条——`tests/test_group_stats.py:520` 与
