@@ -94,6 +94,26 @@ describe("settings page", () => {
     expect(search).toHaveValue("history");
   });
 
+  it("defers URL updates during IME composition and commits the composed text", () => {
+    renderPage();
+    const search = screen.getByRole("searchbox", { name: "搜索配置" });
+    const location = screen.getByTestId("location");
+
+    fireEvent.compositionStart(search);
+    fireEvent.change(search, { target: { value: "mi" } });
+    fireEvent.change(search, { target: { value: "mima" } });
+
+    expect(search).toHaveValue("mima");
+    expect(location).not.toHaveTextContent("q=");
+
+    fireEvent.change(search, { target: { value: "密码" } });
+    expect(location).not.toHaveTextContent("q=");
+
+    fireEvent.compositionEnd(search);
+    expect(search).toHaveValue("密码");
+    expect(decodeURIComponent(location.textContent ?? "")).toContain("q=密码");
+  });
+
   it("writes a setting through the two-step confirmation contract", async () => {
     writeMock
       .mockResolvedValueOnce({

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type ChangeEvent, type CompositionEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { Alert } from "../../components/Alert";
 import { Button } from "../../components/Button";
@@ -45,8 +45,18 @@ export function SettingsPage() {
   const query = params.get("q") ?? "";
   const cluster = params.get("cluster") ?? "";
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [queryInput, setQueryInput] = useState(query);
+  const composingRef = useRef(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const settings = useSettingsQuery();
+
+  // 输入框用本地状态做受控值：React Router 的 URL 导航是异步 transition，
+  // 组合输入期间直接把 value 绑到 URL 会把旧值写回输入框，导致中文重复/乱序。
+  useEffect(() => {
+    if (composingRef.current) return;
+    if (document.activeElement === searchRef.current) return;
+    setQueryInput(query);
+  }, [query]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -62,7 +72,7 @@ export function SettingsPage() {
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [selectedKey]);
 
-  const needle = query.trim().toLowerCase();
+  const needle = queryInput.trim().toLowerCase();
   const filtered = useMemo(() => {
     return (settings.data?.clusters ?? [])
       // M11：有搜索词时跨簇搜索（不再被 ?cluster= 隐式限制），无搜索词时保留
@@ -89,6 +99,23 @@ export function SettingsPage() {
     if (value) next.set(key, value);
     else next.delete(key);
     setParams(next, { replace: true });
+  }
+
+  function handleQueryChange(event: ChangeEvent<HTMLInputElement>) {
+    const value = event.target.value;
+    setQueryInput(value);
+    if (!composingRef.current) updateParam("q", value);
+  }
+
+  function handleCompositionStart() {
+    composingRef.current = true;
+  }
+
+  function handleCompositionEnd(event: CompositionEvent<HTMLInputElement>) {
+    composingRef.current = false;
+    const value = event.currentTarget.value;
+    setQueryInput(value);
+    updateParam("q", value);
   }
 
   if (settings.isPending && !settings.data) return <LoadingPanel label="正在读取配置…" />;
@@ -165,8 +192,10 @@ export function SettingsPage() {
           <input
             ref={searchRef}
             type="search"
-            value={query}
-            onChange={(event) => updateParam("q", event.target.value)}
+            value={queryInput}
+            onChange={handleQueryChange}
+            onCompositionStart={handleCompositionStart}
+            onCompositionEnd={handleCompositionEnd}
             placeholder="键名、说明或功能簇；按 / 聚焦"
             autoComplete="off"
           />
