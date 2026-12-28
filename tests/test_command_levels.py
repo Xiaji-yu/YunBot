@@ -11,6 +11,7 @@ AC：
 from __future__ import annotations
 
 import importlib
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -418,6 +419,58 @@ def test_non_whitelisted_group_superuser_is_rejected(registered):
     assert not command_levels.command_allowed(
         _event("10000", "999"), registered["reboot"]
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_id", "group_id", "name", "expect_silent"),
+    [
+        ("20002", "456", "reboot", True),
+        ("20002", "456", "reset", True),
+        ("20002", "999", "help", True),
+        ("10000", "999", "reboot", False),
+    ],
+)
+async def test_denied_slash_command_reply_scope(
+    registered, monkeypatch, caplog, user_id, group_id, name, expect_silent
+):
+    """群友越权使用 / 命令静默（只留日志）；superuser 自身被拒仍提示。"""
+    from plugins.qq_agent_adapter import reboot
+
+    monkeypatch.setenv("AGENT_PERMISSION_LEVEL", "high")
+    if name == "reboot":
+        matcher = reboot.reboot_cmd
+        called = []
+        monkeypatch.setattr(reboot, "schedule_reboot", lambda *a, **k: called.append(a))
+    else:
+        from plugins.qq_agent_adapter import admin_general
+
+        matcher = admin_general.reset
+        called = []
+        monkeypatch.setattr(
+            admin_general,
+            "is_superuser",
+            lambda uid: (_ for _ in ()).throw(AssertionError("不应进入 handler")),
+        )
+
+    finished = []
+
+    async def finish(message=None):
+        finished.append(message)
+        raise FinishedException(message)
+
+    monkeypatch.setattr(matcher, "finish", finish)
+    guarded = matcher.handlers[-1].call
+    with caplog.at_level(logging.WARNING, logger="plugins.qq_agent_adapter.acl"):
+        with pytest.raises(FinishedException):
+            await guarded(_event(user_id, group_id))
+    assert not called
+    if expect_silent:
+        assert finished == [None]
+        assert "静默" in caplog.text
+        assert user_id in caplog.text
+    else:
+        assert finished == [command_levels.DENY_MESSAGE]
 
 
 @pytest.mark.parametrize(
