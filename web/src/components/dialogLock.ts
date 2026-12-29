@@ -270,6 +270,12 @@ export function acquireDialogLock({
     document.addEventListener("focusin", onFocusIn, true);
   }
 
+  // 锁定后页面仍保留滚动条槽，弹层和遮罩需要覆盖这段空白。
+  const root = document.documentElement;
+  const gutter = root.clientWidth - root.offsetWidth;
+  const previousRight = layer.style.right;
+  if (gutter > 0) layer.style.right = `-${gutter}px`;
+
   const parent = parentId
     ? dialogs.find((candidate) => candidate.id === parentId)
     : undefined;
@@ -300,6 +306,7 @@ export function acquireDialogLock({
   return () => {
     if (released) return;
     released = true;
+    if (gutter > 0) layer.style.right = previousRight;
 
     const index = dialogs.indexOf(entry);
     if (index === -1) return;

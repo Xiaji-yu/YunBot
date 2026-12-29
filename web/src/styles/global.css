@@ -7,13 +7,12 @@
 }
 
 html {
-  min-width: 320px;
+  scrollbar-gutter: stable;
   background: var(--paper);
   -webkit-text-size-adjust: 100%;
 }
 
 body {
-  min-width: 320px;
   min-height: 100vh;
   margin: 0;
   background: var(--paper);
