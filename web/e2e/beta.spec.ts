@@ -660,6 +660,59 @@ test("overview switches the local trend range without refetching", async ({ page
   expect(sizes.scroll).toBeLessThanOrEqual(sizes.client);
 });
 
+test.use({ launchOptions: { ignoreDefaultArgs: ["--hide-scrollbars"] } });
+
+test.describe("scrollbar layout", () => {
+  for (const width of [1280, 390, 320]) {
+    test(`scrollbar keeps shell edges stable at ${width}px`, async ({ page }) => {
+      await page.addInitScript(() => sessionStorage.setItem("agent_web_token", "e2e-session"));
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      await page.setViewportSize({ width, height: 800 });
+      await page.goto(`${BASE}/overview`);
+      await expect(page.getByRole("heading", { name: "运行总览" })).toBeVisible();
+      await page.evaluate(() => document.fonts.ready);
+
+      const shell = page.locator("header:has(+ #main-content), #main-content, nav[aria-label='移动端主导航']");
+      const edges = () => shell.evaluateAll(
+        (nodes) => nodes.map((node) => {
+          const { left, right } = node.getBoundingClientRect();
+          return [left, right];
+        }),
+      );
+      for (const theme of ["blueprint", "classic"]) {
+        await page.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme);
+        const short = await page.addStyleTag({ content: "#main-content > * { display: none !important }" });
+        expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBeLessThanOrEqual(800);
+        const before = await edges();
+        await short.evaluate((node) => node.parentNode?.removeChild(node));
+        expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBeGreaterThan(800);
+        expect.soft(await edges(), theme).toEqual(before);
+        const overflow = await page.evaluate(() => {
+          const root = document.documentElement;
+          return root.scrollWidth - root.clientWidth;
+        });
+        expect.soft(overflow).toBeLessThanOrEqual(0);
+        if (width === 1280) {
+          const nav = page.getByRole("navigation", { name: "主导航", exact: true });
+          const compact = await page.addStyleTag({ content: "aside nav { height: 1px; overflow: hidden }" });
+          const original = await nav.evaluate((node) => node.clientWidth);
+          await compact.evaluate((node) => node.parentNode?.removeChild(node));
+          const tall = await page.addStyleTag({ content: "aside nav { min-height: 200vh }" });
+          expect.soft(await nav.evaluate((node) => node.clientWidth)).toBe(original);
+          await tall.evaluate((node) => node.parentNode?.removeChild(node));
+        } else {
+          await page.getByRole("button", { name: "打开导航" }).click();
+          await expect(page.getByRole("dialog", { name: "导航" })).toBeVisible();
+          expect.soft(await edges(), theme).toEqual(before);
+          await page.keyboard.press("Escape");
+          await expect(page.getByRole("dialog")).toHaveCount(0);
+          expect.soft(await edges(), theme).toEqual(before);
+        }
+      }
+    });
+  }
+});
+
 test("route changes update the document title and move focus to main", async ({ page }) => {
   await page.addInitScript(() => sessionStorage.setItem("agent_web_token", "e2e-session"));
   await page.setViewportSize({ width: 1280, height: 900 });
