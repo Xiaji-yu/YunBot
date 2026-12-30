@@ -1121,6 +1121,128 @@ async def test_repair_skips_when_lock_held(monkeypatch):
     assert result["vector_blocked"] == []
 
 
+class _CliNoLockPool(_NoLockPool):
+    """CLI 会在 finally 里 close 池：复用 _NoLockConn 时补上 close。"""
+
+    async def close(self) -> None:
+        return None
+
+
+def _patch_cli_pool(monkeypatch, cli, pool):
+    async def fake_resolve_dim():
+        return 8, True
+
+    async def fake_pool(_url):
+        return pool
+
+    monkeypatch.setattr(cli, "_resolve_dim", fake_resolve_dim)
+    monkeypatch.setattr(cli, "_pool", fake_pool)
+
+
+@pytest.mark.asyncio
+async def test_repair_cli_lock_skipped_exits_nonzero_without_success(
+    monkeypatch, capsys
+):
+    """TODO-210：修复被 advisory lock 跳过时，repair 不得打印「修复完成」。
+
+    用真实 ``repair_schema`` + 拿不到锁的假连接：``skipped=True`` 表示全部修复
+    步骤**未执行**（不是部分成功），CLI 必须非零退出且 stdout 无成功字样。
+    """
+    import agentcore.memory.schema_repair as repair_mod
+
+    cli = _load_migrate_cli()
+    monkeypatch.setattr(repair_mod, "LOCK_WAIT_SECONDS", 0.0)
+    _patch_cli_pool(monkeypatch, cli, _CliNoLockPool(_NoLockConn()))
+
+    with pytest.raises(SystemExit) as exc:
+        await cli._repair("postgresql://unused", allow_destructive=False)
+    captured = capsys.readouterr()
+    assert exc.value.code == 1
+    assert captured.out == "", "锁跳过时 stdout 不得出现任何成功字样"
+    assert "修复完成" not in captured.out
+    assert "未执行" in captured.err
+
+
+@pytest.mark.asyncio
+async def test_up_cli_lock_skipped_exits_nonzero_without_success(monkeypatch, capsys):
+    """TODO-210：up 的修复步骤被锁跳过时同样是非成功状态。
+
+    迁移本身已成功（此处桩掉），但 repair 完全未执行：stdout 不得先打印
+    「无待应用迁移」，退出码必须非零，提示需重试。
+    """
+    import agentcore.memory.schema_repair as repair_mod
+    from agentcore.memory.migrate import MigrationResult
+
+    cli = _load_migrate_cli()
+    monkeypatch.setattr(repair_mod, "LOCK_WAIT_SECONDS", 0.0)
+    _patch_cli_pool(monkeypatch, cli, _CliNoLockPool(_NoLockConn()))
+
+    async def fake_migrate(_pool, *, dim, allow_destructive):
+        return MigrationResult(
+            applied=(), current=MIGRATIONS[-1].version, latest=MIGRATIONS[-1].version
+        )
+
+    monkeypatch.setattr(cli, "migrate", fake_migrate)
+
+    with pytest.raises(SystemExit) as exc:
+        await cli._up("postgresql://unused", allow_destructive=False)
+    captured = capsys.readouterr()
+    assert exc.value.code == 1
+    assert captured.out == ""
+    assert "无待应用迁移" not in captured.out
+    assert "未执行" in captured.err
+
+
+@pytest.mark.asyncio
+async def test_up_cli_lock_free_still_reports_success(monkeypatch, capsys):
+    """TODO-210 回归守卫：拿得到锁且维度已对齐时，up 仍照常报成功。"""
+    from agentcore.memory.migrate import MigrationResult
+
+    cli = _load_migrate_cli()
+    pool = _FakePool(_HnswDimConn({"facts": "vector(8)", "kb_chunks": "vector(8)"}))
+    _patch_cli_pool(monkeypatch, cli, pool)
+
+    async def fake_migrate(_pool, *, dim, allow_destructive):
+        return MigrationResult(
+            applied=(), current=MIGRATIONS[-1].version, latest=MIGRATIONS[-1].version
+        )
+
+    monkeypatch.setattr(cli, "migrate", fake_migrate)
+
+    await cli._up("postgresql://unused", allow_destructive=False)
+    out = capsys.readouterr().out
+    assert "无待应用迁移" in out
+    assert "修复：" in out
+    assert "❌" not in out
+
+
+@pytest.mark.asyncio
+async def test_up_cli_vector_blocked_exits_nonzero_without_success(monkeypatch, capsys):
+    """TODO-210 回归守卫：up 的 vector 拒绝分支仍先报错退出，不打印成功。"""
+    from agentcore.memory.migrate import MigrationResult
+
+    cli = _load_migrate_cli()
+    _patch_cli_pool(monkeypatch, cli, _FakePool(_FakeConn(fail_on="")))
+
+    async def fake_resolve_dim():
+        return 8, False
+
+    async def fake_migrate(_pool, *, dim, allow_destructive):
+        return MigrationResult(
+            applied=(), current=MIGRATIONS[-1].version, latest=MIGRATIONS[-1].version
+        )
+
+    monkeypatch.setattr(cli, "_resolve_dim", fake_resolve_dim)
+    monkeypatch.setattr(cli, "migrate", fake_migrate)
+
+    with pytest.raises(SystemExit) as exc:
+        await cli._up("postgresql://unused", allow_destructive=True)
+    captured = capsys.readouterr()
+    assert exc.value.code == 1
+    assert captured.out == ""
+    assert "维度迁移被拒绝" in captured.err
+
+
 # ---------------------------------------------------------------------------
 # PG 用例：默认维度与 hnsw 上限（真 pgvector，验证守卫不是纸面契约）
 # ---------------------------------------------------------------------------

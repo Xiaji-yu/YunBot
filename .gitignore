@@ -54,6 +54,7 @@ yarn-error.log*
 .pytest_cache/
 .coverage
 .coverage.*
+perf/history.jsonl
 htmlcov/
 .tox/
 

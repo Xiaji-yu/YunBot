@@ -36,17 +36,32 @@ logger = logging.getLogger(__name__)
 FILE_ENV = "AGENT_SEARCH_PROVIDERS_FILE"
 _DEFAULT_PATH = "data/search-providers.json"
 _BACKUP_KEEP = 10
+
+
+@dataclass(frozen=True)
+class SearchFormat:
+    """格式元数据：标签 + 留空端点时的默认完整 URL（单一事实源）。"""
+
+    label: str
+    default_endpoint: str
+
+
 # 格式注册表（有序：下拉框顺序即此顺序）。label 供迁移默认名与 web 下拉的
-# 展示名；请求/解析实现在 search.py 的 _search_<fmt> / _items_<fmt>。
-FORMATS: dict[str, str] = {
-    "bocha": "博查 Bocha",
-    "tavily": "Tavily",
-    "stepfun": "阶跃 StepFun",
-    "baidu": "百度 AI 搜索",
-    "zhipu": "智谱 Web Search",
-    "serper": "Serper（Google）",
-    "exa": "Exa",
-    "firecrawl": "Firecrawl",
+# 展示名，default_endpoint 供请求默认端点与表单提示；请求/解析实现在
+# search.py 的 _search_<fmt> / _items_<fmt>。
+FORMATS: dict[str, SearchFormat] = {
+    "bocha": SearchFormat("博查 Bocha", "https://api.bocha.ai/v1/web-search"),
+    "tavily": SearchFormat("Tavily", "https://api.tavily.com/search"),
+    "stepfun": SearchFormat("阶跃 StepFun", "https://api.stepfun.com/v1/search"),
+    "baidu": SearchFormat(
+        "百度 AI 搜索", "https://qianfan.baidubce.com/v2/ai_search/web_search"
+    ),
+    "zhipu": SearchFormat(
+        "智谱 Web Search", "https://open.bigmodel.cn/api/paas/v4/web_search"
+    ),
+    "serper": SearchFormat("Serper（Google）", "https://google.serper.dev/search"),
+    "exa": SearchFormat("Exa", "https://api.exa.ai/search"),
+    "firecrawl": SearchFormat("Firecrawl", "https://api.firecrawl.dev/v2/search"),
 }
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
@@ -200,7 +215,7 @@ def migrate_from_env() -> SearchProviderConfig:
         providers=[
             SearchProvider(
                 id=fmt,
-                name=FORMATS[fmt],
+                name=FORMATS[fmt].label,
                 format=fmt,
                 base_url=base_url,
                 api_key=api_key,

@@ -29,9 +29,9 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --extra dev
       - name: Lint
-        run: uv run --no-sync ruff check agentcore plugins tests bot.py scripts
+        run: uv run --no-sync ruff check agentcore plugins tests bot.py scripts perf
       - name: Format check
-        run: uv run --no-sync ruff format --check agentcore plugins tests bot.py scripts
+        run: uv run --no-sync ruff format --check agentcore plugins tests bot.py scripts perf
 
   typecheck:
     runs-on: ubuntu-latest

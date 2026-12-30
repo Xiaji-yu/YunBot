@@ -90,9 +90,11 @@ select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
 ignore = ["BLE001", "B010"]
 
 [tool.pytest.ini_options]
-# 性能/泄漏基线（test_perf.py）需 RUN_PERF=1；perf 标记同时标识耗时敏感用例
+# 默认只收集功能测试；性能/泄漏基线位于 perf/，需显式路径并设 RUN_PERF=1。
+testpaths = ["tests"]
+# perf 标记同时标识耗时敏感用例，便于独立机器上单独复跑。
 markers = [
-    "perf: 性能、内存泄漏与耗时敏感基线（CI 快速 job 排除，可用 -m perf 单独运行）",
+    "perf: 性能、内存泄漏与耗时敏感基线（需显式指定 perf/test_perf.py 路径）",
     "pg: 需要真实 PostgreSQL；CI 中由独立串行 job 运行",
 ]
 

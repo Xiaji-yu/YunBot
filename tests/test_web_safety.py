@@ -107,6 +107,7 @@ if (!el.innerHTML.includes("data-backup-action=")) throw new Error("missing dele
                 "clusterBody",
                 "bindSettingRowActions",
                 "rowActsMenu",
+                "providerList",
                 "providerPanel",
                 "bindProviderPanelActions",
                 "searchProviderPanel",

@@ -172,7 +172,15 @@ async def _up(url: str, allow_destructive: bool) -> None:
         )
     finally:
         await pool.close()
-    # 被拒绝时 stdout 不能先出现成功字样；退出码为 1，避免巡检 wrapper 误记成功。
+    # 被拒绝/被锁跳过时 stdout 不能先出现成功字样；退出码为 1，避免巡检 wrapper 误记成功。
+    if repaired.get("skipped") and result.applied:
+        # 副作用留痕：版本化迁移确实已提交（重跑不会重复应用），缺的只是修复步骤。
+        print(
+            "   版本化迁移已应用："
+            + ", ".join(result.applied)
+            + "（修复步骤未执行，见下）",
+            file=sys.stderr,
+        )
     _report_blocked(repaired)
     if result.applied:
         print("✅ 已应用：" + ", ".join(result.applied))
@@ -208,7 +216,18 @@ async def _repair(url: str, allow_destructive: bool) -> None:
 
 
 def _report_blocked(repaired: dict) -> None:
-    """vector 维度未对齐（跳过或拒绝）都必须非零退出，且 stdout 不得先报成功。"""
+    """修复未执行（锁跳过）或 vector 维度未对齐（跳过或拒绝）都必须非零退出，
+    且 stdout 不得先报成功。"""
+    if repaired.get("skipped"):
+        # skipped=True：整个修复序列因拿不到 advisory lock 而**完全未执行**
+        # （不是部分成功，也不是"跳过某些步骤"）——属于需重试的非成功状态。
+        print(
+            "❌ 修复步骤未执行：迁移 advisory lock 被其它实例持有（等待超时），"
+            "会话合并、事实去重、唯一索引、vector 维度与 HNSW 全部未运行。\n"
+            "   这不是成功状态：schema 仍未修复，请等持锁实例结束后重新运行 up/repair。",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
     blocked = repaired.get("vector_blocked") or []
     skipped = repaired.get("vector_skipped") or []
     if not blocked and not skipped:

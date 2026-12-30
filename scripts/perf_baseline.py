@@ -11,7 +11,10 @@
     # 自定义重复采样次数 / 劣化倍数阈值 / 噪声下限
     python scripts/perf_baseline.py --repeat 5 --threshold 2.0 --floor-ms 5
 
-原理：``tests/test_perf.py`` 在 ``RUN_PERF=1`` 下输出固定的 ``[metric] key=value`` 行，
+    # 追加一条本地趋势记录（不替代 --update 的基线存档）
+    python scripts/perf_baseline.py --repeat 3 --record
+
+原理：``perf/test_perf.py`` 在 ``RUN_PERF=1`` 下输出固定的 ``[metric] key=value`` 行，
 本脚本**重复采样 ``--repeat`` 次后按指标取中位数**再与基线比较（单次采样抖动可差
 2 倍以上，中位数可压低假阳性）；**只用于抓缓慢劣化，不作为精确基准**。
 """
@@ -26,11 +29,13 @@ import re
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BASELINE_PATH = REPO_ROOT / "perf" / "baseline.json"
-PERF_TEST = "tests/test_perf.py"
+HISTORY_PATH = REPO_ROOT / "perf" / "history.jsonl"
+PERF_TEST = "perf/test_perf.py"
 
 _METRIC_RE = re.compile(r"\[metric\]\s+([A-Za-z0-9_]+)=([0-9.]+)")
 
@@ -127,10 +132,10 @@ def run_perf_tests() -> tuple[int, str]:
     return proc.returncode, proc.stdout + proc.stderr
 
 
-def collect_metrics(repeat: int) -> tuple[dict[str, float], str]:
-    """重复运行性能测试 ``repeat`` 次，返回 (中位数指标, 原始输出)。
+def collect_samples(repeat: int) -> tuple[list[dict[str, float]], str]:
+    """重复运行性能测试 ``repeat`` 次，返回 (每轮指标, 最后一次原始输出)。
 
-    任一次非零退出（有用例失败）即返回 ({}，那次输出)，由调用方决定如何报错。
+    任一次非零退出（有用例失败）即返回 ([], 那次输出)，由调用方决定如何报错。
     """
     samples: list[dict[str, float]] = []
     last_output = ""
@@ -138,11 +143,17 @@ def collect_metrics(repeat: int) -> tuple[dict[str, float], str]:
         code, output = run_perf_tests()
         last_output = output
         if code != 0:
-            return {}, output
+            return [], output
         metrics = parse_metrics(output)
         if metrics:
             samples.append(metrics)
-    return median_metrics(samples), last_output
+    return samples, last_output
+
+
+def collect_metrics(repeat: int) -> tuple[dict[str, float], str]:
+    """兼容旧调用：重复采样后返回 (中位数指标, 原始输出)。"""
+    samples, output = collect_samples(repeat)
+    return median_metrics(samples), output
 
 
 def load_baseline() -> dict[str, float]:
@@ -164,12 +175,60 @@ def save_baseline(metrics: dict[str, float]) -> None:
         "python": platform.python_version(),
         "platform": platform.platform(),
         "cpu_count": os.cpu_count(),
-        "note": "tests/test_perf.py 实测；机器不同数字不可直接横向比较",
+        "note": "perf/test_perf.py 实测；机器不同数字不可直接横向比较",
         "metrics": {k: round(v, 3) for k, v in sorted(metrics.items())},
     }
     BASELINE_PATH.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
+
+
+def git_commit() -> str | None:
+    """返回当前仓库 HEAD；无法识别提交时返回 None，不阻断性能采样。"""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def record_history(
+    *,
+    samples: list[dict[str, float]],
+    metrics: dict[str, float],
+    baseline: dict[str, float],
+    regressions: list[dict[str, object]],
+    repeat: int,
+    threshold: float,
+    floor_ms: float,
+) -> Path:
+    """追加一条本地趋势记录，返回写入的 JSONL 路径。"""
+    status = "no_baseline" if not baseline else "regression" if regressions else "ok"
+    payload = {
+        "schema": 1,
+        "recorded_at": datetime.fromtimestamp(time.time(), UTC).isoformat(),
+        "commit": git_commit(),
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "cpu_count": os.cpu_count(),
+        "repeat": repeat,
+        "threshold": threshold,
+        "floor_ms": floor_ms,
+        "samples": samples,
+        "metrics": {k: round(v, 3) for k, v in sorted(metrics.items())},
+        "regressions": regressions,
+        "status": status,
+    }
+    HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with HISTORY_PATH.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+    return HISTORY_PATH
 
 
 def _print_table(metrics: dict[str, float], baseline: dict[str, float]) -> None:
@@ -186,6 +245,9 @@ def _print_table(metrics: dict[str, float], baseline: dict[str, float]) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="性能基准存档与劣化对比")
     parser.add_argument("--update", action="store_true", help="用当前实测覆盖基线")
+    parser.add_argument(
+        "--record", action="store_true", help="追加 perf/history.jsonl 趋势记录"
+    )
     parser.add_argument("--threshold", type=float, default=1.5, help="劣化倍数阈值")
     parser.add_argument(
         "--floor-ms", type=float, default=_DEFAULT_FLOOR_MS, help="毫秒指标噪声下限"
@@ -206,13 +268,27 @@ def main(argv: list[str] | None = None) -> int:
         _print_table({}, baseline)
         return 0
 
-    metrics, output = collect_metrics(args.repeat)
+    samples, output = collect_samples(args.repeat)
+    metrics = median_metrics(samples)
     if not metrics:
         print("性能测试未通过或未产出指标：")
         print(output[-2000:])
         return 1
 
     _print_table(metrics, baseline)
+    regressions = compare(metrics, baseline, args.threshold, args.floor_ms)
+
+    if args.record:
+        history_path = record_history(
+            samples=samples,
+            metrics=metrics,
+            baseline=baseline,
+            regressions=regressions,
+            repeat=args.repeat,
+            threshold=args.threshold,
+            floor_ms=args.floor_ms,
+        )
+        print(f"\n已记录趋势：{history_path}")
 
     if args.update:
         save_baseline(metrics)
@@ -223,7 +299,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n无基线文件（{BASELINE_PATH}）。先运行 --update 建立基线。")
         return 2
 
-    regressions = compare(metrics, baseline, args.threshold, args.floor_ms)
     if regressions:
         print(f"\n检出 {len(regressions)} 项劣化（阈值 {args.threshold}x）：")
         for r in regressions:

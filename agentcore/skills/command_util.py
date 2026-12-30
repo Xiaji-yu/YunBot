@@ -146,14 +146,25 @@ async def run_action(
         return f"(执行失败: {e})"
     try:
         try:
-            out, truncated = await asyncio.wait_for(
-                read_limited_output(proc, _output_limit(max_lines)), timeout=timeout
+
+            async def _collect_result():
+                out, truncated = await read_limited_output(
+                    proc, _output_limit(max_lines)
+                )
+                returncode = None if truncated else await proc.wait()
+                return out, truncated, returncode
+
+            out, truncated, returncode = await asyncio.wait_for(
+                _collect_result(), timeout=timeout
             )
         except TimeoutError:
             await _kill_process_group(proc)
             return f"(命令超时 {timeout}s，已终止)"
         if truncated:
             await _kill_process_group(proc)
+    except asyncio.CancelledError:
+        await _kill_process_group(proc)
+        raise
     except Exception as e:
         logger.exception("action command failed: %s", cmd)
         return f"(执行失败: {e})"
@@ -166,6 +177,9 @@ async def run_action(
         )
     if truncated:
         text += "\n…（输出超过字节上限，已截断并终止进程）"
+    if returncode not in (None, 0):
+        summary = f"(命令失败，退出码 {returncode})"
+        text = f"{summary}\n{text}" if text else summary
     return text or "(无输出)"
 
 

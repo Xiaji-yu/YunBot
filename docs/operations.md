@@ -23,7 +23,7 @@
 ## Web 设置写面：自锁与 SSH 恢复
 
 `/agent-web` 的写面（`AGENT_WEB_WRITE=1` + `AGENT_WEB_ALLOW_CIDRS`）自 2026-12-11 起覆盖
-`.env` 的全部 232 个键与 `config.yaml` 的全部 36 个标量。危险键（77 个，由
+`.env` 的全部 233 个键与 `config.yaml` 的全部 37 个标量。危险键（77 个，由
 `plugins/qq_agent_adapter/settings_spec.py::_DANGER` 集中标注）在页面行内与写入确认框里
 都会给出影响说明，后端另有两层前置校验：
 
@@ -286,7 +286,9 @@ B 步自替换。若确实需要外部重启，别用容器部署。
   只带 `bot.py` 启动时抓的**出生环境快照**（`agentcore/env_snapshot.py`），不会重读
   `.env` 文件。这与 systemd `EnvironmentFile=.env` 部署的限制同源——那边改 `.env`
   也要 `systemctl restart`。表现是「配置改了但像没生效」，而 ACL 未授权只记 DEBUG，
-  极易被误判成功能坏了。
+  极易被误判成功能坏了。启动期会比对进程环境与 `AGENT_ENV_FILE`/`.env` 的同名键，
+  不一致时打「启动期环境漂移」WARNING（只列键名、不打印值，提示 Web 保存可能被覆盖），
+  看到后按提示重启服务。
 - **`AGENT_SSH_KEY_*` 的宿主路径在容器内默认不可用**：私钥路径指向宿主机文件系统，
   容器里看不到，需要额外只读挂载密钥目录。compose 已默认挂载 `data/ssh/`，
   `known_hosts` 的 TOFU 记录会跨容器重建持久化；未配置 SSH 功能时该目录留着不占事。
@@ -544,7 +546,8 @@ python scripts/seed_dev_data.py --yes --truncate --users 50 --facts 3000
 
 备份实现优先用 **pg_dump**（宿主机没有 pg 客户端时自动改用 PG 容器里的 `pg_dump`，
 容器名由 `PG_CONTAINER` 指定），失败则降级为 **asyncpg 核心表 JSONL 导出**，无外部依赖。
-两条路径都排除 `schema_migrations` 与统计四表 `group_msg_daily` / `group_word_daily` /
+JSONL 导出在**单个只读 REPEATABLE READ 事务**内流式读完所有核心表，保证跨表快照一致；
+自动降级到 JSONL 的备份同样可以完整恢复。两条路径都排除 `schema_migrations` 与统计四表 `group_msg_daily` / `group_word_daily` /
 `group_reviews` / `group_messages_raw`；每日备份**不包含群统计与原文归档**，需要这些数据时
 必须另行做表级备份或独立采集备份。
 
@@ -574,13 +577,21 @@ python scripts/backup_db.py restore <file>.sql.gz --yes
 python scripts/backup_db.py backup                 # 立即备份一次（自动选 pg_dump / JSONL）
 python scripts/backup_db.py list                   # 列出已有备份
 python scripts/backup_db.py verify <file>          # 只读校验：能否解析、各表多少行
-python scripts/backup_db.py restore <file> --yes   # 从备份恢复（会写入目标库，需显式确认）
+python scripts/backup_db.py restore <file> --yes   # 默认 strict：失败整体回滚
+python scripts/backup_db.py restore <file.jsonl.gz> --yes --mode merge  # 仅 JSONL：显式尽力恢复
 
 # 最后手段：连备份都没有时，仅凭归档把消息灌回去（保留原 id，幂等可重跑）
 python scripts/backup_db.py restore-archive --dry-run            # 先看会灌多少条
 python scripts/backup_db.py restore-archive --yes                # 真回灌
 python scripts/backup_db.py restore-archive --since 2026-09-08 --yes   # 只恢复某天之后
 ```
+
+**恢复语义**：默认 `--mode strict`。SQL 使用 `psql --single-transaction`，JSONL 的任何坏行、
+标识符/类型错误或序列重置失败都会让数据与迁移账本整体回滚；PostgreSQL 的 `setval` 不受
+事务回滚保护，因此失败时还会显式补偿恢复前的序列状态。`--mode merge` **仅适用于 JSONL**，
+用 SAVEPOINT 隔离坏行、保留已成功写入的好行，但最终仍以非零退出和“部分恢复”明确报错，
+不会冒充 strict 成功。两种模式都保留 `ON CONFLICT DO NOTHING` 的幂等冲突语义；恢复期间应停止
+bot 或其他写入者，避免并发写入与序列补偿互相干扰。
 
 **恢复演练（标准流程）**：没真恢复过的备份等于信仰。`scripts/drill_restore.py` 把整条链
 固化为一条命令：选最新备份 → verify（SHA256）→ 灌进固定名临时库 `yunbot_scratch` → 行数对比
@@ -706,6 +717,9 @@ agentcore/memory/schema_repair.py               # 修复步骤（去重/索引/�
 随后跑修复步骤。多实例同时启动或与 CLI 并发时，靠 **session 级 advisory lock**
 （`pg_try_advisory_lock`，最多等 30s）串行化，不会两边同时改表——**迁移与修复步骤
 共用同一把锁**，修复拿不到锁时本次跳过（另一个实例正在修，结果里 `skipped=True`）。
+`skipped=True` 表示修复步骤**完全未执行**（不是部分成功）：`scripts/migrate.py up/repair`
+把它当作需重试的非成功状态——以退出码 1 结束、stdout 不打印「修复完成 / 无待应用迁移」，
+等持锁实例结束后重跑即可（版本化迁移本身可能已提交，重跑不会重复应用）。
 
 ```bash
 python scripts/migrate.py status    # 只读：已应用/待应用/缺口/校验和（异常时退出码 1）
@@ -758,10 +772,11 @@ embedding 模型（必要时按上文做维度迁移），或在 pgvector ≥0.7
 **和备份/恢复的关系**：
 
 - pg_dump 与 JSONL 都**排除 `schema_migrations`**（`--exclude-table=schema_migrations`）：
-  `restore` 在灌数据**之前**先清空目标库的旧账本（`DO $$ … DELETE FROM schema_migrations`），
-  恢复后的首次启动再按基线幂等重建——**恢复进空库和非空库都成立**；不清的话，
-  恢复到已有库时旧账本通常已是当前版本，启动期 migrate 会误判"已到最新"而跳过，
-  业务表却仍是备份时的旧结构。
+  `restore` 在灌数据**之前**于同一个恢复事务内清空目标库的旧账本
+  （`DO $$ … DELETE FROM schema_migrations`），恢复后的首次启动再按基线幂等重建——
+  **恢复进空库和非空库都成立**；不清的话，恢复到已有库时旧账本通常已是当前版本，
+  启动期 migrate 会误判"已到最新"而跳过，业务表却仍是备份时的旧结构。strict 恢复失败时
+  清账本操作也随事务回滚；只有显式 `merge` 才会保留好行和已清空的账本。
 - 每次 pg_dump 会写 `.schema.json` sidecar（记录代码的迁移版本），镜像、U 盘冷备一起复制。
   加密备份的 sidecar 按**解密后**的名字命名（`a.sql.gz.age` → `a.sql.gz.schema.json`），
   这样 `age -d` 解出 `a.sql.gz` 后版本守卫才读得到；旧命名 `a.sql.gz.age.schema.json`
@@ -812,7 +827,7 @@ embedding 模型（必要时按上文做维度迁移），或在 pgvector ≥0.7
 
 ## 性能测试规范
 
-`tests/test_perf.py`（marker `perf`）覆盖**延迟**与**有界性/泄漏**两类，全部用真实测量值：
+`perf/test_perf.py`（marker `perf`）覆盖**延迟**与**有界性/泄漏**两类，全部用真实测量值；默认 `pytest` 只收集 `tests/`，不会收集该目录：
 
 | 维度 | 覆盖对象 |
 |---|---|
@@ -822,7 +837,7 @@ embedding 模型（必要时按上文做维度迁移），或在 pgvector ≥0.7
 
 约定：
 
-- **默认跳过**（`RUN_PERF=1` 才跑），避免日常套件变慢与机器抖动误报
+- **独立运行**（需显式路径并设 `RUN_PERF=1`），避免日常套件变慢与机器抖动误报
 - **阈值刻意宽松**（数倍于实测），只用于抓 O(n²) 回归与无界增长，**不作为基准数字**
 - 测试会打印实测值与机器可读的 `[metric] key=value` 行（`-s` 可见）；线上耗时仍以日志中的 `LLM step` / `skill call` 时间线为准
 - 新增热路径函数时应补一条延迟用例；新增缓存/缓冲应补一条有界性用例
@@ -831,11 +846,14 @@ embedding 模型（必要时按上文做维度迁移），或在 pgvector ≥0.7
 
 ```bash
 python scripts/perf_baseline.py            # 跑 perf 测试并与 perf/baseline.json 对比；劣化则退出码 1
+python scripts/perf_baseline.py --repeat 3 --record   # 三轮采样并追加本地趋势，不覆盖基线
 python scripts/perf_baseline.py --update   # 换机器/有意优化后重新存档基线
 python scripts/perf_baseline.py --threshold 2.0 --floor-ms 5   # 调阈值与噪声下限
 ```
 
 - 基线：`perf/baseline.json`（记录实测值 + Python/平台/CPU 数；**不同机器数字不可横向比较**）
+- 趋势：`--record` 追加到 `perf/history.jsonl`（本地忽略），包含 UTC 时间、Git 提交、Python/平台/CPU、每轮样本、中位数与判定结果；测试失败或无指标时不写，检出劣化时仍先写再返回非零
+- 定时/手动：`.github/workflows/perf.yml` 每周运行三轮记录并上传历史 artifact；不连接 PostgreSQL，也不进入 push/PR 默认测试路径
 - 判定：仅当"本次 > 基线 × 阈值"**且基线与本次都高于噪声下限**才算劣化（毫秒默认 5ms、MB 类 1.0、计数类 0.5），避免抖动假警
 - 新增指标在基线中缺失时不判定（不会因新增用例报警）
 

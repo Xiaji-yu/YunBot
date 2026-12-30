@@ -148,7 +148,21 @@ class TestSettingsView:
             "exa",
             "firecrawl",
         ]
-        assert {"value": "baidu", "label": "百度 AI 搜索"} in formats
+        assert {
+            "value": "baidu",
+            "label": "百度 AI 搜索",
+            "default_endpoint": "https://qianfan.baidubce.com/v2/ai_search/web_search",
+        } in formats
+        assert {
+            "value": "stepfun",
+            "label": "阶跃 StepFun",
+            "default_endpoint": "https://api.stepfun.com/v1/search",
+        } in formats
+        assert all(
+            set(f) == {"value", "label", "default_endpoint"}
+            and f["default_endpoint"].startswith("https://")
+            for f in formats
+        )
         # 字段名与 secret 值不得泄漏 base_url/api_key 子串（endpoint URL 允许回显）；
         # P3 起凭据键名在 settings 段合法出现，这里只看 model_config 这一块
         blob = str(mc).lower()

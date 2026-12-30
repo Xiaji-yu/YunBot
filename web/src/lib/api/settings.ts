@@ -1,4 +1,5 @@
 import { ApiError, api } from "./client";
+import { ENV_FILE_MISSING_MESSAGE, ENV_FILE_SYMLINK_MESSAGE } from "./errors";
 import type {
   SettingConfirmation,
   SettingPreview,
@@ -34,10 +35,16 @@ export function writeSetting(input: SettingWriteInput, signal?: AbortSignal) {
   );
 }
 
+export function envWriteReadonlyMessage(reason?: string | null): string {
+  if (reason === "env_file_missing") return ENV_FILE_MISSING_MESSAGE;
+  if (reason === "env_file_is_symlink") return ENV_FILE_SYMLINK_MESSAGE;
+  return "环境变量写面当前只读；请检查 .env 挂载或 AGENT_ENV_FILE 设置。config.yaml 与 Provider 写面不受影响。";
+}
+
 export function apiErrorMessage(error: unknown): string {
   if (!(error instanceof ApiError)) return "请求失败，请稍后重试。";
   if (error.status === 0) return error.detail;
-  const detail = error.detail ?? "";
+  const detail = error.reason || error.detail || "";
   // M83：后端以 ``cluster_disabled:<gate_key>`` 携带被关闭的功能簇，按前缀
   // 映射而不是只匹配无后缀的内部码。
   if (detail.startsWith("cluster_disabled")) {
@@ -70,9 +77,9 @@ export function apiErrorMessage(error: unknown): string {
     case "confirm_invalid":
       return "确认凭证已失效或已使用，请刷新后重新发起修改。";
     case "env_file_missing":
-      return "未找到 .env 文件，环境变量写面当前只读；请通过既有部署配置修改后重启。";
+      return ENV_FILE_MISSING_MESSAGE;
     case "env_file_is_symlink":
-      return ".env 是符号链接，写入已按安全策略拒绝；请检查部署配置。";
+      return ENV_FILE_SYMLINK_MESSAGE;
     case "guard_clear_not_allowed":
       return "这项配置不允许清除（清空可能导致服务或 Web 面无法再次访问）。";
     case "guard_token_too_short":

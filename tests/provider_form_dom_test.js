@@ -136,7 +136,9 @@ globalThis.providerPost = async bodyObj => {
 eval(extract("providerProtocols"));
 eval(extract("providerFetchModels"));
 eval(extract("providerEdit"));
+eval(extract("providerList"));
 eval(extract("providerPanel"));
+eval(extract("providerMove"));
 
 let pass = 0, fail = 0;
 function check(name, cond) {
@@ -165,6 +167,33 @@ const protocolValues = () => {
     panelHtml.includes("OpenAI 兼容 / Anthropic Messages / Google Gemini / Ollama 原生"));
   const panelFallback = providerPanel({ llm: { providers: [] } });
   check("1e 面板提示回退两项", panelFallback.includes("OpenAI 兼容 / Anthropic Messages；key 只写不回显"));
+  const orderedPanel = providerPanel({ llm: { active_id: "act", providers: [
+    { id: "act", name: "Act", protocol: "openai", endpoint: "", model: "m", key_set: true, enabled: true },
+    { id: "s1", name: "S1", protocol: "openai", endpoint: "", model: "m", key_set: true, enabled: true },
+    { id: "s2", name: "S2", protocol: "openai", endpoint: "", model: "m", key_set: true, enabled: true },
+  ] } });
+  check("1f active 行不显示移动按钮", !orderedPanel.includes('data-provider-action="move" data-pid="act"'));
+  check("1g 首个 standby 不能上移越过 active", !orderedPanel.includes('data-provider-action="move" data-pid="s1" data-dir="-1"'));
+
+  const unorderedProviders = [
+    { id: "s1", name: "S1", protocol: "openai", endpoint: "", model: "m", key_set: true, enabled: true },
+    { id: "s2", name: "S2", protocol: "openai", endpoint: "", model: "m", key_set: true, enabled: true },
+    { id: "act", name: "Act", protocol: "openai", endpoint: "", model: "m", key_set: true, enabled: true },
+    { id: "s3", name: "S3", protocol: "openai", endpoint: "", model: "m", key_set: true, enabled: true },
+  ];
+  const unorderedPanel = providerPanel({ llm: { active_id: "act", providers: unorderedProviders } });
+  check("1h 乱序输入仍按 active-first 展示",
+    unorderedPanel.indexOf('data-pid="act"') < unorderedPanel.indexOf('data-pid="s1"'));
+  check("1i 乱序输入时 active 仍无移动按钮",
+    !unorderedPanel.includes('data-provider-action="move" data-pid="act"'));
+  check("1j 乱序输入时首个 standby 无上移",
+    !unorderedPanel.includes('data-provider-action="move" data-pid="s1" data-dir="-1"'));
+  lastSettings = { llm: { active_id: "act", providers: unorderedProviders } };
+  providerPosts = [];
+  await providerMove("s3", -1);
+  check("1k 乱序输入时移动先归一化且不跨越 active",
+    providerPosts.length === 1 &&
+    JSON.stringify(providerPosts[0].ids) === JSON.stringify(["act", "s1", "s3", "s2"]));
 
   // 2) 新增 provider：表单元素在场，且不会自动打上游
   posts = []; responses = []; busyCalls = [];

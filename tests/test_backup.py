@@ -38,9 +38,11 @@ class _FakeConn:
         self.fail_on = fail_on
         self.sql_calls: list[str] = []
         self.fetch_calls: list[str] = []
+        self.transaction_calls: list[dict] = []
         self.closed = False
 
-    def transaction(self):
+    def transaction(self, **kwargs):
+        self.transaction_calls.append(kwargs)
         return _AsyncCM()
 
     async def cursor(self, sql):
@@ -146,6 +148,20 @@ async def test_backup_jsonl_writes_meta_and_streams_all_tables(monkeypatch, tmp_
 
 
 @pytest.mark.asyncio
+async def test_backup_jsonl_uses_one_repeatable_read_snapshot(monkeypatch, tmp_path):
+    """全部业务表必须共享同一个只读 RR 快照，不能每表各开一个事务。"""
+    conn = _FakeConn({"t1": [{"id": 1}], "t2": [{"id": 2}]})
+    _patch_connect(monkeypatch, conn)
+    monkeypatch.setattr(db_backup, "_PGDATA_TABLES", ("t1", "t2"))
+
+    await db_backup._backup_jsonl("postgresql://x/y", tmp_path, "tag")
+
+    assert conn.transaction_calls == [
+        {"readonly": True, "isolation": "repeatable_read"}
+    ], conn.transaction_calls
+
+
+@pytest.mark.asyncio
 async def test_backup_jsonl_failure_leaves_no_partial_file(monkeypatch, tmp_path):
     """第二张表读挂：`.part` 与最终文件都必须不存在，只留下完整备份或什么都没有。"""
     conn = _FakeConn({"t1": [{"id": 1}], "t2": [{"id": 2}]}, fail_on="t2")
@@ -231,6 +247,82 @@ async def test_backup_jsonl_pg_streams_large_table(monkeypatch, tmp_path):
         lines = [json.loads(ln) for ln in fh.read().splitlines()]
     assert lines[0]["__meta__"]["tables"] == ["backup_probe"]
     assert [ln["row"]["id"] for ln in lines[1:]] == list(range(1200))
+
+
+@pytest_pg
+@pytest.mark.pg
+@pytest.mark.asyncio
+async def test_backup_jsonl_pg_cross_table_snapshot_is_consistent(
+    monkeypatch, tmp_path
+):
+    """第一表读完后另一事务提交第二表，备份仍必须读到同一快照。"""
+    import asyncpg
+
+    url = os.environ["TEST_DATABASE_URL"]
+    setup = await asyncpg.connect(url)
+    try:
+        await setup.execute("DROP TABLE IF EXISTS backup_snapshot_b")
+        await setup.execute("DROP TABLE IF EXISTS backup_snapshot_a")
+        await setup.execute(
+            "CREATE TABLE backup_snapshot_a (id int primary key, v text)"
+        )
+        await setup.execute(
+            "CREATE TABLE backup_snapshot_b (id int primary key, v text)"
+        )
+        await setup.execute("INSERT INTO backup_snapshot_a VALUES (1, 'old-a')")
+        await setup.execute("INSERT INTO backup_snapshot_b VALUES (1, 'old-b')")
+    finally:
+        await setup.close()
+
+    real_iter = db_backup._iter_table_jsonl
+    first_table_done = asyncio.Event()
+    update_done = asyncio.Event()
+
+    async def update_second_table():
+        await first_table_done.wait()
+        conn = await asyncpg.connect(url)
+        try:
+            await conn.execute("UPDATE backup_snapshot_b SET v='new-b' WHERE id=1")
+        finally:
+            await conn.close()
+        update_done.set()
+
+    async def coordinated_iter(conn, table):
+        async for item in real_iter(conn, table):
+            yield item
+        if table == "backup_snapshot_a":
+            first_table_done.set()
+            await asyncio.wait_for(update_done.wait(), timeout=5)
+
+    monkeypatch.setattr(
+        db_backup, "_PGDATA_TABLES", ("backup_snapshot_a", "backup_snapshot_b")
+    )
+    monkeypatch.setattr(db_backup, "_iter_table_jsonl", coordinated_iter)
+    updater = asyncio.create_task(update_second_table())
+    try:
+        info = await db_backup._backup_jsonl(url, tmp_path, "snapshot")
+        await updater
+        with gzip.open(info["path"], "rt", encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh if '"table"' in line]
+        assert [(r["table"], r["row"]["v"]) for r in rows] == [
+            ("backup_snapshot_a", "old-a"),
+            ("backup_snapshot_b", "old-b"),
+        ]
+        conn = await asyncpg.connect(url)
+        try:
+            assert await conn.fetchval("SELECT v FROM backup_snapshot_b") == "new-b"
+        finally:
+            await conn.close()
+    finally:
+        if not updater.done():
+            updater.cancel()
+        await asyncio.gather(updater, return_exceptions=True)
+        cleanup = await asyncpg.connect(url)
+        try:
+            await cleanup.execute("DROP TABLE IF EXISTS backup_snapshot_b")
+            await cleanup.execute("DROP TABLE IF EXISTS backup_snapshot_a")
+        finally:
+            await cleanup.close()
 
 
 # ==========================================================================
@@ -366,6 +458,35 @@ class TestSchemaSidecarNaming:
         assert (mirror / "a.sql.gz.schema.json").is_file()
 
 
+def test_unjsonable_strict_rejects_invalid_datetime():
+    row = {"created_at": {"__type__": "datetime", "value": "not-a-date"}}
+    with pytest.raises(ValueError, match="invalid datetime"):
+        db_backup._unjsonable(row, strict=True)
+    assert db_backup._unjsonable(row) == {"created_at": None}
+
+
+@pytest.mark.asyncio
+async def test_restore_rejects_unknown_mode(tmp_path):
+    path = tmp_path / "a.jsonl.gz"
+    with gzip.open(path, "wt", encoding="utf-8") as fh:
+        fh.write(json.dumps({"__meta__": {}}) + "\n")
+    with pytest.raises(ValueError, match="mode"):
+        await db_backup.restore_database(
+            "postgresql://u:[REDACTED:url_credentials]@host/db", path, mode="bogus"
+        )
+
+
+@pytest.mark.asyncio
+async def test_sql_restore_rejects_merge_mode(tmp_path):
+    path = tmp_path / "a.sql.gz"
+    with gzip.open(path, "wb") as fh:
+        fh.write(b"SELECT 1;\n")
+    with pytest.raises(ValueError, match="merge.*SQL|SQL.*merge"):
+        await db_backup.restore_database(
+            "postgresql://u:[REDACTED:url_credentials]@host/db", path, mode="merge"
+        )
+
+
 class TestRestoreClearsMigrationLedger:
     """M3：备份不含 schema_migrations；恢复到非空库前必须清空旧账本。"""
 
@@ -390,6 +511,9 @@ class TestRestoreClearsMigrationLedger:
             async def execute(self, sql, *_args):
                 self.executed.append(sql)
                 return "INSERT 0 1"
+
+            async def fetchrow(self, *_args):
+                return None
 
             async def close(self):
                 pass
@@ -787,17 +911,32 @@ class TestAgeEncryption:
 
 
 class TestRestoreSqlNoDeadlock:
-    """L19（REVIEW-de09478..workdir）：_restore_sql 三PIPE 无并发读的双管道死锁。
+    """L19（REVIEW-de09478..workdir）：_restore_sql 三PIPE 无并发读的双管道死锁。"""
 
-    psql 处理 --inserts 格式 dump 时每行往 stdout 打 "INSERT 0 1"，塞满 64KB
-    后阻塞写 → 不再消费 stdin → 主线程 stdin.write 阻塞，直到 600s 超时
-    （pre-restore 快照兜底，但整次恢复白等 10 分钟）。
+    def test_sql_restore_uses_single_transaction(self, tmp_path, monkeypatch):
+        """psql 必须启用单事务，任何 SQL 错误都不能留下部分提交。"""
+        import io
 
-    回归策略：用 `cat` 复刻该场景（stdin 原样回写 stdout，天然是「边读边写
-    超过管道容量」）；喂 1MB 数据。旧实现（先写完全部 stdin 再读 stdout）
-    必然在 64KB 处死锁 → fuzz 级铁证；新实现 feeder 线程 + 主线程并发读，
-    200KB 数据必须秒级往返。
-    """
+        dump = tmp_path / "x.sql.gz"
+        with gzip.open(dump, "wb") as fh:
+            fh.write(b"SELECT 1;\n")
+        seen = []
+
+        class _Proc:
+            def __init__(self, cmd, **_kwargs):
+                seen.append(cmd)
+                self.stdin = io.BytesIO()
+                self.stdout = io.BytesIO(b"")
+
+            def wait(self, timeout=None):
+                return 0
+
+        monkeypatch.setattr(db_backup.shutil, "which", lambda name: "/usr/bin/psql")
+        monkeypatch.setattr(db_backup.subprocess, "Popen", _Proc)
+
+        db_backup._restore_sql("postgresql://u:x@host/db", dump, False)
+
+        assert "--single-transaction" in seen[0], seen[0]
 
     @pytest.mark.asyncio
     async def test_streaming_restore_does_not_deadlock_on_large_dump(
@@ -828,6 +967,11 @@ class TestRestoreSqlNoDeadlock:
         shadow.chmod(0o755)
         monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
         monkeypatch.delenv("PG_CONTAINER", raising=False)
+
+        async def no_sequence_states(_url):
+            return {}
+
+        monkeypatch.setattr(B, "_capture_all_sequence_states", no_sequence_states)
 
         async def run():
             return await B.restore_database(
@@ -1211,12 +1355,16 @@ class TestUsbScriptGuards:
     def _run(self, tmp_path, monkeypatch, src, usb, *, mount_ok=True, extra_env=None):
         log = _mock_bin(tmp_path, monkeypatch, mount_ok=mount_ok, tools=("mountpoint",))
         monkeypatch.setenv("USB_ROOT", str(usb))
+        env = dict(os.environ)
+        # 收集期隔离把 MCP 配置指向 pytest 临时根；本用例验证的是 $SRC 内的
+        # 部署配置，必须让脚本按自己的 .env/config 解析，而不是继承该覆盖值。
+        env.pop("AGENT_MCP_CONFIG_FILE", None)
         proc = subprocess.run(
             ["bash", self.SCRIPT],
             capture_output=True,
             text=True,
             env={
-                **os.environ,
+                **env,
                 "PATH": os.environ["PATH"],
                 "USB_ROOT": str(usb),
                 "SRC": str(src),
@@ -1769,7 +1917,10 @@ class TestFullReviewBackupSafety:
             seen.append(kwargs)
             return {"path": str(Path(out_dir) / "pre-restore-test.sql.gz")}
 
-        async def fake_restore(*_a, **_k):
+        restore_kwargs = []
+
+        async def fake_restore(*_a, **kwargs):
+            restore_kwargs.append(kwargs)
             return {"restored": True}
 
         monkeypatch.setattr(mod, "backup_database", fake_backup)
@@ -1782,11 +1933,13 @@ class TestFullReviewBackupSafety:
             keep=7,
             force=False,
             allow_newer_schema=False,
+            mode="strict",
         )
         mod.cmd_restore(args)
         assert seen[0]["strategy"] == "pg_dump", (
             "恢复前快照绝不能回退到没有 DDL 的 JSONL"
         )
+        assert restore_kwargs[0]["mode"] == "strict"
 
     def test_mirror_copy_has_no_copy2_window(self, tmp_path, monkeypatch):
         src = tmp_path / "src" / "messages-2026-12-07.jsonl.gz"

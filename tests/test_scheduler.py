@@ -131,7 +131,25 @@ class TestPushConfigParsing:
         assert cfg.tick == 30
         assert cfg.daily_cap_per_target == 1
         assert cfg.max_chars == 500
+        assert getattr(cfg, "generation_timeout", None) == 60.0
         assert cfg.jobs == []
+
+    def test_generation_timeout_env_overrides_yaml(self, monkeypatch):
+        monkeypatch.setenv("AGENT_PUSH_GENERATION_TIMEOUT", "12.5")
+        cfg = load_push_config({"push": {"generation_timeout": 30}}, env=None)
+        assert getattr(cfg, "generation_timeout", None) == 12.5
+
+    def test_generation_timeout_yaml_and_dirty_fallback(self, monkeypatch):
+        cfg = load_push_config({"push": {"generation_timeout": 12.5}}, env={})
+        assert getattr(cfg, "generation_timeout", None) == 12.5
+        monkeypatch.setenv("AGENT_PUSH_GENERATION_TIMEOUT", "bad")
+        assert (
+            getattr(load_push_config({}, env=None), "generation_timeout", None) == 60.0
+        )
+        monkeypatch.setenv("AGENT_PUSH_GENERATION_TIMEOUT", "0")
+        assert (
+            getattr(load_push_config({}, env=None), "generation_timeout", None) == 60.0
+        )
 
     def test_env_overrides_and_dirty_values(self, monkeypatch):
         monkeypatch.setenv("AGENT_PUSH_TICK", "10")
@@ -818,6 +836,358 @@ class TestPushAdminCommand:
         with pytest.raises(FinishedException):
             await admin.handle_push(_Ev())
         assert "未启用" in calls[-1]
+
+
+class TestTransientGenerationFailures:
+    """prompt-only 的 LLM 临时故障必须有限重试，不能误判成真空配置。"""
+
+    @staticmethod
+    def _prompt_only_row(**over):
+        return _job_row(
+            params={"job_key": "早安", "prompt": "道早安", "template": ""},
+            **over,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["exception", "empty"])
+    async def test_prompt_only_generation_failure_retries_without_disabling(
+        self, failure
+    ):
+        from agentcore.memory.store import InMemoryMemoryStore
+        from agentcore.scheduler.push import PushConfig
+
+        store = InMemoryMemoryStore()
+        await _add_job_row(
+            store,
+            params={"job_key": "早安", "prompt": "道早安", "template": ""},
+        )
+        llm = (
+            _FakeLLM(error=RuntimeError("temporary upstream failure"))
+            if failure == "exception"
+            else _FakeLLM(content="   ")
+        )
+        alerts = []
+
+        async def record_alert(text):
+            alerts.append(text)
+
+        service, sink, _llm = _service(
+            store,
+            llm=llm,
+            config=PushConfig(
+                retry_delay=60,
+                max_retry_delay=120,
+                max_failures=3,
+                daily_cap_per_target=0,
+            ),
+            on_alert=record_alert,
+        )
+        now = time.time()
+        row = self._prompt_only_row(next_run=now - 1)
+
+        assert await service.process(row, now=now) == "failed"
+        stored = (await store.schedule_list(OWNER, include_disabled=True))[0]
+        assert stored["enabled"] is True, "临时生成失败不得永久停用任务"
+        assert stored["next_run"] == pytest.approx(now + 60), "应按失败退避安排重试"
+        assert sink.sent == [], "没有正文时不得发送空消息"
+        assert alerts == [], "单次临时故障不得触发停用告警"
+
+    @pytest.mark.asyncio
+    async def test_generation_timeout_retries_prompt_only_job(self):
+        from agentcore.memory.store import InMemoryMemoryStore
+        from agentcore.scheduler.push import PushConfig
+
+        class SlowLLM:
+            async def chat(self, messages, tools=None, max_tokens=None):
+                await asyncio.sleep(0.05)
+                return {"choices": [{"message": {"content": "迟到的正文"}}]}
+
+        store = InMemoryMemoryStore()
+        await _add_job_row(
+            store,
+            params={"job_key": "早安", "prompt": "道早安", "template": ""},
+        )
+        service, sink, _llm = _service(
+            store,
+            llm=SlowLLM(),
+            config=PushConfig(retry_delay=60, max_failures=3, daily_cap_per_target=0),
+        )
+        service.cfg.generation_timeout = 0.01
+
+        assert await service.process(self._prompt_only_row()) == "failed"
+        stored = (await store.schedule_list(OWNER, include_disabled=True))[0]
+        assert stored["enabled"] is True
+        assert stored["next_run"] is not None and stored["next_run"] > time.time()
+        assert sink.sent == [], "超时后不得把迟到内容当成本次正文发送"
+
+    @pytest.mark.asyncio
+    async def test_generation_timeout_falls_back_to_template(self):
+        from agentcore.memory.store import InMemoryMemoryStore
+        from agentcore.scheduler.push import PushConfig
+
+        class SlowLLM:
+            async def chat(self, messages, tools=None, max_tokens=None):
+                await asyncio.sleep(0.05)
+                return {"choices": [{"message": {"content": "迟到的正文"}}]}
+
+        store = InMemoryMemoryStore()
+        await _add_job_row(store)
+        service, sink, _llm = _service(
+            store,
+            llm=SlowLLM(),
+            config=PushConfig(daily_cap_per_target=0),
+        )
+        service.cfg.generation_timeout = 0.01
+
+        assert await service.process(_job_row()) == "sent"
+        assert sink.sent == [("group:100", "模板兜底文案")]
+
+    @pytest.mark.asyncio
+    async def test_repeated_generation_failures_disable_with_distinct_reason(self):
+        from agentcore.memory.store import InMemoryMemoryStore
+        from agentcore.scheduler.push import PushConfig
+
+        store = InMemoryMemoryStore()
+        await _add_job_row(
+            store,
+            params={"job_key": "早安", "prompt": "道早安", "template": ""},
+        )
+        alerts = []
+
+        async def record_alert(text):
+            alerts.append(text)
+
+        service, sink, _llm = _service(
+            store,
+            llm=_FakeLLM(content=""),
+            config=PushConfig(max_failures=2, daily_cap_per_target=0),
+            on_alert=record_alert,
+        )
+        row = self._prompt_only_row()
+
+        assert await service.process(row) == "failed"
+        assert await service.process(row) == "disabled"
+        stored = (await store.schedule_list(OWNER, include_disabled=True))[0]
+        assert stored["enabled"] is False
+        assert sink.sent == []
+        assert alerts and "连续 2 次内容生成失败" in alerts[0]
+
+    @pytest.mark.asyncio
+    async def test_once_generation_failure_stays_enabled_until_success(self):
+        from agentcore.memory.store import InMemoryMemoryStore
+        from agentcore.scheduler.push import PushConfig
+
+        store = InMemoryMemoryStore()
+        await _add_job_row(
+            store,
+            kind="once",
+            cron="",
+            params={"job_key": "早安", "prompt": "道早安", "template": ""},
+        )
+        llm = _FakeLLM(error=RuntimeError("temporary"))
+        service, sink, _llm = _service(
+            store,
+            llm=llm,
+            config=PushConfig(retry_delay=60, max_failures=3, daily_cap_per_target=0),
+        )
+        row = self._prompt_only_row(kind="once", cron="")
+
+        assert await service.process(row) == "failed"
+        stored = (await store.schedule_list(OWNER, include_disabled=True))[0]
+        assert stored["enabled"] is True, "一次性任务失败后必须保留重试机会"
+        assert stored["next_run"] is not None and stored["next_run"] > time.time()
+
+        llm.error = None
+        assert await service.process(row) == "sent"
+        stored = (await store.schedule_list(OWNER, include_disabled=True))[0]
+        assert stored["enabled"] is False, "一次性任务成功后照常停用"
+        assert sink.sent == [("group:100", "早安，今天也要加油呀")]
+
+    @pytest.mark.asyncio
+    async def test_success_after_generation_failure_clears_counter(self):
+        from agentcore.memory.store import InMemoryMemoryStore
+        from agentcore.scheduler.push import PushConfig
+
+        store = InMemoryMemoryStore()
+        await _add_job_row(
+            store,
+            params={"job_key": "早安", "prompt": "道早安", "template": ""},
+        )
+        llm = _FakeLLM(error=RuntimeError("temporary"))
+        service, _sink, _llm = _service(
+            store,
+            llm=llm,
+            config=PushConfig(max_failures=2, daily_cap_per_target=0),
+        )
+        row = self._prompt_only_row()
+        sid = str(row["id"])
+
+        assert await service.process(row) == "failed"
+        assert service._failures[sid] == 1
+        llm.error = None
+        assert await service.process(row) == "sent"
+        assert service._failures.get(sid) is None
+        llm.error = RuntimeError("temporary again")
+        assert await service.process(row) == "failed"
+        assert service._failures[sid] == 1, "成功后的下一次失败必须从头计数"
+        stored = (await store.schedule_list(OWNER, include_disabled=True))[0]
+        assert stored["enabled"] is True
+
+    @pytest.mark.asyncio
+    async def test_generation_failure_returns_reserved_budget(
+        self, monkeypatch, tmp_path
+    ):
+        from agentcore.memory.store import InMemoryMemoryStore
+        from agentcore.scheduler.notify_budget import NotifyBudget
+        from agentcore.scheduler.push import PushConfig
+
+        budget = NotifyBudget(path=tmp_path / "budget.json", daily_limit=1)
+        monkeypatch.setattr(
+            "agentcore.scheduler.push.get_notify_budget", lambda: budget
+        )
+        store = InMemoryMemoryStore()
+        await _add_job_row(
+            store,
+            params={"job_key": "早安", "prompt": "道早安", "template": ""},
+        )
+        service, sink, _llm = _service(
+            store,
+            llm=_FakeLLM(content=""),
+            config=PushConfig(max_failures=3, daily_cap_per_target=0),
+        )
+        row = self._prompt_only_row()
+
+        assert await service.process(row) == "failed"
+        assert budget.spent("group:100") == 0, "生成失败未送达，必须归还预占额度"
+        assert sink.sent == []
+
+    @pytest.mark.asyncio
+    async def test_malformed_llm_response_retries_and_returns_budget(
+        self, monkeypatch, tmp_path
+    ):
+        from agentcore.memory.store import InMemoryMemoryStore
+        from agentcore.scheduler.notify_budget import NotifyBudget
+        from agentcore.scheduler.push import PushConfig
+
+        class MalformedLLM:
+            async def chat(self, messages, tools=None, max_tokens=None):
+                return {"choices": [None]}
+
+        budget = NotifyBudget(path=tmp_path / "budget.json", daily_limit=1)
+        monkeypatch.setattr(
+            "agentcore.scheduler.push.get_notify_budget", lambda: budget
+        )
+        store = InMemoryMemoryStore()
+        await _add_job_row(
+            store,
+            params={"job_key": "早安", "prompt": "道早安", "template": ""},
+        )
+        service, sink, _llm = _service(
+            store,
+            llm=MalformedLLM(),
+            config=PushConfig(retry_delay=60, max_failures=3, daily_cap_per_target=0),
+        )
+        now = time.time()
+
+        assert await service.process(self._prompt_only_row(), now=now) == "failed"
+        stored = (await store.schedule_list(OWNER, include_disabled=True))[0]
+        assert stored["enabled"] is True
+        assert stored["next_run"] == pytest.approx(now + 60)
+        assert budget.spent("group:100") == 0, "畸形响应不得泄漏预算预占"
+        assert sink.sent == []
+
+    @pytest.mark.asyncio
+    async def test_cancelled_generation_returns_reserved_budget(
+        self, monkeypatch, tmp_path
+    ):
+        from agentcore.memory.store import InMemoryMemoryStore
+        from agentcore.scheduler.notify_budget import NotifyBudget
+        from agentcore.scheduler.push import PushConfig
+
+        class CancelledLLM:
+            async def chat(self, messages, tools=None, max_tokens=None):
+                raise asyncio.CancelledError
+
+        budget = NotifyBudget(path=tmp_path / "budget.json", daily_limit=1)
+        monkeypatch.setattr(
+            "agentcore.scheduler.push.get_notify_budget", lambda: budget
+        )
+        store = InMemoryMemoryStore()
+        await _add_job_row(
+            store,
+            params={"job_key": "早安", "prompt": "道早安", "template": ""},
+        )
+        service, sink, _llm = _service(
+            store,
+            llm=CancelledLLM(),
+            config=PushConfig(max_failures=3, daily_cap_per_target=0),
+        )
+
+        with pytest.raises(asyncio.CancelledError):
+            await service.process(self._prompt_only_row())
+        assert budget.spent("group:100") == 0, "取消生成必须归还预算预占"
+        assert sink.sent == []
+
+    @pytest.mark.asyncio
+    async def test_once_daily_cap_skip_stays_enabled(self, monkeypatch, tmp_path):
+        from agentcore.memory.store import InMemoryMemoryStore
+        from agentcore.scheduler.notify_budget import NotifyBudget
+        from agentcore.scheduler.push import PushConfig
+
+        budget = NotifyBudget(path=tmp_path / "budget.json", daily_limit=10)
+        budget.record("group:100", "push")
+        monkeypatch.setattr(
+            "agentcore.scheduler.push.get_notify_budget", lambda: budget
+        )
+        store = InMemoryMemoryStore()
+        await _add_job_row(store, kind="once", cron="")
+        service, sink, _llm = _service(
+            store,
+            config=PushConfig(retry_delay=60, daily_cap_per_target=1),
+        )
+        now = time.time()
+        row = self._prompt_only_row(kind="once", cron="", next_run=now - 1)
+
+        assert await service.process(row, now=now) == "capped"
+        stored = (await store.schedule_list(OWNER, include_disabled=True))[0]
+        assert stored["enabled"] is True, "一次性任务撞日上限只能顺延，不能停用"
+        assert stored["next_run"] == pytest.approx(now + 60)
+        assert sink.sent == []
+
+    @pytest.mark.asyncio
+    async def test_once_budget_gate_skip_stays_enabled_until_success(self, monkeypatch):
+        from agentcore.memory.store import InMemoryMemoryStore
+        from agentcore.scheduler.push import PushConfig
+
+        store = InMemoryMemoryStore()
+        await _add_job_row(
+            store,
+            kind="once",
+            cron="",
+            params={"job_key": "早安", "prompt": "道早安", "template": ""},
+        )
+        service, sink, llm = _service(
+            store,
+            config=PushConfig(retry_delay=60, daily_cap_per_target=0),
+        )
+        now = time.time()
+        row = self._prompt_only_row(kind="once", cron="", next_run=now - 1)
+        monkeypatch.setattr("agentcore.scheduler.push.get_budget", _blocked_budget)
+
+        assert await service.process(row, now=now) == "capped"
+        stored = (await store.schedule_list(OWNER, include_disabled=True))[0]
+        assert stored["enabled"] is True, "一次性任务撞预算闸只能顺延，不能停用"
+        assert stored["next_run"] == pytest.approx(now + 60)
+        assert llm.calls == []
+        assert sink.sent == []
+
+        monkeypatch.setattr(
+            "agentcore.scheduler.push.get_budget", lambda: _OpenBudget()
+        )
+        assert await service.process(stored, now=stored["next_run"]) == "sent"
+        stored = (await store.schedule_list(OWNER, include_disabled=True))[0]
+        assert stored["enabled"] is False, "一次性任务确认发送成功后才停用"
+        assert sink.sent == [("group:100", "早安，今天也要加油呀")]
 
 
 class TestRescheduleEdges:

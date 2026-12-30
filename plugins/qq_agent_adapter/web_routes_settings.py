@@ -29,8 +29,9 @@ def mount(app, _auth, ctx) -> None:
 
     def _env_readonly_response(reason: str) -> JSONResponse:
         message = (
-            "未找到 .env 文件，环境变量写面只读：请在 Compose environment 中修改"
-            "后重建容器（config.yaml 与 Provider 写面仍可正常使用）。"
+            "未找到 .env 文件，环境变量写面当前只读；请挂载 .env 文件，"
+            "或设置 AGENT_ENV_FILE 指向 .env 文件后重启容器。"
+            "config.yaml 与 Provider 写面不受影响。"
             if reason == ENV_FILE_MISSING_REASON
             else reason
         )

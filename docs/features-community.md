@@ -245,17 +245,19 @@ push:
       template: 大家早上好呀，新的一天开始啦～   # 兜底文案
 ```
 
-- **LLM 生成 + 模板兜底**：LLM 调用失败 / 返回空 / 当日预算熔断（`AGENT_BUDGET_ENFORCE=1`）时，
-  自动回退 `template` 照发；`prompt` 与 `template` 至少留一个（都没有按配置错误跳过该任务）
+- **LLM 生成 + 模板兜底**：LLM 超时 / 调用异常 / 返回空或畸形响应 / 当日预算熔断（`AGENT_BUDGET_ENFORCE=1`）时，
+  自动回退 `template` 照发；单次生成超时由 `AGENT_PUSH_GENERATION_TIMEOUT`（默认 60 秒，最小 1）控制。
+  `prompt` 与 `template` 至少留一个；都没有才按配置错误**立即停用并告警**
 - **权限红线**：群目标必须同时在 `ALLOWED_GROUPS` 白名单里（与主聊天同一套 ACL），不在名单里的
   任务会被**停用并私聊管理员**，一条消息都发不出去；`/push` 系列命令同样只给 SUPERUSERS
 - **防刷屏**（**弱上限**）：每个目标每日最多 `AGENT_PUSH_DAILY_CAP_PER_TARGET` 条
-  （默认 1，`0` = 不限）。超出则跳过本次并照常推进下次触发时间；正文长度受
+  （默认 1，`0` = 不限）。超出则跳过本次；周期任务照常推进，一次性任务保持启用并顺延重试。正文长度受
   `AGENT_PUSH_MAX_CHARS`（默认 500）截断，该值同时用作 LLM 的输出上限
   ——这两个面之外还有一层全局「打扰预算」天花板，见下面独立一节
-- **失败处理**：投递失败按指数退避顺延重试（`AGENT_PUSH_RETRY_DELAY` 起、
-  `AGENT_PUSH_MAX_RETRY_DELAY` 封顶）；连续失败 `AGENT_PUSH_MAX_FAILURES` 次（默认 5）就**停用该任务
-  并私聊管理员**，避免配置错误每 tick 刷屏、也避免无限重试打脸用户
+- **失败处理**：无模板时的临时生成失败与投递失败都按指数退避顺延重试（`AGENT_PUSH_RETRY_DELAY` 起、
+  `AGENT_PUSH_MAX_RETRY_DELAY` 封顶），连续失败 `AGENT_PUSH_MAX_FAILURES` 次（默认 5）才**停用该任务
+  并私聊管理员**。周期任务失败后按退避时间重试；一次性任务同样保留并顺延，确认送达后才停用。
+  未生成正文、投递失败、取消或未预期异常都会归还预占的打扰预算，不消耗当日额度；成功投递会清零连续失败计数
 - **管理命令**（管理员）：`/push` 查看任务与下次触发时间、`/push off <id>` 停用、
   `/push run <id>` 立即触发一次（调试用，不影响原计划）、`/push help`
   —— 改配置（cron/target/文案）仍需改 `config.yaml` 后重启；`/push off` 停用的任务不会被重启复活

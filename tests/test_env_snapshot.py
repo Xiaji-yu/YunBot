@@ -7,6 +7,7 @@ load_dotenv」收进 :func:`~agentcore.env_snapshot.prime`，reboot 的 re-exec 
 出生 environ。reboot 路径的回归在 ``test_reboot.py::TestReExecPristineEnv``。
 """
 
+import logging
 import os
 
 import pytest
@@ -60,6 +61,135 @@ class TestPrime:
         # 其它键不会；显式清掉本用例引入的键（setenv 键 pop 后 monkeypatch
         # 仍会按记录恢复，双保险无害）
         os.environ.pop("AGENT_TEST_PRIME_KEY", None)
+
+    def test_prime_without_explicit_path_uses_agent_env_file(
+        self, monkeypatch, tmp_path
+    ):
+        """未传显式路径时按 AGENT_ENV_FILE 定位文件（可带首尾空白）。"""
+        from agentcore import env_snapshot
+
+        monkeypatch.delenv("AGENT_TEST_ENVFILE_KEY", raising=False)
+        env_file = tmp_path / "custom.env"
+        env_file.write_text("AGENT_TEST_ENVFILE_KEY=from-agent-env-file\n")
+        monkeypatch.setenv("AGENT_ENV_FILE", f"  {env_file}  ")
+        try:
+            env_snapshot.prime()
+            assert os.environ.get("AGENT_TEST_ENVFILE_KEY") == "from-agent-env-file"
+        finally:
+            os.environ.pop("AGENT_TEST_ENVFILE_KEY", None)
+
+    def test_prime_explicit_path_takes_precedence_over_agent_env_file(
+        self, monkeypatch, tmp_path
+    ):
+        from agentcore import env_snapshot
+
+        monkeypatch.delenv("AGENT_TEST_EXPLICIT_KEY", raising=False)
+        monkeypatch.delenv("AGENT_TEST_ENVFILE_ONLY_KEY", raising=False)
+        explicit = tmp_path / "explicit.env"
+        explicit.write_text("AGENT_TEST_EXPLICIT_KEY=from-explicit\n")
+        fallback = tmp_path / "fallback.env"
+        fallback.write_text("AGENT_TEST_ENVFILE_ONLY_KEY=from-fallback\n")
+        monkeypatch.setenv("AGENT_ENV_FILE", str(fallback))
+        try:
+            env_snapshot.prime(explicit)
+            assert os.environ.get("AGENT_TEST_EXPLICIT_KEY") == "from-explicit"
+            assert "AGENT_TEST_ENVFILE_ONLY_KEY" not in os.environ
+        finally:
+            os.environ.pop("AGENT_TEST_EXPLICIT_KEY", None)
+            os.environ.pop("AGENT_TEST_ENVFILE_ONLY_KEY", None)
+
+    def test_prime_without_agent_env_file_uses_default_dotenv(
+        self, monkeypatch, tmp_path
+    ):
+        """AGENT_ENV_FILE 未设置时保持默认 CWD 下 .env 的既有行为。"""
+        from agentcore import env_snapshot
+
+        monkeypatch.delenv("AGENT_ENV_FILE", raising=False)
+        monkeypatch.delenv("AGENT_TEST_DEFAULT_DOTENV_KEY", raising=False)
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / ".env").write_text("AGENT_TEST_DEFAULT_DOTENV_KEY=from-default\n")
+        try:
+            env_snapshot.prime()
+            assert os.environ.get("AGENT_TEST_DEFAULT_DOTENV_KEY") == "from-default"
+        finally:
+            os.environ.pop("AGENT_TEST_DEFAULT_DOTENV_KEY", None)
+
+    def test_prime_missing_agent_env_file_warns_without_crashing(
+        self, monkeypatch, tmp_path, caplog
+    ):
+        """AGENT_ENV_FILE 指向不存在的文件：只告警，不让启动崩掉。"""
+        from agentcore import env_snapshot
+
+        missing = tmp_path / "does-not-exist.env"
+        monkeypatch.setenv("AGENT_ENV_FILE", str(missing))
+        with caplog.at_level(logging.WARNING, logger="agentcore.env_snapshot"):
+            env_snapshot.prime()
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(str(missing) in m for m in messages), messages
+
+    def test_prime_missing_explicit_file_warns_without_crashing(self, tmp_path, caplog):
+        from agentcore import env_snapshot
+
+        missing = tmp_path / "explicit-missing.env"
+        with caplog.at_level(logging.WARNING, logger="agentcore.env_snapshot"):
+            env_snapshot.prime(missing)
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(str(missing) in m for m in messages), messages
+
+
+class TestPrimeDriftWarning:
+    """P5：进程环境（Compose 注入）与 env 文件同名键不一致时启动告警。"""
+
+    def test_warns_on_mismatched_overlapping_key_without_values(
+        self, monkeypatch, tmp_path, caplog
+    ):
+        from agentcore import env_snapshot
+
+        env_file = tmp_path / ".env"
+        env_file.write_text("AGENT_TEST_DRIFT_KEY=file-secret-value\n")
+        monkeypatch.setenv("AGENT_TEST_DRIFT_KEY", "process-secret-value")
+        with caplog.at_level(logging.WARNING, logger="agentcore.env_snapshot"):
+            env_snapshot.prime(env_file)
+        messages = [r.getMessage() for r in caplog.records]
+        drift = [m for m in messages if "AGENT_TEST_DRIFT_KEY" in m]
+        assert drift, messages
+        assert "Web" in drift[0] and "覆盖" in drift[0]
+        assert "file-secret-value" not in caplog.text
+        assert "process-secret-value" not in caplog.text
+        # override=False 仍是硬约束：进程环境值不变
+        assert os.environ["AGENT_TEST_DRIFT_KEY"] == "process-secret-value"
+        os.environ.pop("AGENT_TEST_DRIFT_KEY", None)
+
+    def test_no_warning_when_overlapping_values_match(
+        self, monkeypatch, tmp_path, caplog
+    ):
+        from agentcore import env_snapshot
+
+        env_file = tmp_path / ".env"
+        env_file.write_text("AGENT_TEST_SAME_KEY=same-value\n")
+        monkeypatch.setenv("AGENT_TEST_SAME_KEY", "same-value")
+        with caplog.at_level(logging.WARNING, logger="agentcore.env_snapshot"):
+            env_snapshot.prime(env_file)
+        assert not any("AGENT_TEST_SAME_KEY" in r.getMessage() for r in caplog.records)
+
+    def test_no_warning_for_keys_not_present_in_both(
+        self, monkeypatch, tmp_path, caplog
+    ):
+        from agentcore import env_snapshot
+
+        env_file = tmp_path / ".env"
+        env_file.write_text("AGENT_TEST_FILE_ONLY_KEY=from-file\n")
+        monkeypatch.setenv("AGENT_TEST_PROCESS_ONLY_KEY", "from-process")
+        try:
+            with caplog.at_level(logging.WARNING, logger="agentcore.env_snapshot"):
+                env_snapshot.prime(env_file)
+            assert not any(
+                "AGENT_TEST_FILE_ONLY_KEY" in r.getMessage()
+                or "AGENT_TEST_PROCESS_ONLY_KEY" in r.getMessage()
+                for r in caplog.records
+            )
+        finally:
+            os.environ.pop("AGENT_TEST_FILE_ONLY_KEY", None)
 
 
 class TestCapture:

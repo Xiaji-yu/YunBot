@@ -23,25 +23,6 @@ update_route = None
 mcp_route = None
 
 
-async def _mcp_sampling_chat(llm, messages, max_tokens):
-    """MCP sampling 与主聊天共用账号级并发预算预占（M6/M12）。"""
-    from agentcore.budget import get_budget
-
-    budget = get_budget()
-    reserve = getattr(budget, "reserve_chat", None)
-    if reserve is None:
-        # 兼容只实现 chat_blocked 的测试替身；manager 入口仍做硬闸检查。
-        return await llm.chat(messages, max_tokens=max_tokens)
-    ok, handle = reserve()
-    if not ok:
-        _blocked, reason = budget.chat_blocked()
-        raise RuntimeError(reason or "MCP sampling budget exhausted")
-    try:
-        return await llm.chat(messages, max_tokens=max_tokens)
-    finally:
-        budget.release_chat(handle)
-
-
 def _get_driver():
     from nonebot import get_driver
 

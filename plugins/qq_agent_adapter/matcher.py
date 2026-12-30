@@ -464,11 +464,6 @@ async def handle_chat(event: MessageEvent):
         await _send_reply(payload, EMPTY_REPLY)
         return
 
-    delay = _debounce_seconds()
-    if delay <= 0:
-        await _answer([payload])
-        return
-
     key = chat_key(user_id, group_id)
     # 必须先 await 取出实例再调 push：`_get_debouncer` 是 async 函数，直接写
     # `await _get_debouncer().push(...)` 会解析成对 coroutine 对象取 `.push`，

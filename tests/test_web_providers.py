@@ -162,7 +162,147 @@ class TestLLMProviders:
             },
         )
         assert r2.status_code == 200 and r2.json()["active"] == "b"
-        assert c.get(f"{web.PREFIX}/api/settings").json()["llm"]["active_id"] == "b"
+        assert [p["id"] for p in r2.json()["providers"]] == ["b", "base", "a"]
+        llm = c.get(f"{web.PREFIX}/api/settings").json()["llm"]
+        assert llm["active_id"] == "b"
+        assert [p["id"] for p in llm["providers"]] == ["b", "base", "a"]
+        from agentcore.llm import providers as store
+
+        loaded = store.load()
+        assert [p.id for p in loaded.providers] == ["b", "base", "a"]
+        assert loaded.default_active == "base"
+
+    def test_reorder_keeps_active_first(self, monkeypatch, tmp_path):
+        c, _envf = self._mount(monkeypatch, tmp_path)
+        self._save(c, self._provider(id="a", name="A", model="m-a"))
+        self._save(c, self._provider(id="b", name="B", model="m-b", api_key="k-b"))
+        body = {"action": "reorder", "ids": ["a", "b", "base"]}
+        r1 = self._post(c, body)
+        d = r1.json()
+        r2 = self._post(
+            c,
+            {
+                **body,
+                "confirm_token": d["confirm_token"],
+                "confirm_nonce": d["confirm_nonce"],
+            },
+        )
+        assert r2.status_code == 200
+        assert [p["id"] for p in r2.json()["providers"]] == ["base", "a", "b"]
+        from agentcore.llm import providers as store
+
+        loaded = store.load()
+        assert [p.id for p in loaded.providers] == ["base", "a", "b"]
+        assert loaded.default_active == "base"
+
+    def test_delete_default_active_chooses_next_default(self, monkeypatch, tmp_path):
+        c, _envf = self._mount(monkeypatch, tmp_path)
+        self._save(c, self._provider(id="a", name="A", model="m-a"))
+        self._save(c, self._provider(id="b", name="B", model="m-b", api_key="k-b"))
+        llm = c.get(f"{web.PREFIX}/api/settings").json()["llm"]
+        base_rev = next(p["revision"] for p in llm["providers"] if p["id"] == "base")
+        body = {"action": "delete", "id": "base", "expected_rev": base_rev}
+        r1 = self._post(c, body)
+        challenge = r1.json()
+        r2 = self._post(
+            c,
+            {
+                **body,
+                "confirm_token": challenge["confirm_token"],
+                "confirm_nonce": challenge["confirm_nonce"],
+            },
+        )
+        assert r2.status_code == 200
+        from agentcore.llm import providers as store
+
+        loaded = store.load()
+        assert loaded.active == "a"
+        assert loaded.default_active == "a"
+        assert loaded.default_provider_id() == "a"
+
+    def test_delete_non_active_default_keeps_current_active(
+        self, monkeypatch, tmp_path
+    ):
+        c, _envf = self._mount(monkeypatch, tmp_path)
+        self._save(c, self._provider(id="a", name="A", model="m-a"))
+        self._save(c, self._provider(id="b", name="B", model="m-b", api_key="k-b"))
+        from agentcore.llm import providers as store
+        from agentcore.skills.registry import get_shared_llm_client
+
+        cfg = store.load()
+        cfg.active = "b"
+        cfg.default_active = "a"
+        store.save(cfg)
+        get_shared_llm_client().reload_providers()
+        llm = c.get(f"{web.PREFIX}/api/settings").json()["llm"]
+        rev = next(p["revision"] for p in llm["providers"] if p["id"] == "a")
+        body = {"action": "delete", "id": "a", "expected_rev": rev}
+        challenge = self._post(c, body).json()
+        r2 = self._post(
+            c,
+            {
+                **body,
+                "confirm_token": challenge["confirm_token"],
+                "confirm_nonce": challenge["confirm_nonce"],
+            },
+        )
+        assert r2.status_code == 200
+        loaded = store.load()
+        assert loaded.active == "b"
+        assert loaded.default_active == "b"
+        assert loaded.default_provider_id() == "b"
+
+    def test_disable_non_active_default_keeps_current_active(
+        self, monkeypatch, tmp_path
+    ):
+        c, _envf = self._mount(monkeypatch, tmp_path)
+        self._save(c, self._provider(id="a", name="A", model="m-a"))
+        self._save(c, self._provider(id="b", name="B", model="m-b", api_key="k-b"))
+        from agentcore.llm import providers as store
+        from agentcore.skills.registry import get_shared_llm_client
+
+        cfg = store.load()
+        cfg.active = "b"
+        cfg.default_active = "a"
+        store.save(cfg)
+        get_shared_llm_client().reload_providers()
+        r = self._save(
+            c,
+            self._provider(
+                id="a",
+                name="A",
+                model="m-a",
+                api_key="",
+                enabled=False,
+            ),
+        )
+        assert r.status_code == 200
+        loaded = store.load()
+        assert loaded.active == "b"
+        assert loaded.default_active == "b"
+        assert loaded.default_provider_id() == "b"
+
+    def test_save_disabled_default_falls_back_to_first_enabled(
+        self, monkeypatch, tmp_path
+    ):
+        c, _envf = self._mount(monkeypatch, tmp_path)
+        self._save(c, self._provider(id="a", name="A", model="m-a"))
+        self._save(
+            c,
+            self._provider(
+                id="base",
+                name="Base",
+                endpoint="http://base",
+                model="m-base",
+                api_key="",
+                enabled=False,
+            ),
+        )
+        from agentcore.llm import providers as store
+
+        loaded = store.load()
+        assert loaded.default_active == "a"
+        assert loaded.default_provider_id() == "a"
 
     def test_delete_last_refused(self, monkeypatch, tmp_path):
         c, _envf = self._mount(monkeypatch, tmp_path)

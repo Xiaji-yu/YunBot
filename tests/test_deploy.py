@@ -718,6 +718,25 @@ class TestNasEnvironmentCompose:
                 f"PITFALLS 缺少 config.yaml 目录故障修复：{required}"
             )
 
+    def test_nas_doc_covers_env_file_and_gateway_ip(self):
+        """#202-P3/P4：非隐藏 env 文件、env 注入生效时机与 Docker 网关来源 IP。"""
+        _compose, doc = self._compose_example()
+        env_example = (ROOT / ".env.example").read_text(encoding="utf-8")
+        for required in (
+            "yunbot.env",
+            "AGENT_ENV_FILE: /app/yunbot.env",
+            "./.env:/app/.env",
+            "environment:",
+            "override=False",
+            "--force-recreate",
+            "AGENT_WEB_TRUSTED_PROXIES",
+            "网关",
+            "403",
+        ):
+            assert required in doc, f"NAS 文档缺少 env/网关来源 IP 说明：{required}"
+        for required in ("yunbot.env", "AGENT_ENV_FILE"):
+            assert required in env_example, f".env.example 缺少说明：{required}"
+
 
 class TestInstallUsesUvLock:
     """M6（REVIEW-ee39c8e..e55cab5）：部署安装必须走与 CI 同源的 uv.lock 路径。

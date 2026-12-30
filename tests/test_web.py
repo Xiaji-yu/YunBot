@@ -109,6 +109,55 @@ if(process.argv[1]==='providers'){
     assert result.returncode == 0, result.stderr
 
 
+def test_legacy_search_editor_shows_selected_format_default_endpoint():
+    """旧页搜索源表单：展示所选格式默认端点完整地址，切换格式即时更新。"""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node 不可用")
+    script = r"""
+const assert = require('node:assert/strict');
+const page = require('fs').readFileSync(0, 'utf8');
+const field = (_, value) => value, esc = String;
+let html = '';
+const openModal = (_, body) => { html = body; };
+const lastSettings = {model_config:{search:{formats:[
+  {value:'bocha', label:'博查 Bocha', default_endpoint:'https://api.bocha.ai/v1/web-search'},
+  {value:'stepfun', label:'阶跃 StepFun', default_endpoint:'https://api.stepfun.com/v1/search'}
+], providers:[]}}};
+const values = {spName:'x', spFormat:'bocha', spEndpoint:'', spKey:'', spEnabled:'1'};
+const elements = {}, listeners = {};
+const document = {getElementById:id => {
+  if (!elements[id]) elements[id] = {
+    value: values[id] || '',
+    innerHTML: '',
+    addEventListener:(ev, fn) => { listeners[id + ':' + ev] = fn; }
+  };
+  return elements[id];
+}};
+const start = page.indexOf('function searchProviderEdit(');
+const fn = eval('(' + page.slice(start, page.indexOf('\n}', start) + 2) + ')');
+fn(null);
+assert.ok(html.includes('https://api.bocha.ai/v1/web-search'), '初始应显示 bocha 默认端点完整地址');
+assert.ok(html.includes('id="spFormatHint"'), '应带可更新的端点提示节点');
+const fmtEl = document.getElementById('spFormat');
+fmtEl.value = 'stepfun';
+const onchange = listeners['spFormat:change'];
+assert.ok(onchange, '应绑定格式变化监听');
+onchange();
+assert.ok(
+  elements.spFormatHint.innerHTML.includes('https://api.stepfun.com/v1/search'),
+  '切换格式后应显示 stepfun 默认端点完整地址'
+);
+"""
+    result = subprocess.run(
+        [node, "-e", script], input=web._PAGE, text=True, capture_output=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_legacy_mcp_stdio_test_requires_consent_and_replays_opt_in():
     """旧版 stdio 测试必须先显式同意，并在两段确认的第二段保留 allow_stdio_test。"""
     import shutil

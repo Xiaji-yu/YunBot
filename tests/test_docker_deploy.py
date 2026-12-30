@@ -197,6 +197,32 @@ class TestEntrypointWritabilitySelfCheck:
         assert "exit 1" not in ENTRYPOINT
 
     @pytest.mark.skipif(os.geteuid() == 0, reason="root 的 -w 恒真")
+    def test_non_root_checks_custom_agent_env_file_writability(self, tmp_path):
+        """AGENT_ENV_FILE 指向的单文件也要纳入降权/非 root 自检。"""
+        import subprocess
+
+        custom = tmp_path / "custom.env"
+        custom.write_text("X=1\n", encoding="utf-8")
+        custom.chmod(0o444)
+        proc = subprocess.run(
+            ["sh", str(REPO / "scripts" / "docker-entrypoint.sh"), "true"],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "AGENT_ENV_FILE": str(custom)},
+            timeout=30,
+        )
+        assert proc.returncode == 0, "不可写只告警，不致命"
+        assert str(custom) in proc.stderr
+
+    def test_agent_env_file_is_in_files_list_for_chown_and_checks(self):
+        """属主修复与降权后内联自检共用 FILES；自定义 env 文件不能只查不修。"""
+        assert "AGENT_ENV_FILE" in ENTRYPOINT
+        assert re.search(r'ENV_FILE="?\$\{AGENT_ENV_FILE:-/app/\.env\}"?', ENTRYPOINT)
+        assert re.search(r'FILES="\$ENV_FILE /app/config\.yaml"', ENTRYPOINT)
+        # gosu 子进程只继承导出的变量；FILES 未导出会在降权后静默跳过单文件检查
+        assert re.search(r"^export FILES$", ENTRYPOINT, re.M)
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root 的 -w 恒真")
     def test_dropped_privilege_file_loop_reports_every_unwritable_file(self, tmp_path):
         """L2 行为负例：两个文件都不可写时都喊出来，不能只检查字面量一次。"""
         import subprocess

@@ -1547,6 +1547,16 @@ ENV_SPECS: tuple[EnvSpec, ...] = (
         cluster="push",
     ),
     EnvSpec(
+        "AGENT_PUSH_GENERATION_TIMEOUT",
+        "float",
+        "定时推送",
+        "推送生成超时",
+        "LLM 生成推送正文的超时时间（秒，默认 60，最小 1）；超时/异常/空响应时回退模板，无模板则有限退避重试",
+        "60",
+        min_value=1,
+        cluster="push",
+    ),
+    EnvSpec(
         "AGENT_CRON_DIR",
         "str",
         "定时推送",

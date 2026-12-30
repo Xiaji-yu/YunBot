@@ -22,12 +22,44 @@ re-exec 改用 ``os.execve`` 只带出生快照——.env 派生值全部丢弃�
 
 from __future__ import annotations
 
+import logging
 import os
+from pathlib import Path
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
+
+logger = logging.getLogger(__name__)
 
 # None = 尚未捕获。模块 import 不产生副作用，捕获时机由 prime() 决定。
 _snapshot: dict[str, str] | None = None
+
+
+def _resolve_dotenv_path(
+    dotenv_path: str | os.PathLike | None,
+) -> Path:
+    """显式路径 > AGENT_ENV_FILE > 默认 CWD 下 .env。"""
+    if dotenv_path is not None:
+        return Path(dotenv_path).expanduser()
+    raw = os.getenv("AGENT_ENV_FILE", "").strip()
+    return Path(raw).expanduser() if raw else Path(".env")
+
+
+def _warn_if_drifted(path: Path, birth: dict[str, str]) -> None:
+    """进程环境与 env 文件同名键值不一致时告警；只输出键名，绝不输出值。"""
+    values = dotenv_values(path, interpolate=True)
+    drifted = sorted(
+        key
+        for key, file_value in values.items()
+        if file_value is not None and key in birth and birth[key] != file_value
+    )
+    if drifted:
+        logger.warning(
+            "启动期环境漂移：进程环境与 %s 中以下同名键的值不一致：%s；"
+            "进程环境优先（override=False），Web 保存可能被覆盖，"
+            "修改 env 文件后请重启服务使其重新注入",
+            path,
+            ", ".join(drifted),
+        )
 
 
 def capture() -> dict[str, str]:
@@ -48,11 +80,20 @@ def prime(dotenv_path: str | os.PathLike | None = None) -> None:
     两件事的顺序是本模块的核心不变量，刻意收在一个函数里而不是让调用方
     「先 capture 再 load_dotenv」——顺序写反时快照会被 .env 派生值污染，
     execv 重启仍拿旧值，且那种错误在各自为政的调用方测试里发现不了。
-    ``load_dotenv`` 保持默认 ``override=False``：shell/systemd 显式导出的
+    ``load_dotenv`` 保持 ``override=False``：shell/systemd 显式导出的
     变量优先于 .env（override=True 曾把导出值覆盖掉，仓库历史明确拒绝）。
+    未传显式路径时读 ``AGENT_ENV_FILE``（默认 CWD 下 ``.env``）；
+    文件缺失只告警不崩溃。
     """
-    capture()
-    load_dotenv(dotenv_path)
+    birth = capture()
+    path = _resolve_dotenv_path(dotenv_path)
+    if not path.is_file():
+        logger.warning(
+            "env 文件不存在，跳过加载：%s（可设置 AGENT_ENV_FILE 指定路径）", path
+        )
+        return
+    _warn_if_drifted(path, birth)
+    load_dotenv(path, override=False)
 
 
 def pristine_environ() -> dict[str, str] | None:

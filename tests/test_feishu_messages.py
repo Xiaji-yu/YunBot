@@ -713,6 +713,97 @@ async def test_group_context_injected_only_without_reply_and_excluded_from_extra
 
 
 @pytest.mark.asyncio
+async def test_zero_debounce_serializes_same_session(feishu_env, monkeypatch):
+    """飞书入口在 AGENT_DEBOUNCE=0 时仍经过共享 Debouncer 的会话锁。"""
+    monkeypatch.setenv("AGENT_DEBOUNCE", "0")
+    channel = _FakeChannel()
+    order: list[tuple[str, str]] = []
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    second_started = asyncio.Event()
+
+    class BlockingEngine:
+        async def run(self, context, text, extra_images=None, extraction_text=None):
+            order.append(("start", text))
+            if text == "第一句":
+                first_started.set()
+                await release_first.wait()
+            else:
+                second_started.set()
+            order.append(("done", text))
+            return "回答"
+
+    handler = _make_handler(monkeypatch, BlockingEngine(), channel)
+    first = asyncio.create_task(
+        handler.handle_message(_inbound("第一句", user="ou_su", msg_id="m1"))
+    )
+    await asyncio.wait_for(first_started.wait(), timeout=1)
+    second = asyncio.create_task(
+        handler.handle_message(_inbound("第二句", user="ou_su", msg_id="m2"))
+    )
+    try:
+        await asyncio.sleep(0)
+        assert second_started.is_set() is False
+        assert order == [("start", "第一句")]
+    finally:
+        release_first.set()
+        await asyncio.gather(first, second, return_exceptions=True)
+
+    assert order == [
+        ("start", "第一句"),
+        ("done", "第一句"),
+        ("start", "第二句"),
+        ("done", "第二句"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_close_waits_for_in_flight_and_rejects_late_message(
+    feishu_env, monkeypatch
+):
+    """飞书 close 必须等待在飞回合；停机期间晚到消息不得进入引擎。"""
+    monkeypatch.setenv("AGENT_DEBOUNCE", "0")
+    channel = _FakeChannel()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+    calls: list[str] = []
+
+    class BlockingEngine:
+        async def run(self, context, text, extra_images=None, extraction_text=None):
+            calls.append(text)
+            if text == "第一句":
+                started.set()
+                await release.wait()
+                finished.set()
+            return "回答"
+
+    handler = _make_handler(monkeypatch, BlockingEngine(), channel)
+    first = asyncio.create_task(
+        handler.handle_message(_inbound("第一句", user="ou_su", msg_id="m1"))
+    )
+    await asyncio.wait_for(started.wait(), timeout=1)
+    close_task = asyncio.create_task(handler.close(timeout=1))
+    try:
+        for _ in range(10):
+            if close_task.done():
+                break
+            await asyncio.sleep(0)
+        assert close_task.done() is False
+        assert finished.is_set() is False
+
+        await handler.handle_message(_inbound("晚到", user="ou_su", msg_id="m2"))
+        assert calls == ["第一句"]
+    finally:
+        release.set()
+        await first
+        await close_task
+
+    assert finished.is_set()
+    assert calls == ["第一句"]
+
+
+@pytest.mark.asyncio
 async def test_debounce_merges_text_images_latest_metadata(feishu_env, monkeypatch):
     monkeypatch.setenv("AGENT_DEBOUNCE", "0.1")
     channel = _FakeChannel()

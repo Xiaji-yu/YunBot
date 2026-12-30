@@ -233,7 +233,7 @@ export interface ModelConfigPayload {
     max_results: number;
     providers: SearchProvider[];
     degraded: boolean;
-    formats: Array<{ value: string; label: string }>;
+    formats: Array<{ value: string; label: string; default_endpoint: string }>;
   };
 }
 

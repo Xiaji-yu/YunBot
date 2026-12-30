@@ -7,7 +7,7 @@ import yaml
 
 import eval.run as eval_run
 from eval import harness
-from eval.harness import CASE_FILES, CASES_FILE, TraceLLM, judge, load_cases, run_case
+from eval.harness import CASE_FILES, TraceLLM, judge, load_cases, run_case
 
 
 def test_cli_temp_root_falls_back_when_opencode_dir_missing(tmp_path, monkeypatch):
@@ -127,12 +127,6 @@ def test_duplicate_ids_across_files_fail_loudly(tmp_path):
     second.write_text("cases:\n  - id: same\n    expect: {no_tool_calls: [true]}\n")
     with pytest.raises(ValueError, match="重复用例 id"):
         load_cases(tmp_path)
-
-
-@pytest.mark.parametrize("case", load_cases(CASES_FILE), ids=lambda case: case["id"])
-def test_batch1_case_passes_against_real_engine(case, tmp_path):
-    result = asyncio.run(run_case(case, tmp_path=tmp_path))
-    assert result["passed"], result["failures"]
 
 
 @pytest.mark.parametrize("case", load_cases(), ids=lambda case: case["id"])

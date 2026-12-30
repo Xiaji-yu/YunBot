@@ -97,23 +97,23 @@ describe("models page", () => {
   });
 
   it("confirms a provider reorder before sending the second request", async () => {
-    llmMock
+    searchMock
       .mockResolvedValueOnce({
         need_confirm: true,
         confirm_token: "provider-token",
         confirm_nonce: "provider-nonce",
         expires_in: 300,
         action: "reorder",
-        preview: { action: "reorder", value: ["fallback", "primary"] },
+        preview: { action: "reorder", value: ["search-backup", "search-primary"] },
       })
       .mockResolvedValueOnce({ ok: true, action: "reorder", providers: [] });
     const user = userEvent.setup();
     renderPage();
 
-    await user.click(within(providerCard("主力供应商")).getByRole("button", { name: "下移 主力供应商" }));
-    expect(llmMock).toHaveBeenNthCalledWith(1, {
+    await user.click(within(providerCard("主搜索源")).getByRole("button", { name: "下移 主搜索源" }));
+    expect(searchMock).toHaveBeenNthCalledWith(1, {
       action: "reorder",
-      ids: ["fallback", "primary"],
+      ids: ["search-backup", "search-primary"],
     });
     const confirmation = await screen.findByRole("dialog", { name: "线路顺序已更新" });
     await user.click(within(confirmation).getByRole("button", { name: "确认执行" }));
@@ -121,12 +121,51 @@ describe("models page", () => {
     await waitFor(() => {
       expect(screen.queryByRole("dialog", { name: "线路顺序已更新" })).not.toBeInTheDocument();
     });
-    expect(llmMock).toHaveBeenNthCalledWith(2, {
+    expect(searchMock).toHaveBeenNthCalledWith(2, {
       action: "reorder",
-      ids: ["fallback", "primary"],
+      ids: ["search-backup", "search-primary"],
       confirm_token: "provider-token",
       confirm_nonce: "provider-nonce",
     });
+  });
+
+  it("forces the active LLM provider first and blocks moves across it", () => {
+    const llm = settingsFixture.llm;
+    if (!llm) throw new Error("settings fixture missing llm");
+    const third = {
+      ...llm.providers[1],
+      id: "third",
+      name: "第三供应商",
+      revision: "e".repeat(64),
+    };
+    mocks.settings.mockReturnValue({
+      data: createSettingsFixture({
+        llm: {
+          ...llm,
+          active_id: "fallback",
+          providers: [...llm.providers, third],
+        },
+      }),
+      isPending: false,
+      isError: false,
+      isFetching: false,
+      error: null,
+      refetch: vi.fn(),
+    });
+    renderPage();
+
+    const section = screen.getByRole("region", { name: "LLM Providers" });
+    const headings = within(section)
+      .getAllByRole("heading", { level: 3 })
+      .map((heading) => heading.textContent);
+    expect(headings).toEqual(["备用供应商", "主力供应商", "第三供应商"]);
+
+    expect(within(providerCard("备用供应商")).getByRole("button", { name: "上移 备用供应商" })).toBeDisabled();
+    expect(within(providerCard("备用供应商")).getByRole("button", { name: "下移 备用供应商" })).toBeDisabled();
+    expect(within(providerCard("主力供应商")).getByRole("button", { name: "上移 主力供应商" })).toBeDisabled();
+    expect(within(providerCard("主力供应商")).getByRole("button", { name: "下移 主力供应商" })).toBeEnabled();
+    expect(within(providerCard("第三供应商")).getByRole("button", { name: "上移 第三供应商" })).toBeEnabled();
+    expect(within(providerCard("第三供应商")).getByRole("button", { name: "下移 第三供应商" })).toBeDisabled();
   });
 
   it("shows a direct connection test result without confirmation", async () => {
@@ -297,7 +336,17 @@ describe("models page", () => {
 
     const endpoint = within(dialog).getByLabelText(/端点（可选）/);
     expect(endpoint).not.toBeRequired();
-    expect(within(dialog).getByText("留空使用所选格式的默认端点。")).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(
+        "留空使用所选格式的默认端点：https://api.bocha.ai/v1/web-search。",
+      ),
+    ).toBeInTheDocument();
+    await user.selectOptions(within(dialog).getByLabelText("搜索格式"), "tavily");
+    expect(
+      within(dialog).getByText(
+        "留空使用所选格式的默认端点：https://api.tavily.com/search。",
+      ),
+    ).toBeInTheDocument();
     await user.type(within(dialog).getByLabelText(/新 API key/), "sk-search");
     await user.click(within(dialog).getByRole("button", { name: "检查并保存" }));
     expect(searchMock).toHaveBeenCalledWith(

@@ -169,6 +169,39 @@ class TestSearchBaseUrl:
         assert "标题A" in out and "https://x.cn/a" in out
         assert "2026-03-20" in out  # time 归一为日期
 
+    @pytest.mark.asyncio
+    async def test_stepfun_default_endpoint_reads_format_registry(self, monkeypatch):
+        """默认端点集中在 FORMATS 注册表；改注册表即改请求 URL，避免双份漂移。"""
+        from agentcore.skills import search_providers as sp
+        from agentcore.skills.search_providers import SearchProvider
+
+        monkeypatch.setitem(
+            sp.FORMATS,
+            "stepfun",
+            sp.SearchFormat(
+                "阶跃 StepFun", "https://registry.example.com/step_plan/v1/search"
+            ),
+        )
+        provider = SearchProvider(
+            id="stepfun", name="StepFun", format="stepfun", api_key="k"
+        )
+        posted = {}
+
+        class FakeResp:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"results": []}
+
+        class FakeClient:
+            async def post(self, url, **kw):
+                posted["url"] = url
+                return FakeResp()
+
+        await search._search_stepfun(provider, FakeClient(), "q", 3, "zh-CN")
+        assert posted["url"] == "https://registry.example.com/step_plan/v1/search"
+
     def test_items_stepfun_parses_fields(self):
         from agentcore.skills.search import _items_stepfun
 

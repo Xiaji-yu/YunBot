@@ -149,6 +149,7 @@ Messages**），并可在 web「模型」标签或 QQ 命令里设主、排序�
 {
   "version": 1,
   "active": "stepfun",
+  "default_active": "stepfun",
   "providers": [
     {"id": "stepfun", "name": "StepFun", "protocol": "openai",
      "base_url": "https://api.stepfun.com/v1", "model": "step-3.7-flash",
@@ -173,7 +174,8 @@ Messages**），并可在 web「模型」标签或 QQ 命令里设主、排序�
   `stop_reason/usage` 映射。Embedding 不纳入 provider 池（Anthropic 无 embeddings）。
 - **降级链**：active → 刚换下的旧主 → 其余 **enabled** provider（数组序）；
   禁用项跳过；只有 active 保留 2 次瞬时重试。
-- **`/model` 仍可用**：`/model <id|model>`、`/model reset`（回第一个 enabled）。
+- **`/model` 仍可用**：`/model <id|model>`、`/model reset`（回 `default_active`；旧文件
+  没有该字段时按归一化之前的原始顺序取第一个 enabled）。
 - **测试连接**：「模型」标签「测试」按钮，按该 provider 的协议发一次最小请求；
   失败只回报，不改 active。
 
@@ -182,7 +184,7 @@ Messages**），并可在 web「模型」标签或 QQ 命令里设主、排序�
 | web「模型」标签 | 新增 / 编辑 / 删除 / 设为主 / 上下移 / 测试；两段确认 |
 | `/model` | 列出 provider、协议、端点、当前位与降级链 |
 | `/model <id|model>` | 探测通过才切换，写入 JSON（重启后仍生效） |
-| `/model reset` | 回第一个 enabled provider |
+| `/model reset` | 回 `default_active` 指向的默认 provider；缺失/停用时回落首个 enabled |
 
 **曾经的 `.env` 单模型/池配置**仍被读取用于一次性迁移；迁移后 `LLM_MODEL` /
 `LLM_FALLBACK_MODEL` 在设置页标为 **已迁移**，仍可编辑（2026-12-11 起不再返回 409
@@ -405,14 +407,24 @@ fragment 不进服务器日志，页面读到手**预填** token 输入框（2FA
 
 - 新增 / 编辑 / 删除 / 设为主 / 上下移 / 测试连接，全部走
   `POST /api/settings/llm/providers` 两段确认（HMAC 绑定最终 provider，key 不回显）
+- **列表强制按 active 置顶**：设为主、删除、重排或读取旧配置后都归一化为 active 在首位，
+  其余 standby 保持原相对顺序；active 不参与上下移，首个 standby 也不能上移越过 active
+- **默认目标与展示顺序分离**：JSON 的 `default_active` 保留 `/model reset` 的默认 provider；
+  设为主只改 `active`，不改默认目标。删除或停用默认 provider 时自动回落到首个 enabled，
+  重排和编辑其余字段不会把当前 active 误写成默认值。旧文件无此字段时，从读取时的原始
+  provider 顺序推导，保持既有 reset 行为。
 - 写面未开启时列表照常展示，操作按钮点击后报错（与设置页口径一致）
 - **M3 Embedding / M4 搜索**（2026-10-21 新增；2026-10-29 搜索格式扩到 8 种）：embedding
   端点/key/模型/维度（单源）与**多搜索源**（`data/search-providers.json`，0600）的 CRUD 面板。
   搜索源含 format（**bocha / tavily / stepfun / baidu（百度 AI 搜索）/ zhipu（智谱）/ serper
   （Google 代理）/ exa / firecrawl**）/端点/key/启停，可增删改、排序、测试连接；**按列表顺序
   fallback**——一个源失败（超时/断连/非 2xx）自动切下一个，全挂才报错。格式下拉由后端
-  `model_config.search.formats`（`search_providers.FORMATS` 注册表）动态渲染，加格式只改
-  后端。key 密码框**只写不回显**，保存走 `POST /api/settings/search/providers` 两段确认。embedding 为
+  `model_config.search.formats`（`search_providers.FORMATS` 注册表，单条含 `label` 与
+  `default_endpoint`）动态渲染，加格式只改后端；新旧搜索源表单都会随所选格式展示默认端点
+  完整地址（留空端点时生效）。**StepFun 端点注意**：普通 API key 用默认
+  `https://api.stepfun.com/v1/search`（路径 `/v1/search`）；`step_plan` key 需在端点字段填
+  `https://api.stepfun.com/step_plan/v1/search`（路径 `/step_plan/v1/search`），留空会请求
+  普通端点。key 密码框**只写不回显**，保存走 `POST /api/settings/search/providers` 两段确认。embedding 为
   env 单源、启动期装配、**改后重启生效**；搜索多源每次调用**热读** JSON、**保存后即时生效**
   （2026-10-23 勘误：旧文档把两者一并写成「改后重启生效」，与实现不符）。env 单配置（`SEARCH_PROVIDER`/`SEARCH_API_KEY`/`SEARCH_BASE_URL`）
   为回落兼容（文件缺失时作单源）。数据来自 `build_settings()` 的 `model_config` 块
@@ -565,11 +577,11 @@ Web 导入条目）——
   未装配时，确认框会说「立即生效」而实际要等重启。属已知取舍（preview 是纯读
   路径，不为此起一次运行态探测），不是文案错误。
 - **全部设置的单一事实源**是 `plugins/qq_agent_adapter/settings_spec.py`：
-  `.env` 的 232 个键逐个带 `kind/group/label/description/live/writable/secret/risk/warning/cluster`，
+  `.env` 的 233 个键逐个带 `kind/group/label/description/live/writable/secret/risk/warning/cluster`，
   由 API 返回 schema 动态渲染（不再前后端各手抄一份白名单）
-- `config.yaml` 另有 36 个标量项（`agent` / `archive` / `backup` / `rag` / `push`），
+- `config.yaml` 另有 37 个标量项（`agent` / `archive` / `backup` / `rag` / `push`），
   同样由 `config_yaml.py` 的 `YAML_SPECS` 驱动；`push.jobs` 这类列表只展示、不可逐键编辑
-- **2026-12-15 起 232 个 env 键 + 36 个 yaml 标量项全部可写**（历史 `writable=False` 标注保留为
+- **2026-12-15 起 233 个 env 键 + 37 个 yaml 标量项全部可写**（历史 `writable=False` 标注保留为
   痕迹，由模块末尾 `dataclasses.replace` 统一打开）；真正的闸门是护栏与写入前的影响说明（见下）
 - **凭据与端点/URL 类（22 个 secret）出键名、label、description 与"是否已设置"，`value` 恒为 `null`**
   （不回长度、末位或片段）：编辑用密码框 + 显示/隐藏切换，**留空 = 不修改现有值**，
@@ -618,7 +630,7 @@ QQ 侧同名 `/reboot`（superuser 直接执行，无二次确认；web 重启�
 
 - 开启条件**缺一不可**：`AGENT_WEB_ALLOW_CIDRS` 已配置 **且** `AGENT_WEB_WRITE=1`
   （改后重启生效）；任一缺失写路由整体不挂载
-- **232 个 `.env` 键 + 36 个 `config.yaml` 标量项全部可写**（2026-12-15），按簇渲染并支持
+- **233 个 `.env` 键 + 37 个 `config.yaml` 标量项全部可写**（2026-12-15），按簇渲染并支持
   键名/名称/说明搜索与「仅已设置 / 仅未设置」过滤；每项标「可写 / 待重启 / 危险 / 已迁移」，
   保存 boot 项后页面顶部出现「待重启才生效」提示条（列出键名 + 重启按钮）
 - **护栏（危险键的真正闸门）**：纯函数护栏在 `config_write.validate_value` /

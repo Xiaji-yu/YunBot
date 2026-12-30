@@ -1152,6 +1152,23 @@ class TestProviderRouting:
             "max_tokens_source": "protocol_default",
         }
 
+    def test_status_default_tracks_default_active(self, monkeypatch):
+        import agentcore.llm.client as lc
+        from agentcore.llm import providers as ps
+
+        ps.save(
+            ps.ProviderConfig(
+                active="o",
+                default_active="a",
+                providers=self._providers(),
+            ),
+            ps.providers_path(),
+        )
+        client = lc.LLMClient(clock=lambda: 1000.0)
+        st = client.model_status()
+        assert st["active_id"] == "o"
+        assert st["default"] == "m-anth"
+
     def test_status_lists_providers_without_keys(self, monkeypatch):
         client = self._client_with(monkeypatch, self._providers(), "o")
         st = client.model_status()

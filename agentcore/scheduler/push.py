@@ -3,7 +3,8 @@
 与「定时提醒」的分界（REVIEW-bbd8913..f6dffcc L17 点名的口径混乱）：
 - 提醒（``action='remind'``）= 用户自助登记的**确定性文案**，``message`` 即最终文本；
 - 推送（``action='push'``）= **部署级配置**的任务，到点由 LLM 按 ``prompt`` 生成正文，
-  LLM 不可用 / 预算熔断 / 输出为空时回退 ``template`` 兜底文案，仍失败才停用并告警。
+  LLM 超时 / 异常 / 输出为空时回退 ``template`` 兜底文案；无模板则有限退避重试，
+  连续 ``max_failures`` 次仍失败才停用并告警。prompt/template 均为空的配置立即停用。
 
 两者共用 ``schedules`` 表（DDL 的 ``action``/``params`` 列本就存在，**无 schema 变更**）；
 提醒类工具只看 ``action='remind'``，因此 ``reminder_list`` 不会串到推送任务。
@@ -18,8 +19,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import math
 import os
 import time
 from dataclasses import dataclass, field
@@ -78,6 +81,7 @@ class PushConfig:
     max_retry_delay: int = 86400
     daily_cap_per_target: int = 1
     max_chars: int = 500
+    generation_timeout: float = 60.0
     jobs: list[PushJob] = field(default_factory=list)
 
 
@@ -98,6 +102,67 @@ def _env_int(env, name: str, default: int, *, minimum: int = 0) -> int:
         logger.warning("%s=%r 不是整数，回退 %d", name, raw, default)
         return default
     return max(minimum, value)
+
+
+def _env_float(env, name: str, default: float, *, minimum: float) -> float:
+    """浮点 env：脏值、非有限值或低于下限时告警并回退默认。"""
+    raw = str(env.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("%s=%r 不是数字，回退 %s", name, raw, default)
+        return default
+    if not math.isfinite(value):
+        logger.warning("%s=%r 不是有限数字，回退 %s", name, raw, default)
+        return default
+    if value < minimum:
+        logger.warning("%s=%s 低于下限 %s，回退默认 %s", name, value, minimum, default)
+        return default
+    return value
+
+
+def _scalar_float(
+    env,
+    env_name: str,
+    cfg_key: str,
+    cfg_value,
+    default: float,
+    *,
+    minimum: float,
+) -> float:
+    """浮点标量配置统一解析：env > config.yaml > 内置默认。"""
+    if str(env.get(env_name) or "").strip():
+        return _env_float(env, env_name, default, minimum=minimum)
+    if cfg_value is None:
+        return default
+    try:
+        value = float(cfg_value)
+    except (TypeError, ValueError):
+        logger.warning(
+            "push.%s=%r 不是数字，回退默认 %s（env %s 可覆盖）",
+            cfg_key,
+            cfg_value,
+            default,
+            env_name,
+        )
+        return default
+    if not math.isfinite(value):
+        logger.warning(
+            "push.%s=%r 不是有限数字，回退默认 %s（env %s 可覆盖）",
+            cfg_key,
+            cfg_value,
+            default,
+            env_name,
+        )
+        return default
+    if value < minimum:
+        logger.warning(
+            "push.%s=%s 低于下限 %s，回退默认 %s", cfg_key, value, minimum, default
+        )
+        return default
+    return value
 
 
 def _scalar(
@@ -257,6 +322,14 @@ def load_push_config(config: dict | None, env=None) -> PushConfig:
         ),
         max_chars=_scalar(
             env, "AGENT_PUSH_MAX_CHARS", "max_chars", cfg.get("max_chars"), 500
+        ),
+        generation_timeout=_scalar_float(
+            env,
+            "AGENT_PUSH_GENERATION_TIMEOUT",
+            "generation_timeout",
+            cfg.get("generation_timeout"),
+            60.0,
+            minimum=1.0,
         ),
         jobs=jobs,
     )
@@ -489,7 +562,8 @@ class PushService:
         """处理一条到点任务，返回 ``sent``/``failed``/``capped``/``blocked``/``disabled``。
 
         ``capped`` = 本周期不投递但任务保留、已重新调度（每日上限，或预算闸门
-        临时跳过）；``disabled`` = 永久停用并告警（配置错误 / 连续投递失败）。
+        临时跳过）；``failed`` = 内容生成/投递失败，已退避重试；``disabled`` =
+        永久停用并告警（真空配置 / 连续失败）。
         """
         now = time.time() if now is None else now
         sid = str(row["id"])
@@ -509,57 +583,70 @@ class PushService:
         if capped:
             # 预期限流而非故障：分钟级 cron 会一天刷 1440 条 WARNING
             logger.info("push: %s (%s) 已达当日每目标上限，跳过本次", name, target)
-            await self._reschedule(row, now)
+            await self._defer(row, now)
             return "capped"
 
-        text, transient = await self._content(params)
-        if not text:
-            # 空内容不会送达：先归还闸门预占再走各自的推进/停用（M1）——
-            # 预占在 _cap_reached 处已计数落盘，漏归还 = 每周期虚耗一格，
-            # 空转几次就静默耗尽该目标当日全部打扰预算（push/nudge/agent_turn
-            # 共享同一账本，一起遭殃）。
-            if reserve is not None:
-                reserve.rollback()
-            if transient:
-                # prompt 型任务撞预算硬闸门且无模板兜底：**临时态**，下个周期再试。
-                # 旧实现按「无内容配置」永久停用并告警——预算恢复后任务已经没了，
-                # 管理员还收到一条假告警（审查 P1）。
-                logger.warning(
-                    "push: %s (%s) 预算硬闸门且无模板兜底，本周期跳过（已重新调度）",
-                    name,
-                    target,
+        try:
+            text, transient = await self._content(params)
+            if not text:
+                # 空内容不会送达：先归还闸门预占再走各自的推进/停用（M1）——
+                # 预占在 _cap_reached 处已计数落盘，漏归还 = 每周期虚耗一格，
+                # 空转几次就静默耗尽该目标当日全部打扰预算（push/nudge/agent_turn
+                # 共享同一账本，一起遭殃）。
+                if reserve is not None:
+                    reserve.rollback()
+                if transient == "budget":
+                    # prompt 型任务撞预算硬闸门且无模板兜底：**临时态**，下个周期再试。
+                    # 旧实现按「无内容配置」永久停用并告警——预算恢复后任务已经没了，
+                    # 管理员还收到一条假告警（审查 P1）。
+                    logger.warning(
+                        "push: %s (%s) 预算硬闸门且无模板兜底，本周期跳过（已重新调度）",
+                        name,
+                        target,
+                    )
+                    await self._defer(row, now)
+                    return "capped"
+                if transient == "generation":
+                    logger.warning(
+                        "push: %s (%s) 内容生成临时失败，按失败退避重试", name, target
+                    )
+                    return await self._handle_failure(
+                        row, name, target, now, failure_kind="generation"
+                    )
+                await self._disable(
+                    sid, name, target, "没有可推送内容（prompt 与 template 均为空）"
                 )
-                await self._reschedule(row, now)
-                return "capped"
-            await self._disable(
-                sid, name, target, "没有可推送内容（prompt 与 template 均为空）"
-            )
-            return "disabled"
+                return "disabled"
 
-        # 先推进/停用再发送：发送后崩溃或状态写入失败时，下一 tick 不得重复投递。
-        await self._reschedule(row, now)
-        outcome = await self.sink.send_once(target, text, ref=str(name))
-        if outcome == "uncertain":
-            # 结果不确定绝不重发（与 reminder 同口径）：照常推进调度，
-            # 但不计入成功、不触发失败计数/告警
-            logger.warning(
-                "push: %s (%s) delivery uncertain, not resending", name, target
-            )
+            # 先推进/停用再发送：发送后崩溃或状态写入失败时，下一 tick 不得重复投递。
+            await self._reschedule(row, now)
+            outcome = await self.sink.send_once(target, text, ref=str(name))
+            if outcome == "uncertain":
+                # 结果不确定绝不重发（与 reminder 同口径）：照常推进调度，
+                # 但不计入成功、不触发失败计数/告警
+                logger.warning(
+                    "push: %s (%s) delivery uncertain, not resending", name, target
+                )
+                self._failures.pop(sid, None)
+                if reserve is not None:
+                    reserve.rollback()  # 没送达就不占额度（与旧「只记确认送达」一致）
+                _diag_record("push_uncertain", job=name)
+                return "uncertain"
+            if outcome == "failed":
+                if reserve is not None:
+                    reserve.rollback()
+                return await self._handle_failure(row, name, target, now)
+
             self._failures.pop(sid, None)
             if reserve is not None:
-                reserve.rollback()  # 没送达就不占额度（与旧「只记确认送达」一致）
-            _diag_record("push_uncertain", job=name)
-            return "uncertain"
-        if outcome == "failed":
+                reserve.commit()  # 预占的计数正好是这次投递
+            _diag_record("push_sent", job=name)
+            return "sent"
+        except BaseException:
+            # 取消或任何未预期异常都不能让预占悬空；rollback 幂等，已 commit 不会回退。
             if reserve is not None:
                 reserve.rollback()
-            return await self._handle_failure(row, name, target, now)
-
-        self._failures.pop(sid, None)
-        if reserve is not None:
-            reserve.commit()  # 预占的计数正好是这次投递
-        _diag_record("push_sent", job=name)
-        return "sent"
+            raise
 
     # ---------- 内部 ----------
 
@@ -645,55 +732,70 @@ class PushService:
             self._legacy_state,
         )
 
-    async def _content(self, params: dict) -> tuple[str, bool]:
-        """返回 ``(内容, 是否临时不可用)``。
+    async def _content(self, params: dict) -> tuple[str, str | None]:
+        """返回 ``(内容, 临时失败类型)``。
 
-        临时不可用 = 有 prompt 但预算硬闸门挡住了生成且无模板兜底——这是
-        「等下个周期」的信号，与「配置里根本没有内容」（永久配置错误）必须区分。
+        ``临时失败类型`` 为 ``budget`` / ``generation`` / None。LLM 超时、异常或
+        空响应且无模板兜底时属于 generation，必须进入有限重试；只有 prompt 与
+        template 均空才是永久配置错误。预算硬闸门沿用「跳过本周期」语义，不计失败。
         """
         prompt = str(params.get("prompt") or "").strip()
         template = str(params.get("template") or "").strip()
         if not prompt:
-            return self._clamp(template), False
+            return self._clamp(template), None
         blocked, _reason = get_budget().chat_blocked()
         if blocked:
             # 预算硬闸门：继续生成会把"超额"本身刷给用户。回退模板照发，
             # 与预算分支"直接返回未发送结果"不对立——那是**对话轮次**的语义。
             logger.info("push: budget hard gate reached, fall back to template")
-            return self._clamp(template), not template
+            return self._clamp(template), None if template else "budget"
         # L15（REVIEW-de09478..workdir）：正文生成必须带 route_context("push")
         # ——否则用量记账的 current_route 为 None，/usage 的「按路由」看不到
         # 推送这一维（蒸馏/人格成长早已各自包了 route，唯独推送漏了）。
         try:
             with route_context("push"):
-                data = await self.llm.chat(
-                    [
-                        {"role": "system", "content": _SYSTEM_PROMPT},
-                        {
-                            "role": "user",
-                            "content": (
-                                f"{_today_anchor()}\n\n推送任务要求：\n{prompt}"
-                            ),
-                        },
-                    ],
-                    # max_chars 兼任输出上限（CJK 下 1 字≈1 token）；0 = 不限制
-                    max_tokens=self.cfg.max_chars or None,
-                )
+                async with asyncio.timeout(self.cfg.generation_timeout):
+                    data = await self.llm.chat(
+                        [
+                            {"role": "system", "content": _SYSTEM_PROMPT},
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"{_today_anchor()}\n\n推送任务要求：\n{prompt}"
+                                ),
+                            },
+                        ],
+                        # max_chars 兼任输出上限（CJK 下 1 字≈1 token）；0 = 不限制
+                        max_tokens=self.cfg.max_chars or None,
+                    )
+                    text = self._extract(data)
+        except TimeoutError:
+            logger.warning(
+                "push: content generation timed out after %ss, fall back to template",
+                self.cfg.generation_timeout,
+            )
+            return self._clamp(template), None if template else "generation"
         except Exception:
             logger.exception("push: content generation failed, fall back to template")
-            return self._clamp(template), False
-        text = self._extract(data)
+            return self._clamp(template), None if template else "generation"
         if not text:
             logger.warning("push: LLM returned empty content, fall back to template")
-            return self._clamp(template), False
-        return self._clamp(text), False
+            return self._clamp(template), None if template else "generation"
+        return self._clamp(text), None
 
     @staticmethod
     def _extract(data) -> str:
-        choices = data.get("choices") if isinstance(data, dict) else None
-        if not choices:
+        if not isinstance(data, dict):
             return ""
-        message = choices[0].get("message") or {}
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return ""
+        first = choices[0]
+        if not isinstance(first, dict):
+            return ""
+        message = first.get("message")
+        if not isinstance(message, dict):
+            return ""
         return str(message.get("content") or "").strip()
 
     def _clamp(self, text: str) -> str:
@@ -719,28 +821,48 @@ class PushService:
             # 一次性任务：送达即停用（与提醒同语义）
             await self.store.schedule_mark_fired(sid, None)
 
+    async def _defer(self, row: dict, now: float) -> None:
+        """临时跳过：周期任务走到下个触发点，一次性任务保留并顺延重试。"""
+        cron = str(row.get("cron") or "")
+        if str(row.get("kind") or "") == "cron" and cron:
+            await self._reschedule(row, now)
+            return
+        sid = str(row["id"])
+        delay = min(max(1, self.cfg.retry_delay), max(1, self.cfg.max_retry_delay))
+        await self.store.schedule_set_enabled(sid, True)
+        await self.store.schedule_mark_fired(sid, now + delay)
+
     async def _handle_failure(
-        self, row: dict, name: str, target: str, now: float
+        self,
+        row: dict,
+        name: str,
+        target: str,
+        now: float,
+        *,
+        failure_kind: str = "delivery",
     ) -> str:
         sid = str(row["id"])
-        # 一次性任务在发送前已停用；确定失败要恢复并安排重试。
+        reason = "内容生成失败" if failure_kind == "generation" else "投递失败"
+        # 一次性任务在发送前已停用；确定失败要恢复并安排重试。生成失败发生在
+        # 发送前，同样必须恢复，否则一次性任务会失去唯一的执行机会。
         await self.store.schedule_set_enabled(sid, True)
         fails = self._failures.get(sid, 0) + 1
         self._failures[sid] = fails
         if fails >= max(1, self.cfg.max_failures):
-            await self._disable(sid, name, target, f"连续 {fails} 次投递失败")
+            await self._disable(sid, name, target, f"连续 {fails} 次{reason}")
             return "disabled"
         delay = min(self.cfg.retry_delay * (2 ** (fails - 1)), self.cfg.max_retry_delay)
         await self.store.schedule_mark_fired(sid, now + delay)
         logger.warning(
-            "push: %s (%s) delivery failed (%d/%d), retry in %ss",
+            "push: %s (%s) %s (%d/%d), retry in %ss",
             name,
             target,
+            reason,
             fails,
             self.cfg.max_failures,
             delay,
         )
-        _diag_record("push_failed", job=name, fails=fails)
+        _diag_record("push_failed", job=name, fails=fails, failure_kind=failure_kind)
         return "failed"
 
     async def _disable(self, sid: str, name: str, target: str, reason: str) -> None:

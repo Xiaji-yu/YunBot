@@ -381,7 +381,6 @@ class FeishuMessageHandler:
 
     async def close(self, timeout: float | None = 30.0) -> bool:
         """停止引擎派发并 drain 表情清理/出站；超时取消且记账，不重发。"""
-        await self.debouncer.cancel_all()
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + max(0.0, timeout)
 
@@ -390,6 +389,11 @@ class FeishuMessageHandler:
                 return None
             return max(0.0, deadline - loop.time())
 
+        flushed, abandoned = await self.debouncer.flush_all(deadline=remaining())
+        if abandoned:
+            logger.warning(
+                "飞书停机放弃 %d 个防抖窗口（已执行 %d 个）", abandoned, flushed
+            )
         await self.presence.drain(timeout=remaining())
         return await self.outbound_queue.close(timeout=remaining())
 

@@ -1169,6 +1169,79 @@ class TestStartupLogListGuard:
         )
 
 
+class TestRunAction:
+    @pytest.mark.asyncio
+    async def test_cancellation_kills_process_group_and_waits(self, monkeypatch):
+        """外层取消必须回收整个子进程组，不能把 CancelledError 直接透传出去。"""
+        import asyncio
+        import signal
+
+        import agentcore.skills.command_util as CU
+
+        started = asyncio.Event()
+        never = asyncio.Event()
+        killed: list = []
+        waited: list = []
+
+        class _Stdout:
+            async def read(self, _n):
+                started.set()
+                await never.wait()
+
+        class _Proc:
+            pid = 424242
+            stdout = _Stdout()
+
+            def kill(self):
+                killed.append("proc.kill")
+
+            async def wait(self):
+                waited.append("wait")
+                return 0
+
+        async def fake_exec(*_cmd, **_kw):
+            return _Proc()
+
+        monkeypatch.setattr(CU.asyncio, "create_subprocess_exec", fake_exec)
+        monkeypatch.setattr(
+            CU.os,
+            "killpg",
+            lambda pid, sig: killed.append(("killpg", pid, sig)),
+            raising=False,
+        )
+
+        task = asyncio.create_task(CU.run_action(["fake-action"]))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert ("killpg", 424242, signal.SIGKILL) in killed
+        assert waited == ["wait"]
+
+    @pytest.mark.asyncio
+    async def test_nonzero_exit_without_output_reports_returncode(self, monkeypatch):
+        """空 stdout 不能掩盖失败：退出码必须原样反馈给调用方。"""
+        import agentcore.skills.command_util as CU
+
+        class _Proc:
+            async def communicate(self):
+                return b"", None
+
+            async def wait(self):
+                return 5
+
+        async def fake_exec(*_cmd, **_kw):
+            return _Proc()
+
+        monkeypatch.setattr(CU.asyncio, "create_subprocess_exec", fake_exec)
+        out = await CU.run_action(["fake-action"])
+
+        assert "失败" in out
+        assert "退出码 5" in out
+        assert "(无输出)" not in out
+
+
 class TestSubprocessEnvIsolation:
     @pytest.mark.asyncio
     async def test_spawn_uses_new_session_for_group_kill(self, monkeypatch):

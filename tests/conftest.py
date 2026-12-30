@@ -1,17 +1,231 @@
+from __future__ import annotations
+
+import functools
 import json
+import os
+import shutil
+import tempfile
+from pathlib import Path
 
 import pytest
 
+_APP_ENV_PREFIXES = (
+    "AGENT_",
+    "LLM_",
+    "SEARCH_",
+    "EMBEDDING_",
+    "ONEBOT_",
+    "FEISHU_",
+    "NAPCAT_",
+    "POSTGRES_",
+    "PG",
+)
+_EXTERNAL_ENV_PREFIXES = (
+    "LLM_",
+    "SEARCH_",
+    "EMBEDDING_",
+    "ONEBOT_",
+    "FEISHU_",
+    "NAPCAT_",
+    "AGENT_HA_",
+    "AGENT_DASHBOARD_",
+)
+_EXTERNAL_ENV_KEYS = {
+    "AGENT_MUSIC_API_URL",
+    "AGENT_WIKI_SITES",
+    "AGENT_WIKI_BUDGET",
+}
+_APP_ENV_KEYS = {
+    "DATABASE_URL",
+    "WORKSPACE_DIR",
+    "PERSONAS_DIR",
+    "PERSONAS_DEFAULT",
+    "SUPERUSERS",
+    "ALLOWED_GROUPS",
+    "BLOCKED_USERS",
+    "DRIVER",
+    "ENVIRONMENT",
+    "HOST",
+    "PORT",
+    "LOG_LEVEL",
+}
+_STATE_PATHS = {
+    "WORKSPACE_DIR": "workspace",
+    "AGENT_SKILLS_DIR": "skills",
+    "PERSONAS_DIR": "personas",
+    "AGENT_CRON_DIR": "cron",
+    "AGENT_LOG_DIR": "logs",
+    "AGENT_ARCHIVE_DIR": "archive",
+    "AGENT_BACKUP_DIR": "backups",
+    "AGENT_BUDGET_DIR": "budget",
+    "AGENT_LLM_PROVIDERS_FILE": "llm-providers.json",
+    "AGENT_SEARCH_PROVIDERS_FILE": "search-providers.json",
+    "AGENT_MCP_CONFIG_FILE": "state/mcp-servers.json",
+    "AGENT_2FA_SECRET_FILE": "state/2fa-secret.json",
+    "AGENT_NUDGE_CONFIG": "state/nudge.json",
+    "AGENT_NUDGE_HOTSPOT_FILE": "state/nudge-hotspot.json",
+    "AGENT_REBOOT_NOTICE_FILE": "state/reboot-notice.json",
+    "AGENT_PUSH_STATE_FILE": "state/push-state.json",
+    "AGENT_NOTIFY_BUDGET_FILE": "state/notify-budget.json",
+    "AGENT_OUTBOX_FILE": "state/outbox.jsonl",
+    "AGENT_DOC_DIR": "workspace/files",
+    "AGENT_DOC_QUOTA": "state/doc_quota.json",
+    "AGENT_MUSIC_CACHE_DIR": "cache/music",
+    "AGENT_TTS_USAGE_FILE": "state/tts-usage.json",
+    "AGENT_WEB_BACKUP_DIR": "backups/config",
+    "AGENT_ENV_FILE": ".env",
+    "AGENT_SSH_KNOWN_HOSTS": "ssh/known_hosts",
+    "AGENT_SHUTDOWN_REPORT": "state/shutdown-report.json",
+}
+_LOCAL_ENDPOINTS = {
+    "LLM_BASE_URL": "http://127.0.0.1:9/v1",
+    "LLM_FALLBACK_BASE_URL": "http://127.0.0.1:9/v1",
+    "SEARCH_BASE_URL": "http://127.0.0.1:9",
+    "AGENT_MUSIC_API_URL": "http://127.0.0.1:9",
+    "NAPCAT_HTTP_URL": "http://127.0.0.1:9",
+    "AGENT_HA_BASE_URL": "http://127.0.0.1:9",
+    "AGENT_DASHBOARD_URL": "http://127.0.0.1:9",
+}
+
+_test_state_root: Path | None = None
+_original_environ: dict[str, str] | None = None
+_original_nonebot_init = None
+_original_load_dotenv = None
+_original_wiki_sites = None
+
+
+def _external_services_opted_in() -> bool:
+    return os.getenv("YUNBOT_TEST_EXTERNAL_SERVICES", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _configure_test_environment() -> None:
+    """在收集任何测试模块前隔离继承环境与运行状态。"""
+    global _test_state_root, _original_environ, _original_nonebot_init
+    global _original_load_dotenv, _original_wiki_sites
+
+    if _test_state_root is not None:
+        return
+
+    _original_environ = dict(os.environ)
+    _guard_test_database_url()
+    os.environ.pop("DATABASE_URL", None)
+
+    inherited = dict(os.environ)
+    for key in tuple(os.environ):
+        if key in _APP_ENV_KEYS or key.startswith(_APP_ENV_PREFIXES):
+            os.environ.pop(key, None)
+    if _external_services_opted_in():
+        for key, value in inherited.items():
+            if key in _EXTERNAL_ENV_KEYS or key.startswith(_EXTERNAL_ENV_PREFIXES):
+                os.environ[key] = value
+    else:
+        os.environ.update(_LOCAL_ENDPOINTS)
+        # MediaWiki 站点仍按默认集合注册，但未显式 mock 的请求只能打本地
+        # 不可达端口，避免测试意外访问真实站点；页面来源 URL 保持不变。
+        from agentcore.skills import wiki_lookup
+
+        _original_wiki_sites = {
+            site_id: dict(site) for site_id, site in wiki_lookup.SITES.items()
+        }
+        for site in wiki_lookup.SITES.values():
+            site["api"] = "http://127.0.0.1:9"
+
+    worker = os.getenv("PYTEST_XDIST_WORKER", "master")
+    worker = "".join(c if c.isalnum() or c in "-_" else "_" for c in worker)
+    root = Path(tempfile.mkdtemp(prefix=f"yunbot-pytest-{worker}-{os.getpid()}-"))
+    _test_state_root = root
+    os.environ["YUNBOT_TEST_WORKER"] = worker
+    os.environ["YUNBOT_TEST_STATE_DIR"] = str(root)
+    for key, relative in _STATE_PATHS.items():
+        os.environ[key] = str(root / relative)
+
+    # 子进程不会继承本进程的 nonebot.init 补丁；用 sitecustomize 在解释器
+    # 启动时应用同一规则，显式 _env_file 路径仍受支持。
+    os.environ["YUNBOT_TEST_ISOLATION"] = "1"
+    support_dir = str(Path(__file__).with_name("isolation_support"))
+    pythonpath = os.environ.get("PYTHONPATH", "")
+    os.environ["PYTHONPATH"] = os.pathsep.join(
+        part for part in (support_dir, pythonpath) if part
+    )
+
+    # NoneBot 的 ``_env_file=None`` 与空 tuple 都会回落到默认 .env；传一个只含
+    # 空设备文件的非空 tuple 才能真正禁用默认文件。显式路径的调用仍受支持。
+    import dotenv.main
+    import nonebot
+
+    _original_load_dotenv = dotenv.main.load_dotenv
+
+    @functools.wraps(_original_load_dotenv)
+    def _load_dotenv_without_default(dotenv_path=None, stream=None, *args, **kwargs):
+        if dotenv_path is None and stream is None:
+            return False
+        return _original_load_dotenv(dotenv_path, stream, *args, **kwargs)
+
+    dotenv.load_dotenv = _load_dotenv_without_default
+    dotenv.main.load_dotenv = _load_dotenv_without_default
+
+    _original_nonebot_init = nonebot.init
+
+    @functools.wraps(_original_nonebot_init)
+    def _init_without_default_dotenv(*, _env_file=None, **kwargs):
+        if _env_file is None:
+            _env_file = (os.devnull,)
+        return _original_nonebot_init(_env_file=_env_file, **kwargs)
+
+    nonebot.init = _init_without_default_dotenv
+
+
+def pytest_configure(config) -> None:
+    _configure_test_environment()
+
+
+def pytest_unconfigure(config) -> None:
+    global _test_state_root, _original_environ, _original_nonebot_init
+    global _original_load_dotenv, _original_wiki_sites
+
+    if _original_wiki_sites is not None:
+        from agentcore.skills import wiki_lookup
+
+        wiki_lookup.SITES.clear()
+        wiki_lookup.SITES.update(_original_wiki_sites)
+        _original_wiki_sites = None
+    if _original_environ is not None:
+        os.environ.clear()
+        os.environ.update(_original_environ)
+        _original_environ = None
+    if _original_load_dotenv is not None:
+        import dotenv.main
+
+        dotenv.load_dotenv = _original_load_dotenv
+        dotenv.main.load_dotenv = _original_load_dotenv
+        _original_load_dotenv = None
+    if _original_nonebot_init is not None:
+        import nonebot
+
+        nonebot.init = _original_nonebot_init
+        _original_nonebot_init = None
+    if _test_state_root is not None:
+        shutil.rmtree(_test_state_root, ignore_errors=True)
+        _test_state_root = None
+
 
 @pytest.fixture(autouse=True)
-def _isolate_personas_env(monkeypatch):
-    """防止开发者/CI 设置的 PERSONAS_DIR / PERSONAS_DEFAULT 污染人格相关测试。
+def _isolate_personas_env(monkeypatch, tmp_path):
+    """把人格运行目录关进每个用例的 tmp，避免回退到仓库 data/personas。
 
-    注意：这是「隔离」而非「屏蔽」——两者的行为由 test_personas.py 里的显式
-    用例正向覆盖，避免该分支永不执行。
+    ``PERSONAS_DIR`` 的优先级高于构造参数，因此这里继续删除它，保留显式
+    传入目录的测试语义；无参调用则通过 patch 默认目录落到 tmp。
     """
+    from agentcore.personas import manager as personas_mod
+
     monkeypatch.delenv("PERSONAS_DIR", raising=False)
     monkeypatch.delenv("PERSONAS_DEFAULT", raising=False)
+    monkeypatch.setattr(personas_mod, "DEFAULT_PERSONAS_DIR", tmp_path / "personas")
 
 
 @pytest.fixture(autouse=True)
@@ -124,8 +338,8 @@ def _isolate_budget_env(monkeypatch, tmp_path):
     """
     import agentcore.budget as budget_mod
 
+    monkeypatch.setenv("AGENT_BUDGET_DIR", str(tmp_path / "_budget"))
     for key in (
-        "AGENT_BUDGET_DIR",
         "AGENT_BUDGET_DAILY_TOKENS",
         "AGENT_BUDGET_ENFORCE",
         "AGENT_PRICE_PROMPT_PER_M",
@@ -183,12 +397,7 @@ def _normalize_superusers_env():
     int 直接让 nonebot.init() 校验失败（H4：插件 import 冒烟测试依赖 init）。
     """
     import os
-    from pathlib import Path
 
-    if Path(".env").is_file():
-        from dotenv import load_dotenv
-
-        load_dotenv(Path(".env"), override=False)
     raw = os.getenv("SUPERUSERS", "")
     if raw and not raw.strip().startswith("["):
         os.environ["SUPERUSERS"] = json.dumps(
@@ -200,34 +409,36 @@ def _is_production_db_endpoint(test_url: str) -> bool:
     """当前生产 yunbot.service 使用 127.0.0.1:5432；测试库不得复用该端点。
 
     仅凭库名含 test/scratch 不足以证明隔离：同一实例上也能建同名测试库。
-    GitHub Actions 的 PG service 是隔离 runner，显式豁免以保持 CI 可跑。
+    GitHub Actions 的 PG service 是隔离 runner，仅豁免已知的 ``qqagent_test``。
     """
+    import ipaddress
     import os
     import urllib.parse as up
 
-    if os.getenv("GITHUB_ACTIONS", "").lower() == "true":
-        return False
     parsed = up.urlparse(test_url)
-    host = (parsed.hostname or "").lower()
-    if host in {"localhost", "127.0.0.1", "::1"}:
+    host = (parsed.hostname or "").lower().rstrip(".")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        host = str(address.ipv4_mapped)
+    if host in {"localhost", "::1"}:
         host = "127.0.0.1"
-    return host == "127.0.0.1" and (parsed.port or 5432) == 5432
+    if host in {"host.docker.internal", "agent-demo-db-1", "yunbot-db-1"}:
+        host = "127.0.0.1"
+
+    is_local_production_endpoint = host == "127.0.0.1" and (parsed.port or 5432) == 5432
+    if not is_local_production_endpoint:
+        return False
+    if os.getenv("GITHUB_ACTIONS", "").lower() == "true":
+        db_name = parsed.path.lstrip("/").lower()
+        return db_name != "qqagent_test"
+    return True
 
 
-@pytest.fixture(scope="session", autouse=True)
-def _guard_destructive_pg_tests():
-    """PG 集成测试会 TRUNCATE 表，绝不允许指向生产库。
-
-    教训：一次端到端验证误用 DATABASE_URL（生产库）执行了 TRUNCATE，
-    清空了真实会话历史——所以把「测试库不能等于生产库」变成硬断言。
-    用 `python scripts/scratch_db.py create` 生成 TEST_DATABASE_URL。
-
-    夹具定义序即实例化序（L10，REVIEW-a0a6bb4..6745556）：本夹具必须在
-    _normalize_superusers_env（load_dotenv 注入 .env）**之后**——否则 .env
-    来源的 DATABASE_URL 在比对时尚未进环境，比对退化恒过；并必须在
-    _strip_prod_database_url **之前**（剥离后就读不到了）。
-    """
-    import os
+def _guard_test_database_url() -> None:
+    """PG 集成测试会 TRUNCATE 表，绝不允许指向生产库。"""
     import urllib.parse as up
 
     test_url = (os.getenv("TEST_DATABASE_URL") or "").strip()
@@ -242,42 +453,46 @@ def _guard_destructive_pg_tests():
         "TEST_DATABASE_URL 不得指向当前生产端点 127.0.0.1:5432：这些测试会清空表数据。"
         "请使用独立测试实例（如 127.0.0.1:55432/yunbot_test）。"
     )
+    import re
+
     db_name = up.urlparse(test_url).path.lstrip("/").lower()
-    assert any(t in db_name for t in ("test", "scratch")), (
-        f"TEST_DATABASE_URL 的库名 {db_name!r} 不含 test/scratch，拒绝在疑似生产库上跑破坏性测试"
+    assert re.search(r"(?:^|[_-])(?:test|scratch)(?:$|[_-])", db_name), (
+        f"TEST_DATABASE_URL 的库名 {db_name!r} 不含 test/scratch 独立标记，"
+        "拒绝在疑似生产库上跑破坏性测试"
     )
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _strip_prod_database_url():
-    """机制化根治 .env 泄漏源（M6，REVIEW-1e0f5ae..a0a6bb4；#91 结构性根因）。
+def _guard_destructive_pg_tests():
+    """收集期守卫之后再检查一次，防止运行期环境被测试改写。"""
+    _guard_test_database_url()
 
-    `_normalize_superusers_env` 在 .env 存在时 load_dotenv 把**全部键**注入测试
-    进程——真实 DATABASE_URL（生产库）随之进来，防误连一直靠个别测试文件
-    自觉 delenv（test_db_skills.py 文件头自证此负担）。这里统一在加载后删掉
-    DATABASE_URL：PG 用例一律走显式 TEST_DATABASE_URL（CI 即如此），需要
-    DATABASE_URL 的用例必须显式 monkeypatch.setenv。夹具定义序
-    load_dotenv → guard（比对时生产值仍在环境里）→ 本夹具剥离
-    （L10，REVIEW-a0a6bb4..6745556）。
+
+@pytest.fixture(scope="session", autouse=True)
+def _strip_prod_database_url():
+    """纵深防御：PG 用例一律走显式 TEST_DATABASE_URL。
+
+    收集期配置已经剥离继承的 DATABASE_URL；这里再次删除，防止 session 期间
+    有测试或插件把生产连接串重新注入进程。需要 DATABASE_URL 的用例必须显式
+    monkeypatch.setenv。
     """
     import os
 
     removed = os.environ.pop("DATABASE_URL", None)
     if removed is not None:
         print(
-            "\n[conftest] 已从测试进程剥离 .env 注入的 DATABASE_URL"
+            "\n[conftest] 已从测试进程剥离继承或运行期注入的 DATABASE_URL"
             "（PG 用例请用 TEST_DATABASE_URL）"
         )
 
 
 @pytest.fixture(scope="session", autouse=True)
 def _strip_site_specific_stats_scope():
-    """剥离 .env 里的部署专属统计开关/白名单，保证用例不依赖本机配置。
+    """剥离部署专属统计开关/白名单，保证用例不依赖本机配置。
 
-    与 DATABASE_URL 同一类泄漏源（#91）：`load_dotenv` 会把
-    `AGENT_GROUP_STATS` / `AGENT_GROUP_STATS_ALLOWED_GROUPS` 注入测试进程，
-    令「默认关闭」「只采 ALLOWED_GROUPS」一类用例被本机配置改变。需要的
-    用例显式 `monkeypatch.setenv`。
+    与 DATABASE_URL 同一类泄漏源（#91）：继承环境会令「默认关闭」「只采
+    ALLOWED_GROUPS」一类用例被本机配置改变。需要的用例显式
+    `monkeypatch.setenv`。
     """
     import os
 

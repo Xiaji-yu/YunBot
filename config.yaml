@@ -64,18 +64,22 @@ rag:
 
 # M7 定时内容推送：到点按 prompt 用 LLM 生成正文，主动投递到群/私聊。
 # 与「定时提醒」的分界：提醒文案确定（用户自己写），这里正文由模型生成、
-# LLM 不可用/预算熔断时回退 template。全部 env 可覆盖（AGENT_PUSH_*）。
+# LLM 超时/异常/空响应/预算熔断时回退 template；无模板则有限退避重试，
+# prompt 与 template 均为空才按配置错误停用。全部 env 可覆盖（AGENT_PUSH_*）。
 push:
   enabled: true              # AGENT_PUSH_ENABLED=0 整体关闭
   tick: 30                   # AGENT_PUSH_TICK 轮询间隔秒（最小 5）
-  retry_delay: 300           # AGENT_PUSH_RETRY_DELAY 投递失败顺延基数（秒，指数退避）
+  retry_delay: 300           # AGENT_PUSH_RETRY_DELAY 内容生成/投递失败顺延基数（秒，指数退避）
   max_failures: 5            # AGENT_PUSH_MAX_FAILURES 连续失败这么多次就停用并私聊管理员
   max_retry_delay: 86400     # AGENT_PUSH_MAX_RETRY_DELAY 退避上限（秒）
   daily_cap_per_target: 1    # AGENT_PUSH_DAILY_CAP_PER_TARGET 每目标每日最多推送条数；0 = 不限
   max_chars: 500             # AGENT_PUSH_MAX_CHARS 推送正文长度上限（同时用作 LLM 输出上限）；0 = 不限
+  generation_timeout: 60     # AGENT_PUSH_GENERATION_TIMEOUT 单次生成超时秒数（最小 1，非法值回退默认）
   jobs: []
   # 每个任务：name（稳定标识，改名前停用旧任务）/ cron（5 段）/ target（group:群号 或 private:QQ号）
   #          / prompt（生成要求，可省）/ template（兜底文案，与 prompt 至少留一个）
+  # 临时生成失败不会永久停用：周期任务和一次性任务均按 retry_delay 顺延重试；
+  # 一次性任务确认送达后停用，prompt/template 均为空则立即停用。
   # jobs:
   #   - name: 早安问候
   #     cron: "0 8 * * *"

@@ -33,6 +33,7 @@
 | [docs/features-interaction.md](docs/features-interaction.md) | 人格系统与成长层、点歌/放歌、TTS 文字转语音、Web 总览与全部设置、本机概览（戳一戳） |
 | [docs/plan-tts.md](docs/plan-tts.md) | TTS 云 MVP 实施记录、配置/权限/验收与本地模型备选 |
 | [docs/plan-web-refactor.md](docs/plan-web-refactor.md) | Web 控制台重构计划：双线 beta、信息架构、React/Vite 工程化、交互组件与分阶段验收 |
+| [docs/superpowers/plans/2026-12-30-todo-212-p3-perf-adapter-coverage.md](docs/superpowers/plans/2026-12-30-todo-212-p3-perf-adapter-coverage.md) | #212-P3 实施记录：PERF 独立采样与趋势、adapter 入口覆盖、80% 门禁验证 |
 | [docs/web-api-contract.md](docs/web-api-contract.md) | 现有 `/agent-web/api/*` 契约盘点：鉴权、请求/响应、写面门禁与页面映射 |
 | [docs/operations.md](docs/operations.md) | 日志归档与耗时排查（`LLM step` / `skill done` / `[reply]` 三层耗时）、记录保全（归档 + 备份 + 恢复）、性能/内存基线 |
 | [docs/restore-drill.md](docs/restore-drill.md) | 恢复演练标准流程：非空备份预检、真实灌入隔离库、行数/向量/迁移自愈判据、证据模板、失败清场与 cadence |
@@ -250,7 +251,7 @@ B 步的 `os.execve` 只带启动时抓的出生环境快照，不会重读文�
 
 > **Web 双线并行**：共用 `PORT`（默认 `8080`）。访问 `/` 会跳转到新版 `/agent-beta`；旧版仍可从 `/agent-web` 进入。两版共用 `/agent-web/api/*`。详见 [docs/plan-web-refactor.md](docs/plan-web-refactor.md) 与 [docs/web-api-contract.md](docs/web-api-contract.md)。
 
-> **Web 写面覆盖全部配置**（2026-12-11 起）：`/agent-web` 的「设置」页可编辑 `.env` 的 232 个键与 `config.yaml` 的 36 个标量。
+> **Web 写面覆盖全部配置**（2026-12-11 起）：`/agent-web` 的「设置」页可编辑 `.env` 的 233 个键与 `config.yaml` 的 37 个标量。
 > secret 键只写不回显（设置页不返回旧值，审计只记键名/动作，不记值或掩码）；77 个危险键（自锁 web / ACL / 数据库 / 结构路径 / 数据保留期等）
 > 保存前先看影响说明，并有后端护栏（CIDR 必须含当前 IP、`DATABASE_URL` 先测连通、`SUPERUSERS` 拒 `*` 等）。
 > **把写面改坏（CIDR 不含自己、token 改错、`AGENT_WEB_WRITE=0`、DSN 写错）后只能经 SSH 改回 `.env` 并重启**，
@@ -424,8 +425,11 @@ ruff check .
 # 测试
 pytest
 
-# 性能 / 内存泄漏基线（默认跳过，显式启用）
-RUN_PERF=1 pytest tests/test_perf.py -s
+# 性能 / 内存泄漏基线（独立目录，默认 pytest 不收集）
+RUN_PERF=1 pytest perf/test_perf.py -s
+
+# 三轮采样 + 追加本地趋势记录（不覆盖 baseline.json）
+python scripts/perf_baseline.py --repeat 3 --record
 ```
 
 详细开发规范见 [CONTRIBUTING.md](CONTRIBUTING.md)（含[版本与分支管理](CONTRIBUTING.md#版本与分支管理)：`main` 保持可发布，每个版本开 `release/<version>` 分支，新改动走新分支）。

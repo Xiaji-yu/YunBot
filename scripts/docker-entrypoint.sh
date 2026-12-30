@@ -22,8 +22,11 @@
 set -eu
 
 MOUNTS="logs archive backups budget workspace cache sessions privacy skills kb_samples state mirror ssh cron personas"
-# web 受控写面的单文件挂载落点：目录 chown 覆盖不到，逐个修属权
-FILES="/app/.env /app/config.yaml"
+# web 受控写面的单文件挂载落点：目录 chown 覆盖不到，逐个修属权。
+# AGENT_ENV_FILE 可指向自定义 env 文件，同样纳入属主修复与可写自检。
+ENV_FILE="${AGENT_ENV_FILE:-/app/.env}"
+FILES="$ENV_FILE /app/config.yaml"
+export FILES
 
 # 以指定身份复检挂载点可写性。root 的 [ -w ] 恒真，必须**降权后**测才准。
 # 只打 ERROR 不退出：不可写是降级而非致命，退出会让容器整个起不来。

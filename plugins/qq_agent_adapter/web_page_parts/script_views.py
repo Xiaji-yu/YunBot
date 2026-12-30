@@ -42,7 +42,7 @@ function renderModelView(d) {
         '<div class="wrow"><span class="wk">修改 embedding 配置' +
           '<span style="color:var(--muted);font-size:11px">改后重启生效</span></span>' +
           (envRo && d.write_enabled
-            ? '<span class="row__v--muted" style="font-size:11px">无 .env 只读</span>'
+            ? '<span class="row__v--muted" style="font-size:11px">无 .env 只读（挂载 .env 或设 AGENT_ENV_FILE）</span>'
             : '<button class="btn" onclick="embeddingEdit()"><span>编辑</span></button>') +
           '</div>') +
       "</div></section>" +
@@ -627,7 +627,7 @@ function renderSettings(d) {
     const tw = (d.settings || {}).total || 0;
     const envBanner = (d.env_write && d.env_write.writable === false)
       ? '<div class="row" style="margin-bottom:10px;color:var(--warn)">' +
-        esc("未找到 .env 文件：环境变量写面只读（请在 Compose environment 修改后重建容器）；config.yaml 与 Provider 写面仍可正常使用。") +
+        esc("未找到 .env 文件：环境变量写面只读（请挂载 .env 文件或设置 AGENT_ENV_FILE 后重启容器）；config.yaml 与 Provider 写面仍可正常使用。") +
         "</div>"
       : "";
     html += '<section class="sec">' + secHead("S3", "全部设置", "WRITE") +

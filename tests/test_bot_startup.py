@@ -24,8 +24,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 def _run_fresh_process(env_superusers: str) -> subprocess.CompletedProcess[str]:
     """以指定 SUPERUSERS 值在干净子进程 import bot，返回 CompletedProcess。
 
-    SUPERUSERS 显式放在**环境层**：本地 `.env` 里若配了真实超管，
-    load_dotenv(override=False) 不会覆盖已存在的键——测试对本机 .env 免疫。
+    SUPERUSERS 显式放在**环境层**；pytest 的收集期隔离与子进程
+    `sitecustomize` 会禁用 NoneBot 默认 `.env` 读取，测试对本机配置免疫。
     """
     import os
 

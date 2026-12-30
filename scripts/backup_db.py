@@ -5,7 +5,8 @@
     python scripts/backup_db.py backup --strategy jsonl
     python scripts/backup_db.py list                # 列出已有备份
     python scripts/backup_db.py verify <file>       # 全量校验：完整解压/逐行解析 + SHA256
-    python scripts/backup_db.py restore <file> --yes   # 恢复（会改写目标库！）
+    python scripts/backup_db.py restore <file> --yes             # strict：全有或全无
+    python scripts/backup_db.py restore <file.jsonl.gz> --yes --mode merge  # 显式尽力恢复
 
 ⚠️ restore 会向 DATABASE_URL 指向的库写入数据；必须显式 --yes。
    .sql.gz 恢复（DROP+CREATE 覆盖）执行前会自动做一次 pre-restore 快照，
@@ -214,7 +215,7 @@ def cmd_restore(args) -> None:
         raise SystemExit(2)
     # M7：.sql.gz 恢复 = DROP+CREATE 覆盖现有库，执行前自动做一次即时快照
     # （tag=pre-restore，落到同一备份目录）——这是操作者唯一的反悔手段。
-    # JSONL 恢复是幂等 DO NOTHING 追加，不覆盖数据，无需快照。
+    # JSONL 默认 strict 原子回滚；显式 merge 才会保留好行并报告部分恢复。
     if str(args.file).endswith(".sql.gz") and not args.dry_run:
         try:
             snap = asyncio.run(
@@ -230,16 +231,15 @@ def cmd_restore(args) -> None:
             print(f"❌ 恢复前快照失败，已中止恢复：{exc}", file=sys.stderr)
             raise SystemExit(1) from exc
         print(f"已先做恢复前快照：{snap['path']}")
+    restore_kwargs = {
+        "dry_run": args.dry_run,
+        "allow_newer_schema": args.allow_newer_schema,
+    }
+    if hasattr(args, "mode"):
+        restore_kwargs["mode"] = args.mode
     try:
-        result = asyncio.run(
-            restore_database(
-                _db_url(),
-                args.file,
-                dry_run=args.dry_run,
-                allow_newer_schema=args.allow_newer_schema,
-            )
-        )
-    except RuntimeError as exc:
+        result = asyncio.run(restore_database(_db_url(), args.file, **restore_kwargs))
+    except (RuntimeError, ValueError) as exc:
         # M4：恢复有失败行时 fail-loud，绝不打印 ✅
         print(f"❌ 恢复失败：{exc}", file=sys.stderr)
         raise SystemExit(1) from exc
@@ -280,6 +280,12 @@ def main() -> None:
     p_restore.add_argument("file")
     p_restore.add_argument("--yes", action="store_true", help="确认执行")
     p_restore.add_argument("--dry-run", action="store_true", help="只统计不写入")
+    p_restore.add_argument(
+        "--mode",
+        choices=["strict", "merge"],
+        default="strict",
+        help="strict=全有或全无（默认）；merge=仅 JSONL，逐行尽力并报告部分恢复",
+    )
     p_restore.add_argument(
         "--force",
         action="store_true",

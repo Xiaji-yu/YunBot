@@ -524,6 +524,9 @@ class TestProviderSwitch:
         client = self._client(monkeypatch)
         self._probe(monkeypatch)
         await model_switch.switch_active_model("b", by_uid="9001")
+        # Web set_active 后会 reload；磁盘顺序已 active-first，reset 仍应回到
+        # 切换前的默认 provider，而不是把当前 active 当成“第一个 enabled”。
+        client.reload_providers()
         result = await model_switch.reset_active_model(by_uid="9001")
         assert result.ok is True
         assert client.provider_status()["active_id"] == "a"
@@ -550,6 +553,37 @@ class TestProviderSwitch:
         assert saved.by_id("c") is not None, "探测后的并发新增不得被旧列表覆盖"
         assert saved.active == "a"
         assert client.provider_status()["active_id"] == "a"
+
+    @pytest.mark.asyncio
+    async def test_reset_reprobes_when_default_changes_during_probe(self, monkeypatch):
+        client = self._client(monkeypatch)
+        from agentcore.llm import providers as ps
+
+        self._probe(monkeypatch)
+        await model_switch.switch_active_model("b", by_uid="9001")
+        client.reload_providers()
+        probes = []
+
+        async def fake_probe(provider):
+            probes.append(provider.id)
+            if len(probes) == 1:
+                # 探测 A 期间：A 被停用后 default 回落到 B，随后 A 又启用。
+                cfg = ps.load()
+                cfg.by_id("a").enabled = False
+                ps.save(cfg)
+                cfg = ps.load()
+                cfg.by_id("a").enabled = True
+                ps.save(cfg)
+            return ""
+
+        monkeypatch.setattr(model_switch, "provider_probe_detail", fake_probe)
+        result = await model_switch.reset_active_model(by_uid="9001")
+        assert result.ok is True, result.message
+        assert probes == ["a", "b"]
+        saved = ps.load()
+        assert saved.default_active == "b"
+        assert saved.active == "b"
+        assert client.provider_status()["active_id"] == "b"
 
     @pytest.mark.asyncio
     async def test_reset_save_failure_rolls_back_runtime(self, monkeypatch):

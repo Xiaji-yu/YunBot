@@ -664,6 +664,39 @@ class TestBackupRestore:
             await store.aclose()
 
     @pytest.mark.asyncio
+    async def test_auto_fallback_jsonl_restore_roundtrip(self, tmp_path, monkeypatch):
+        """pg_dump 不可用时的自动 JSONL 兜底也必须能完整恢复。"""
+        from agentcore.backup import backup_database, db_backup, restore_database
+        from agentcore.memory.store import PgMemoryStore
+
+        async def fail_pg_dump(*_a, **_kw):
+            raise RuntimeError("pg_dump unavailable in test")
+
+        monkeypatch.setattr(db_backup, "_backup_pg_dump", fail_pg_dump)
+        store = PgMemoryStore(PG, dim=8)
+        await store.init()
+        try:
+            async with store.pool.acquire() as c:
+                await c.execute("TRUNCATE messages, sessions, facts CASCADE")
+            sid = await store.resolve_session("u-fallback", None)
+            await store.append_message(sid, "user", "fallback 消息")
+            await store.save_fact("u-fallback", "fallback 事实", [0.5] * 8)
+
+            result = await backup_database(PG, tmp_path, strategy="auto")
+            assert result["strategy"] == "asyncpg jsonl"
+
+            async with store.pool.acquire() as c:
+                await c.execute("TRUNCATE messages, sessions, facts CASCADE")
+            out = await restore_database(PG, result["path"], mode="strict")
+            assert out["mode"] == "strict"
+            assert out["status"] == "complete"
+            async with store.pool.acquire() as c:
+                assert await c.fetchval("SELECT count(*) FROM messages") == 1
+                assert await c.fetchval("SELECT count(*) FROM facts") == 1
+        finally:
+            await store.aclose()
+
+    @pytest.mark.asyncio
     async def test_restore_skips_rows_with_injected_identifiers(self, tmp_path):
         """M3：被篡改的备份把表名/列名拼进 SQL 的注入企图必须被拦下——
         恶意行跳过并计失败，库结构原封不动。"""
@@ -721,9 +754,10 @@ class TestBackupRestore:
             await store.aclose()
 
     @pytest.mark.asyncio
-    async def test_restore_fails_loud_on_bad_row_and_keeps_good_rows(self, tmp_path):
-        """M4：单行坏数据（不存在的列）→ SAVEPOINT 隔离：好行照常恢复，
-        恢复结束时整体报错，绝不静默打印 ✅。"""
+    async def test_restore_merge_fails_loud_on_bad_row_and_keeps_good_rows(
+        self, tmp_path
+    ):
+        """显式 merge：SAVEPOINT 隔离坏行、保留好行，并明确报告部分恢复。"""
         from agentcore.backup import restore_database
         from agentcore.memory.store import PgMemoryStore
 
@@ -769,14 +803,167 @@ class TestBackupRestore:
                     + "\n"
                 )
 
-            with pytest.raises(RuntimeError, match=r"1 行未能恢复.*messages"):
-                await restore_database(PG, dump)
+            with pytest.raises(RuntimeError, match=r"merge.*部分恢复.*messages"):
+                await restore_database(PG, dump, mode="merge")
 
             # SAVEPOINT 隔离：坏行没有连坐好行
             async with store.pool.acquire() as c:
                 assert await c.fetchval("SELECT count(*) FROM messages") == 1
                 assert await c.fetchval("SELECT content FROM messages") == "好行"
         finally:
+            await store.aclose()
+
+    @pytest.mark.asyncio
+    async def test_restore_strict_rolls_back_rows_ledger_and_sequence(self, tmp_path):
+        """strict：有效行后的坏行必须让数据、迁移账本和序列全部回到恢复前。"""
+        from agentcore.backup import restore_database
+        from agentcore.memory.store import PgMemoryStore
+
+        store = PgMemoryStore(PG, dim=8)
+        await store.init()
+        sentinel = "test-206-207-strict"
+        try:
+            async with store.pool.acquire() as c:
+                await c.execute("TRUNCATE messages, sessions, facts CASCADE")
+                await c.execute(
+                    "DELETE FROM schema_migrations WHERE version=$1", sentinel
+                )
+            sid = await store.resolve_session("u-strict", None)
+            original_id = await store.append_message(sid, "user", "恢复前原消息")
+            async with store.pool.acquire() as c:
+                await c.execute(
+                    "INSERT INTO schema_migrations(version,name,checksum) VALUES($1,$2,$3)",
+                    sentinel,
+                    "strict-test",
+                    "test",
+                )
+                seq_before = await c.fetchval("SELECT last_value FROM messages_id_seq")
+
+            dump = tmp_path / "agent-demo-strict.jsonl.gz"
+            with gzip.open(dump, "wt", encoding="utf-8") as fh:
+                fh.write(json.dumps({"__meta__": {}}) + "\n")
+                fh.write(
+                    json.dumps(
+                        {
+                            "table": "messages",
+                            "row": {
+                                "id": 501,
+                                "session_id": None,
+                                "role": "user",
+                                "content": "好行",
+                            },
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+                fh.write(
+                    json.dumps(
+                        {
+                            "table": "messages",
+                            "row": {
+                                "id": 502,
+                                "session_id": None,
+                                "role": "user",
+                                "content": "坏行",
+                                "no_such_column": 1,
+                            },
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+
+            with pytest.raises(RuntimeError, match="恢复失败") as ei:
+                await restore_database(PG, dump)
+            assert "strict" in str(ei.value)
+
+            async with store.pool.acquire() as c:
+                assert await c.fetchval("SELECT count(*) FROM messages") == 1
+                assert await c.fetchval("SELECT id FROM messages") == original_id
+                assert (
+                    await c.fetchval("SELECT content FROM messages") == "恢复前原消息"
+                )
+                assert (
+                    await c.fetchval(
+                        "SELECT count(*) FROM schema_migrations WHERE version=$1",
+                        sentinel,
+                    )
+                    == 1
+                )
+                assert (
+                    await c.fetchval("SELECT last_value FROM messages_id_seq")
+                    == seq_before
+                )
+        finally:
+            async with store.pool.acquire() as c:
+                await c.execute(
+                    "DELETE FROM schema_migrations WHERE version=$1", sentinel
+                )
+            await store.aclose()
+
+    @pytest.mark.asyncio
+    async def test_restore_strict_compensates_partial_sequence_resets(
+        self, tmp_path, monkeypatch
+    ):
+        """setval 不受事务回滚保护：后一个序列重置失败时，前一个必须补偿还原。"""
+        import asyncpg
+
+        from agentcore.backup import db_backup, restore_database
+        from agentcore.memory.store import PgMemoryStore
+
+        store = PgMemoryStore(PG, dim=8)
+        await store.init()
+        conn = await asyncpg.connect(PG)
+        try:
+            await conn.execute("DROP TABLE IF EXISTS seq_atomic_b")
+            await conn.execute("DROP TABLE IF EXISTS seq_atomic_a")
+            await conn.execute(
+                "CREATE TABLE seq_atomic_a (id serial primary key, v text)"
+            )
+            await conn.execute(
+                "CREATE TABLE seq_atomic_b (id serial primary key, v text)"
+            )
+            await conn.execute("INSERT INTO seq_atomic_b(id,v) VALUES (10,'original')")
+            await conn.execute("SELECT setval('seq_atomic_a_id_seq', 7, true)")
+            await conn.execute("SELECT setval('seq_atomic_b_id_seq', 1, true)")
+            await conn.execute("ALTER SEQUENCE seq_atomic_b_id_seq MAXVALUE 5")
+        finally:
+            await conn.close()
+
+        monkeypatch.setattr(db_backup, "_RESTORE_ORDER", ("seq_atomic_a",))
+        monkeypatch.setattr(db_backup, "_SEQ_TABLES", ("seq_atomic_a", "seq_atomic_b"))
+        dump = tmp_path / "agent-demo-seq-failure.jsonl.gz"
+        with gzip.open(dump, "wt", encoding="utf-8") as fh:
+            fh.write(json.dumps({"__meta__": {}}) + "\n")
+            fh.write(
+                json.dumps({"table": "seq_atomic_a", "row": {"id": 1, "v": "new"}})
+                + "\n"
+            )
+
+        try:
+            with pytest.raises(RuntimeError, match="恢复失败"):
+                await restore_database(PG, dump)
+            conn = await asyncpg.connect(PG)
+            try:
+                assert await conn.fetchval("SELECT count(*) FROM seq_atomic_a") == 0
+                assert (
+                    await conn.fetchval("SELECT last_value FROM seq_atomic_a_id_seq")
+                    == 7
+                )
+                assert (
+                    await conn.fetchval("SELECT last_value FROM seq_atomic_b_id_seq")
+                    == 1
+                )
+            finally:
+                await conn.close()
+        finally:
+            conn = await asyncpg.connect(PG)
+            try:
+                await conn.execute("DROP TABLE IF EXISTS seq_atomic_b")
+                await conn.execute("DROP TABLE IF EXISTS seq_atomic_a")
+            finally:
+                await conn.close()
             await store.aclose()
 
     @pytest.mark.asyncio
@@ -792,7 +979,10 @@ class TestBackupRestore:
             sid = await store.resolve_session("u-idem", None)
             await store.append_message(sid, "user", "只此一条")
             dump = await backup_database(PG, tmp_path, strategy="jsonl")
-            await restore_database(PG, dump["path"])  # 已存在 → 不重复插入
+            out = await restore_database(PG, dump["path"])  # 已存在 → 不重复插入
+            assert out["mode"] == "strict"
+            assert out["status"] == "complete"
+            assert out["skipped"]["messages"] == 1
             async with store.pool.acquire() as c:
                 assert await c.fetchval("SELECT count(*) FROM messages") == 1
                 assert (
@@ -856,10 +1046,138 @@ class TestBackupRestore:
                 await c.execute("TRUNCATE messages, sessions, facts CASCADE")
             out = await restore_database(PG, result["path"])
             assert out["restored"] is True
+            assert out["mode"] == "strict"
+            assert out["status"] == "complete"
             async with store.pool.acquire() as c:
                 assert await c.fetchval("SELECT count(*) FROM messages") == 1
         finally:
             await store.aclose()
+
+    @pytest.mark.asyncio
+    async def test_sql_restore_failure_rolls_back_data_ledger_and_sequence(
+        self, tmp_path, monkeypatch
+    ):
+        """SQL 中途失败：数据、账本和 setval 效果都必须保持恢复前。"""
+        import asyncpg
+
+        from agentcore.backup import restore_database
+
+        _isolated_pg_tool_specs(monkeypatch)
+        sentinel = "test-206-207-sql"
+        conn = await asyncpg.connect(PG)
+        try:
+            await conn.execute("DROP TABLE IF EXISTS restore_atomic_probe")
+            await conn.execute(
+                "CREATE TABLE restore_atomic_probe (id serial primary key, v text)"
+            )
+            await conn.execute(
+                "INSERT INTO restore_atomic_probe VALUES (10,'original')"
+            )
+            await conn.execute("SELECT setval('restore_atomic_probe_id_seq', 50, true)")
+            await conn.execute(
+                "DELETE FROM schema_migrations WHERE version=$1", sentinel
+            )
+            await conn.execute(
+                "INSERT INTO schema_migrations(version,name,checksum) VALUES($1,$2,$3)",
+                sentinel,
+                "sql-test",
+                "test",
+            )
+        finally:
+            await conn.close()
+
+        dump = tmp_path / "agent-demo-atomic.sql.gz"
+        with gzip.open(dump, "wt", encoding="utf-8") as fh:
+            fh.write("INSERT INTO restore_atomic_probe(id,v) VALUES (20,'partial');\n")
+            fh.write("SELECT setval('restore_atomic_probe_id_seq', 100, true);\n")
+            fh.write("INSERT INTO definitely_missing_table VALUES (1);\n")
+
+        try:
+            with pytest.raises(RuntimeError, match="恢复失败"):
+                await restore_database(PG, dump)
+            conn = await asyncpg.connect(PG)
+            try:
+                assert await conn.fetchval("SELECT id FROM restore_atomic_probe") == 10
+                assert (
+                    await conn.fetchval(
+                        "SELECT last_value FROM restore_atomic_probe_id_seq"
+                    )
+                    == 50
+                )
+                assert (
+                    await conn.fetchval(
+                        "SELECT count(*) FROM schema_migrations WHERE version=$1",
+                        sentinel,
+                    )
+                    == 1
+                )
+            finally:
+                await conn.close()
+        finally:
+            conn = await asyncpg.connect(PG)
+            try:
+                await conn.execute(
+                    "DELETE FROM schema_migrations WHERE version=$1", sentinel
+                )
+                await conn.execute("DROP TABLE IF EXISTS restore_atomic_probe")
+            finally:
+                await conn.close()
+
+    @pytest.mark.asyncio
+    async def test_sql_restore_success_handles_conflict(self, tmp_path, monkeypatch):
+        """SQL 成功路径允许显式 ON CONFLICT，序列按 dump 意图更新。"""
+        import asyncpg
+
+        from agentcore.backup import restore_database
+
+        _isolated_pg_tool_specs(monkeypatch)
+        conn = await asyncpg.connect(PG)
+        try:
+            await conn.execute("DROP TABLE IF EXISTS restore_conflict_probe")
+            await conn.execute(
+                "CREATE TABLE restore_conflict_probe (id serial primary key, v text)"
+            )
+            await conn.execute(
+                "INSERT INTO restore_conflict_probe VALUES (1,'original')"
+            )
+            await conn.execute(
+                "SELECT setval('restore_conflict_probe_id_seq', 10, true)"
+            )
+        finally:
+            await conn.close()
+
+        dump = tmp_path / "agent-demo-conflict.sql.gz"
+        with gzip.open(dump, "wt", encoding="utf-8") as fh:
+            fh.write(
+                "INSERT INTO restore_conflict_probe(id,v) VALUES (1,'conflict') "
+                "ON CONFLICT (id) DO NOTHING;\n"
+            )
+            fh.write("SELECT setval('restore_conflict_probe_id_seq', 20, true);\n")
+
+        try:
+            out = await restore_database(PG, dump)
+            assert out["mode"] == "strict"
+            assert out["status"] == "complete"
+            conn = await asyncpg.connect(PG)
+            try:
+                assert (
+                    await conn.fetchval("SELECT v FROM restore_conflict_probe")
+                    == "original"
+                )
+                assert (
+                    await conn.fetchval(
+                        "SELECT last_value FROM restore_conflict_probe_id_seq"
+                    )
+                    == 20
+                )
+            finally:
+                await conn.close()
+        finally:
+            conn = await asyncpg.connect(PG)
+            try:
+                await conn.execute("DROP TABLE IF EXISTS restore_conflict_probe")
+            finally:
+                await conn.close()
 
 
 class TestBackupHousekeeping:

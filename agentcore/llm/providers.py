@@ -93,12 +93,26 @@ class ProviderConfig:
     active: str
     providers: list[Provider] = field(default_factory=list)
     version: int = 1
+    # active-first 是展示/落盘顺序；default_active 单独保留 reset 的默认目标，
+    # 避免切换主备后把当前 active 误当成“第一个 enabled”。旧文件无此字段时，
+    # load() 会从归一化之前的原始顺序推导，保持既有 /model reset 语义。
+    default_active: str | None = None
 
     def by_id(self, pid: str) -> Provider | None:
         return next((p for p in self.providers if p.id == pid), None)
 
     def enabled(self) -> list[Provider]:
         return [p for p in self.providers if p.enabled]
+
+    def default_provider_id(self) -> str:
+        """返回有效默认 provider；缺失/停用时回落到首个 enabled。"""
+        default = self.by_id(self.default_active or "")
+        if default is not None and default.enabled:
+            return default.id
+        return next(
+            (p.id for p in self.providers if p.enabled),
+            self.providers[0].id if self.providers else "",
+        )
 
 
 def providers_path() -> Path:
@@ -123,6 +137,18 @@ def _unique_id(base: str, used: set[str]) -> str:
         cand = base[: 32 - len(suffix)] + suffix
         n += 1
     return cand
+
+
+def active_first(providers: list[Provider], active: str) -> list[Provider]:
+    """返回 active 在首位、其余保持原序的新列表（找不到 active 时原样返回）。
+
+    LLM provider 列表按数组顺序展示与故障转移；active 必须固定在首位，
+    其余 standby 的相对顺序保持不变。
+    """
+    idx = next((i for i, p in enumerate(providers) if p.id == active), -1)
+    if idx <= 0:
+        return list(providers)
+    return [providers[idx], *providers[:idx], *providers[idx + 1 :]]
 
 
 def validate_provider(raw: dict) -> Provider:
@@ -266,6 +292,7 @@ def migrate_from_env(cfg) -> ProviderConfig:
     return ProviderConfig(
         active=providers[0].id if providers else "",
         providers=providers,
+        default_active=providers[0].id if providers else None,
     )
 
 
@@ -300,7 +327,15 @@ def load(path: Path | None = None) -> ProviderConfig:
     by_id = {p.id: p for p in providers}
     if active not in by_id:
         active = next((p.id for p in providers if p.enabled), providers[0].id)
-    return ProviderConfig(active=active, providers=providers)
+    default_active = str(data.get("default_active") or "").strip()
+    if default_active not in by_id or not by_id[default_active].enabled:
+        # 兼容旧文件：必须在 active_first 之前推导，才能保留原始默认顺序。
+        default_active = next((p.id for p in providers if p.enabled), providers[0].id)
+    return ProviderConfig(
+        active=active,
+        providers=active_first(providers, active),
+        default_active=default_active,
+    )
 
 
 def save(cfg: ProviderConfig, path: Path | None = None) -> None:
@@ -311,10 +346,13 @@ def save(cfg: ProviderConfig, path: Path | None = None) -> None:
         raise ProviderConfigError("active 不在 provider 列表里")
     if len(ids) != len(cfg.providers):
         raise ProviderConfigError("provider id 重复")
+    default_active = cfg.default_provider_id()
+    ordered = active_first(cfg.providers, cfg.active)
     payload = {
         "version": 1,
         "active": cfg.active,
-        "providers": [asdict(x) for x in cfg.providers],
+        "default_active": default_active,
+        "providers": [asdict(x) for x in ordered],
     }
     text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     if p.is_symlink():
@@ -363,9 +401,15 @@ def save(cfg: ProviderConfig, path: Path | None = None) -> None:
     except Exception:
         _rollback()
         raise ProviderConfigError("providers_verify_failed_rolled_back") from None
-    if check.active != cfg.active or len(check.providers) != len(cfg.providers):
+    if (
+        check.active != cfg.active
+        or check.default_active != default_active
+        or len(check.providers) != len(cfg.providers)
+    ):
         _rollback()
         raise ProviderConfigError("providers_verify_failed_rolled_back")
+    cfg.default_active = default_active
+    cfg.providers = ordered
     logger.info(
         "llm providers saved: %d providers, active=%s", len(cfg.providers), cfg.active
     )

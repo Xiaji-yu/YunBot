@@ -30,26 +30,27 @@ python bot.py
 
 - Python 3.11+（`pyproject.toml` 的 `requires-python`；CI 用 3.12）
 - 使用 `ruff` 做格式化/lint：`ruff check .` / `ruff format .`（CI 两者都检查，`ruff` 版本以 `pyproject.toml` 的 pin 为准——本地版本漂移会导致判定不一致）
-- 功能测试：`pytest`；PG 用例用 `pytest.mark.pg` 标记，CI 由独立串行 job 运行
-  - 本地快速回归（不含 PG、不含 perf）：`pytest -q -m "not pg and not perf"`；多核可加 `-n 4 --dist loadfile`
-  - 耗时敏感基线：`pytest -q -m perf -s`（CI 快速 job 排除，覆盖率 job 串行执行）
+- 功能测试：`pytest`；默认只收集 `tests/`，PG 用例用 `pytest.mark.pg` 标记，CI 由独立串行 job 运行
+  - pytest 在收集前清理继承的应用环境变量，默认不读取开发/部署 `.env`，并把运行状态指向每进程（含 xdist worker）独立的临时目录；外部服务默认使用空凭据或本地不可达端点
+  - 只有显式设置 `YUNBOT_TEST_EXTERNAL_SERVICES=1` 才保留继承的外部服务配置；`DATABASE_URL` 仍会被剥离，`TEST_DATABASE_URL` 仍须通过独立测试库守卫
+  - 本地快速回归（不含 PG）：`pytest -q -m "not pg"`；多核可加 `-n 4 --dist loadfile`
   - PG 回归：显式设置独立测试库的 `TEST_DATABASE_URL` 后 `pytest -q -m pg`（绝不能用生产库）
-- 性能/泄漏基线：`RUN_PERF=1 pytest tests/test_perf.py -s`（默认跳过；阈值宽松，只抓 O(n²) 与无界增长）
-  - 带耗时断言的用例同时标 `perf`，便于并行/独立机器上单独复跑；阈值不放宽
+- 性能/泄漏基线：`RUN_PERF=1 pytest perf/test_perf.py -s`（独立目录，默认不收集；阈值宽松，只抓 O(n²) 与无界增长）
+  - 带耗时断言的用例同时标 `perf`，便于独立机器上单独复跑；阈值不放宽
 - 覆盖率：`pytest --cov=agentcore --cov-report=term-missing`（CI 同款，并以
   `--cov-fail-under=80` 门禁；阈值只在 CI 生效，本地跑单个测试文件不会被覆盖率卡住）
 - **存储层改动必须跑 PG 用例**：CI 已加 `pgvector/pgvector:pg16` service 并导出 `TEST_DATABASE_URL`，
   所以 PG 侧不再是"永久跳过"。本地请用独立库手动跑（绝不能用生产库，`conftest.py` 有硬断言）：
   ```bash
-  TEST_DATABASE_URL="postgresql://qqagent:qqagent@127.0.0.1:5432/qqagent_test" pytest \
+  TEST_DATABASE_URL="postgresql://qqagent:qqagent@127.0.0.1:55432/yunbot_test" pytest \
     tests/test_pg_store.py tests/test_store_contract.py -q
   ```
   `tests/test_store_contract.py` 把内存与 PG 两套实现用**同一批断言**参数化锁死；改任一侧都要跑它
 - 性能门禁：`python scripts/perf_baseline.py`（与 `perf/baseline.json` 比对，劣化退出码 1；因机器抖动存在假阳，**建议只在夜间/专用机器上作为参考门禁**）
-- 评审产物自检（归档 `review/` 报告前必跑，pre-commit/CI 同款）：`.venv/bin/python scripts/check_review_docs.py`；测试数变化后跑一次 `--write-stats` 重新生成 BACKLOG 头部计数块（该块机器生成，勿手改）
-- 性能/泄漏基线：`RUN_PERF=1 pytest tests/test_perf.py -s`（默认跳过；阈值宽松，只抓 O(n²) 与无界增长）
+  - 三轮趋势记录：`python scripts/perf_baseline.py --repeat 3 --record`，追加到本地 `perf/history.jsonl`，不覆盖基线
   - 新增热路径函数 → 补一条延迟用例；新增缓存/缓冲 → 补一条有界性用例
-- 性能基准存档/劣化对比：`python scripts/perf_baseline.py`（劣化退出码 1）；有意优化或换机器后 `--update` 重建基线
+  - 有意优化或换机器后用 `--update` 重建基线；GitHub Actions 每周定时或手动运行趋势 workflow 并上传历史 artifact
+- 评审产物自检（归档 `review/` 报告前必跑，pre-commit/CI 同款）：`.venv/bin/python scripts/check_review_docs.py`；测试数变化后跑一次 `--write-stats` 重新生成 BACKLOG 头部计数块（该块机器生成，勿手改）
 - 类型检查：`pyright agentcore`（CI 同款门禁；只覆盖 `agentcore`，配置见 `pyrightconfig.json`。
   `pyright` 版本以 `pyproject.toml` 的 pin 为准，理由同 ruff）
 - 提交信息遵循 [Conventional Commits](https://www.conventionalcommits.org/)：

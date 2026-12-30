@@ -249,7 +249,7 @@ async def switch_active_model(spec: str, *, by_uid: str) -> SwitchResult:
 
 
 async def reset_active_model(*, by_uid: str) -> SwitchResult:
-    """``/model reset``：provider 模式回第一个 enabled；legacy 回 .env 装配值。"""
+    """``/model reset``：provider 模式回默认 provider；legacy 回 .env 装配值。"""
     from agentcore.llm.client import entry_display
 
     client = _client()
@@ -260,9 +260,7 @@ async def reset_active_model(*, by_uid: str) -> SwitchResult:
         old_provider = client.provider_config().by_id(status.get("active_id") or "")
         old = old_provider.model if old_provider is not None else ""
         cfg = client.provider_config()
-        target_id = next(
-            (p.id for p in cfg.providers if p.enabled), cfg.providers[0].id
-        )
+        target_id = cfg.default_provider_id()
         target_provider = cfg.by_id(target_id)
         if target_provider is not None:
             detail = await provider_probe_detail(target_provider)
@@ -270,47 +268,44 @@ async def reset_active_model(*, by_uid: str) -> SwitchResult:
                 return SwitchResult(False, f"默认 provider 探测失败，未改动：{detail}")
         # L14: 探测是 await；期间文件可能被并发修改。必须基于当前磁盘配置
         # 重新构造待保存配置，不能拿探测前的旧 provider 列表覆盖新写入。
-        try:
-            latest = store.load()
-        except Exception:
-            latest = client.provider_config()
-        if latest is None or not latest.providers:
-            return SwitchResult(False, "provider 配置为空，未改动")
-        latest_target_id = next(
-            (p.id for p in latest.providers if p.enabled), latest.providers[0].id
-        )
-        latest_target = latest.by_id(latest_target_id)
-        if (
-            latest_target is not None
-            and target_provider is not None
-            and latest_target != target_provider
-        ):
-            detail = await provider_probe_detail(latest_target)
-            if detail:
-                return SwitchResult(False, f"默认 provider 探测失败，未改动：{detail}")
+        # 默认目标也可能在探测期间变化；只有目标稳定且已探测后才能落盘。
+        for _ in range(3):
             try:
                 latest = store.load()
             except Exception:
                 latest = client.provider_config()
             if latest is None or not latest.providers:
                 return SwitchResult(False, "provider 配置为空，未改动")
-            latest_target_id = next(
-                (p.id for p in latest.providers if p.enabled),
-                latest.providers[0].id,
-            )
-        target_id = latest_target_id
+            latest_target_id = latest.default_provider_id()
+            latest_target = latest.by_id(latest_target_id)
+            if latest_target_id == target_id and latest_target == target_provider:
+                break
+            target_id = latest_target_id
+            target_provider = latest_target
+            if target_provider is None:
+                return SwitchResult(False, "默认 provider 不存在，未改动")
+            detail = await provider_probe_detail(target_provider)
+            if detail:
+                return SwitchResult(False, f"默认 provider 探测失败，未改动：{detail}")
+        else:
+            return SwitchResult(False, "默认 provider 在探测期间持续变化，未改动")
         # 先在副本上改 active 并落盘；保存失败时运行态完全不动。
         pending = store.ProviderConfig(
             active=target_id,
             providers=list(latest.providers),
             version=latest.version,
+            default_active=latest.default_active,
         )
         try:
             store.save(pending)
         except Exception as e:
             return SwitchResult(False, f"写入 provider 配置失败：{e}（未改动）")
         client.reload_providers()
-        pid = client.reset_active_provider()
+        pid = client.provider_status().get("active_id")
+        if pid != target_id:
+            return SwitchResult(
+                False, "provider 配置在 reset 写入后被并发修改，未确认切换"
+            )
         from agentcore.diagnostics import record as _record
 
         _record("model_switch", old=old, new=pid, by=by_uid, probe="ok", reset="true")

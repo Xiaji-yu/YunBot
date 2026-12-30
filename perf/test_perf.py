@@ -1,8 +1,8 @@
 """性能 / 资源基线测试（延迟 + 有界性 + 内存泄漏）。
 
-运行方式（默认跳过，避免拖慢日常套件、避免机器抖动造成误报）::
+运行方式（默认不收集；显式运行时需设 RUN_PERF=1，避免机器抖动造成误报）::
 
-    RUN_PERF=1 .venv/bin/python -m pytest tests/test_perf.py -s
+    RUN_PERF=1 .venv/bin/python -m pytest perf/test_perf.py -s
 
 阈值刻意宽松（数倍于实测），用途只有一个：**抓 O(n²) 回归与无界增长**。
 量化基准与劣化对比见 ``scripts/perf_baseline.py``（解析本文件输出的 ``[metric]`` 行）。

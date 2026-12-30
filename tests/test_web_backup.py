@@ -804,6 +804,8 @@ class TestBackupHardening:
     def test_verify_timeout_returns_504(self, monkeypatch, tmp_path):
         import threading
 
+        from plugins.qq_agent_adapter import web_routes_core as core
+
         api = TestBackupAPI()
         c, d = api._mount_write(monkeypatch, tmp_path)
         import agentcore.backup as backup_mod
@@ -825,14 +827,24 @@ class TestBackupHardening:
 
         monkeypatch.setattr(backup_mod, "verify_backup", slow)
         monkeypatch.setenv("AGENT_WEB_VERIFY_TIMEOUT", "0.05")
-        try:
-            r = api._post(c, api.VERIFY, {"name": "agent-demo-2026-10-22.sql.gz"})
-            assert r.status_code == 504
-            assert r.json()["detail"] == "verify_timeout"
-            assert started.wait(timeout=2)
-        finally:
-            release.set()
-            finished.wait(timeout=2)
+        # 保持 TestClient portal 存活：请求线程超时返回 504 后不关闭事件循环，
+        # 后台校验线程由 release 事件受控结束，再验证锁清理。
+        with c:
+            try:
+                r = api._post(c, api.VERIFY, {"name": "agent-demo-2026-10-22.sql.gz"})
+                assert r.status_code == 504
+                assert r.json()["detail"] == "verify_timeout"
+                assert started.wait(timeout=2)
+                assert not finished.is_set()
+                assert web._verify_lock.locked()
+                with pytest.raises(RuntimeError), core._backup_lock(d):
+                    pytest.fail("file lock released before verify worker exited")
+            finally:
+                release.set()
+                assert finished.wait(timeout=2)
+        assert not web._verify_lock.locked()
+        with core._backup_lock(d):
+            pass
 
     def test_identity_changes_on_inplace_same_size_mtime_restore(
         self, monkeypatch, tmp_path

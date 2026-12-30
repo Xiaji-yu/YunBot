@@ -10,7 +10,8 @@
 > 路径按绿联 DX4600 实机写法（`/volume2/docker/yunbot`）；群晖/飞牛改根路径即可。
 > 端口 55432 是因为该机 `127.0.0.1:5432` 已被 appstore 的 PG 实例占用。
 >
-> 部署路线有两条：绿联 WebUI 用第 1 节的纯 `environment` 配置（无隐藏 `.env`）；
+> 部署路线有两条：绿联 WebUI 用第 1 节的纯 `environment` 配置（无隐藏 `.env`），需要 Web
+> 设置可写时可在第 1 节基础上改用非隐藏 `yunbot.env` + `AGENT_ENV_FILE`；
 > SSH / 通用 Docker 仍可用第 4 节的标准 `docker-compose.yml` + `.env` 路径。
 
 ## 0. 部署前检查（NAS 上逐条确认）
@@ -97,7 +98,9 @@ services:
       ONEBOT_V11_ACCESS_TOKEN: REPLACE_WITH_RANDOM_TOKEN
       AGENT_WEB_TOKEN: REPLACE_WITH_LONG_RANDOM_WEB_TOKEN
       AGENT_WEB_WRITE: "1"
-      AGENT_WEB_ALLOW_CIDRS: "替换为允许管理Web的局域网CIDR"
+      # Docker bridge 端口发布后容器看到的源 IP 是网关（如 172.18.0.1）：
+      # 直连映射需把 Docker 网关网段一并列入，或经可信反代见「Docker 网关来源 IP 与 Web 403」
+      AGENT_WEB_ALLOW_CIDRS: "替换为允许管理Web的局域网CIDR（含 Docker 网关网段）"
       AGENT_LLM_PROVIDERS_FILE: /app/data/state/llm-providers.json
       AGENT_SEARCH_PROVIDERS_FILE: /app/data/state/search-providers.json
       AGENT_MCP_CONFIG_FILE: /app/data/state/mcp-servers.json
@@ -143,6 +146,42 @@ provider、MCP、2FA、nudge 配置/热点和重启通知标记从容器可写�
 如果 `data/state/llm-providers.json` 已存在且需要重新从环境变量迁移，可在容器内运行
 `python scripts/llm_config.py reset`（会先备份再重置）；也可先将该文件备份到安全位置并删除，
 然后重建 bot 容器。不要只重启容器来应用环境变量变更。
+
+### 非隐藏 `yunbot.env` + `AGENT_ENV_FILE`（需要 Web 设置可写时）
+
+纯 `environment` 没有 env 文件，Web 设置页的 env 键只读。若希望 Web 能写配置，但 NAS
+文件管理器会隐藏点文件或把 `.env` 误建为目录，可改用普通文件名 `yunbot.env`，并在
+Compose 里显式指定 `AGENT_ENV_FILE`（启动加载、Web 受控写入和 `/model` 落盘都读它）：
+
+```sh
+cd /volume2/docker/yunbot
+cp .env.minimal.example yunbot.env    # 或从 .env.example 摘取需要的键
+chmod 600 yunbot.env
+ls -ld yunbot.env                     # 必须是普通文件（-rw-------），不能是目录
+```
+
+在上面「纯 environment」示例的 `bot` 服务里，把可写配置从 `environment:` 移到
+`yunbot.env`，`environment:` 只保留结构性变量，并新增单文件挂载：
+
+```yaml
+    environment:
+      HOST: 0.0.0.0
+      DATABASE_URL: postgresql://qqagent:替换为数据库密码@db:5432/qqagent
+      TZ: Asia/Shanghai
+      AGENT_ENV_FILE: /app/yunbot.env
+    volumes:
+      - ./yunbot.env:/app/yunbot.env
+      # ./config.yaml 与 data/ 子目录挂载保持上面的示例不变
+```
+
+- `AGENT_ENV_FILE` 默认是 CWD 下 `.env`；设为 `/app/yunbot.env` 后，启动时加载该文件，
+  Web 受控写入与 `/model` 也落盘到同一份挂载文件。该方案不需要 `env_file:`（绿联解析器
+  也不支持）。
+- `yunbot.env` 必须在首次启动前创建为普通文件（与 `config.yaml` 相同的单文件挂载坑）；
+  文件含凭据，权限保持 `600`，不要提交进 Git。
+- `environment:` 中的同名键**优先于** `yunbot.env`/`.env`（`load_dotenv(override=False)`），
+  会静默覆盖 Web 保存值。迁移时除 `DATABASE_URL`、`TZ`、`AGENT_ENV_FILE` 等结构性变量外，
+  不要把 `LLM_*`、`AGENT_WEB_TOKEN`、`SUPERUSERS` 等配置键留在 `environment:`。
 
 ### config.yaml 被 Docker 建成目录（bot 启动失败）
 
@@ -323,7 +362,49 @@ NAPCAT_HTTP_URL=http://192.168.1.200:3000   # 协议端 HTTP 地址（用 NapCat
 `DATABASE_URL` **不用填**——compose 的 `environment:` 已用服务名 `db` 拼好注入容器
 （`environment` 优先于 `env_file`，这一行足以改掉 `.env` 里指向 127.0.0.1 的旧值）。
 
-改完 `sudo docker compose restart bot`：`.env` 只在启动时读一次，`/reboot` 不重读文件。
+**标准 `.env` 是单文件挂载**：`docker-compose.yml` 同时用 `env_file: .env`（把键注入进程
+环境）和 `./.env:/app/.env`（挂载文件本体，供 Web 受控写入与 `/model` 落盘），并设置
+`AGENT_ENV_FILE: /app/.env`。`env_file` 只注入环境变量、不挂文件，少了挂载文件 Web 写面会
+报 `env_file_missing`。`environment:` 只应保留结构性变量（`DATABASE_URL`、`TZ`、
+`AGENT_ENV_FILE`）；同一键若也出现在 `environment:`，它会覆盖 `.env` 和 Web 写入值
+（`load_dotenv(override=False)`）。
+
+**改完 `.env` 的生效时机**：`env_file` 在创建容器时把键注入进程环境，`/reboot` 走进程内
+自替换，不会重新读取并更新这些已注入的键；`docker compose restart bot` 也沿用旧容器环境。
+请重建容器：
+
+```sh
+sudo docker compose up -d --force-recreate bot
+```
+
+Web 设置页里标记为待重启的 boot 键（非热生效项）同样要在保存后重建容器才生效。若改用
+`yunbot.env` + `AGENT_ENV_FILE` 且不使用 `env_file:`（见第 1 节），`/reboot` 会从文件
+重新加载，但 Compose `environment:` 中的同名键仍会挡住文件值。
+
+### Docker 网关来源 IP 与 Web 403
+
+Docker bridge（默认 `bridge` 或 Compose 自建网络）通过 `ports:` 发布端口时做 NAT/DNAT。
+bot 容器里 `request.client.host` 看到的是 Docker 网桥的**网关 IP**（常见 `172.17.0.1`，
+Compose 网络如 `172.18.0.1`），不是局域网访问者的 `192.168.x.x`。因此只写
+`AGENT_WEB_ALLOW_CIDRS=192.168.110.0/24` 会拒绝所有从宿主机映射端口进入的请求：即使
+token 正确，登录口/页面仍返回 403。具体网关地址可用
+`docker network inspect <网络名> --format '{{json .IPAM.Config}}'` 查看。
+
+两种处理方式（第 1 节纯 `environment` 与第 4 节标准部署都适用）：
+
+1. **直连宿主机映射端口**：把 Docker 网关网段加入白名单，如
+   `AGENT_WEB_ALLOW_CIDRS=192.168.110.0/24,172.16.0.0/12`（按实际 Docker 网络替换/收窄，
+   默认 bridge 是 `172.17.0.0/16`）。此时来源 IP 判为网关，访问边界依赖端口绑定与防火墙
+   （不要把 8080 暴露到不可信网络）。Web 写面保存 `AGENT_WEB_ALLOW_CIDRS` 时按当前请求 IP
+   校验，直连 bridge 下当前 IP 也是网关地址。
+2. **前面加可信反向代理**：由宿主机 nginx/caddy 或独立容器设置/覆盖
+   `X-Forwarded-For`（或 `X-Real-IP`，不要透传客户端自带值），在 bot 配置
+   `AGENT_WEB_TRUSTED_PROXIES` 为 bot 看到的反代 peer 地址/网段（宿主机反代经 bridge 接入
+   时通常是网关 `172.18.0.1/32`；独立反代容器用其容器 IP/子网），再把
+   `AGENT_WEB_ALLOW_CIDRS` 配成真实客户端局域网网段（如 `192.168.110.0/24`）。
+   `AGENT_WEB_TRUSTED_PROXIES` 只放反代地址，loopback 默认可信，不要把客户端网段填进去；
+   否则任意客户端都能伪造 `X-Forwarded-For`。注意：只把网关填进
+   `TRUSTED_PROXIES` 而前面没有反代转发头时，来源 IP 仍是网关，不会自动恢复成局域网客户端 IP。
 
 > 从 picoclaw/openclaw 迁移时，把旧的 `QQ_ACCESS_TOKEN` / `*_GATEWAY_TOKEN` 一起换成随机值
 > ——它们门控的是局域网内可触发的 bot 控制面，旧值已明文留在旧 compose 里，视为已泄露。

@@ -6,6 +6,7 @@ protocol、无 temperature/max_tokens）。
 
 import logging
 import stat
+from pathlib import Path
 
 import pytest
 
@@ -231,6 +232,34 @@ class TestEnsureMigrated:
         monkeypatch.setenv("SEARCH_API_KEY", "sk-y")
         cfg = sp.ensure_migrated()
         assert cfg.providers[0].api_key == "sk-x"  # 保留首次迁移的值
+
+
+class TestFormatsRegistry:
+    def test_formats_carry_labels_and_default_endpoints(self):
+        assert sp.FORMATS["stepfun"].label == "阶跃 StepFun"
+        assert (
+            sp.FORMATS["stepfun"].default_endpoint
+            == "https://api.stepfun.com/v1/search"
+        )
+        assert {fmt: spec.default_endpoint for fmt, spec in sp.FORMATS.items()} == {
+            "bocha": "https://api.bocha.ai/v1/web-search",
+            "tavily": "https://api.tavily.com/search",
+            "stepfun": "https://api.stepfun.com/v1/search",
+            "baidu": "https://qianfan.baidubce.com/v2/ai_search/web_search",
+            "zhipu": "https://open.bigmodel.cn/api/paas/v4/web_search",
+            "serper": "https://google.serper.dev/search",
+            "exa": "https://api.exa.ai/search",
+            "firecrawl": "https://api.firecrawl.dev/v2/search",
+        }
+
+    def test_docs_document_stepfun_default_and_step_plan_endpoints(self):
+        root = Path(__file__).resolve().parents[1]
+        doc = (root / "docs" / "features-interaction.md").read_text(encoding="utf-8")
+        assert "https://api.stepfun.com/v1/search" in doc
+        assert "https://api.stepfun.com/step_plan/v1/search" in doc
+        assert "/step_plan/v1/search" in doc
+        env_example = (root / ".env.example").read_text(encoding="utf-8")
+        assert "https://api.stepfun.com/step_plan/v1/search" in env_example
 
 
 def test_empty_env_falls_back_to_default_path(monkeypatch):

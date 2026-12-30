@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastProvider } from "../../components/Toast";
+import { ApiError } from "../../lib/api/client";
 import { createSettingsFixture, settingFixture, settingsFixture } from "../../test/fixtures";
 import { SettingsPage } from "./SettingsPage";
 
@@ -211,6 +212,45 @@ describe("settings page", () => {
     expect(screen.getByText("clusters: unavailable")).toBeInTheDocument();
     expect(screen.getByLabelText("设置摘要")).toHaveTextContent("配置项0");
     expect(screen.getByText("没有匹配的配置")).toBeInTheDocument();
+  });
+
+  it("maps env_file_missing readonly banner to actionable instructions without raw code", () => {
+    mocks.settings.mockReturnValue({
+      data: createSettingsFixture({
+        env_write: { writable: false, reason: "env_file_missing", scope: "env", path: ".env" },
+      }),
+      isPending: false,
+      isError: false,
+      isFetching: false,
+      error: null,
+      refetch: vi.fn(),
+    });
+    renderPage();
+
+    const banner = screen.getByText("写入能力受限").closest('[role="status"]');
+    expect(banner).toHaveTextContent("挂载 .env");
+    expect(banner).toHaveTextContent("AGENT_ENV_FILE");
+    expect(banner).toHaveTextContent("config.yaml");
+    expect(banner).toHaveTextContent("Provider");
+    expect(banner).not.toHaveTextContent("env_file_missing");
+  });
+
+  it("maps settings read errors without exposing internal error codes", () => {
+    mocks.settings.mockReturnValue({
+      data: undefined,
+      isPending: false,
+      isError: true,
+      isFetching: false,
+      error: new ApiError(409, "env_file_missing"),
+      refetch: vi.fn(),
+    });
+    renderPage();
+
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("配置读取失败");
+    expect(alert).toHaveTextContent("挂载 .env");
+    expect(alert).toHaveTextContent("AGENT_ENV_FILE");
+    expect(alert).not.toHaveTextContent("env_file_missing");
   });
 
   it("disables the editor when the global write surface is closed", async () => {

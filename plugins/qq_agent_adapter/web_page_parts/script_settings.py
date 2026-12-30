@@ -39,7 +39,7 @@ function settingRow(it, cluster) {
     ? '<span class="row__v--muted" style="font-size:11px">已迁移 → Providers（此处等同改 .env）</span>'
     : "";
   const envRoHint = (!locked && itemReadonly && (!it.scope || it.scope === "env"))
-    ? '<span class="row__v--muted" style="font-size:11px">无 .env 只读（改 Compose environment）</span>'
+    ? '<span class="row__v--muted" style="font-size:11px">无 .env 只读（挂载 .env 或设 AGENT_ENV_FILE）</span>'
     : "";
   const btn = (locked || itemReadonly)
     ? '<span class="row__v--muted" style="font-size:11px">' + (locked ? "簇已关闭" : "只读") + '</span>'
@@ -67,10 +67,10 @@ function writeFailureText(data) {
   const d = data || {};
   const reason = d.reason || d.detail || "";
   if (reason === "env_file_missing") {
-    return "未找到 .env 文件，环境变量写面只读：请在 Compose environment 中修改后重建容器（config.yaml 与 Provider 写面仍可正常修改）。";
+    return "未找到 .env 文件，环境变量写面当前只读；请挂载 .env 文件，或设置 AGENT_ENV_FILE 指向 .env 文件后重启容器。config.yaml 与 Provider 写面不受影响。";
   }
   if (reason === "env_file_is_symlink") {
-    return ".env 是符号链接，已拒绝写入（fail-closed），请直接修改链接目标文件。";
+    return ".env 是符号链接，环境变量写面当前只读；请挂载普通 .env 文件，或设置 AGENT_ENV_FILE 指向普通文件后重启容器。config.yaml 与 Provider 写面不受影响。";
   }
   if (reason === "read_only") return "该设置项当前只读，不可通过 Web 修改。";
   return d.detail || JSON.stringify(d);
@@ -168,12 +168,23 @@ function bindRowActsMenus() {
     if (event.key === "Escape") closeRowActs();
   });
 }
+function providerList(l) {
+  const ps = (l && l.providers) || [];
+  const activeId = (l && l.active_id) || "";
+  const activeIndex = ps.findIndex(p => p.id === activeId);
+  return activeIndex > 0
+    ? [ps[activeIndex], ...ps.slice(0, activeIndex), ...ps.slice(activeIndex + 1)]
+    : ps.slice();
+}
 function providerPanel(d) {
   const l = d.llm || {};
-  const ps = l.providers || [];
+  const ps = providerList(l);
   const activeId = l.active_id || "";
+  const activeAtTop = ps.length > 0 && ps[0].id === activeId;
   const rows = ps.map((p, i) => {
     const cur = p.id === activeId;
+    const canUp = !cur && i > (activeAtTop ? 1 : 0);
+    const canDown = !cur && i < ps.length - 1;
     const pid = esc(p.id);
     const meta = esc(p.protocol) + " · " + esc(p.endpoint || "") + " · " + esc(p.model) +
       (p.key_set ? " · key 已设置" : " · 无 key") + (p.enabled ? "" : " · 已停用");
@@ -187,8 +198,8 @@ function providerPanel(d) {
             : chip("已停用", "chip--muted"))) +
         '<button type="button" class="btn" data-provider-action="test" data-pid="' + pid + '"><span>测试</span></button>' +
         '<button type="button" class="btn" data-provider-action="edit" data-pid="' + pid + '"><span>编辑</span></button>' +
-        (i > 0 ? '<button type="button" class="btn" data-provider-action="move" data-pid="' + pid + '" data-dir="-1"><span>↑</span></button>' : '') +
-        (i < ps.length - 1 ? '<button type="button" class="btn" data-provider-action="move" data-pid="' + pid + '" data-dir="1"><span>↓</span></button>' : '') +
+        (canUp ? '<button type="button" class="btn" data-provider-action="move" data-pid="' + pid + '" data-dir="-1"><span>↑</span></button>' : '') +
+        (canDown ? '<button type="button" class="btn" data-provider-action="move" data-pid="' + pid + '" data-dir="1"><span>↓</span></button>' : '') +
         '<button type="button" class="btn btn--danger" data-provider-action="delete" data-pid="' + pid + '"><span>删除</span></button>') +
       "</div>";
   }).join("");
@@ -279,10 +290,12 @@ async function providerAct(ev, action, id) {
   }
 }
 async function providerMove(id, dir) {
-  const ps = (lastSettings.llm || {}).providers || [];
+  const l = lastSettings.llm || {};
+  const ps = providerList(l);
   const ids = ps.map(p => p.id);
+  const activeIndex = ids.indexOf(l.active_id || "");
   const i = ids.indexOf(id), j = i + dir;
-  if (i < 0 || j < 0 || j >= ids.length) return;
+  if (i < 0 || j < 0 || j >= ids.length || i === activeIndex || j === activeIndex) return;
   const tmp = ids[i]; ids[i] = ids[j]; ids[j] = tmp;
   const data = await providerPost({ action: "reorder", ids: ids });
   if (data && data.ok) { await load(); toast("已更新 provider 顺序"); }
@@ -657,6 +670,14 @@ function searchProviderEdit(id) {
   const formats = (s.formats && s.formats.length)
     ? s.formats
     : [{ value: p.format, label: p.format }];
+  const defaultByFmt = {};
+  formats.forEach(f => {
+    if (f && f.value) defaultByFmt[f.value] = String(f.default_endpoint || "");
+  });
+  const fmtHint = f => {
+    const url = defaultByFmt[f] || "";
+    return "留空使用所选格式的默认端点" + (url ? "：" + esc(url) : "") + "。";
+  };
   const fmtOptions = formats.map(f =>
     '<option value="' + esc(f.value) + '"' + sel(p.format, f.value) + ">" +
     esc(f.label || f.value) + "</option>").join("");
@@ -664,7 +685,8 @@ function searchProviderEdit(id) {
     field("展示名", '<input id="spName" class="mfield__input" value="' + esc(p.name) + '">') +
     field("格式",
       '<select id="spFormat" class="mfield__sel">' + fmtOptions + "</select>") +
-    field("端点（可选）", '<input id="spEndpoint" class="mfield__input" value="' + esc(p.endpoint || "") + '" placeholder="留空用格式默认端点">') +
+    field("端点（可选）", '<input id="spEndpoint" class="mfield__input" value="' + esc(p.endpoint || "") + '" placeholder="留空用格式默认端点">' +
+      '<div class="mfield__hint" id="spFormatHint">' + fmtHint(p.format) + "</div>") +
     field("API key",
       '<input id="spKey" class="mfield__input" type="password" value="" placeholder="' +
         (p.key_set ? "已设置；留空 = 保持不变" : "只写不回显") + '">') +
@@ -690,6 +712,13 @@ function searchProviderEdit(id) {
       toast("已保存搜索源：" + name);
     }
   });
+  const fmtSel = document.getElementById("spFormat");
+  if (fmtSel && fmtSel.addEventListener) {
+    fmtSel.addEventListener("change", () => {
+      const hint = document.getElementById("spFormatHint");
+      if (hint) hint.innerHTML = fmtHint(fmtSel.value);
+    });
+  }
 }
 function clusterBody(c, fromSettings = false) {
   const gate = c.gate_key ? c.items.find(it => it.key === c.gate_key) : null;

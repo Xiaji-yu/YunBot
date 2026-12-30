@@ -67,6 +67,16 @@ def _load_search_config() -> SearchConfig:
     )
 
 
+def _default_endpoint(fmt: str) -> str:
+    """格式默认端点：统一读 search_providers.FORMATS，避免与注册表双份漂移。"""
+    from agentcore.skills.search_providers import FORMATS
+
+    spec = FORMATS.get(fmt)
+    return (
+        spec.default_endpoint if spec is not None else FORMATS["bocha"].default_endpoint
+    )
+
+
 def _clamp_n(max_results: int | None, default: int) -> int:
     """LLM 传入的条数夹紧 [1, 20]（与 _env_max_results 同口径）。
 
@@ -206,7 +216,7 @@ async def _search_bocha(
         "lang": lang,
     }
     resp = await client.post(
-        provider.base_url or "https://api.bocha.ai/v1/web-search",
+        provider.base_url or _default_endpoint("bocha"),
         headers={
             "Authorization": f"Bearer {provider.api_key}",
             "Content-Type": "application/json",
@@ -234,7 +244,7 @@ async def _search_tavily(
         "search_lang": lang,
     }
     resp = await client.post(
-        provider.base_url or "https://api.tavily.com/search",
+        provider.base_url or _default_endpoint("tavily"),
         headers={"Content-Type": "application/json"},
         json=payload,
     )
@@ -255,7 +265,7 @@ async def _search_stepfun(
         "n": max_results,
     }
     resp = await client.post(
-        provider.base_url or "https://api.stepfun.com/v1/search",
+        provider.base_url or _default_endpoint("stepfun"),
         headers={
             "Authorization": f"Bearer {provider.api_key}",
             "Content-Type": "application/json",
@@ -312,7 +322,7 @@ async def _search_baidu(
         "resource_type_filter": [{"type": "web", "top_k": max_results}],
     }
     resp = await client.post(
-        provider.base_url or "https://qianfan.baidubce.com/v2/ai_search/web_search",
+        provider.base_url or _default_endpoint("baidu"),
         headers={
             "Authorization": f"Bearer {provider.api_key}",
             "Content-Type": "application/json",
@@ -338,7 +348,7 @@ async def _search_zhipu(
         "count": max_results,
     }
     resp = await client.post(
-        provider.base_url or "https://open.bigmodel.cn/api/paas/v4/web_search",
+        provider.base_url or _default_endpoint("zhipu"),
         headers={
             "Authorization": f"Bearer {provider.api_key}",
             "Content-Type": "application/json",
@@ -362,7 +372,7 @@ async def _search_serper(
         "num": max_results,
     }
     resp = await client.post(
-        provider.base_url or "https://google.serper.dev/search",
+        provider.base_url or _default_endpoint("serper"),
         headers={
             "Authorization": f"Bearer {provider.api_key}",
             "Content-Type": "application/json",
@@ -386,7 +396,7 @@ async def _search_exa(
         "numResults": max_results,
     }
     resp = await client.post(
-        provider.base_url or "https://api.exa.ai/search",
+        provider.base_url or _default_endpoint("exa"),
         headers={
             "x-api-key": provider.api_key,
             "Content-Type": "application/json",
@@ -427,7 +437,7 @@ async def _search_firecrawl(
         "limit": max_results,
     }
     resp = await client.post(
-        provider.base_url or "https://api.firecrawl.dev/v2/search",
+        provider.base_url or _default_endpoint("firecrawl"),
         headers={
             "Authorization": f"Bearer {provider.api_key}",
             "Content-Type": "application/json",
@@ -597,7 +607,7 @@ async def _search_items_one(
     fmt = provider.format
     if fmt == "tavily":
         resp = await client.post(
-            provider.base_url or "https://api.tavily.com/search",
+            provider.base_url or _default_endpoint("tavily"),
             headers={"Content-Type": "application/json"},
             json={
                 "api_key": provider.api_key,
@@ -608,7 +618,7 @@ async def _search_items_one(
         )
     elif fmt == "stepfun":
         resp = await client.post(
-            provider.base_url or "https://api.stepfun.com/v1/search",
+            provider.base_url or _default_endpoint("stepfun"),
             headers={
                 "Authorization": f"Bearer {provider.api_key}",
                 "Content-Type": "application/json",
@@ -617,7 +627,7 @@ async def _search_items_one(
         )
     elif fmt == "baidu":
         resp = await client.post(
-            provider.base_url or "https://qianfan.baidubce.com/v2/ai_search/web_search",
+            provider.base_url or _default_endpoint("baidu"),
             headers={
                 "Authorization": f"Bearer {provider.api_key}",
                 "Content-Type": "application/json",
@@ -630,7 +640,7 @@ async def _search_items_one(
         )
     elif fmt == "zhipu":
         resp = await client.post(
-            provider.base_url or "https://open.bigmodel.cn/api/paas/v4/web_search",
+            provider.base_url or _default_endpoint("zhipu"),
             headers={
                 "Authorization": f"Bearer {provider.api_key}",
                 "Content-Type": "application/json",
@@ -644,7 +654,7 @@ async def _search_items_one(
         )
     elif fmt == "serper":
         resp = await client.post(
-            provider.base_url or "https://google.serper.dev/search",
+            provider.base_url or _default_endpoint("serper"),
             headers={
                 "Authorization": f"Bearer {provider.api_key}",
                 "Content-Type": "application/json",
@@ -653,7 +663,7 @@ async def _search_items_one(
         )
     elif fmt == "exa":
         resp = await client.post(
-            provider.base_url or "https://api.exa.ai/search",
+            provider.base_url or _default_endpoint("exa"),
             headers={
                 "x-api-key": provider.api_key,
                 "Content-Type": "application/json",
@@ -662,7 +672,7 @@ async def _search_items_one(
         )
     elif fmt == "firecrawl":
         resp = await client.post(
-            provider.base_url or "https://api.firecrawl.dev/v2/search",
+            provider.base_url or _default_endpoint("firecrawl"),
             headers={
                 "Authorization": f"Bearer {provider.api_key}",
                 "Content-Type": "application/json",
@@ -671,7 +681,7 @@ async def _search_items_one(
         )
     else:
         resp = await client.post(
-            provider.base_url or "https://api.bocha.ai/v1/web-search",
+            provider.base_url or _default_endpoint("bocha"),
             headers={
                 "Authorization": f"Bearer {provider.api_key}",
                 "Content-Type": "application/json",

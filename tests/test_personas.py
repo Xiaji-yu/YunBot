@@ -250,7 +250,7 @@ class TestScanWarningNoise:
 
 
 class TestPersonasDirEnvEdgeCases:
-    """补充：autouse fixture 会删除 PERSONAS_DIR，但本文件的用例显式覆盖两条分支，
+    """补充：autouse fixture 会删除 PERSONAS_DIR，本文件的用例显式覆盖两条分支，
     确保该配置读取路径不会「永不执行」而被静默回归。"""
 
     def test_blank_env_falls_back_to_arg(self, personas_dir, monkeypatch):

@@ -89,7 +89,10 @@ class TestEnvFileReadonlyBoundary:
         assert body["detail"] == "env_file_missing"
         assert body.get("reason") == "env_file_missing"
         assert body.get("read_only") is True
-        assert body.get("message"), "必须带面向管理员的中文只读原因"
+        message = body.get("message") or ""
+        assert "挂载 .env" in message and "AGENT_ENV_FILE" in message
+        assert "config.yaml" in message and "Provider" in message
+        assert "env_file_missing" not in message
         assert "need_confirm" not in body and "confirm_token" not in body
         assert not envf.exists(), "拒写后绝不能顺手创建空 .env"
 
@@ -541,6 +544,8 @@ function assert(cond, msg) {
   );
   assert(!liveReadonly.includes("data-setting-key="), "只读 env 项不能给可点编辑按钮");
   assert(liveReadonly.includes("只读"), "只读 env 项必须标只读原因");
+  assert(liveReadonly.includes("挂载 .env") && liveReadonly.includes("AGENT_ENV_FILE"),
+    "只读 env 行内提示需给出挂载 .env 或 AGENT_ENV_FILE 的修复指引");
 
   // 3) 同一无 .env 场景下 config.yaml 项仍可写
   const yamlWritable = settingRow(
@@ -563,7 +568,11 @@ function assert(cond, msg) {
   assert(confirms.length === 0, "env 只读不得弹确认框");
   assert(toasts.length === 1 && toasts[0].includes(".env") && toasts[0].includes("只读"),
     "toast 需说明无 .env 只读，实际: " + JSON.stringify(toasts));
-  assert(!toasts[0].includes("失败：env_file_missing"), "toast 不得只回裸错误码: " + toasts[0]);
+  assert(toasts[0].includes("挂载 .env") && toasts[0].includes("AGENT_ENV_FILE"),
+    "toast 需给出挂载 .env 或 AGENT_ENV_FILE 的修复指引: " + toasts[0]);
+  assert(toasts[0].includes("config.yaml") && toasts[0].includes("Provider"),
+    "toast 需说明 config.yaml 与 Provider 写面不受影响: " + toasts[0]);
+  assert(!toasts[0].includes("env_file_missing"), "toast 不得暴露裸错误码: " + toasts[0]);
 
   // 6) writeSetting 正常两段确认链路不回归
   toasts.length = 0;
@@ -582,7 +591,8 @@ function assert(cond, msg) {
   SETTINGS_INDEX.set("AGENT_VISION", { key: "AGENT_VISION", live: true, writable: false, scope: "env" });
   editKey("AGENT_VISION");
   assert(modals.length === 0, "只读 env 项不得打开编辑弹窗");
-  assert(toasts.some(t => t.includes(".env") && t.includes("只读")), "editKey 需给出只读原因");
+  assert(toasts.some(t => t.includes(".env") && t.includes("只读") && t.includes("AGENT_ENV_FILE")),
+    "editKey 需给出只读原因与操作指引");
 
   // 8) renderModelView：无 .env 时 provider CRUD 保持可用，Embedding（env 写面）标只读
   renderModelView({
@@ -593,6 +603,7 @@ function assert(cond, msg) {
   });
   assert(els.modelView.innerHTML.includes("provider-crud-ok"), "Provider CRUD 面板必须保留");
   assert(!els.modelView.innerHTML.includes('onclick="embeddingEdit()"'), "无 .env 时 Embedding 编辑入口不应直接可点");
+  assert(els.modelView.innerHTML.includes("AGENT_ENV_FILE"), "Embedding 只读提示需给出 AGENT_ENV_FILE 恢复指引");
   renderModelView({
     write_enabled: true,
     env_write: { writable: true, reason: null },
@@ -609,8 +620,12 @@ function assert(cond, msg) {
   });
   assert(els.settingsView.innerHTML.includes("环境变量") && els.settingsView.innerHTML.includes("只读"),
     "设置页 S3 需展示无 .env 环境变量只读横幅");
+  assert(els.settingsView.innerHTML.includes("挂载 .env") && els.settingsView.innerHTML.includes("AGENT_ENV_FILE"),
+    "横幅需给出挂载 .env 或 AGENT_ENV_FILE 的修复指引");
   assert(els.settingsView.innerHTML.includes("config.yaml") && els.settingsView.innerHTML.includes("Provider"),
     "横幅需说明 config.yaml 与 Provider 写面仍可用");
+  assert(!els.settingsView.innerHTML.includes("env_file_missing"),
+    "横幅不得暴露内部错误码");
 
   console.log("JS env readonly assertions OK");
 })().catch(e => { console.error(e); process.exit(1); });

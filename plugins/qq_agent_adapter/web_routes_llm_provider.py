@@ -334,6 +334,11 @@ def mount(app, _auth, ctx) -> None:
                 by_id = {p.id: p for p in cfg.providers}
                 cfg.providers = [by_id[i] for i in ids]
 
+            # 强制排序：active 永远在首位，其余保持现有相对顺序（set_active /
+            # delete / reorder / save 全部走同一归一化，避免列表顺序漂移）。
+            # save() 同时维护 default_active：切换主备不改默认目标，删除/停用
+            # 默认 provider 时才回落到首个 enabled。
+            cfg.providers = ps.active_first(cfg.providers, cfg.active)
             try:
                 ps.save(cfg)
             except ps.ProviderConfigError as e:

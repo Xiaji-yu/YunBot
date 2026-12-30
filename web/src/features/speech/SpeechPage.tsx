@@ -5,7 +5,7 @@ import { ConfigLinks } from "../../components/ConfigLinks";
 import { PageHeader } from "../../components/PageHeader";
 import { Spinner } from "../../components/Spinner";
 import { EmptyPanel, ErrorPanel, LoadingPanel } from "../../components/StateViews";
-import { apiErrorMessage } from "../../lib/api/settings";
+import { apiErrorMessage, envWriteReadonlyMessage } from "../../lib/api/settings";
 import type { Effective, SettingItem } from "../../lib/api/types";
 import { SettingEditor } from "../settings/SettingEditor";
 import { normalizeBool } from "../settings/boolean";
@@ -134,7 +134,7 @@ export function SpeechPage() {
       ) : null}
       {data.write_enabled && !data.env_write.writable ? (
         <Alert tone="warning" title="环境设置只读">
-          {data.env_write.reason || ".env 当前只读；请通过既有运维流程修改并重启。"}
+          {envWriteReadonlyMessage(data.env_write.reason)}
         </Alert>
       ) : null}
       {data.errors.length ? (

@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastProvider } from "../../components/Toast";
+import { ApiError } from "../../lib/api/client";
 import type { SettingsPayload } from "../../lib/api/types";
 import { SpeechPage } from "./SpeechPage";
 import { speechSettingsFixture } from "./fixtures";
@@ -159,13 +160,31 @@ describe("speech page", () => {
       data: undefined,
       isPending: false,
       isError: true,
-      error: new Error("offline"),
+      error: new ApiError(409, "env_file_missing"),
       refetch,
     }));
     renderPage();
-    expect(screen.getByRole("alert")).toHaveTextContent("语音配置读取失败");
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("语音配置读取失败");
+    expect(alert).toHaveTextContent("挂载 .env");
+    expect(alert).toHaveTextContent("AGENT_ENV_FILE");
+    expect(alert).not.toHaveTextContent("env_file_missing");
     expect(screen.getByRole("button", { name: "重新读取" })).toBeEnabled();
     expect(refetch).not.toHaveBeenCalled();
+  });
+
+  it("maps env_file_missing readonly banner to actionable instructions without raw code", () => {
+    mocks.settings.mockReturnValue(settingsResult(speechSettingsFixture({
+      env_write: { writable: false, reason: "env_file_missing", scope: "env", path: ".env" },
+    })));
+    renderPage();
+
+    const banner = screen.getByText("环境设置只读").closest('[role="status"]');
+    expect(banner).toHaveTextContent("挂载 .env");
+    expect(banner).toHaveTextContent("AGENT_ENV_FILE");
+    expect(banner).toHaveTextContent("config.yaml");
+    expect(banner).toHaveTextContent("Provider");
+    expect(banner).not.toHaveTextContent("env_file_missing");
   });
 
   it("renders a fallback when the clusters section is null", () => {

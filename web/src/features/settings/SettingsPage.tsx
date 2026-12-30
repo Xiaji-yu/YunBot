@@ -5,6 +5,7 @@ import { Alert } from "../../components/Alert";
 import { Button } from "../../components/Button";
 import { PageHeader } from "../../components/PageHeader";
 import { EmptyPanel, ErrorPanel, LoadingPanel } from "../../components/StateViews";
+import { apiErrorMessage, envWriteReadonlyMessage } from "../../lib/api/settings";
 import type { SettingItem } from "../../lib/api/types";
 import { matchesSearchTerms, useComposedInput } from "../../lib/useComposedInput";
 import { SettingEditor } from "./SettingEditor";
@@ -109,7 +110,7 @@ export function SettingsPage() {
 
   if (settings.isPending && !settings.data) return <LoadingPanel label="正在读取配置…" />;
   if (settings.isError && !settings.data) {
-    return <ErrorPanel title="配置读取失败" message={settings.error?.message ?? "请稍后重试"} onRetry={() => void settings.refetch()} />;
+    return <ErrorPanel title="配置读取失败" message={apiErrorMessage(settings.error)} onRetry={() => void settings.refetch()} />;
   }
   if (!settings.data) return null;
 
@@ -146,7 +147,7 @@ export function SettingsPage() {
         <Alert tone="warning" title="写入能力受限">
           {!settings.data.write_enabled
             ? "当前部署未开启配置写面，只能查看。"
-            : settings.data.env_write?.reason || ".env 当前只读；config.yaml 与 Provider 写面不受影响。"}
+            : envWriteReadonlyMessage(settings.data.env_write?.reason)}
         </Alert>
       ) : null}
       {!settingsBlock ? (

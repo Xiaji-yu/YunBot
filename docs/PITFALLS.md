@@ -18,7 +18,7 @@
 
 | 你看到的现象 | 原因 | 怎么办 |
 |---|---|---|
-| 改了 `.env`，私聊 `/reboot` 之后新加的白名单群仍没反应，但老群一切正常 | `/reboot` 是进程内自替换，不重读 `.env`；旧值被原样带进新进程（2026-10-12 事故）。修复后 `/reboot` 会从文件重读，但 **systemd 的 `EnvironmentFile=` 和容器的 `env_file` 部署例外**：`.env` 在启动时进的是环境层 | 这两种部署改 `.env` 后必须 `systemctl restart` 或 `docker compose restart`，不能只 `/reboot` |
+| 改了 `.env`，私聊 `/reboot` 之后新加的白名单群仍没反应，但老群一切正常 | `/reboot` 是进程内自替换，不重读 `.env`；旧值被原样带进新进程（2026-10-12 事故）。修复后 `/reboot` 会从文件重读，但 **systemd 的 `EnvironmentFile=` 和容器的 `env_file` 部署例外**：`.env` 在启动时进的是环境层；启动日志若出现「启动期环境漂移」WARNING，说明进程环境与 `AGENT_ENV_FILE` 指向文件同名键不一致，Web 保存可能被覆盖 | 这两种部署改 `.env` 后必须 `systemctl restart` 或 `docker compose up -d --force-recreate bot`（`docker compose restart` 不会重新注入 `env_file`），不能只 `/reboot`；按启动 WARNING 列出的键名核对并重启服务 |
 | 未授权的功能完全不回话，连提示都没有 | 访问控制对未授权请求默认不回话，早期只记 DEBUG 日志，所以「配置没生效」看起来就像「功能坏了」 | 同上，先确认重启方式；现在未授权会记一条 WARNING（含会话键），去日志里确认请求到底有没有到、以什么身份到的 |
 | 设置页提示 `settings rev 计算失败（yaml:某键），按未知版本处理` | 生产 `config.yaml` 缺少新增的键（2026-12-11 发现于 `agent.history_max_age_hours`） | 引擎会用默认值，不影响运行；把提示里的键按默认值补进 `config.yaml` 即可消除 |
 

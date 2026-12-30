@@ -27,6 +27,7 @@ import pytest
 from agentcore import tz
 from agentcore.memory.store import InMemoryMemoryStore
 from agentcore.scheduler import nudge as nudge_mod
+from agentcore.scheduler import nudge_config as nudge_config_mod
 from agentcore.scheduler.events import (
     EVENT_FOLLOWUP_TASK,
     EVENT_RESULT_TASK,
@@ -1061,6 +1062,12 @@ def _no_real_hotspot(monkeypatch, tmp_path):
     monkeypatch.setattr(nudge_mod, "search_items", _no_search)
     monkeypatch.setattr(nudge_mod, "score_candidates", _no_score)
     monkeypatch.setenv("AGENT_NUDGE_HOTSPOT_FILE", str(tmp_path / "hot.json"))
+    # 收集期隔离设置的环境变量是运行时默认覆盖；本文件多数用例显式传
+    # config_path，不能让它反过来压过显式路径。默认路径则改到 tmp。
+    monkeypatch.delenv("AGENT_NUDGE_CONFIG", raising=False)
+    config_path = tmp_path / "nudge.json"
+    monkeypatch.setattr(nudge_mod, "DEFAULT_CONFIG_FILE", config_path)
+    monkeypatch.setattr(nudge_config_mod, "DEFAULT_CONFIG_FILE", config_path)
 
 
 class TestNicknameResolution:

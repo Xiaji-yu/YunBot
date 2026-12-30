@@ -505,8 +505,8 @@ class TestRemoteRetryAndFail:
         assert n["c"] == 6, "1 次原始 + 5 次重试"
 
     @pytest.mark.asyncio
-    async def test_timeout_retry_exhausted_raises_literal(self, monkeypatch, no_delay):
-        """同上的字面量版（原断言同样是自引用）。"""
+    async def test_connect_error_retry_exhausted_raises(self, monkeypatch, no_delay):
+        """断连重试耗尽：raise（断连也重发而非降级），用字面量断言次数。"""
         n = {"c": 0}
 
         async def boom(self, client, batch):
@@ -517,22 +517,26 @@ class TestRemoteRetryAndFail:
         client = EmbeddingClient(base_url="https://api.test", api_key="k", dim=2)
         with pytest.raises(RuntimeError, match="重试"):
             await client.embed_many(["x"])
-        assert n["c"] == 6
+        assert n["c"] == 6  # 1 次原始 + 5 次重试（L14：不再自引用 retry_count）
 
     @pytest.mark.asyncio
-    async def test_timeout_retry_exhausted_raises(self, monkeypatch, no_delay):
-        """超时重试耗尽：raise（超时也重发而非降级）。"""
+    async def test_read_timeout_retry_exhausted_raises(self, monkeypatch, no_delay):
+        """真正超时重试耗尽：保留原始 ReadTimeout 为异常链原因。"""
         n = {"c": 0}
+        timeout = httpx.ReadTimeout("timed out")
 
         async def boom(self, client, batch):
             n["c"] += 1
-            raise httpx.ConnectError("boom")
+            raise timeout
 
         monkeypatch.setattr(EmbeddingClient, "_post_once", boom)
         client = EmbeddingClient(base_url="https://api.test", api_key="k", dim=2)
-        with pytest.raises(RuntimeError, match="重试"):
+        with pytest.raises(
+            RuntimeError, match="超时/断连.*重试 5 次仍失败.*ReadTimeout"
+        ) as exc_info:
             await client.embed_many(["x"])
-        assert n["c"] == 6  # 字面量（L14：不再自引用 retry_count）
+        assert n["c"] == 6
+        assert exc_info.value.__cause__ is timeout
 
     @pytest.mark.asyncio
     async def test_local_mode_returns_hash(self):

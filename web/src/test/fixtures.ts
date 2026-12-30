@@ -280,8 +280,16 @@ export const settingsFixture: SettingsPayload = {
       providers: searchProvidersFixture,
       degraded: false,
       formats: [
-        { value: "bocha", label: "博查" },
-        { value: "tavily", label: "Tavily" },
+        {
+          value: "bocha",
+          label: "博查",
+          default_endpoint: "https://api.bocha.ai/v1/web-search",
+        },
+        {
+          value: "tavily",
+          label: "Tavily",
+          default_endpoint: "https://api.tavily.com/search",
+        },
       ],
     },
   },

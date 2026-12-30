@@ -392,7 +392,7 @@ class LLMClient:
         cfg = self._provider_cfg
         if cfg is None or not cfg.providers:
             raise ValueError("provider_not_found")
-        target = next((p.id for p in cfg.providers if p.enabled), cfg.providers[0].id)
+        target = cfg.default_provider_id()
         self._provider_previous = None
         self._provider_active = target
         cfg.active = target
@@ -877,6 +877,7 @@ class LLMClient:
             chain = self.provider_chain()
             active_id = self._provider_active or cfg_p.active
             active_p = cfg_p.by_id(active_id) or cfg_p.providers[0]
+            default_p = cfg_p.by_id(cfg_p.default_provider_id()) or active_p
             degraded = self._using_fallback and len(chain) > 1
             served = (
                 self._last_served_provider
@@ -888,7 +889,7 @@ class LLMClient:
                 "line": "fallback" if degraded else "primary",
                 "primary": active_p.model,
                 "fallback": served.model if degraded else "",
-                "default": cfg_p.providers[0].model,
+                "default": default_p.model,
                 "source": "providers",
                 "active_id": active_p.id,
                 "pool": [p.model for p in cfg_p.providers],

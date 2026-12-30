@@ -597,10 +597,16 @@ async def build_settings(settings_rev: Callable[[str], str]) -> dict:
                 "providers": providers,
                 # M9：JSON 损坏时运行态回落 env 单源——面板如实标记，不装哑巴
                 "degraded": providers_degraded,
-                # 格式下拉的单一事实源（search_providers.FORMATS：有序注册表，
-                # label 即展示名）——前端动态渲染，后端加格式无需再改 JS
+                # 格式下拉与默认端点提示的单一事实源（search_providers.FORMATS：
+                # 有序注册表，含 label 与 default_endpoint）——前端动态渲染，
+                # 后端加格式无需再改 JS
                 "formats": [
-                    {"value": f, "label": label} for f, label in _SEARCH_FORMATS.items()
+                    {
+                        "value": f,
+                        "label": spec.label,
+                        "default_endpoint": spec.default_endpoint,
+                    }
+                    for f, spec in _SEARCH_FORMATS.items()
                 ],
             },
         }

@@ -682,6 +682,90 @@ class TestAnswerWiring:
         )
 
     @pytest.mark.asyncio
+    async def test_zero_debounce_handle_chat_serializes_same_session(self, monkeypatch):
+        """QQ 入口在 AGENT_DEBOUNCE=0 时仍经过同一把会话锁。"""
+        from plugins.qq_agent_adapter import matcher
+        from plugins.qq_agent_adapter.debounce import Debouncer
+
+        monkeypatch.setenv("AGENT_DEBOUNCE", "0")
+        monkeypatch.setenv("AGENT_DEBOUNCE_MAX_PARTS", "20")
+        monkeypatch.setattr(matcher, "_debouncer", Debouncer(delay=0))
+        order: list[tuple[str, str]] = []
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        second_started = asyncio.Event()
+
+        async def fake_build_payload(event, user_id, group_id):
+            return {
+                "user_id": user_id,
+                "group_id": group_id,
+                "text": event.raw_message,
+                "user_text": event.raw_message,
+            }
+
+        async def fake_answer(parts):
+            label = parts[0]["text"]
+            order.append(("start", label))
+            if label == "one":
+                first_started.set()
+                await release_first.wait()
+            else:
+                second_started.set()
+            order.append(("done", label))
+
+        monkeypatch.setattr(matcher, "is_allowed", lambda event: True)
+        monkeypatch.setattr(matcher, "build_payload", fake_build_payload)
+        monkeypatch.setattr(matcher, "_answer", fake_answer)
+
+        first = asyncio.create_task(
+            matcher.handle_chat(_group_event("one", message_id=1))
+        )
+        await asyncio.wait_for(first_started.wait(), timeout=1)
+        second = asyncio.create_task(
+            matcher.handle_chat(_group_event("two", message_id=2))
+        )
+        try:
+            await asyncio.sleep(0)
+            assert second_started.is_set() is False
+            assert order == [("start", "one")]
+        finally:
+            release_first.set()
+            await asyncio.gather(first, second, return_exceptions=True)
+
+        assert order == [
+            ("start", "one"),
+            ("done", "one"),
+            ("start", "two"),
+            ("done", "two"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_zero_debounce_handle_chat_rejects_after_shutdown(self, monkeypatch):
+        """QQ 的 direct 路径不能绕过 Debouncer 的停机关闭状态。"""
+        from plugins.qq_agent_adapter import matcher
+        from plugins.qq_agent_adapter.debounce import Debouncer
+
+        monkeypatch.setenv("AGENT_DEBOUNCE", "0")
+        monkeypatch.setenv("AGENT_DEBOUNCE_MAX_PARTS", "20")
+        debouncer = Debouncer(delay=0)
+        monkeypatch.setattr(matcher, "_debouncer", debouncer)
+        seen: list[dict] = []
+
+        async def fake_build_payload(event, user_id, group_id):
+            return {"user_id": user_id, "group_id": group_id, "text": "hi"}
+
+        async def fake_answer(parts):
+            seen.extend(parts)
+
+        monkeypatch.setattr(matcher, "is_allowed", lambda event: True)
+        monkeypatch.setattr(matcher, "build_payload", fake_build_payload)
+        monkeypatch.setattr(matcher, "_answer", fake_answer)
+
+        assert await debouncer.flush_all() == (0, 0)
+        await matcher.handle_chat(_group_event("late"))
+        assert seen == []
+
+    @pytest.mark.asyncio
     async def test_private_payload_passes_user_id(self, monkeypatch):
         from plugins.qq_agent_adapter import matcher
 

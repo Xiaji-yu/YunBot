@@ -89,6 +89,44 @@ async def test_zero_delay_runs_immediately():
 
 
 @pytest.mark.asyncio
+async def test_zero_delay_serializes_same_key():
+    """关闭防抖只关闭合并；同 key 仍必须严格 start1→done1→start2→done2。"""
+    d = Debouncer(delay=0)
+    order: list[tuple[str, str]] = []
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    second_started = asyncio.Event()
+
+    async def runner(parts):
+        label = parts[0]
+        order.append(("start", label))
+        if label == "one":
+            first_started.set()
+            await release_first.wait()
+        else:
+            second_started.set()
+        order.append(("done", label))
+
+    first = asyncio.create_task(d.push("k", "one", runner))
+    await asyncio.wait_for(first_started.wait(), timeout=1)
+    second = asyncio.create_task(d.push("k", "two", runner))
+    try:
+        await asyncio.sleep(0)  # 仅让出事件循环，等待第二个 push 排到锁上
+        assert second_started.is_set() is False
+        assert order == [("start", "one")]
+    finally:
+        release_first.set()
+        await asyncio.gather(first, second, return_exceptions=True)
+
+    assert order == [
+        ("start", "one"),
+        ("done", "one"),
+        ("start", "two"),
+        ("done", "two"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_runner_serialized_per_key():
     # M10：LLM 长延迟下，同 key 新窗口不会与在途 runner 并发执行
     d = Debouncer(delay=0.02)
@@ -251,6 +289,138 @@ async def test_flush_external_cancel_waits_for_inner_runner():
     assert finished.is_set()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay", [0, 0.01])
+async def test_flush_all_waits_for_in_flight_runner(delay):
+    """已离开 pending 的窗口必须被 flush 等待，不能返回 (0, 0) 就离场。"""
+    d = Debouncer(delay=delay)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def runner(parts):
+        started.set()
+        await release.wait()
+        finished.set()
+
+    push_task = asyncio.create_task(d.push("k", "m", runner))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    if delay > 0:
+        await push_task
+    assert d.pending_keys() == []
+
+    flush_task = asyncio.create_task(d.flush_all())
+    try:
+        await asyncio.sleep(0)  # 让 flush 快照并等待 in-flight，不依赖计时 sleep
+        assert finished.is_set() is False
+        assert flush_task.done() is False
+    finally:
+        release.set()
+        await push_task
+        result = await flush_task
+
+    assert result == (1, 0)
+    assert finished.is_set()
+
+
+@pytest.mark.asyncio
+async def test_flush_all_deadline_cancels_in_flight_runner():
+    """deadline 到点必须取消在执行的 runner，并准确计为放弃。"""
+    d = Debouncer(delay=0.01)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def runner(parts):
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    await d.push("k", "m", runner)
+    await asyncio.wait_for(started.wait(), timeout=1)
+    try:
+        assert await d.flush_all(deadline=0) == (0, 1)
+        assert cancelled.is_set()
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_flush_all_deadline_waits_for_cancelled_runner_cleanup():
+    """deadline 取消后的清理阶段也必须挡住 flush 自身的外部取消。"""
+    d = Debouncer(delay=0)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    cleanup_finished = asyncio.Event()
+
+    async def runner(parts):
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cleanup_started.set()
+            await release_cleanup.wait()
+            cleanup_finished.set()
+            raise
+
+    push_task = asyncio.create_task(d.push("k", "m", runner))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    flush_task = asyncio.create_task(d.flush_all(deadline=0))
+    try:
+        await asyncio.wait_for(cleanup_started.wait(), timeout=1)
+        flush_task.cancel()
+        for _ in range(10):
+            if flush_task.done():
+                break
+            await asyncio.sleep(0)
+        assert flush_task.done() is False, "flush 不得在 runner 清理完成前离场"
+        assert cleanup_finished.is_set() is False
+    finally:
+        release_cleanup.set()
+        release.set()
+        await asyncio.gather(push_task, return_exceptions=True)
+        flush_results = await asyncio.gather(flush_task, return_exceptions=True)
+
+    assert cleanup_finished.is_set()
+    assert flush_results == [(0, 1)]
+
+
+@pytest.mark.asyncio
+async def test_flush_all_rejects_push_while_in_flight():
+    """停机 flush 开始后拒绝新派发；即使 delay=0 也不能绕过关闭状态。"""
+    d = Debouncer(delay=0)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    late_calls: list[list[object]] = []
+
+    async def runner(parts):
+        started.set()
+        await release.wait()
+
+    async def late_runner(parts):
+        late_calls.append(parts)
+
+    push_task = asyncio.create_task(d.push("k", "running", runner))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    flush_task = asyncio.create_task(d.flush_all())
+    try:
+        await asyncio.sleep(0)  # 让 flush 进入关闭状态并等待当前 runner
+        accepted = await d.push("k", "late", late_runner)
+        assert accepted is False
+        assert late_calls == []
+    finally:
+        release.set()
+        await push_task
+        result = await flush_task
+
+    assert result == (1, 0)
+
+
 # ==========================================================================
 # REVIEW 批次回归（原 test_review_concurrency_fixes / test_review_5_fixes）
 # ==========================================================================
@@ -405,6 +575,26 @@ class TestBurstTaskKeepsReference:
         await asyncio.sleep(0)  # 让 done_callback 跑完
         assert deb._bg_tasks == set(), "任务完成后应从引用集合移除"
 
+    @pytest.mark.asyncio
+    async def test_burst_registered_before_pending_lock_released(self, monkeypatch):
+        """burst 必须在释放 pending 锁前登记，否则停机可能漏掉刚离队的窗口。"""
+        deb = Debouncer(delay=30, max_parts=1)
+        original_spawn = deb._spawn_in_flight
+        lock_states: list[bool] = []
+        done = asyncio.Event()
+
+        def checked_spawn(coro, key, name=None):
+            lock_states.append(deb._lock.locked())
+            return original_spawn(coro, key, name=name)
+
+        async def runner(parts):
+            done.set()
+
+        monkeypatch.setattr(deb, "_spawn_in_flight", checked_spawn)
+        await deb.push("k", "m", runner)
+        await asyncio.wait_for(done.wait(), timeout=1)
+        assert lock_states == [True], "burst 任务必须在 pending 临界区内完成登记"
+
 
 # ---------------------------------------------------------------- F3
 # 配置变化换实例时，旧实例的未到期窗口必须搬进新实例（否则停机 flush
@@ -503,6 +693,68 @@ async def test_adopt_pending_shares_running_key_lock():
         release_first.set()
     await asyncio.wait_for(second_started.wait(), timeout=1)
     assert peak == 1
+
+
+@pytest.mark.asyncio
+async def test_adopt_pending_shares_in_flight_with_new_flush():
+    """热切换后，新实例的停机 flush 仍必须看到旧实例的在飞窗口。"""
+    old = Debouncer(delay=0)
+    new = Debouncer(delay=0)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def runner(parts):
+        started.set()
+        await release.wait()
+
+    push_task = asyncio.create_task(old.push("k", "running", runner))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    await new.adopt_pending(old)
+    flush_task = asyncio.create_task(new.flush_all())
+    try:
+        await asyncio.sleep(0)
+        assert flush_task.done() is False
+    finally:
+        release.set()
+        await push_task
+        result = await flush_task
+
+    assert result == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_adopt_pending_inherits_closing_state():
+    """旧实例已进入停机后，热切换出的新实例也必须拒绝新派发。"""
+    old = Debouncer(delay=0)
+    new = Debouncer(delay=0)
+    calls = []
+
+    async def runner(parts):
+        calls.append(parts)
+
+    assert await old.flush_all() == (0, 0)
+    await new.adopt_pending(old)
+    assert await new.push("k", "late", runner) is False
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_adopted_old_instance_flush_closes_and_flushes_new_instance():
+    """停机快照拿到旧实例时，热切换后的新窗口也必须被关闭并执行。"""
+    old = Debouncer(delay=60)
+    new = Debouncer(delay=60)
+    calls: list[list[object]] = []
+
+    async def runner(parts):
+        calls.append(list(parts))
+
+    await old.push("k", "pending", runner)
+    assert await new.adopt_pending(old) == 1
+    assert await old.flush_all() == (1, 0)
+    assert calls == [["pending"]]
+    assert new.pending_keys() == []
+    assert await new.push("k", "late", runner) is False
+    assert calls == [["pending"]]
 
 
 def _stages(caplog) -> list[str]:

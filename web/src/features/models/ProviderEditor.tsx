@@ -35,7 +35,7 @@ export function ProviderEditor({
 }: {
   state: ProviderEditorState;
   protocols: Array<{ value: string; label: string }>;
-  formats: Array<{ value: string; label: string }>;
+  formats: Array<{ value: string; label: string; default_endpoint: string }>;
   busy: boolean;
   stale: boolean;
   error: string;
@@ -71,6 +71,7 @@ export function ProviderEditor({
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsNotice, setModelsNotice] = useState("");
   const [modelsError, setModelsError] = useState("");
+  const selectedFormat = formats.find((item) => item.value === format);
 
   const endpointChanged = Boolean(
     initial && endpoint.trim().replace(/\/+$/, "") !== initial.endpoint.replace(/\/+$/, ""),
@@ -317,7 +318,11 @@ export function ProviderEditor({
               required={isLlm}
               disabled={busy || stale}
             />
-            {!isLlm ? <small>留空使用所选格式的默认端点。</small> : null}
+            {!isLlm ? (
+              <small>
+                {`留空使用所选格式的默认端点${selectedFormat?.default_endpoint ? `：${selectedFormat.default_endpoint}` : ""}。`}
+              </small>
+            ) : null}
           </label>
 
           <label className={styles.field}>

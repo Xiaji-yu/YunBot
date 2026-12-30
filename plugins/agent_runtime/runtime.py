@@ -289,23 +289,21 @@ def build_growth(memory, llm, notify):
     return growth
 
 
-def _mcp_sampling_chat(llm, messages, max_tokens):
+async def _mcp_sampling_chat(llm, messages, max_tokens):
+    """MCP sampling 与主聊天共用账号级并发预算预占。"""
     from agentcore.budget import get_budget
 
     budget = get_budget()
     reserve = getattr(budget, "reserve_chat", None)
     if reserve is None:
-        return llm.chat(messages, max_tokens=max_tokens)
+        return await llm.chat(messages, max_tokens=max_tokens)
     ok, handle = reserve()
     if not ok:
         _blocked, reason = budget.chat_blocked()
         raise RuntimeError(reason or "MCP sampling budget exhausted")
     try:
-        return llm.chat(messages, max_tokens=max_tokens)
-    except Exception:
-        budget.release_chat(handle)
-        raise
-    else:
+        return await llm.chat(messages, max_tokens=max_tokens)
+    finally:
         budget.release_chat(handle)
 
 

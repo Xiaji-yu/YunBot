@@ -4,8 +4,9 @@
 1. **pg_dump**（优先）：完美保真（schema + 数据 + vector 类型）。宿主机没有 pg 客户端时，
    自动改用运行 PG 的容器 `docker exec <container> pg_dump ...`——容器内进程不继承
    宿主机环境变量，密码必须经 `-e PGPASSWORD=...` 显式传入（否则静默降级、必然认证失败）。
-2. **JSONL 导出**（兜底）：纯 asyncpg 读全表写 gzip JSONL，无外部依赖；
-   恢复时按表插回（`ON CONFLICT <主键> DO NOTHING` + 重置序列）。
+2. **JSONL 导出**（兜底）：纯 asyncpg 在单个只读 REPEATABLE READ 事务中读全表写
+   gzip JSONL，无外部依赖；恢复默认 `strict` 全有或全无，显式 `merge` 才逐行尽力
+   （`ON CONFLICT <主键> DO NOTHING` + 重置序列）。
 
 两者产物都放在 `data/backups/`，按天命名，按保留天数轮转。备份范围是**全部业务表**
 （含 `schedules`——用户提醒的持久化完全依赖它，漏掉则恢复后提醒全丢）。
@@ -42,7 +43,7 @@ import zlib
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
-from typing import IO
+from typing import IO, Literal, TypeGuard
 
 logger = logging.getLogger(__name__)
 
@@ -1076,12 +1077,11 @@ async def _iter_table_jsonl(conn, table: str, batch_rows: int = _JSONL_BATCH_ROW
     每 `batch_rows` 行交给 to_thread 序列化一次。
     """
     batch: list = []
-    async with conn.transaction():
-        async for record in conn.cursor(f"SELECT * FROM {table}"):  # noqa: S608 — 表名为本模块常量
-            batch.append(record)
-            if len(batch) >= batch_rows:
-                yield await asyncio.to_thread(_serialize_rows, table, batch), len(batch)
-                batch = []
+    async for record in conn.cursor(f"SELECT * FROM {table}"):  # noqa: S608 — 表名为本模块常量
+        batch.append(record)
+        if len(batch) >= batch_rows:
+            yield await asyncio.to_thread(_serialize_rows, table, batch), len(batch)
+            batch = []
     if batch:
         yield await asyncio.to_thread(_serialize_rows, table, batch), len(batch)
 
@@ -1098,24 +1098,27 @@ async def _backup_jsonl(db_url: str, out: Path, tag: str) -> dict:
     rows_total = 0
     try:
         conn = await asyncpg.connect(db_url)
-        with gzip.GzipFile(fileobj=part_fh, mode="wb") as fh:
-            fh.write(
-                (
-                    json.dumps(
-                        {
-                            "__meta__": {
-                                "created": time.time(),
-                                "tables": list(_PGDATA_TABLES),
+        # 单连接、单只读 RR 事务：PostgreSQL 在第一条 SELECT 时固定快照，
+        # 后续表即使被其他事务提交也仍读到同一时间点，避免跨表前后不一致。
+        async with conn.transaction(readonly=True, isolation="repeatable_read"):
+            with gzip.GzipFile(fileobj=part_fh, mode="wb") as fh:
+                fh.write(
+                    (
+                        json.dumps(
+                            {
+                                "__meta__": {
+                                    "created": time.time(),
+                                    "tables": list(_PGDATA_TABLES),
+                                }
                             }
-                        }
-                    )
-                    + "\n"
-                ).encode("utf-8")
-            )
-            for table in _PGDATA_TABLES:
-                async for chunk, n in _iter_table_jsonl(conn, table):
-                    fh.write(chunk.encode("utf-8"))
-                    rows_total += n
+                        )
+                        + "\n"
+                    ).encode("utf-8")
+                )
+                for table in _PGDATA_TABLES:
+                    async for chunk, n in _iter_table_jsonl(conn, table):
+                        fh.write(chunk.encode("utf-8"))
+                        rows_total += n
     except BaseException:
         if not part_fh.closed:
             part_fh.close()
@@ -1147,14 +1150,18 @@ def _jsonable(row: dict) -> dict:
     return out
 
 
-def _unjsonable(row: dict) -> dict:
+def _unjsonable(row: dict, *, strict: bool = False) -> dict:
     """JSONL 里的标记字段还原成 Python 类型（asyncpg 需要 datetime 而不是 str）。"""
     out = {}
     for k, v in row.items():
         if isinstance(v, dict) and v.get("__type__") == "datetime":
             try:
                 out[k] = datetime.fromisoformat(v["value"])
-            except Exception:
+            except (KeyError, TypeError, ValueError) as exc:
+                if strict:
+                    raise ValueError(
+                        f"restore: invalid datetime for column {k}"
+                    ) from exc
                 logger.warning("restore: unparseable datetime for column %s", k)
                 out[k] = None
         else:
@@ -1578,14 +1585,100 @@ def prune_backups(
 
 
 # ---------- 恢复 ----------
+# PostgreSQL 的 setval/nextval 不受事务回滚保护。严格恢复除了依赖数据库事务，
+# 还必须在本进程失败时显式补偿已经执行过的序列重置。
+_SequenceState = tuple[str, str, int, int | None]
+
+
+async def _capture_sequence_states(conn, tables) -> dict[str, _SequenceState]:
+    states: dict[str, _SequenceState] = {}
+    for table in tables:
+        row = await conn.fetchrow(
+            """
+            SELECT n.nspname AS schema_name, c.relname AS sequence_name,
+                   s.start_value, s.last_value
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_sequences s
+              ON s.schemaname = n.nspname AND s.sequencename = c.relname
+            WHERE c.oid = pg_get_serial_sequence($1, 'id')::regclass
+            """,
+            table,
+        )
+        if row is not None:
+            states[table] = (
+                row["schema_name"],
+                row["sequence_name"],
+                row["start_value"],
+                row["last_value"],
+            )
+    return states
+
+
+async def _restore_sequence_states(conn, states: dict[str, _SequenceState]) -> None:
+    for schema_name, sequence_name, start_value, last_value in states.values():
+        await conn.execute(
+            "SELECT setval(format('%I.%I', $1::text, $2::text)::regclass, "
+            "$3::bigint, $4::boolean)",
+            schema_name,
+            sequence_name,
+            start_value if last_value is None else last_value,
+            last_value is not None,
+        )
+
+
+async def _capture_all_sequence_states(db_url: str) -> dict[str, _SequenceState]:
+    import asyncpg
+
+    conn = await asyncpg.connect(db_url)
+    try:
+        rows = await conn.fetch(
+            """
+            SELECT schemaname, sequencename, start_value, last_value
+            FROM pg_sequences
+            WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+              AND schemaname NOT LIKE 'pg_toast%'
+            """
+        )
+        return {
+            f"{row['schemaname']}.{row['sequencename']}": (
+                row["schemaname"],
+                row["sequencename"],
+                row["start_value"],
+                row["last_value"],
+            )
+            for row in rows
+        }
+    finally:
+        await conn.close()
+
+
+async def _restore_all_sequence_states(
+    db_url: str, states: dict[str, _SequenceState]
+) -> None:
+    import asyncpg
+
+    conn = await asyncpg.connect(db_url)
+    try:
+        await _restore_sequence_states(conn, states)
+    finally:
+        await conn.close()
+
+
 async def restore_database(
     db_url: str,
     dump_path: str | Path,
     *,
     dry_run: bool = False,
     allow_newer_schema: bool = False,
+    mode: Literal["strict", "merge"] = "strict",
 ) -> dict:
     """从备份恢复。.sql.gz 走 psql/pg_restore；.jsonl.gz 走逐表回灌。
+
+    ``strict``（默认）要求全有或全无：任何行、DDL 或序列重置失败都会回滚，
+    并在失败时补偿 PostgreSQL 不受事务回滚保护的序列状态。``merge`` 仅适用于
+    JSONL，保留逐行 SAVEPOINT 的 best-effort 语义；坏行会跳过，但最终仍 fail-loud。
+    SQL 恢复始终是 strict，``merge`` 对 SQL 不适用。
 
     加密备份（.sql.gz.age）**不在这里解密**：私钥不应常驻 bot 进程。请先用
     ``age -d -i <私钥> <file> > <file.sql.gz>`` 解出明文，再恢复该 .sql.gz。
@@ -1593,6 +1686,8 @@ async def restore_database(
     ``schema_migrations`` 不在备份内；若备份 sidecar 记录的 schema 版本高于当前
     代码（用更新版本做的备份恢复进旧代码），默认拒绝——旧代码无法正确处理新表结构。
     """
+    if mode not in ("strict", "merge"):
+        raise ValueError("mode 必须是 'strict' 或 'merge'")
     path = Path(dump_path)
     if not path.is_file():
         raise FileNotFoundError(f"备份文件不存在：{path}")
@@ -1623,8 +1718,25 @@ async def restore_database(
                 "--allow-newer-schema"
             )
     if path.name.endswith(".sql.gz"):
-        return await asyncio.to_thread(_restore_sql, db_url, path, dry_run)
-    return await _restore_jsonl(db_url, path, dry_run)
+        if mode == "merge":
+            raise ValueError("merge 模式仅适用于 JSONL；SQL 恢复只支持 strict")
+        if dry_run:
+            result = await asyncio.to_thread(_restore_sql, db_url, path, True)
+            return {**result, "mode": "strict", "status": "dry_run"}
+        sequence_states = await _capture_all_sequence_states(db_url)
+        try:
+            result = await asyncio.to_thread(_restore_sql, db_url, path, False)
+        except BaseException as exc:
+            try:
+                await _restore_all_sequence_states(db_url, sequence_states)
+            except Exception as seq_exc:
+                raise RuntimeError(
+                    "恢复失败：strict SQL 已回滚，但序列状态补偿失败："
+                    f"{type(seq_exc).__name__}: {seq_exc}"
+                ) from exc
+            raise
+        return {**result, "mode": "strict", "status": "complete"}
+    return await _restore_jsonl(db_url, path, dry_run, mode)
 
 
 _CLEAR_MIGRATION_LEDGER_SQL = (
@@ -1686,6 +1798,7 @@ def _restore_sql(db_url: str, path: Path, dry_run: bool) -> dict:
         p["user"],
         "-d",
         p["database"],
+        "--single-transaction",
         "-v",
         "ON_ERROR_STOP=1",
     ]
@@ -1812,7 +1925,7 @@ def _feed_restore_stdin(src, proc, prefix: bytes = b"") -> None:
             proc.stdin.close()
 
 
-def _row_identifiers_safe(table, row) -> bool:
+def _row_identifiers_safe(table, row) -> TypeGuard[str]:
     """M3：恢复前校验标识符。表名必须在恢复顺序白名单内、列名必须是安全标识符；
     否则该行跳过——被篡改的备份文件不得把任意 SQL 拼进 INSERT。"""
     if not isinstance(table, str) or table not in _RESTORE_ORDER:
@@ -1822,9 +1935,16 @@ def _row_identifiers_safe(table, row) -> bool:
     return all(isinstance(c, str) and _IDENTIFIER_RE.fullmatch(c) for c in row)
 
 
-async def _restore_jsonl(db_url: str, path: Path, dry_run: bool) -> dict:
+async def _restore_jsonl(
+    db_url: str,
+    path: Path,
+    dry_run: bool,
+    mode: Literal["strict", "merge"] = "strict",
+) -> dict:
     import asyncpg
 
+    if mode not in ("strict", "merge"):
+        raise ValueError("mode 必须是 'strict' 或 'merge'")
     counts: dict[str, int] = {}
     try:
         for raw_line in _iter_jsonl_file_lines(path):
@@ -1851,39 +1971,55 @@ async def _restore_jsonl(db_url: str, path: Path, dry_run: bool) -> dict:
     ) as exc:
         raise RuntimeError(f"读取备份 JSONL 失败：{type(exc).__name__}: {exc}") from exc
     if dry_run:
-        return {"strategy": "asyncpg jsonl", "dry_run": True, "rows": counts}
+        return {
+            "strategy": "asyncpg jsonl",
+            "dry_run": True,
+            "rows": counts,
+            "mode": mode,
+            "status": "dry_run",
+        }
 
     conn = await asyncpg.connect(db_url)
-    restored: dict[str, int] = {}
+    restored: dict[str, int] = {table: 0 for table in _RESTORE_ORDER}
     skipped: dict[str, int] = {}
     failures: dict[str, int] = {}
+    sequence_states: dict[str, _SequenceState] = {}
+    sequence_reset_started = False
     try:
+        if mode == "strict":
+            sequence_states = await _capture_sequence_states(conn, _SEQ_TABLES)
         async with conn.transaction():
             # M3：备份不含 schema_migrations；恢复到非空库时旧账本会保留且通常
             # 已是当前版本 → 启动期 migrate 认为"已到最新"而跳过，业务表却回到
             # 备份时的旧结构。清空账本让下次启动按迁移链幂等重建。
             await conn.execute(_CLEAR_MIGRATION_LEDGER_SQL)
-            for table in _RESTORE_ORDER:
-                restored[table] = 0
             try:
-                rows_iter = _iter_jsonl_file_lines(path)
-                for raw_line in rows_iter:
+                for raw_line in _iter_jsonl_file_lines(path):
                     line = raw_line.decode("utf-8").strip()
                     if not line:
                         continue
                     try:
                         rec = json.loads(line)
-                    except (ValueError, RecursionError):
+                    except (ValueError, RecursionError) as exc:
+                        if mode == "strict":
+                            raise ValueError(
+                                f"restore: invalid JSONL record: {exc}"
+                            ) from exc
                         failures["<unparseable>"] = failures.get("<unparseable>", 0) + 1
                         continue
-                    if not isinstance(rec, dict) or "__meta__" in rec:
+                    if not isinstance(rec, dict):
+                        if mode == "strict":
+                            raise ValueError("restore: JSONL record must be an object")
+                        failures["<invalid>"] = failures.get("<invalid>", 0) + 1
+                        continue
+                    if "__meta__" in rec:
                         continue
                     table = rec.get("table")
-                    if (
-                        not isinstance(table, str)
-                        or not table
-                        or not _row_identifiers_safe(table, rec.get("row"))
-                    ):
+                    if not _row_identifiers_safe(table, rec.get("row")):
+                        if mode == "strict":
+                            raise ValueError(
+                                f"restore: untrusted table/column identifier: {table!r}"
+                            )
                         # M3：恶意/被篡改的行直接跳过并计入失败，绝不拼进 SQL
                         key = table if isinstance(table, str) and table else "<invalid>"
                         failures[key] = failures.get(key, 0) + 1
@@ -1892,7 +2028,7 @@ async def _restore_jsonl(db_url: str, path: Path, dry_run: bool) -> dict:
                             table,
                         )
                         continue
-                    row = _unjsonable(rec["row"])
+                    row = _unjsonable(rec["row"], strict=mode == "strict")
                     cols = list(row.keys())
                     quoted = ", ".join(f'"{c}"' for c in cols)  # 已过白名单，双引号兜底
                     placeholders = ", ".join(f"${i + 1}" for i in range(len(cols)))
@@ -1901,22 +2037,30 @@ async def _restore_jsonl(db_url: str, path: Path, dry_run: bool) -> dict:
                         f'INSERT INTO "{table}" ({quoted}) VALUES ({placeholders}) '
                         f'ON CONFLICT ("{conflict}") DO NOTHING'
                     )
-                    try:
-                        # M4：SAVEPOINT 隔离单行失败——一行坏数据不再把整个事务拖进
-                        # aborted 状态、把后续行全部连坐成静默失败
-                        async with conn.transaction():
-                            status = await conn.execute(sql, *[row[c] for c in cols])
-                        # INSERT 0 0 = ON CONFLICT 跳过：计入 restored 会虚报
-                        # 「恢复了 N 行」（重复恢复同一备份时数字全部失真）
-                        if str(status).rsplit(" ", 1)[-1] == "1":
-                            restored[table] += 1
-                        else:
-                            skipped[table] = skipped.get(table, 0) + 1
-                    except Exception as exc:
-                        failures[table] = failures.get(table, 0) + 1
-                        logger.warning(
-                            "restore row failed table=%s: %s", table, str(exc)[:300]
-                        )
+                    if mode == "strict":
+                        status = await conn.execute(sql, *[row[c] for c in cols])
+                    else:
+                        try:
+                            # M4：SAVEPOINT 隔离单行失败——一行坏数据不再把整个事务拖进
+                            # aborted 状态、把后续行全部连坐成静默失败
+                            async with conn.transaction():
+                                status = await conn.execute(
+                                    sql, *[row[c] for c in cols]
+                                )
+                        except Exception as exc:
+                            failures[table] = failures.get(table, 0) + 1
+                            logger.warning(
+                                "restore row failed table=%s: %s",
+                                table,
+                                str(exc)[:300],
+                            )
+                            continue
+                    # INSERT 0 0 = ON CONFLICT 跳过：计入 restored 会虚报
+                    # 「恢复了 N 行」（重复恢复同一备份时数字全部失真）
+                    if str(status).rsplit(" ", 1)[-1] == "1":
+                        restored[table] += 1
+                    else:
+                        skipped[table] = skipped.get(table, 0) + 1
             except (
                 OSError,
                 gzip.BadGzipFile,
@@ -1931,13 +2075,34 @@ async def _restore_jsonl(db_url: str, path: Path, dry_run: bool) -> dict:
                     f"读取备份 JSONL 失败：{type(exc).__name__}: {exc}"
                 ) from exc
             for table in _SEQ_TABLES:
+                sequence_reset_started = True
                 try:
                     await conn.execute(
                         f"SELECT setval(pg_get_serial_sequence('{table}','id'), "
                         f"COALESCE((SELECT MAX(id) FROM {table}), 1))"
                     )
                 except Exception:
+                    if mode == "strict":
+                        raise
+                    failures[f"sequence:{table}"] = (
+                        failures.get(f"sequence:{table}", 0) + 1
+                    )
                     logger.exception("restore: reset sequence failed for %s", table)
+    except BaseException as exc:
+        if mode == "strict":
+            if sequence_reset_started and sequence_states:
+                try:
+                    await _restore_sequence_states(conn, sequence_states)
+                except Exception as seq_exc:
+                    raise RuntimeError(
+                        "恢复失败：strict 模式已回滚，但序列状态补偿失败："
+                        f"{type(seq_exc).__name__}: {seq_exc}"
+                    ) from exc
+            if isinstance(exc, Exception):
+                raise RuntimeError(
+                    f"恢复失败：strict 模式已全部回滚（{type(exc).__name__}: {exc}）"
+                ) from exc
+        raise
     finally:
         await conn.close()
     if failures:
@@ -1945,11 +2110,13 @@ async def _restore_jsonl(db_url: str, path: Path, dry_run: bool) -> dict:
         total = sum(failures.values())
         detail = ", ".join(f"{t}×{n}" for t, n in sorted(failures.items()))
         raise RuntimeError(
-            f"恢复失败：{total} 行未能恢复（{detail}），目标库可能不完整"
+            f"恢复失败：merge 模式部分恢复，{total} 项未能恢复（{detail}），目标库可能不完整"
         )
     return {
         "strategy": "asyncpg jsonl",
         "restored": restored,
         "skipped": skipped,
         "failures": failures,
+        "mode": mode,
+        "status": "complete",
     }

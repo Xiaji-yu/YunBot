@@ -132,3 +132,48 @@ def test_docker_cache_scopes_are_distinct_and_consistent() -> None:
         actual_scopes[workflow_name] = cache_from
 
     assert len(set(actual_scopes.values())) == len(DOCKER_CACHE_SCOPES)
+
+
+def test_perf_workflow_is_schedule_or_manual_only() -> None:
+    triggers = _load_workflow("perf.yml")["on"]
+
+    assert set(triggers) == {"schedule", "workflow_dispatch"}
+
+
+def test_perf_workflow_records_and_uploads_history() -> None:
+    workflow = _load_workflow("perf.yml")
+    job = workflow["jobs"]["perf"]
+    run_steps = [step for step in job["steps"] if "run" in step]
+    upload = next(
+        step
+        for step in job["steps"]
+        if step.get("uses", "").startswith("actions/upload-artifact@")
+    )
+
+    assert any(
+        "scripts/perf_baseline.py" in step["run"]
+        and "--repeat 3 --record" in step["run"]
+        for step in run_steps
+    )
+    assert upload["if"] == "always()"
+    assert "perf/history.jsonl" in upload["with"]["path"]
+
+
+def test_perf_workflow_has_no_postgres_service() -> None:
+    workflow_text = (WORKFLOW_DIR / "perf.yml").read_text(encoding="utf-8")
+
+    assert "services:" not in workflow_text
+    assert "TEST_DATABASE_URL" not in workflow_text
+
+
+@pytest.mark.parametrize("workflow_name", ["ci.yml", "arm64.yml"])
+def test_lint_commands_include_independent_perf_suite(workflow_name: str) -> None:
+    workflow_text = (WORKFLOW_DIR / workflow_name).read_text(encoding="utf-8")
+    lint_commands = [
+        line.strip()
+        for line in workflow_text.splitlines()
+        if "ruff check " in line or "ruff format --check " in line
+    ]
+
+    assert lint_commands
+    assert all(command.endswith(" perf") for command in lint_commands)

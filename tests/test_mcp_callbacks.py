@@ -10,7 +10,7 @@ from agentcore.mcp.confirm import ConfirmationGate
 from agentcore.mcp.drafts import DraftStore
 from agentcore.mcp.manager import InvocationContext, MCPManager, ServerState
 from agentcore.skills.registry import SkillRegistry
-from plugins.qq_agent_adapter import _mcp_sampling_chat
+from plugins.agent_runtime.runtime import _mcp_sampling_chat
 
 
 def _manager(tmp_path, config):
@@ -27,127 +27,129 @@ def _manager(tmp_path, config):
     return manager, state
 
 
-@pytest.mark.asyncio
-async def test_mcp_sampling_chat_reserves_and_releases_budget(monkeypatch):
+@pytest.fixture
+def sampling_budget(monkeypatch, tmp_path):
     from agentcore import budget
 
-    events = []
-    handle = object()
+    cost_budget = budget.CostBudget(
+        root=tmp_path / "budget", daily_tokens=100, enforce=True
+    )
+    monkeypatch.setattr(budget, "get_budget", lambda: cost_budget)
+    return cost_budget
 
-    class Budget:
-        def reserve_chat(self):
-            events.append("reserve")
-            return True, handle
 
-        def release_chat(self, value):
-            assert value is handle
-            events.append("release")
+def _assert_budget_released(budget):
+    assert budget.chat_blocked() == (False, "")
+    ok, handle = budget.reserve_chat()
+    try:
+        assert ok and handle is not None
+    finally:
+        budget.release_chat(handle)
 
+
+@pytest.mark.asyncio
+async def test_mcp_sampling_chat_holds_and_releases_real_budget(sampling_budget):
     class LLM:
         async def chat(self, messages, max_tokens=None):
-            events.append("chat")
+            assert sampling_budget.chat_blocked()[0] is True
             return {"choices": [{"message": {"content": "ok"}}]}
 
-    monkeypatch.setattr(budget, "get_budget", Budget)
     result = await _mcp_sampling_chat(LLM(), [{"role": "user", "content": "hi"}], 100)
     assert result["choices"][0]["message"]["content"] == "ok"
-    assert events == ["reserve", "chat", "release"]
+    _assert_budget_released(sampling_budget)
 
 
 @pytest.mark.asyncio
-async def test_mcp_sampling_chat_does_not_call_llm_when_reservation_fails(monkeypatch):
-    from agentcore import budget
-
-    class Budget:
-        def reserve_chat(self):
-            return False, None
-
-        def chat_blocked(self):
-            return True, "budget blocked"
-
-        def release_chat(self, _handle):
-            raise AssertionError("must not release an unowned reservation")
+async def test_mcp_sampling_chat_does_not_call_llm_when_reservation_fails(
+    sampling_budget,
+):
+    ok, handle = sampling_budget.reserve_chat()
+    assert ok and handle is not None
 
     class LLM:
         async def chat(self, *_args, **_kwargs):
             raise AssertionError("must not call LLM")
 
-    monkeypatch.setattr(budget, "get_budget", Budget)
-    with pytest.raises(RuntimeError, match="budget blocked"):
-        await _mcp_sampling_chat(LLM(), [], 100)
+    try:
+        with pytest.raises(RuntimeError, match="预算"):
+            await _mcp_sampling_chat(LLM(), [], 100)
+    finally:
+        sampling_budget.release_chat(handle)
+    _assert_budget_released(sampling_budget)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", [RuntimeError("boom"), asyncio.CancelledError()])
-async def test_mcp_sampling_chat_releases_reservation_on_failure(monkeypatch, error):
-    from agentcore import budget
+async def test_mcp_sampling_chat_releases_real_budget_on_exception(sampling_budget):
+    class LLM:
+        async def chat(self, *_args, **_kwargs):
+            assert sampling_budget.chat_blocked()[0] is True
+            raise RuntimeError("boom")
 
-    released = []
+    with pytest.raises(RuntimeError, match="boom"):
+        await _mcp_sampling_chat(LLM(), [], 100)
+    _assert_budget_released(sampling_budget)
 
-    class Budget:
-        def reserve_chat(self):
-            return True, object()
 
-        def release_chat(self, handle):
-            released.append(handle)
+@pytest.mark.asyncio
+async def test_mcp_sampling_chat_releases_real_budget_on_cancellation(sampling_budget):
+    started = asyncio.Event()
+    never = asyncio.Event()
 
     class LLM:
         async def chat(self, *_args, **_kwargs):
-            raise error
+            started.set()
+            await never.wait()
 
-    monkeypatch.setattr(budget, "get_budget", Budget)
-    with pytest.raises(type(error)):
-        await _mcp_sampling_chat(LLM(), [], 100)
-    assert len(released) == 1
+    task = asyncio.create_task(_mcp_sampling_chat(LLM(), [], 100))
+    await started.wait()
+    held_while_running = sampling_budget.chat_blocked()[0]
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert held_while_running is True
+    _assert_budget_released(sampling_budget)
 
 
 @pytest.mark.asyncio
-async def test_mcp_sampling_chat_holds_reservation_across_concurrent_calls(monkeypatch):
-    from agentcore import budget
-
-    class Budget:
-        def __init__(self):
-            self.in_flight = False
-            self.blocked = asyncio.Event()
-            self.released = 0
-
-        def reserve_chat(self):
-            if self.in_flight:
-                self.blocked.set()
-                return False, None
-            self.in_flight = True
-            return True, object()
-
-        def release_chat(self, _handle):
-            self.in_flight = False
-            self.released += 1
-
-        def chat_blocked(self):
-            return True, "MCP sampling budget exhausted"
-
+async def test_mcp_sampling_chat_holds_reservation_across_concurrent_calls(
+    sampling_budget,
+):
     class LLM:
         def __init__(self):
+            self.calls = 0
             self.started = asyncio.Event()
+            self.second_started = asyncio.Event()
             self.finish = asyncio.Event()
 
         async def chat(self, *_args, **_kwargs):
-            self.started.set()
+            self.calls += 1
+            if self.calls == 1:
+                self.started.set()
+            else:
+                self.second_started.set()
             await self.finish.wait()
             return {"choices": [{"message": {"content": "ok"}}]}
 
-    fake_budget = Budget()
     llm = LLM()
-    monkeypatch.setattr(budget, "get_budget", lambda: fake_budget)
     first = asyncio.create_task(_mcp_sampling_chat(llm, [], 100))
     await llm.started.wait()
-    second = asyncio.create_task(_mcp_sampling_chat(llm, [], 100))
-    await fake_budget.blocked.wait()
-    with pytest.raises(RuntimeError, match="budget exhausted"):
-        await second
-    assert fake_budget.released == 0
-    llm.finish.set()
-    await first
-    assert fake_budget.released == 1
+    second = None
+    try:
+        assert sampling_budget.chat_blocked()[0] is True
+        second = asyncio.create_task(_mcp_sampling_chat(llm, [], 100))
+        await asyncio.sleep(0)
+        assert llm.second_started.is_set() is False
+        assert second.done()
+        with pytest.raises(RuntimeError, match="预算"):
+            await second
+    finally:
+        llm.finish.set()
+        if second is not None and not second.done():
+            second.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        if second is not None:
+            await asyncio.gather(second, return_exceptions=True)
+    _assert_budget_released(sampling_budget)
 
 
 @pytest.mark.asyncio

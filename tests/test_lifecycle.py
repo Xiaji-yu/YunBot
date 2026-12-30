@@ -560,6 +560,54 @@ class TestShutdownFlushDeadline:
         assert _flush_timeout() == 30.0
 
     @pytest.mark.asyncio
+    async def test_shutdown_waits_for_in_flight_real_debouncer(self, monkeypatch):
+        """真实 Debouncer 的在飞窗口必须先完成，memory 才能关闭。"""
+        from plugins.qq_agent_adapter.debounce import Debouncer
+
+        d = Debouncer(delay=0.01)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        flush_started = asyncio.Event()
+        order: list[str] = []
+
+        async def runner(parts):
+            started.set()
+            await release.wait()
+            order.append("runner_done")
+
+        await d.push("k", "m", runner)
+        await asyncio.wait_for(started.wait(), timeout=1)
+        original_flush = d.flush_all
+
+        async def observed_flush(deadline=None):
+            flush_started.set()
+            return await original_flush(deadline=deadline)
+
+        monkeypatch.setattr(d, "flush_all", observed_flush)
+
+        class FakeMemory:
+            async def aclose(self):
+                order.append("memory_closed")
+
+        shutdown = asyncio.create_task(
+            shutdown_agent(
+                debouncer=d,
+                memory=FakeMemory(),
+                scheduler=None,
+                budget=1,
+                close_reserve=0,
+            )
+        )
+        await asyncio.wait_for(flush_started.wait(), timeout=1)
+        try:
+            assert order == [], "flush 未完成前不得关闭 memory"
+        finally:
+            release.set()
+            await shutdown
+
+        assert order == ["runner_done", "memory_closed"]
+
+    @pytest.mark.asyncio
     async def test_shutdown_deadline_bounds_real_debouncer_flush(
         self, monkeypatch, caplog
     ):

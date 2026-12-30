@@ -1,5 +1,6 @@
 """多 provider 存储：迁移 / 校验 / 0600 / 永不回显 key / 写后校验回滚。"""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -315,6 +316,71 @@ class TestStore:
         blob = str([p.public() for p in loaded.providers])
         assert "secret-a" not in blob and "secret-b" not in blob
         assert loaded.providers[0].public()["key_set"] is True
+
+    def test_active_is_forced_first_on_load_and_save(self, tmp_path):
+        path = tmp_path / "p.json"
+        cfg = self._cfg()
+        cfg.active = "b"
+        ps.save(cfg, path)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert [p["id"] for p in data["providers"]] == ["b", "a"]
+        assert [p.id for p in cfg.providers] == ["b", "a"]
+        # 旧文件 active 不在首位时 load 也归一化
+        data["providers"] = sorted(data["providers"], key=lambda p: p["id"])
+        path.write_text(json.dumps(data), encoding="utf-8")
+        loaded = ps.load(path)
+        assert loaded.active == "b"
+        assert [p.id for p in loaded.providers] == ["b", "a"]
+
+    def test_default_active_survives_active_first_roundtrip(self, tmp_path):
+        path = tmp_path / "p.json"
+        cfg = self._cfg()
+        cfg.active = "b"
+        ps.save(cfg, path)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert data["default_active"] == "a"
+        loaded = ps.load(path)
+        assert loaded.default_active == "a"
+        assert loaded.default_provider_id() == "a"
+        assert [p.id for p in loaded.providers] == ["b", "a"]
+
+    def test_legacy_default_active_uses_pre_normalization_order(self, tmp_path):
+        path = tmp_path / "p.json"
+        cfg = self._cfg()
+        cfg.active = "b"
+        ps.save(cfg, path)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data.pop("default_active", None)
+        data["providers"] = sorted(data["providers"], key=lambda p: p["id"])
+        path.write_text(json.dumps(data), encoding="utf-8")
+        loaded = ps.load(path)
+        assert loaded.default_active == "a"
+        assert loaded.default_provider_id() == "a"
+        assert [p.id for p in loaded.providers] == ["b", "a"]
+
+    def test_disabled_default_active_falls_back_to_first_enabled(self, tmp_path):
+        path = tmp_path / "p.json"
+        cfg = self._cfg()
+        cfg.default_active = "b"
+        cfg.providers[1].enabled = False
+        ps.save(cfg, path)
+        loaded = ps.load(path)
+        assert loaded.default_active == "a"
+        assert loaded.default_provider_id() == "a"
+
+    def test_failed_save_does_not_mutate_default_active(self, tmp_path, monkeypatch):
+        path = tmp_path / "p.json"
+        ps.save(self._cfg(), path)
+        cfg = self._cfg()
+        cfg.default_active = "missing"
+
+        def fail_replace(*_args, **_kwargs):
+            raise OSError("replace failed")
+
+        monkeypatch.setattr(ps.os, "replace", fail_replace)
+        with pytest.raises(OSError, match="replace failed"):
+            ps.save(cfg, path)
+        assert cfg.default_active == "missing"
 
     def test_backup_written(self, tmp_path):
         path = tmp_path / "p.json"

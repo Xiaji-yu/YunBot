@@ -87,6 +87,33 @@ class TestValidate:
         with pytest.raises(ValueError, match="float_above_max"):
             cy.validate_value("rag.threshold", "1.5")
 
+    def test_push_generation_timeout_spec(self):
+        spec = cy.YAML_WRITABLE["push.generation_timeout"]
+        assert spec.kind == "float"
+        assert spec.default == "60"
+        assert spec.min_value == 1.0
+        _, normalized, text = cy.validate_value("push.generation_timeout", "12.5")
+        assert normalized == 12.5
+        assert text == "12.5"
+        with pytest.raises(ValueError, match="float_below_min"):
+            cy.validate_value("push.generation_timeout", "0")
+
+    def test_all_push_scalars_are_writable(self):
+        from pathlib import Path
+
+        import yaml
+
+        root = Path(__file__).resolve().parents[1]
+        data = yaml.safe_load((root / "config.yaml").read_text(encoding="utf-8"))
+        scalar_paths = {
+            f"push.{key}"
+            for key, value in data["push"].items()
+            if not isinstance(value, (dict, list))
+        }
+        assert scalar_paths <= set(cy.YAML_WRITABLE), scalar_paths - set(
+            cy.YAML_WRITABLE
+        )
+
     def test_cron_quoted(self):
         _, _v, ft = cy.validate_value("rag.digest_cron", "0 4 * * *")
         assert ft == '"0 4 * * *"', "含空格的字符串要加引号，避免歧义"
