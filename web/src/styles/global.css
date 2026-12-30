@@ -124,6 +124,96 @@ button:disabled {
   }
 }
 
+/* 登录成功后的主页线条构建：区块先隐去，按描线节奏淡入。 */
+.site-reveal-block {
+  transition:
+    opacity 380ms var(--ease),
+    transform 380ms var(--ease);
+}
+
+.site-reveal-block[data-site-reveal-hidden="true"] {
+  opacity: 0;
+  transform: translate3d(0, 6px, 0);
+}
+
+/* 构建线游走期间整页空白（含标尺装饰与未被选中的浮层）。 */
+[data-site-reveal-blank="true"] {
+  opacity: 0;
+}
+
+.site-reveal-overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 90;
+  overflow: hidden;
+  pointer-events: none;
+  opacity: 1;
+  transition: opacity 300ms var(--ease);
+}
+
+.site-reveal-overlay[data-leaving="true"] {
+  opacity: 0;
+}
+
+.site-reveal-path {
+  fill: none;
+  stroke: var(--accent);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* 构建线：贯穿整屏，从一侧进入、停留、再从另一侧离场。 */
+.site-reveal-guide {
+  /* 线宽由 JS 按该边真实 border-width 注入，默认与主页常规 1px UI 线一致。 */
+  stroke-width: var(--line-width, 1px);
+  stroke-dasharray: var(--guide-len);
+  stroke-dashoffset: var(--guide-len);
+  animation:
+    site-reveal-guide-in var(--guide-in, 900ms) linear var(--guide-delay, 0ms) forwards,
+    site-reveal-guide-out var(--guide-out, 600ms) linear var(--guide-out-delay, 0ms) forwards;
+  filter: drop-shadow(0 0 6px color-mix(in srgb, var(--accent) 70%, transparent));
+}
+
+/* 痕迹：构建线扫过 UI 边时落墨，之后一直保留到动效结束。 */
+.site-reveal-trace {
+  stroke-width: var(--line-width, 1px);
+  stroke-dasharray: var(--trace-len);
+  stroke-dashoffset: var(--trace-len);
+  animation: site-reveal-trace-in var(--trace-in, 120ms) linear
+    var(--trace-delay, 0ms) forwards;
+}
+
+@keyframes site-reveal-guide-in {
+  from {
+    stroke-dashoffset: var(--guide-len);
+  }
+
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes site-reveal-guide-out {
+  from {
+    stroke-dashoffset: 0;
+  }
+
+  to {
+    stroke-dashoffset: var(--guide-out-offset);
+  }
+}
+
+@keyframes site-reveal-trace-in {
+  from {
+    stroke-dashoffset: var(--trace-len);
+  }
+
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
 @media (max-width: 600px), (hover: none) and (pointer: coarse) {
   :is(input, select, textarea):not([type="checkbox"]):not([type="radio"]) {
     font-size: 16px;
@@ -146,5 +236,17 @@ button:disabled {
     animation: none !important;
     opacity: 1 !important;
     transform: none !important;
+  }
+
+  .site-reveal-block {
+    transition: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
+
+  .site-reveal-guide,
+  .site-reveal-trace {
+    animation: none !important;
+    stroke-dashoffset: 0;
   }
 }

@@ -268,6 +268,24 @@ export function resetPageReveal(root: Element | null | undefined): void {
 }
 
 /**
+ * 按页面进入过渡的同一套规则收集 root 内的主要区块（只读，不写标记）。
+ * 供页面进入动画与登录后的线条构建动画共用，保证两者选中的区块一致。
+ */
+export function collectPageRevealTargets(
+  root: Element | null | undefined,
+  maxItems = DEFAULT_MAX_ITEMS,
+): HTMLElement[] {
+  if (!root) return [];
+  const view =
+    root.ownerDocument?.defaultView ??
+    (typeof window !== "undefined" ? window : null);
+  if (!view) return [];
+  const items: HTMLElement[] = [];
+  collectRevealItems(root, root, view, items, Math.max(1, maxItems));
+  return items;
+}
+
+/**
  * 为 root 内的主要区块按 DOM 顺序添加进入动画类与递增延迟。
  * 返回被标记的元素列表；prefers-reduced-motion: reduce 时不做任何标记。
  */
@@ -292,8 +310,7 @@ export function staggerReveal(
   );
   const maxItems = Math.max(1, options.maxItems ?? DEFAULT_MAX_ITEMS);
 
-  const items: HTMLElement[] = [];
-  collectRevealItems(root, root, view, items, maxItems);
+  const items = collectPageRevealTargets(root, maxItems);
   if (items.length === 0 && root instanceof HTMLElement) {
     items.push(root);
   }

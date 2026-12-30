@@ -21,6 +21,9 @@ import {
 interface AuthContextValue {
   session: string;
   mustChangePassword: boolean;
+  /** 刚通过登录表单建立会话；供主壳首次挂载播放一次性登录进入动效。 */
+  justLoggedIn: boolean;
+  acknowledgeLoginReveal: () => void;
   login: (
     token: string,
     totpCode: string,
@@ -37,6 +40,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [mustChangePassword, setMustChangePassword] = useState(
     () => Boolean(readSession()) && readMustChangePassword(),
   );
+  const [justLoggedIn, setJustLoggedIn] = useState(false);
+  const acknowledgeLoginReveal = useCallback(() => {
+    setJustLoggedIn(false);
+  }, []);
 
   const login = useCallback(async (token: string, totpCode: string) => {
     const result = await api.login(token, totpCode);
@@ -45,6 +52,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setSession(nextSession);
     const required = result.must_change_password === true;
     setMustChangePassword(required);
+    setJustLoggedIn(true);
     queryClient.clear();
     return { mustChangePassword: required };
   }, [queryClient]);
@@ -65,6 +73,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     clearSession();
     setSession(readSession());
     setMustChangePassword(false);
+    setJustLoggedIn(false);
     queryClient.clear();
   }, [queryClient]);
 
@@ -73,6 +82,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       clearSession();
       setSession(readSession());
       setMustChangePassword(false);
+      setJustLoggedIn(false);
       queryClient.clear();
     };
     const onPasswordChangeRequired = () => {
@@ -93,8 +103,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [queryClient]);
 
   const value = useMemo(
-    () => ({ session, mustChangePassword, login, changePassword, logout }),
-    [session, mustChangePassword, login, changePassword, logout],
+    () => ({
+      session,
+      mustChangePassword,
+      justLoggedIn,
+      acknowledgeLoginReveal,
+      login,
+      changePassword,
+      logout,
+    }),
+    [
+      session,
+      mustChangePassword,
+      justLoggedIn,
+      acknowledgeLoginReveal,
+      login,
+      changePassword,
+      logout,
+    ],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

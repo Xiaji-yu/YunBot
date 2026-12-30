@@ -290,6 +290,11 @@ describe("beta login", () => {
 
     const overlay = await screen.findByRole("status", { name: "登录验证" });
     expect(within(overlay).getByText("P1 / 经典墨绿")).toBeInTheDocument();
+    expect(overlay.closest("section")).toHaveAttribute("aria-labelledby", "login-title");
+    const form = overlay.closest("section")!.querySelector("form")!;
+    expect(
+      form.compareDocumentPosition(overlay) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
 
     resolveLogin({
       ok: true,
