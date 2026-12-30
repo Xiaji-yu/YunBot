@@ -5,6 +5,34 @@
 
 ## [Unreleased]
 
+## [2.2.3] - 2026-12-30
+
+### 新增
+
+- 支持 `AGENT_ENV_FILE` 指定启动环境文件；启动时检测进程环境与 env 文件同名键漂移并发出仅含键名的告警；Docker entrypoint 同步纳入自定义 env 文件的属主修复与可写自检。
+- 定时推送新增 `AGENT_PUSH_GENERATION_TIMEOUT`（默认 60 秒）并登记 Web 设置项。
+- LLM Provider 持久化 `default_active`，`/model reset` 保持旧有默认 Provider 语义；Provider 列表统一 active 置顶且 standby 保持相对顺序。
+- 搜索源表单随所选格式展示默认端点，明确 StepFun 普通 key 使用 `/v1/search`、`step_plan` key 使用 `/step_plan/v1/search`。
+- 新增独立 PERF workflow 与 `perf/history.jsonl` 趋势记录，并补充 QQ adapter 生产入口测试。
+
+### 变更
+
+- 测试默认不再加载开发/部署 `.env`，在 pytest 收集前清理应用环境、隔离每进程临时状态目录并强化 PG 守卫。
+- PERF 测试迁移到 `perf/test_perf.py`，默认 `pytest` 不再收集；ruff 检查范围覆盖 `perf/`。
+- Web 设置页对 `.env` 缺失或符号链接提示可操作中文说明；补齐 NAS/Docker 的 `yunbot.env`、`env_file` 重建与网关来源 IP 文档。
+
+### 修复
+
+- 修复 MCP sampling 完成后未释放预算预占的问题。
+- 修复 `run_action` 取消后子进程组未回收，以及非零退出码空输出反馈不完整的问题。
+- 修复关闭防抖仍绕过同会话串行锁、停机 flush 未等待执行中回合的问题。
+- 修复 JSONL 备份跨表快照不一致，以及 SQL/JSONL 恢复失败可能部分提交的问题。
+- 修复定时推送 LLM 临时失败或空响应误停用任务并泄漏预算预占的问题。
+- 修复人格改前备份写入失败残留截断文件、挤占轮转份数的问题。
+- 修复迁移 CLI 在未获得 advisory lock 时误报修复成功的问题。
+- 修复 LLM Providers 切换主备后列表未按 active/standby 排序的问题。
+- 合并重复测试、替换 Web 备份超时固定等待，并补充 embedding 真正超时重试耗尽断言。
+
 ## [2.2.2] - 2026-12-28
 
 ### 新增
