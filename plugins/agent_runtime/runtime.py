@@ -656,11 +656,20 @@ class AgentRuntime:
             return
         try:
             from agentcore.mcp.config import load_config as _load_mcp_config
+
+            cfg = _load_mcp_config()
+            enabled = cfg.enabled()
+            if not enabled:
+                # 无启用 server 时不装配 manager：不加载 manager 依赖，也不注册聊天内
+                # MCP 配置/状态技能；需要启用时改配置后重启进程。
+                self.mcp_manager = None
+                self.mcp_aclose = None
+                return
+
             from agentcore.mcp.confirm import ConfirmationGate
             from agentcore.mcp.drafts import DraftStore
             from agentcore.mcp.manager import MCPManager
 
-            cfg = _load_mcp_config()
             gate = ConfirmationGate()
             drafts = DraftStore()
             llm = self.llm
@@ -697,7 +706,7 @@ class AgentRuntime:
             self.mcp_aclose = _close_mcp
             setattr(self.driver, "_agent_mcp_manager", manager)
             setattr(self.driver, "_agent_mcp_aclose", _close_mcp)
-            _diag_record("mcp_started", servers=len(cfg.enabled()))
+            _diag_record("mcp_started", servers=len(enabled))
         except Exception as exc:
             self.mcp_manager = None
             self.mcp_aclose = None

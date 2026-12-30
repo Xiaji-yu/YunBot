@@ -15,7 +15,6 @@ import logging
 from typing import Any
 
 from agentcore.pivot import PivotError, PivotResult, build_pivot
-from agentcore.render.pivot_report import PivotRenderResult, render_pivot_report
 from agentcore.skills.registry import SkillRegistry
 
 from . import image_delivery as _delivery
@@ -30,6 +29,13 @@ MAX_PNG_BYTES = _delivery.MAX_PNG_BYTES
 RENDER_SEMAPHORE = _delivery.RENDER_SEMAPHORE
 
 logger = logging.getLogger(__name__)
+
+
+def render_pivot_report(*args, **kwargs):
+    from agentcore.render.pivot_report import render_pivot_report as _render
+
+    return _render(*args, **kwargs)
+
 
 RENDER_TIMEOUT_S = 10
 MAX_FALLBACK_CHARS = 2000
@@ -107,6 +113,8 @@ async def send_pivot_image(
     except Exception as exc:
         logger.error("数据透视表渲染异常：%s", type(exc).__name__)
         return _pivot_text_fallback("渲染异常", result)
+
+    from agentcore.render.pivot_report import PivotRenderResult
 
     if not isinstance(rendered, PivotRenderResult) or rendered.png is None:
         reason_key = rendered.reason if isinstance(rendered, PivotRenderResult) else ""

@@ -39,11 +39,17 @@ from nonebot.adapters.onebot.v11 import PokeNotifyEvent
 
 from agentcore.boolenv import env_flag
 from agentcore.dashboard import DashboardError, load_from_env
-from agentcore.render.overview import render_overview_png
 
 from .acl import is_strict_allowed
 
 logger = logging.getLogger(__name__)
+
+
+def render_overview_png(snapshot):
+    from agentcore.render.overview import render_overview_png as _render
+
+    return _render(snapshot)
+
 
 # 同会话冷却：{chat_key: 上次成功响应时刻（monotonic）}
 _last_reply: dict[str, float] = {}
