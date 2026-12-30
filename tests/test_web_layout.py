@@ -117,7 +117,9 @@ class TestMobileLayout:
             end = start + 1 + following.start() if following else len(js)
             return js[start:end]
 
-        code = "\n".join(fn(name) for name in ("rowActsOpen", "doLoad"))
+        code = "let loadSeq = 0;\n" + "\n".join(
+            fn(name) for name in ("passwordFormActive", "rowActsOpen", "doLoad")
+        )
         script = r"""
 const vm = require("vm");
 const code = require("fs").readFileSync(0, "utf8");
@@ -125,8 +127,9 @@ let open = true;
 let fetched = 0;
 let rendered = 0;
 const el = { hidden: false, textContent: "", innerHTML: "", checked: true };
+const pwdModal = { hidden: true };
 const document = {
-  getElementById() { return el; },
+  getElementById(id) { return id === "pwdModal" ? pwdModal : el; },
   querySelector(sel) { return sel === ".rowacts--open" && open ? {} : null; },
 };
 const ctx = {

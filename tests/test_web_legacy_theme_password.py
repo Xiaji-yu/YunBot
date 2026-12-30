@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from pathlib import Path
+
+import pytest
 
 from plugins.qq_agent_adapter import web
 
@@ -74,3 +77,16 @@ assert.equal(buttons[0].attrs["aria-pressed"], "true");
         [node, "-e", script], input=web._PAGE, text=True, capture_output=True
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_legacy_password_modal_survives_polling_and_stale_responses():
+    """强制改密弹窗打开期间，5s 轮询/延迟响应不得清空输入或夺走焦点。"""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node 不可用")
+    script = Path(__file__).with_name("web_password_poll_dom_test.js")
+    result = subprocess.run(
+        [node, str(script)], input=web._PAGE, text=True, capture_output=True
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "0 failed" in result.stdout, result.stdout
