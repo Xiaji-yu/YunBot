@@ -51,9 +51,18 @@ function pwdReset() {
     if (el) el.value = "";
   });
 }
-function showPwdModal(forced) {
-  pwdForced = Boolean(forced);
+function passwordFormActive() {
   const modal = document.getElementById("pwdModal");
+  return !!modal && !modal.hidden;
+}
+function showPwdModal(forced) {
+  const modal = document.getElementById("pwdModal");
+  const wantForced = Boolean(forced);
+  const alreadyOpen = !modal.hidden;
+  // 轮询/延迟响应可能重复触发：弹窗已打开时不重置表单、焦点和入场动画。
+  // 已打开的普通改密弹窗被服务端升级为强制态时只切文案和不可取消，不丢已填内容。
+  if (alreadyOpen && (pwdForced || !wantForced)) return;
+  pwdForced = wantForced;
   modal.hidden = false;
   document.getElementById("pwdCancel").hidden = pwdForced;
   document.getElementById("pwdModalTitle").textContent = pwdForced ? "首次登录 · 修改初始密码" : "修改访问密码";
@@ -63,6 +72,7 @@ function showPwdModal(forced) {
     ? "初始密码仅用于首次登录。请设置新的访问密码，完成后才能进入控制台；密码保存在本机 data/state，不随更新覆盖。"
     : "输入当前密码并设置新密码；新密码至少 12 位，保存在服务端 data/state，不随更新覆盖。";
   document.getElementById("pwdSubmit").textContent = pwdForced ? "保存新密码并进入控制台" : "保存新密码";
+  if (alreadyOpen) return;
   pwdReset();
   pwdErr("");
   playViewEnter(document.getElementById("pwdForm"));
@@ -530,7 +540,10 @@ function setView(v) {
 // 同批行追加两次（REVIEW-3ce6e0a..de09478 L2）。手动刷新撞上在途轮询时跳过
 // 本次（下个 tick 自带新游标，最多晚 5s）。
 let logInFlight = false;
+let loadSeq = 0;
 async function load() {
+  // 改密弹窗打开期间暂停自动轮询/刷新，避免干扰正在编辑的密码表单。
+  if (passwordFormActive()) return;
   if (view === "logs") {
     if (logInFlight) return;
     logInFlight = true;
@@ -557,14 +570,22 @@ async function doLoad() {
   nebState.dirty = false;
   // 统计页聚合查询重：5s 轮询只当刷新心跳，实际取数按 60s 节流
   if (view === "stats" && Date.now() - statsState.at < 60000) return;
+  const seq = ++loadSeq;
+  const session = tok();
+  const requestView = view;
+  const stillCurrent = function () {
+    return seq === loadSeq && tok() === session && view === requestView && !passwordFormActive();
+  };
   let d;
   try {
-    const url = view === "settings" || view === "model" || view === "tts" || view === "mcp" ? "api/settings" : view === "persona" ? "api/personas" : view === "backup" ? "api/backup" : view === "nudge" ? "api/nudge" : view === "cron" ? "api/cron" : view === "logs" ? logUrl() : view === "stats" ? "api/group-stats" : view === "memory" ? "api/memory/nebula" + (nebState.force ? "?refresh=1" : "") : "api/overview";
+    const url = requestView === "settings" || requestView === "model" || requestView === "tts" || requestView === "mcp" ? "api/settings" : requestView === "persona" ? "api/personas" : requestView === "backup" ? "api/backup" : requestView === "nudge" ? "api/nudge" : requestView === "cron" ? "api/cron" : requestView === "logs" ? logUrl() : requestView === "stats" ? "api/group-stats" : requestView === "memory" ? "api/memory/nebula" + (nebState.force ? "?refresh=1" : "") : "api/overview";
     nebState.force = false;
-    const r = await fetch(url, { headers: { "Authorization": "Bearer " + tok() } });
+    const r = await fetch(url, { headers: { "Authorization": "Bearer " + session } });
+    if (!stillCurrent()) return;
     if (r.status === 401 || r.status === 403) {
       let detail = "";
       try { const j = await r.json(); detail = String((j && j.detail) || ""); } catch (e) {}
+      if (!stillCurrent()) return;
       if (r.status === 403 && detail === "password_change_required") {
         document.getElementById("login").hidden = true;
         document.getElementById("app").hidden = true;
@@ -585,8 +606,9 @@ async function doLoad() {
       return;
     }
     d = await r.json();
+    if (!stillCurrent()) return;
   } catch (e) {
-    gateErr("请求失败：" + e);
+    if (stillCurrent()) gateErr("请求失败：" + e);
     return;
   }
   const enteringConsole = document.getElementById("app").hidden;
