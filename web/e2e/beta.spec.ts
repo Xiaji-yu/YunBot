@@ -1003,6 +1003,12 @@ test("login verification loader keeps identical structure in both themes", async
   await page.getByLabel("访问密码").fill("e2e-token");
   await page.getByRole("button", { name: "登录控制台" }).click();
   await expect(page.getByRole("progressbar", { name: "登录验证进度" })).toBeVisible();
+  // 进度在登录请求挂起期间每 50ms 递增：等它离开 0% 再拍快照，
+  // 否则 scaleX(0) 的 lineFill 宽度为 0 会被结构快照过滤，两次快照数量不一致。
+  await expect(page.getByRole("progressbar", { name: "登录验证进度" })).not.toHaveAttribute(
+    "aria-valuenow",
+    "0",
+  );
 
   const before = await readStructuralSnapshot(page);
   await page.evaluate(() => {
