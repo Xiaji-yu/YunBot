@@ -123,8 +123,6 @@ export function LoginPage() {
 
   return (
     <main className={styles.page} aria-busy={busy}>
-      {busy ? <LoginAuthOverlay progress={authProgress} complete={authComplete} /> : null}
-
       <div className={styles.chrome} aria-hidden="true">
         <span className={`${styles.mark} ${styles.markTopLeft}`} />
         <span className={`${styles.mark} ${styles.markTopRight}`} />
@@ -281,6 +279,10 @@ export function LoginPage() {
                   {busy ? "正在验证…" : "登录控制台"}
                 </Button>
               </form>
+
+              {busy ? (
+                <LoginAuthOverlay progress={authProgress} complete={authComplete} />
+              ) : null}
 
               <div className={styles.footer}>
                 <a href="/agent-web/">← 返回旧版</a>

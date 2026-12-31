@@ -34,6 +34,8 @@
 | [docs/plan-tts.md](docs/plan-tts.md) | TTS 云 MVP 实施记录、配置/权限/验收与本地模型备选 |
 | [docs/plan-web-refactor.md](docs/plan-web-refactor.md) | Web 控制台重构计划：双线 beta、信息架构、React/Vite 工程化、交互组件与分阶段验收 |
 | [docs/superpowers/plans/2026-12-30-todo-212-p3-perf-adapter-coverage.md](docs/superpowers/plans/2026-12-30-todo-212-p3-perf-adapter-coverage.md) | #212-P3 实施记录：PERF 独立采样与趋势、adapter 入口覆盖、80% 门禁验证 |
+| [docs/superpowers/plans/2026-12-31-overview-redesign.md](docs/superpowers/plans/2026-12-31-overview-redesign.md) | 总览页改版实施计划：间距刻度、指标卡与趋势图改版、构建线动效节奏与文字显现 |
+| [docs/superpowers/specs/2026-12-31-overview-redesign-design.md](docs/superpowers/specs/2026-12-31-overview-redesign-design.md) | 总览页改版设计：UI 设计规范落地、动效分级、经典墨绿字体与主题一致性决策 |
 | [docs/web-api-contract.md](docs/web-api-contract.md) | 现有 `/agent-web/api/*` 契约盘点：鉴权、请求/响应、写面门禁与页面映射 |
 | [docs/operations.md](docs/operations.md) | 日志归档与耗时排查（`LLM step` / `skill done` / `[reply]` 三层耗时）、记录保全（归档 + 备份 + 恢复）、性能/内存基线 |
 | [docs/restore-drill.md](docs/restore-drill.md) | 恢复演练标准流程：非空备份预检、真实灌入隔离库、行数/向量/迁移自愈判据、证据模板、失败清场与 cadence |

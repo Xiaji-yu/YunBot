@@ -62,11 +62,11 @@
 }
 ```
 
-配置损坏或单个 server 连接失败只降级 MCP 功能，不阻断 bot 启动。手工修改文件后可用超管技能 `mcp_config_reload` 热重载，失败时再重启进程。
+配置损坏或单个 server 连接失败只降级 MCP 功能，不阻断 bot 启动。启动时**至少有一个 enabled server** 才装配 MCP manager 并注册相关技能；没有配置或全部 disabled 时不加载 manager 依赖，此时要先改配置并重启 bot，聊天内 `mcp_config_*` 技能也不可用。已装配 manager 后，手工修改文件可用超管技能 `mcp_config_reload` 热重载，失败时再重启进程。
 
 ## 聊天内配置（超管私聊）
 
-超管私聊可以直接用自然语言让 bot 增删改 MCP server，不需要登录服务器：
+以下技能仅在启动时至少有一个启用 server（MCP manager 已装配）时注册可用；空配置或全部 disabled 时需先用 Web/SSH 启用并重启 bot。启动后超管私聊可以直接用自然语言让 bot 增删改 MCP server，不需要登录服务器：
 
 | 技能 | 作用 |
 |---|---|
@@ -111,7 +111,7 @@ MCP 返回的超长文本会保存到工作区 `mcp-output/`，工具结果只�
 - 测试连接（使用当前保存的配置）；stdio server 的测试是命令执行面，必须由管理员在请求中显式带 `allow_stdio_test: true`，否则拒绝测试；
 - Bearer token、自定义 header、stdio env 的只写不回显编辑。
 
-保存走登录会话 + 两段确认 + 审计，并在修改前自动备份旧配置；secret 字段只写不回显，审计不记录值。MCP manager 在启动期装配，**Web 保存后需重启 bot** 生效（与聊天内热重载不同）；测试连接不会修改配置文件。
+保存走登录会话 + 两段确认 + 审计，并在修改前自动备份旧配置；secret 字段只写不回显，审计不记录值。MCP manager 仅在启动时存在启用 server 才装配，**Web 保存后需重启 bot** 生效（与聊天内热重载不同；从空配置或全部 disabled 首次启用也必须重启）；测试连接不会修改配置文件。
 
 ## 安全与可靠性
 

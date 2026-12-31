@@ -52,9 +52,17 @@ from collections import OrderedDict, deque
 from agentcore import identity
 from agentcore.boolenv import env_bool
 from agentcore.logging_setup import log_content_enabled, log_text
-from agentcore.render.table import render_table_png, split_tables
+from agentcore.render.table_split import split_tables
 
 logger = logging.getLogger(__name__)
+
+
+def render_table_png(tbl: str):
+    """按需加载 Pillow 表格渲染（模块级名字保留给测试 monkeypatch）。"""
+    from agentcore.render.table import render_table_png as _render
+
+    return _render(tbl)
+
 
 try:  # 与 file_sender 一致：NoneBot 未初始化时仍可导入（测试/纯解析场景）
     from nonebot.adapters.onebot.v11 import MessageSegment

@@ -80,11 +80,13 @@ describe("界面主题", () => {
     expect(classicBlock).toContain("--radius-sm: 7px");
     expect(classicBlock).toContain("--radius-md: 12px");
     expect(classicBlock).not.toMatch(
-      /--(?:sidebar-width|topbar-height|bottom-nav-height|content-max|font-|ease|motion-)/,
+      /--(?:sidebar-width|topbar-height|bottom-nav-height|content-max|ease|motion-)/,
     );
+    expect(classicBlock).not.toContain("屏显臻宋");
+    expect(classicBlock).toMatch(/--font-mono:\s*"JetBrains Mono"/);
   });
 
-  it("embeds the project PingXian font for both shared themes with system fallbacks", () => {
+  it("embeds the project PingXian font for the blueprint theme with system fallbacks", () => {
     const face = tokensCss.match(/@font-face\s*\{([^}]*)\}/)?.[1];
     expect(face).toBeDefined();
     expect(face).toMatch(/font-family:\s*"屏显臻宋"/);
@@ -95,7 +97,12 @@ describe("界面主题", () => {
     const classicBlock = tokensCss.match(
       /html\[data-theme="classic"\]\s*\{([\s\S]*?)\n\}/,
     )?.[1];
-    expect(classicBlock).not.toMatch(/--font-(?:sans|mono)/);
+    expect(classicBlock).toBeDefined();
+    const classicFonts = classicBlock!.match(/--font-(?:sans|mono):[^;]*/g) ?? [];
+    expect(classicFonts.length).toBeGreaterThan(0);
+    for (const declaration of classicFonts) {
+      expect(declaration).not.toContain("屏显臻宋");
+    }
   });
 
   it("响应其他标签页的 storage 主题变更", () => {

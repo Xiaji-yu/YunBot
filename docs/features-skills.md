@@ -72,6 +72,8 @@
 | Skill 配置 | `skill_config_list` / `skill_config_get` / `skill_config_create` / `skill_config_update` / `skill_config_delete` | **superuser** | 超管私聊创建/修改/删除 **prompt 型** YAML 技能，写盘 0600 并热加载；`list/get` 返回的第三方 prompt 配置始终按不可信数据围栏（含 trusted 私聊），tool 型代码技能仍走 SSH 审核 |
 | Shell | `run_shell` | **superuser** | `bash -c` 任意命令，**high 级专属**（见「run_shell」一节） |
 
+MCP 相关技能仅在启动时至少有一个启用 server（MCP manager 已装配）时注册；空配置或全部 disabled 时不加载 manager，需先改配置并重启 bot。
+
 **`fetch_url` 的安全边界**：只允许 http/https；解析后的所有 IP 必须是公网地址，
 内网/回环/链路本地/云元数据（`169.254.169.254`）一律拒绝；不自动跟随重定向，
 逐跳重新校验；限 2MB / 15s。抓回的正文按「不可信数据」围栏后再交给模型

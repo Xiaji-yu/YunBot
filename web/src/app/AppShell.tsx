@@ -18,6 +18,7 @@ import styles from "./AppShell.module.css";
 import { NavIcon } from "./NavIcon";
 import { NavigationGuard } from "../lib/navigationGuard";
 import { bindPageReveal, resetPageReveal } from "../lib/pageReveal";
+import { playSiteReveal } from "../lib/siteReveal";
 
 function ConfigSettingsNav({ onNavigate }: { onNavigate?: () => void }) {
   const location = useLocation();
@@ -176,7 +177,11 @@ function MobilePrimary({
   onMore: () => void;
 }) {
   return (
-    <nav className={styles.bottomNav} aria-label="移动端主导航">
+    <nav
+      className={styles.bottomNav}
+      aria-label="移动端主导航"
+      data-site-reveal-block="bottom-nav"
+    >
       {MOBILE_PRIMARY.map((item) => (
         <NavLink
           key={item.to}
@@ -203,12 +208,13 @@ function MobilePrimary({
 export function AppShell() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { logout } = useAuth();
+  const { logout, justLoggedIn, acknowledgeLoginReveal } = useAuth();
   const { toast } = useToast();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const meta = PAGE_META.get(location.pathname);
   const mounted = useRef(false);
+  const shellRef = useRef<HTMLDivElement>(null);
   const routeViewRef = useRef<HTMLDivElement>(null);
   // 功能簇切换只改变 /settings 的查询参数；把它纳入进入动效的重放键，
   // 其余查询参数（如搜索词、刷新参数）变化仍不重复播放。
@@ -216,6 +222,9 @@ export function AppShell() {
     location.pathname === "/settings"
       ? `${location.pathname}?cluster=${new URLSearchParams(location.search).get("cluster") ?? ""}`
       : location.pathname;
+  // 登录成功后的首次挂载播放一次线条构建；后续路由切换回到 pageReveal。
+  const loginRevealPendingRef = useRef(justLoggedIn);
+  const loginRevealKeyRef = useRef(revealKey);
 
   useEffect(() => {
     document.title = meta
@@ -232,6 +241,22 @@ export function AppShell() {
   useLayoutEffect(() => {
     const view = routeViewRef.current;
     if (!view) return;
+    if (loginRevealPendingRef.current && revealKey === loginRevealKeyRef.current) {
+      acknowledgeLoginReveal();
+      const shell = shellRef.current;
+      if (!shell) {
+        loginRevealPendingRef.current = false;
+        return;
+      }
+      return playSiteReveal({
+        shell,
+        routeView: view,
+        onDone: () => {
+          loginRevealPendingRef.current = false;
+        },
+      });
+    }
+    loginRevealPendingRef.current = false;
     const stopReveal = bindPageReveal(
       view,
       revealKey.startsWith("/settings")
@@ -242,7 +267,7 @@ export function AppShell() {
       stopReveal();
       resetPageReveal(view);
     };
-  }, [revealKey]);
+  }, [revealKey, acknowledgeLoginReveal]);
 
   async function onLogout() {
     if (loggingOut) return;
@@ -259,9 +284,9 @@ export function AppShell() {
   }
 
   return (
-    <div className={styles.shell}>
+    <div className={styles.shell} ref={shellRef}>
       <a className={styles.skipLink} href="#main-content">跳到主要内容</a>
-      <aside className={styles.sidebar}>
+      <aside className={styles.sidebar} data-site-reveal-block="sidebar">
         <div className={styles.brand}>
           <span className={styles.brandMark} aria-hidden="true">Y</span>
           <strong>YunBot</strong>
@@ -279,7 +304,7 @@ export function AppShell() {
       </aside>
 
       <div className={styles.workspace}>
-        <header className={styles.topbar}>
+        <header className={styles.topbar} data-site-reveal-block="topbar">
           <div className={styles.topbarTitle}>
             <button
               type="button"

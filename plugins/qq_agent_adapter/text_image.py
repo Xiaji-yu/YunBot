@@ -17,10 +17,7 @@ from __future__ import annotations
 
 import logging
 
-from agentcore.render.text_card import (
-    MAX_TEXT_CHARS_HARD,
-    render_text_card_png,
-)
+from agentcore.render.limits import MAX_TEXT_CHARS_HARD
 from agentcore.skills.registry import SkillRegistry
 
 from . import image_delivery as _delivery
@@ -37,6 +34,13 @@ _RENDER_SEMAPHORE = _delivery.RENDER_SEMAPHORE
 _summarize_image_results = _delivery.summarize_image_results
 
 logger = logging.getLogger(__name__)
+
+
+def render_text_card_png(*args, **kwargs):
+    from agentcore.render.text_card import render_text_card_png as _render
+
+    return _render(*args, **kwargs)
+
 
 RENDER_TIMEOUT_S = 10
 # M16：title 与 content 并列门禁。_fit 逐字符收缩是 O(n²)——12000 字 title

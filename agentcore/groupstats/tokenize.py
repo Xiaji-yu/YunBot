@@ -23,37 +23,71 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from collections.abc import Iterable
 from functools import lru_cache
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
-try:  # 可选导入：缺失时降级 bigram（见 _bigram_cut）
-    import jieba
+# 按需加载：群统计/归档都关闭时，导入本模块不得加载 jieba 词典（~100 MiB）。
+# _JIEBA_READY 的 None 表示尚未尝试，False 表示不可用或被测试显式禁用。
+_JIEBA: Any = None
+_PSEG: Any = None
+_JIEBA_READY: bool | None = None
+_POS_READY: bool | None = None
+_LOAD_LOCK = threading.RLock()
+_USER_WORDS_READY = False
 
-    try:
-        # 抑制首次 import 时的 "Building prefix dict ..." 刷屏
-        jieba.setLogLevel(logging.WARNING)
-    except Exception:  # pragma: no cover - 老版本没有 setLogLevel
-        pass
-    _JIEBA_READY = True
-except Exception:  # pragma: no cover - 环境缺 jieba
-    jieba = None  # type: ignore[assignment]
-    _JIEBA_READY = False
-    logger.warning("jieba 不可用，群聊词云降级为内置 bigram 分词（切分质量下降）")
 
-if _JIEBA_READY:
-    try:  # 词性标注与 jieba 同包；极端裁剪环境可能没有
-        import jieba.posseg as pseg
-    except Exception:  # pragma: no cover - 缺 posseg 时退化为纯分词
-        pseg = None  # type: ignore[assignment]
-        _POS_READY = False
-        logger.warning("jieba.posseg 不可用，词云退化为纯分词（不按词性过滤）")
-    else:
-        _POS_READY = True
-else:
-    pseg = None  # type: ignore[assignment]
-    _POS_READY = False
+def _load_tokenizer() -> bool:
+    """需要切分/预热时才导入 jieba 与 posseg，兼容缺失或禁用后的降级。"""
+    global _JIEBA, _PSEG, _JIEBA_READY, _POS_READY
+    if _JIEBA_READY is False:
+        return False
+    with _LOAD_LOCK:
+        if _JIEBA_READY is None:
+            try:  # 可选导入：缺失时降级 bigram（见 _bigram_cut）
+                import jieba as _jieba
+            except Exception:  # pragma: no cover - 环境缺 jieba
+                _JIEBA_READY = False
+                _POS_READY = False
+                logger.warning(
+                    "jieba 不可用，群聊词云降级为内置 bigram 分词（切分质量下降）"
+                )
+                return False
+            try:
+                # 抑制首次 import 时的 "Building prefix dict ..." 刷屏
+                _jieba.setLogLevel(logging.WARNING)
+            except Exception:  # pragma: no cover - 老版本没有 setLogLevel
+                pass
+            _JIEBA = _jieba
+            _JIEBA_READY = True
+        if not _JIEBA_READY:
+            return False
+        if _POS_READY is None:
+            try:  # 词性标注与 jieba 同包；极端裁剪环境可能没有
+                import jieba.posseg as _pseg
+            except Exception:  # pragma: no cover - 缺 posseg 时退化为纯分词
+                _PSEG = None
+                _POS_READY = False
+                logger.warning("jieba.posseg 不可用，词云退化为纯分词（不按词性过滤）")
+            else:
+                _PSEG = _pseg
+                _POS_READY = True
+        return True
+
+
+def __getattr__(name: str) -> Any:
+    """保留 tokenize.jieba / tokenize.pseg 访问；访问时才加载。"""
+    if name == "jieba":
+        _load_tokenizer()
+        return _JIEBA
+    if name == "pseg":
+        _load_tokenizer()
+        return _PSEG
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # 词性表重建窗口的降级告警只打一次（prewarm 期可能出现，属已知瞬态）
 _POS_DEGRADE_WARNED = False
@@ -73,18 +107,27 @@ _USER_WORDS: dict[str, str] = {
 
 def _register_user_words() -> None:
     """把默认切错的高频群聊词补进用户词典（add_word 可重复调用，幂等）。"""
-    if not _JIEBA_READY or jieba is None:
+    global _USER_WORDS_READY
+    if not _JIEBA_READY or _JIEBA is None:
         return
     for _w, _tag in _USER_WORDS.items():
         try:
-            jieba.add_word(_w, tag=_tag)
+            _JIEBA.add_word(_w, tag=_tag)
         except Exception:  # pragma: no cover - 词典损坏等
             logger.debug("jieba.add_word(%r) failed", _w)
+    _USER_WORDS_READY = True
     # 词性缓存可能在本轮注册前已经算过同名 token；注册后清掉，避免旧标签粘住
     try:
         _word_pos_ok.cache_clear()
     except NameError:  # pragma: no cover - 模块尚未定义完
         pass
+
+
+def _ensure_user_words() -> None:
+    if not _USER_WORDS_READY:
+        with _LOAD_LOCK:
+            if not _USER_WORDS_READY:
+                _register_user_words()
 
 
 def prewarm() -> None:
@@ -96,19 +139,22 @@ def prewarm() -> None:
     预热与首条消息竞争时安全（最坏退化为旧行为的一次等待）。缺 jieba 时为空
     操作。
 
-    ``initialize()`` 会**重建**词典、清掉 import 期注册的用户整词，所以
+    ``initialize()`` 会**重建**词典、清掉导入后注册的用户整词，所以
     预热后必须重新注册（幂等）。
     """
-    if not _JIEBA_READY or jieba is None:
+    global _USER_WORDS_READY
+    if not _load_tokenizer():
         return
     try:
-        jieba.initialize()
-        if _POS_READY and pseg is not None:
-            # posseg 有独立词性模型，首次 cut 仍会加载；一并预热
-            pseg.dt.initialize()
-        _register_user_words()
-        if _POS_READY and pseg is not None:
-            list(pseg.cut("预热"))
+        with _LOAD_LOCK:
+            _USER_WORDS_READY = False
+            _JIEBA.initialize()
+            if _POS_READY and _PSEG is not None:
+                # posseg 有独立词性模型，首次 cut 仍会加载；一并预热
+                _PSEG.dt.initialize()
+            _register_user_words()
+            if _POS_READY and _PSEG is not None:
+                list(_PSEG.cut("预热"))
     except Exception:  # pragma: no cover - 词典损坏等
         logger.warning("jieba 预热失败（首次切分将退化为就地初始化）", exc_info=True)
 
@@ -264,8 +310,8 @@ def _pos_table_ready() -> bool:
     该窗口内按「降级为纯分词」处理（与缺 posseg 同口径），而不是把整条
     消息的候选词静默丢掉（REVIEW M-5，2026-10-26 评审）。
     """
-    return (
-        _POS_READY and pseg is not None and bool(getattr(pseg.dt, "word_tag_tab", None))
+    return bool(
+        _POS_READY and _PSEG is not None and getattr(_PSEG.dt, "word_tag_tab", None)
     )
 
 
@@ -276,10 +322,10 @@ def _word_pos_ok(word: str) -> bool:
     单词脱离上下文后词性可能略有偏差（"显卡"会被标 v），但足以清掉
     "就是/然后/真的"这类虚词；分词器异常时保守放行，避免整张词云变空。
     """
-    if not _POS_READY or pseg is None or not _pos_table_ready():
+    if not _POS_READY or _PSEG is None or not _pos_table_ready():
         return True
     try:
-        return any(_pos_ok(p.flag) for p in pseg.cut(word))
+        return any(_pos_ok(p.flag) for p in _PSEG.cut(word))
     except Exception:  # pragma: no cover - 分词器异常不杀词
         return True
 
@@ -329,20 +375,21 @@ def cut(
     if not cleaned:
         return []
     extra = frozenset(extra_stopwords or ())
-    if _JIEBA_READY and jieba is not None:
-        if _POS_READY and pseg is not None and _pos_table_ready():
+    if _load_tokenizer():
+        _ensure_user_words()
+        if _POS_READY and _PSEG is not None and _pos_table_ready():
             return [
                 item.word
-                for item in pseg.cut(cleaned)
+                for item in _PSEG.cut(cleaned)
                 if _acceptable(item.word, extra) and _pos_ok(item.flag)
             ]
         global _POS_DEGRADE_WARNED
-        if _POS_READY and pseg is not None and not _POS_DEGRADE_WARNED:
+        if _POS_READY and _PSEG is not None and not _POS_DEGRADE_WARNED:
             _POS_DEGRADE_WARNED = True
             logger.warning(
                 "jieba.posseg 词性表未就绪（初始化重建窗口），词云临时降级为纯分词"
             )
-        raw = jieba.lcut(cleaned)
+        raw = _JIEBA.lcut(cleaned)
     else:
         raw = _bigram_cut(cleaned)
     return [w for w in raw if _acceptable(w, extra)]
@@ -360,20 +407,17 @@ def filter_words(
     """
     if limit is not None and limit <= 0:
         return []
+    if _load_tokenizer():
+        _ensure_user_words()
     extra = frozenset(extra_stopwords or ())
     out: list[str] = []
     for raw in words:
         w = str(raw).strip()
         if not _acceptable(w, extra):
             continue
-        if _POS_READY and pseg is not None and not _word_pos_ok(w):
+        if _POS_READY and _PSEG is not None and not _word_pos_ok(w):
             continue
         out.append(w)
         if limit is not None and len(out) >= limit:
             break
     return out
-
-
-# import 期注册：放在所有定义之后，保证 _word_pos_ok 已存在可清缓存；
-# 不预热直接调用 cut 的调用方也拿到整词效果。
-_register_user_words()

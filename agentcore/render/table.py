@@ -34,6 +34,9 @@ from agentcore.render.style import (
     font_scale,
     scale_px,
 )
+from agentcore.render.table_split import _SEP_LINE as _SEP_LINE
+from agentcore.render.table_split import _TABLE_LINE as _TABLE_LINE
+from agentcore.render.table_split import split_tables as split_tables
 
 logger = logging.getLogger(__name__)
 
@@ -52,9 +55,6 @@ _FONT_CANDIDATES = [
     Path("/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc"),
     Path("/usr/local/share/fonts/wqy-zenhei.ttc"),
 ]
-
-_TABLE_LINE = re.compile(r"^\s*\|.*\|\s*$")
-_SEP_LINE = re.compile(r"^\s*\|?(\s*:?-{2,}:?\s*\|)+(\s*:?-{2,}:?\s*)?\|?\s*$")
 
 # 渲染参数
 # 字号倍率在 import 期固定（同 text_card）：_MAX_WIDTH 不缩放，超宽表仍按
@@ -78,46 +78,6 @@ _MAX_CELL_CHARS = 200  # 单元格字符上限，超出截断加省略号（杜�
 # 主要花在 Font.getsize 上。故再加一条**总量**护栏：字符数直接决定耗时，
 # 20000 字对应约 1.1s，与"单条回复渲染"的预期量级相称。
 _MAX_TOTAL_CHARS = 20000
-
-
-def split_tables(text: str) -> tuple[list[str], str]:
-    """把文本里的 MD 表格块摘出来。
-
-    返回 ``(表格块列表, 去掉表格后的文本)``。没有表格时第二个元素等于原文。
-    摘除后压缩多余空行，避免原文出现大段空白。
-    """
-    if not text:
-        return [], text or ""
-    lines = text.split("\n")
-    tables: list[str] = []
-    kept: list[str] = []
-    in_fence = False
-    i = 0
-    while i < len(lines):
-        if lines[i].strip().startswith("```"):
-            kept.append(lines[i])
-            in_fence = not in_fence
-            i += 1
-            continue
-        if in_fence:
-            kept.append(lines[i])
-            i += 1
-            continue
-        if _TABLE_LINE.match(lines[i]):
-            j = i
-            while j < len(lines) and _TABLE_LINE.match(lines[j]):
-                j += 1
-            block = lines[i:j]
-            # 至少两行且第二行是分隔行才算表格（单行 | 不认，防误伤普通文本）
-            if len(block) >= 2 and _SEP_LINE.match(block[1]):
-                tables.append("\n".join(block))
-                i = j
-                continue
-        kept.append(lines[i])
-        i += 1
-    rest = "\n".join(kept)
-    rest = re.sub(r"\n{3,}", "\n\n", rest).strip()
-    return tables, rest
 
 
 _TITLE_RE = re.compile(r"^#{1,6}\s+(.*)$")

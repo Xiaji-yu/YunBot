@@ -36,15 +36,31 @@ from agentcore.groupstats import ranking, review
 from agentcore.groupstats import tokenize as gs_tokenize
 from agentcore.groupstats.raw import row_word_counts
 from agentcore.groupstats.tokenize import cut
-from agentcore.render.cloud import render_cloud_png
-from agentcore.render.rank import RankRow, render_rank_png
-from agentcore.render.review import render_review_png
 
 from . import _get_driver
 from .acl import ALLOWED_GROUPS, deny, is_allowed
 from .command_levels import LOW, on_command
 
 logger = logging.getLogger(__name__)
+
+
+def render_cloud_png(*args, **kwargs):
+    from agentcore.render.cloud import render_cloud_png as _render
+
+    return _render(*args, **kwargs)
+
+
+def render_rank_png(*args, **kwargs):
+    from agentcore.render.rank import render_rank_png as _render
+
+    return _render(*args, **kwargs)
+
+
+def render_review_png(*args, **kwargs):
+    from agentcore.render.review import render_review_png as _render
+
+    return _render(*args, **kwargs)
+
 
 # 命令侧数据门槛：不足 3 人或不足 10 条的群出了也是张废图，直接文案
 _MIN_USERS = 3
@@ -155,6 +171,8 @@ async def _rank_png(
     entries, _ = ranking.build_leaderboard(rows, prev_rows, top_n, total=total)
     names = await store.nicknames(group_id, start, end)
     hist = await store.hour_histogram(group_id, start, end)
+    from agentcore.render.rank import RankRow
+
     card_rows = [
         RankRow(
             rank=e.rank,

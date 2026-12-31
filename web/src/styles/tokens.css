@@ -6,6 +6,24 @@
   font-display: swap;
 }
 
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("../assets/fonts/jetbrains-mono-latin-400-normal.woff2")
+    format("woff2");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("../assets/fonts/jetbrains-mono-latin-700-normal.woff2")
+    format("woff2");
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+}
+
 :root,
 html[data-theme="blueprint"] {
   color-scheme: light;
@@ -46,6 +64,14 @@ html[data-theme="blueprint"] {
   --motion-fast: 160ms;
   --motion-normal: 240ms;
 
+  /* 间距刻度：两主题共用，经典墨绿不覆盖 */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+
   --sidebar-width: clamp(256px, 19vw, 300px);
   --topbar-height: 54px;
   --bottom-nav-height: 68px;
@@ -78,4 +104,10 @@ html[data-theme="classic"] {
   --radius-sm: 7px;
   --radius-md: 12px;
   --radius-pill: 999px;
+
+  /* 经典墨绿改用系统无衬线 + 内嵌等宽字体；布局、尺寸与间距仍沿用工程图纸 */
+  --font-sans: system-ui, -apple-system, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo,
+    Consolas, "Liberation Mono", monospace;
 }

@@ -13,21 +13,9 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import httpx2
 import mcp_types as types
-from mcp import Client
-from mcp.client.sse import sse_client
-from mcp.client.stdio import StdioServerParameters, stdio_client
-from mcp.client.streamable_http import streamable_http_client
-from mcp.shared.subscriptions import (
-    PromptsListChanged,
-    ResourcesListChanged,
-    ResourceUpdated,
-    ToolsListChanged,
-)
-from pydantic import FileUrl
 
 from agentcore.diagnostics import record
 from agentcore.mcp.config import (
@@ -39,6 +27,9 @@ from agentcore.mcp.drafts import DraftStore
 from agentcore.skills.registry import SkillRegistry
 from agentcore.workspace.fs import WorkspaceFS
 from agentcore.workspace.utils import workspace_root
+
+if TYPE_CHECKING:
+    from mcp import Client
 
 logger = logging.getLogger(__name__)
 
@@ -256,10 +247,16 @@ class MCPManager:
         return headers
 
     async def _connect(self, state: ServerState) -> None:
+        # SDK 只在真正有 enabled server 需要连接时加载，避免空配置常驻内存。
+        from mcp import Client
+
         config = state.config
         stack = state.stack
         headers = self._resolved_headers(config)
         if config.transport == "http":
+            import httpx2
+            from mcp.client.streamable_http import streamable_http_client
+
             http_client = httpx2.AsyncClient(
                 headers=headers,
                 timeout=httpx2.Timeout(
@@ -270,6 +267,8 @@ class MCPManager:
             await stack.enter_async_context(http_client)
             transport = streamable_http_client(config.url, http_client=http_client)
         elif config.transport == "sse":
+            from mcp.client.sse import sse_client
+
             transport = sse_client(
                 config.url,
                 headers=headers,
@@ -277,6 +276,8 @@ class MCPManager:
                 sse_read_timeout=config.read_timeout,
             )
         else:
+            from mcp.client.stdio import StdioServerParameters, stdio_client
+
             env = {k: resolve_env_ref(v) for k, v in config.env.items()}
             params = StdioServerParameters(
                 command=config.command,
@@ -464,6 +465,12 @@ class MCPManager:
             resource_subscriptions=sorted(state.subscribed_resources),
         )
         subscription = await state.listen_stack.enter_async_context(cm)
+        from mcp.shared.subscriptions import (
+            PromptsListChanged,
+            ResourcesListChanged,
+            ResourceUpdated,
+            ToolsListChanged,
+        )
 
         async def _loop() -> None:
             try:
@@ -504,6 +511,8 @@ class MCPManager:
     async def _list_roots_callback(
         self, state: ServerState, context: Any
     ) -> types.ListRootsResult:
+        from pydantic import FileUrl
+
         roots = []
         for raw in state.config.allowed_roots:
             path = Path(raw).expanduser().resolve()
