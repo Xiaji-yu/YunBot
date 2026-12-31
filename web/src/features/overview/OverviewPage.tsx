@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { Alert } from "../../components/Alert";
 import { Button } from "../../components/Button";
+import { CountUp } from "../../components/CountUp";
 import { PageHeader } from "../../components/PageHeader";
 import { EmptyPanel, ErrorPanel, LoadingPanel } from "../../components/StateViews";
 import type {
@@ -10,8 +11,11 @@ import type {
   RecentEvent,
   UsagePoint,
 } from "../../lib/api/types";
+import { MetricBars, MetricSparkline } from "./MetricSlot";
 import { useOverviewQuery } from "./queries";
 import { QuickSearch } from "./QuickSearch";
+import { ShareBar, type ShareBarItem } from "./ShareBar";
+import { TrendChart } from "./TrendChart";
 import styles from "./OverviewPage.module.css";
 
 type TrendDays = 7 | 15;
@@ -31,6 +35,20 @@ function formatNumber(value: number | null | undefined) {
   return typeof value === "number" && Number.isFinite(value)
     ? numberFormatter.format(value)
     : "—";
+}
+
+const formatInteger = (value: number) => numberFormatter.format(value);
+
+/** 整数指标才做 Count Up；非数字（缺失值）保持原样字符串「—」。 */
+function countUpFor(value: number | null | undefined) {
+  return typeof value === "number" && Number.isFinite(value)
+    ? { value, format: formatInteger }
+    : undefined;
+}
+
+function IntegerValue({ value }: { value: number | null | undefined }) {
+  const countUp = countUpFor(value);
+  return countUp ? <CountUp value={countUp.value} format={countUp.format} /> : <>{formatNumber(value)}</>;
 }
 
 function formatCost(value: number | null | undefined) {
@@ -262,7 +280,7 @@ function RuntimeStatus({
             </StatusBadge>
           </div>
           <div className={styles.botSummary}>
-            <strong>{formatNumber(bots.length)}</strong>
+            <strong><IntegerValue value={bots.length} /></strong>
             <span>个已连接会话</span>
           </div>
           {bots.length ? (
@@ -323,6 +341,11 @@ function UsageMetrics({ budget }: { budget: OverviewBudget }) {
   const hasLimit = limit > 0;
   const percent = hasLimit ? Math.min(100, Math.max(0, (used / limit) * 100)) : 0;
   const isOver = hasLimit && used >= limit;
+  const requests = today.chat_requests + today.embedding_requests;
+  // 插槽只画近 7 天；序列为空或只有一天时不画图形，插槽仍是等高空占位。
+  const recent = (budget.series ?? []).slice(-7);
+  const tokenSeries = recent.map((point) => point.total);
+  const requestSeries = recent.map((point) => point.chat_requests + point.embedding_requests);
 
   return (
     <div className={styles.metricGrid}>
@@ -330,15 +353,19 @@ function UsageMetrics({ budget }: { budget: OverviewBudget }) {
         code="TOKENS"
         label="今日 Token"
         value={formatNumber(today.total)}
+        countUp={countUpFor(today.total)}
         detail={`对话 ${formatNumber(today.total)} · Prompt ${formatNumber(today.prompt)} · Completion ${formatNumber(today.completion)}`}
         subDetail={`Embedding ${formatNumber(today.embedding_tokens)} · 缓存读取 ${formatNumber(today.cache_read_tokens)}`}
+        slot={tokenSeries.length >= 2 ? <MetricSparkline values={tokenSeries} /> : null}
       />
       <MetricCard
         code="REQUESTS"
         label="今日请求"
-        value={formatNumber(today.chat_requests + today.embedding_requests)}
+        value={formatNumber(requests)}
+        countUp={countUpFor(requests)}
         detail={`对话 ${formatNumber(today.chat_requests)} · Embedding ${formatNumber(today.embedding_requests)}`}
         subDetail={`缓存上报请求 ${formatNumber(today.cache_reported_requests)}`}
+        slot={requestSeries.length >= 2 ? <MetricBars values={requestSeries} /> : null}
       />
       <MetricCard
         code="COST"
@@ -351,11 +378,11 @@ function UsageMetrics({ budget }: { budget: OverviewBudget }) {
         code="LIMIT"
         label="每日 Token 限额"
         value={hasLimit ? formatNumber(limit) : "不限"}
+        countUp={hasLimit ? countUpFor(limit) : undefined}
         detail={hasLimit ? `已用 ${formatNumber(used)} · ${Math.round(percent)}%` : "未设置每日 Token 上限"}
         subDetail={budget.enforce ? "硬闸 · 超限拦截" : "软闸 · 仅告警"}
         tone={isOver ? "danger" : undefined}
-      >
-        {hasLimit ? (
+        slot={hasLimit ? (
           <div
             className={`${styles.progress} ${isOver ? styles.progressDanger : ""}`}
             role="progressbar"
@@ -368,7 +395,7 @@ function UsageMetrics({ budget }: { budget: OverviewBudget }) {
             <span style={{ width: `${percent}%` }} />
           </div>
         ) : null}
-      </MetricCard>
+      />
     </div>
   );
 }
@@ -384,11 +411,11 @@ function HistorySummary({ history }: { history: OverviewBudget["history"] }) {
       </div>
       {history ? (
         <dl className={styles.historySummary} aria-label="历史累计用量">
-          <div><dt>累计 Token</dt><dd>{formatNumber(history.total)}</dd></div>
-          <div><dt>Prompt</dt><dd>{formatNumber(history.prompt)}</dd></div>
-          <div><dt>Completion</dt><dd>{formatNumber(history.completion)}</dd></div>
-          <div><dt>Embedding Token</dt><dd>{formatNumber(history.embedding_tokens)}</dd></div>
-          <div><dt>对话请求</dt><dd>{formatNumber(history.chat_requests)}</dd></div>
+          <div><dt>累计 Token</dt><dd><IntegerValue value={history.total} /></dd></div>
+          <div><dt>Prompt</dt><dd><IntegerValue value={history.prompt} /></dd></div>
+          <div><dt>Completion</dt><dd><IntegerValue value={history.completion} /></dd></div>
+          <div><dt>Embedding Token</dt><dd><IntegerValue value={history.embedding_tokens} /></dd></div>
+          <div><dt>对话请求</dt><dd><IntegerValue value={history.chat_requests} /></dd></div>
         </dl>
       ) : (
         <p className={styles.emptyText}>历史累计预算暂不可用</p>
@@ -401,11 +428,32 @@ function bucketTotal(bucket: { prompt: number; completion: number; requests: num
   return bucket.prompt + bucket.completion;
 }
 
+/** 洞察文案：取排序后第一项（占比最大），分母是本面板各项之和，与堆叠条最宽段的 title 百分比一致。 */
+function shareInsight(items: ShareBarItem[]) {
+  // 与 ShareBar 同口径：非有限值与非正数按 0 计，分母为 0 时不渲染洞察。
+  const values = items.map((item) => (
+    Number.isFinite(item.value) && item.value > 0 ? item.value : 0
+  ));
+  const total = values.reduce((sum, value) => sum + value, 0);
+  if (!items.length || total <= 0) return null;
+  return `${items[0].label} 占今日 Token 的 ${((values[0] / total) * 100).toFixed(1)}%`;
+}
+
 function TodayBreakdown({ today }: { today: OverviewBudget["today"] }) {
   const models = Object.entries(today.by_model ?? {})
     .sort((left, right) => bucketTotal(right[1]) - bucketTotal(left[1]) || left[0].localeCompare(right[0]));
   const routes = Object.entries(today.by_route ?? {})
     .sort((left, right) => bucketTotal(right[1]) - bucketTotal(left[1]) || left[0].localeCompare(right[0]));
+  const modelItems: ShareBarItem[] = models.map(([name, bucket]) => ({
+    label: name || "—",
+    value: bucketTotal(bucket),
+  }));
+  const routeItems: ShareBarItem[] = routes.map(([name, bucket]) => ({
+    label: name || "—",
+    value: bucketTotal(bucket),
+  }));
+  const modelInsight = shareInsight(modelItems);
+  const routeInsight = shareInsight(routeItems);
 
   return (
     <div className={styles.breakdownGrid}>
@@ -418,29 +466,33 @@ function TodayBreakdown({ today }: { today: OverviewBudget["today"] }) {
           <StatusBadge tone={models.length ? "info" : "neutral"}>{formatNumber(models.length)} 项</StatusBadge>
         </div>
         {models.length ? (
-          <div className={styles.tableWrap}>
-            <table className={styles.trendTable}>
-              <caption className="visually-hidden">今日按模型用量</caption>
-              <thead>
-                <tr>
-                  <th scope="col">模型</th>
-                  <th scope="col" className={styles.numeric}>Prompt</th>
-                  <th scope="col" className={styles.numeric}>Completion</th>
-                  <th scope="col" className={styles.numeric}>请求</th>
-                </tr>
-              </thead>
-              <tbody>
-                {models.map(([name, bucket]) => (
-                  <tr key={name}>
-                    <td><code>{name || "—"}</code></td>
-                    <td className={styles.numeric}>{formatNumber(bucket.prompt)}</td>
-                    <td className={styles.numeric}>{formatNumber(bucket.completion)}</td>
-                    <td className={styles.numeric}>{formatNumber(bucket.requests)}</td>
+          <>
+            <ShareBar items={modelItems} ariaLabel="今日按模型 Token 占比" />
+            <div className={styles.tableWrap}>
+              <table className={styles.trendTable}>
+                <caption className="visually-hidden">今日按模型用量</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">模型</th>
+                    <th scope="col" className={styles.numeric}>Prompt</th>
+                    <th scope="col" className={styles.numeric}>Completion</th>
+                    <th scope="col" className={styles.numeric}>请求</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {models.map(([name, bucket]) => (
+                    <tr key={name}>
+                      <td><code>{name || "—"}</code></td>
+                      <td className={styles.numeric}>{formatNumber(bucket.prompt)}</td>
+                      <td className={styles.numeric}>{formatNumber(bucket.completion)}</td>
+                      <td className={styles.numeric}>{formatNumber(bucket.requests)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {modelInsight ? <p className={styles.insight}>{modelInsight}</p> : null}
+          </>
         ) : (
           <p className={styles.emptyText}>今日暂无调用</p>
         )}
@@ -454,27 +506,31 @@ function TodayBreakdown({ today }: { today: OverviewBudget["today"] }) {
           <StatusBadge tone={routes.length ? "info" : "neutral"}>{formatNumber(routes.length)} 项</StatusBadge>
         </div>
         {routes.length ? (
-          <div className={styles.tableWrap}>
-            <table className={styles.trendTable}>
-              <caption className="visually-hidden">今日按路由用量</caption>
-              <thead>
-                <tr>
-                  <th scope="col">路由</th>
-                  <th scope="col" className={styles.numeric}>Token</th>
-                  <th scope="col" className={styles.numeric}>请求</th>
-                </tr>
-              </thead>
-              <tbody>
-                {routes.map(([name, bucket]) => (
-                  <tr key={name}>
-                    <td><code>{name || "—"}</code></td>
-                    <td className={styles.numeric}>{formatNumber(bucketTotal(bucket))}</td>
-                    <td className={styles.numeric}>{formatNumber(bucket.requests)}</td>
+          <>
+            <ShareBar items={routeItems} ariaLabel="今日按路由 Token 占比" />
+            <div className={styles.tableWrap}>
+              <table className={styles.trendTable}>
+                <caption className="visually-hidden">今日按路由用量</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">路由</th>
+                    <th scope="col" className={styles.numeric}>Token</th>
+                    <th scope="col" className={styles.numeric}>请求</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {routes.map(([name, bucket]) => (
+                    <tr key={name}>
+                      <td><code>{name || "—"}</code></td>
+                      <td className={styles.numeric}>{formatNumber(bucketTotal(bucket))}</td>
+                      <td className={styles.numeric}>{formatNumber(bucket.requests)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {routeInsight ? <p className={styles.insight}>{routeInsight}</p> : null}
+          </>
         ) : (
           <p className={styles.emptyText}>今日暂无调用</p>
         )}
@@ -490,7 +546,8 @@ function MetricCard({
   detail,
   subDetail,
   tone,
-  children,
+  slot,
+  countUp,
 }: {
   code: string;
   label: string;
@@ -498,18 +555,23 @@ function MetricCard({
   detail: string;
   subDetail: string;
   tone?: "danger";
-  children?: ReactNode;
+  slot?: ReactNode;
+  countUp?: { value: number; format: (value: number) => string };
 }) {
   return (
-    <article className={`${styles.metric} ${tone ? styles.metricDanger : ""}`}>
-      <div className={styles.metricHeading}>
-        <span className="mono">{code}</span>
-        <h3>{label}</h3>
-      </div>
-      <strong className={styles.metricValue}>{value}</strong>
-      <p>{detail}</p>
-      <small>{subDetail}</small>
-      {children}
+    <article className={styles.metricTray}>
+      <article className={`${styles.metric} ${tone ? styles.metricDanger : ""}`}>
+        <div className={styles.metricHeading}>
+          <span className="mono">{code}</span>
+          <h3>{label}</h3>
+        </div>
+        <strong className={styles.metricValue}>
+          {countUp ? <CountUp value={countUp.value} format={countUp.format} /> : value}
+        </strong>
+        <div className={styles.metricSlot}>{slot}</div>
+        <p>{detail}</p>
+        <small>{subDetail}</small>
+      </article>
     </article>
   );
 }
@@ -524,7 +586,6 @@ function TrendPanel({
   onDaysChange: (days: TrendDays) => void;
 }) {
   const points = (budget.series ?? []).slice(-days);
-  const maxTotal = Math.max(1, ...points.map((point) => point.total));
   const totalTokens = points.reduce((sum, point) => sum + point.total, 0);
   const totalRequests = points.reduce(
     (sum, point) => sum + point.chat_requests + point.embedding_requests,
@@ -539,43 +600,39 @@ function TrendPanel({
           <span className="mono">SERIES / {days}D</span>
           <h3>用量趋势</h3>
         </div>
-        <div className={styles.segmented} role="group" aria-label="趋势范围">
-          <button
-            type="button"
-            aria-pressed={days === 7}
-            onClick={() => onDaysChange(7)}
-          >
-            7 天
-          </button>
-          <button
-            type="button"
-            aria-pressed={days === 15}
-            onClick={() => onDaysChange(15)}
-          >
-            15 天
-          </button>
+        <div className={styles.chartHead}>
+          <ul className={styles.chartLegend}>
+            <li data-series="prompt">Prompt</li>
+            <li data-series="completion">Completion</li>
+          </ul>
+          <div className={styles.segmented} role="group" aria-label="趋势范围">
+            <button
+              type="button"
+              aria-pressed={days === 7}
+              onClick={() => onDaysChange(7)}
+            >
+              7 天
+            </button>
+            <button
+              type="button"
+              aria-pressed={days === 15}
+              onClick={() => onDaysChange(15)}
+            >
+              15 天
+            </button>
+          </div>
         </div>
       </div>
 
       {points.length ? (
         <>
           <dl className={styles.trendSummary}>
-            <div><dt>Token 合计</dt><dd>{formatNumber(totalTokens)}</dd></div>
-            <div><dt>请求合计</dt><dd>{formatNumber(totalRequests)}</dd></div>
-            <div><dt>单日峰值</dt><dd>{formatNumber(peakTokens)}</dd></div>
+            <div><dt>Token 合计</dt><dd><IntegerValue value={totalTokens} /></dd></div>
+            <div><dt>请求合计</dt><dd><IntegerValue value={totalRequests} /></dd></div>
+            <div><dt>单日峰值</dt><dd><IntegerValue value={peakTokens} /></dd></div>
           </dl>
-          <div className={styles.chart} aria-hidden="true">
-            <ol className={styles.chartBars}>
-              {points.map((point) => (
-                <li className={styles.chartBar} key={point.date}>
-                  <span
-                    className={styles.barFill}
-                    style={{ height: `${Math.max(0, (point.total / maxTotal) * 100)}%` }}
-                  />
-                </li>
-              ))}
-            </ol>
-          </div>
+          {/* key={days}：切换范围时重挂载，丢弃上一档残留的提示框选中项。 */}
+          <TrendChart key={days} points={points} />
           <div className={styles.tableWrap}>
             <table className={styles.trendTable}>
               <caption className="visually-hidden">近 {days} 天每日 Token 与请求数</caption>
@@ -655,15 +712,17 @@ function PendingContent({ pending }: { pending: PendingDecisions }) {
       <div className={styles.pendingSummary}>
         <div>
           <span>出站结果不确定</span>
-          <strong>{formatNumber(outbox.length)}</strong>
+          <strong><IntegerValue value={outbox.length} /></strong>
         </div>
         <div>
           <span>预算拦截目标</span>
-          <strong>{pending.budget_blocked ? formatNumber(blockedTargets.length) : "—"}</strong>
+          <strong>
+            <IntegerValue value={pending.budget_blocked ? blockedTargets.length : null} />
+          </strong>
         </div>
         <div>
           <span>一次性任务</span>
-          <strong>{formatNumber(jobTotal)}</strong>
+          <strong><IntegerValue value={jobTotal} /></strong>
         </div>
       </div>
 

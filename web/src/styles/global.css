@@ -220,6 +220,12 @@ button:disabled {
   }
 }
 
+html[data-theme="classic"] code,
+html[data-theme="classic"] pre,
+html[data-theme="classic"] .mono {
+  font-variant-ligatures: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

@@ -36,45 +36,126 @@ async function mockGetJson(page: Page, pattern: string | RegExp, payload: unknow
   });
 }
 
-type ElementGeometry = {
-  key: string;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
+type StructuralSnapshot = {
+  keys: string[];
+  styles: Array<Record<string, string>>;
+  containerWidths: Record<string, number>;
+  scrollWidth: number;
+  clientWidth: number;
+  visibleCad: number;
 };
 
-async function readVisibleGeometry(page: Page) {
+const STRUCTURAL_PROPERTIES = [
+  "display",
+  "position",
+  "box-sizing",
+  "padding-top",
+  "padding-right",
+  "padding-bottom",
+  "padding-left",
+  "border-top-width",
+  "border-right-width",
+  "border-bottom-width",
+  "border-left-width",
+  "row-gap",
+  "column-gap",
+  "flex-direction",
+  "align-items",
+  "justify-content",
+  "text-align",
+  "white-space",
+  "visibility",
+];
+
+const CONTAINER_SELECTORS = [
+  "header",
+  "aside",
+  "#main-content",
+  '[data-testid="overview-page"]',
+  '[data-testid="overview-page"] > section',
+];
+
+/**
+ * 结构快照：只比较与字体无关的结构样式（盒模型、间距、栅格轨道数等），
+ * 不比较随字体变化的文字度量与元素坐标。在页面上下文内执行，不得引用外部标识符。
+ */
+function collectStructure({
+  properties,
+  containers,
+}: {
+  properties: string[];
+  containers: string[];
+}): StructuralSnapshot {
+  const trackCount = (value: string) =>
+    value.trim().split(/\s+/).filter(Boolean).length;
+  const keys: string[] = [];
+  const styles: Array<Record<string, string>> = [];
+  const elements = Array.from(document.body.querySelectorAll<HTMLElement>("*"));
+  elements.forEach((element, index) => {
+    if (element.closest("[data-cad]")) return;
+    const style = getComputedStyle(element);
+    if (style.display === "none" || style.visibility === "hidden") return;
+    const rect = element.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    keys.push(`${index}:${element.tagName}`);
+    const record: Record<string, string> = {};
+    for (const property of properties) {
+      record[property] = style.getPropertyValue(property);
+    }
+    record["grid-template-columns"] = String(
+      trackCount(style.getPropertyValue("grid-template-columns")),
+    );
+    record["grid-template-rows"] = String(
+      trackCount(style.getPropertyValue("grid-template-rows")),
+    );
+    styles.push(record);
+  });
+
+  const containerWidths: Record<string, number> = {};
+  for (const selector of containers) {
+    const element = document.querySelector<HTMLElement>(selector);
+    if (!element) continue;
+    const style = getComputedStyle(element);
+    if (style.display === "none" || style.visibility === "hidden") continue;
+    containerWidths[selector] = Number(
+      element.getBoundingClientRect().width.toFixed(2),
+    );
+  }
+
+  const visibleCad = Array.from(
+    document.querySelectorAll<HTMLElement>("[data-cad]"),
+  ).filter((element) => {
+    const style = getComputedStyle(element);
+    const rect = element.getBoundingClientRect();
+    return (
+      style.display !== "none" &&
+      style.visibility !== "hidden" &&
+      rect.width > 0 &&
+      rect.height > 0
+    );
+  }).length;
+
+  return {
+    keys,
+    styles,
+    containerWidths,
+    scrollWidth: document.documentElement.scrollWidth,
+    clientWidth: document.documentElement.clientWidth,
+    visibleCad,
+  };
+}
+
+async function readStructuralSnapshot(page: Page): Promise<StructuralSnapshot> {
   await page.evaluate(() => document.fonts.ready);
-  return page.evaluate(() => {
-    const elements = Array.from(document.body.querySelectorAll<HTMLElement>("*"));
-    const geometry: ElementGeometry[] = [];
-    elements.forEach((element, index) => {
-      if (element.closest("[data-cad]")) return;
-      const style = getComputedStyle(element);
-      if (style.display === "none" || style.visibility === "hidden") return;
-      const rect = element.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
-      geometry.push({
-        key: `${index}:${element.tagName}`,
-        x: Number(rect.x.toFixed(2)),
-        y: Number(rect.y.toFixed(2)),
-        width: Number(rect.width.toFixed(2)),
-        height: Number(rect.height.toFixed(2)),
-      });
-    });
-    return {
-      geometry,
-      scrollWidth: document.documentElement.scrollWidth,
-      scrollHeight: document.documentElement.scrollHeight,
-      clientWidth: document.documentElement.clientWidth,
-    };
+  return page.evaluate(collectStructure, {
+    properties: [...STRUCTURAL_PROPERTIES],
+    containers: [...CONTAINER_SELECTORS],
   });
 }
 
-async function expectThemeGeometryParity(page: Page) {
+async function expectThemeStructureParity(page: Page) {
   await page.mouse.move(0, 0);
-  const before = await readVisibleGeometry(page);
+  const before = await readStructuralSnapshot(page);
   const current = await page.locator("html").getAttribute("data-theme");
   expect(["blueprint", "classic"]).toContain(current);
   if (current !== "blueprint" && current !== "classic") {
@@ -88,42 +169,20 @@ async function expectThemeGeometryParity(page: Page) {
     .getByRole("button", { name: nextLabel, exact: true })
     .evaluate((element) => (element as HTMLElement).click());
   await expect(page.locator("html")).toHaveAttribute("data-theme", next);
-  if (next === "classic") {
-    const visibleCad = await page.evaluate(
-      () =>
-        Array.from(document.querySelectorAll<HTMLElement>("[data-cad]")).filter(
-          (element) => {
-            const style = getComputedStyle(element);
-            const rect = element.getBoundingClientRect();
-            return (
-              style.display !== "none" &&
-              style.visibility !== "hidden" &&
-              rect.width > 0 &&
-              rect.height > 0
-            );
-          },
-        ).length,
-    );
-    expect(visibleCad).toBe(0);
-  }
   await page.mouse.move(0, 0);
-  const after = await readVisibleGeometry(page);
+  const after = await readStructuralSnapshot(page);
 
-  expect(after.scrollWidth).toBe(before.scrollWidth);
-  expect(after.scrollHeight).toBe(before.scrollHeight);
+  if (next === "classic") {
+    expect(after.visibleCad).toBe(0);
+  }
+  expect(before.scrollWidth).toBeLessThanOrEqual(before.clientWidth);
+  expect(after.scrollWidth).toBeLessThanOrEqual(after.clientWidth);
   expect(after.clientWidth).toBe(before.clientWidth);
-  expect(after.geometry.map((item) => item.key)).toEqual(
-    before.geometry.map((item) => item.key),
-  );
-  before.geometry.forEach((item, index) => {
-    const other = after.geometry[index]!;
-    for (const dimension of ["x", "y", "width", "height"] as const) {
-      expect(
-        Math.abs(other[dimension] - item[dimension]),
-        `${item.key} ${dimension}: ${item[dimension]} -> ${other[dimension]}`,
-      ).toBeLessThanOrEqual(0.5);
-    }
+  expect(after.keys).toEqual(before.keys);
+  before.styles.forEach((item, index) => {
+    expect(after.styles[index], before.keys[index]).toEqual(item);
   });
+  expect(after.containerWidths).toEqual(before.containerWidths);
 
   await page
     .getByRole("button", { name: currentLabel, exact: true })
@@ -825,7 +884,7 @@ for (const item of p3Pages) {
   });
 }
 
-test("new console loads the bundled PingXian font for both themes without external requests", async ({ page }) => {
+test("new console loads the bundled PingXian font for the blueprint theme without external requests", async ({ page }) => {
   const fontRequests: string[] = [];
   page.on("request", (request) => {
     if (request.resourceType() === "font") fontRequests.push(request.url());
@@ -873,17 +932,38 @@ test("new console loads the bundled PingXian font for both themes without extern
 
   await page.getByRole("button", { name: "经典墨绿", exact: true }).click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "classic");
-  const classicBodyFamily = await page.evaluate(
-    () => getComputedStyle(document.body).fontFamily,
-  );
-  expect(classicBodyFamily).toBe(info.bodyFamily);
+  const classic = await page.evaluate(async () => {
+    await document.fonts.ready;
+    const probe = document.createElement("span");
+    probe.className = "mono";
+    probe.textContent = "font-probe";
+    document.body.appendChild(probe);
+    probe.getBoundingClientRect();
+    await document.fonts.ready;
+    probe.remove();
+    return {
+      bodyFamily: getComputedStyle(document.body).fontFamily,
+      faces: Array.from(document.fonts).map((face) => ({
+        family: face.family.replace(/["']/g, ""),
+        status: face.status,
+      })),
+    };
+  });
+  expect(classic.bodyFamily).not.toContain("屏显臻宋");
+  expect(classic.bodyFamily).not.toBe(info.bodyFamily);
+  expect(classic.faces).toContainEqual({ family: "JetBrains Mono", status: "loaded" });
+  expect(
+    fontRequests.filter(
+      (url) => /^https?:/i.test(url) && new URL(url).origin !== pageOrigin,
+    ),
+  ).toEqual([]);
 });
 
 for (const viewport of [
   { width: 1280, height: 900 },
   { width: 390, height: 844 },
 ]) {
-  test(`initial-beta and classic themes keep identical login coordinates at ${viewport.width}px`, async ({ page }) => {
+  test(`initial-beta and classic themes keep identical login structure at ${viewport.width}px`, async ({ page }) => {
     await page.addInitScript(() => {
       localStorage.setItem("yunbot_ui_theme", "blueprint");
     });
@@ -895,16 +975,22 @@ for (const viewport of [
     if (viewport.width >= 900) {
       await expect(page.getByText("420 × AUTO", { exact: true })).toBeVisible();
     }
-    await expectThemeGeometryParity(page);
+    await expectThemeStructureParity(page);
   });
 }
 
-test("login verification loader keeps identical coordinates in both themes", async ({ page }) => {
+test("login verification loader keeps identical structure in both themes", async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem("yunbot_ui_theme", "blueprint");
   });
+  // 登录响应挂起到两次结构快照都采集完为止：验证卡在比对期间不会因登录完成而卸载。
+  let releaseLogin!: () => void;
+  const loginGate = new Promise<void>((resolve) => {
+    releaseLogin = resolve;
+  });
   await page.route("**/agent-web/api/login", async (route) => {
     expect(route.request().method()).toBe("POST");
+    await loginGate;
     await route.fulfill({
       status: 200,
       contentType: "application/json",
@@ -918,63 +1004,29 @@ test("login verification loader keeps identical coordinates in both themes", asy
   await page.getByRole("button", { name: "登录控制台" }).click();
   await expect(page.getByRole("progressbar", { name: "登录验证进度" })).toBeVisible();
 
-  const parity = await page.evaluate(() => {
-    const collect = () => {
-      const geometry: ElementGeometry[] = [];
-      const elements = Array.from(document.body.querySelectorAll<HTMLElement>("*"));
-      elements.forEach((element, index) => {
-        if (element.closest("[data-cad]")) return;
-        const style = getComputedStyle(element);
-        if (style.display === "none" || style.visibility === "hidden") return;
-        const rect = element.getBoundingClientRect();
-        if (rect.width <= 0 || rect.height <= 0) return;
-        geometry.push({
-          key: `${index}:${element.tagName}`,
-          x: Number(rect.x.toFixed(2)),
-          y: Number(rect.y.toFixed(2)),
-          width: Number(rect.width.toFixed(2)),
-          height: Number(rect.height.toFixed(2)),
-        });
-      });
-      return geometry;
-    };
-    const root = document.documentElement;
-    const before = collect();
-    root.dataset.theme = "classic";
-    const after = collect();
-    const visibleCad = Array.from(
-      document.querySelectorAll<HTMLElement>("[data-cad]"),
-    )
-      .filter((element) => {
-        const style = getComputedStyle(element);
-        const rect = element.getBoundingClientRect();
-        return (
-          style.display !== "none" &&
-          style.visibility !== "hidden" &&
-          rect.width > 0 &&
-          rect.height > 0
-        );
-      })
-      .map((element) => `${element.tagName}.${element.className}`);
-    root.dataset.theme = "blueprint";
-    return { before, after, visibleCad };
+  const before = await readStructuralSnapshot(page);
+  await page.evaluate(() => {
+    document.documentElement.dataset.theme = "classic";
   });
-  expect(parity.visibleCad).toEqual([]);
-  expect(parity.after.map((item) => item.key)).toEqual(
-    parity.before.map((item) => item.key),
-  );
-  parity.before.forEach((item, index) => {
-    const other = parity.after[index]!;
-    for (const dimension of ["x", "y", "width", "height"] as const) {
-      expect(
-        Math.abs(other[dimension] - item[dimension]),
-        `${item.key} ${dimension}: ${item[dimension]} -> ${other[dimension]}`,
-      ).toBeLessThanOrEqual(0.5);
-    }
+  const after = await readStructuralSnapshot(page);
+  await page.evaluate(() => {
+    document.documentElement.dataset.theme = "blueprint";
   });
+  releaseLogin();
+  await page.waitForURL(new RegExp(`${BASE}/overview$`));
+
+  expect(after.visibleCad).toBe(0);
+  expect(before.scrollWidth).toBeLessThanOrEqual(before.clientWidth);
+  expect(after.scrollWidth).toBeLessThanOrEqual(after.clientWidth);
+  expect(after.clientWidth).toBe(before.clientWidth);
+  expect(after.keys).toEqual(before.keys);
+  before.styles.forEach((item, index) => {
+    expect(after.styles[index], before.keys[index]).toEqual(item);
+  });
+  expect(after.containerWidths).toEqual(before.containerWidths);
 });
 
-test("initial-beta and classic themes keep identical shell and config page coordinates", async ({ page }) => {
+test("initial-beta and classic themes keep identical shell and config page structure", async ({ page }) => {
   await page.addInitScript(() => {
     sessionStorage.setItem("agent_web_token", "e2e-session");
     localStorage.setItem("yunbot_ui_theme", "blueprint");
@@ -1002,7 +1054,7 @@ test("initial-beta and classic themes keep identical shell and config page coord
       await expect(page.getByText("REV A", { exact: true })).toBeVisible();
     }
     await expectReducedMotionRevealToSettle(page);
-    await expectThemeGeometryParity(page);
+    await expectThemeStructureParity(page);
   }
 
   await page.setViewportSize({ width: 390, height: 844 });
@@ -1011,7 +1063,7 @@ test("initial-beta and classic themes keep identical shell and config page coord
   await page.getByRole("button", { name: "打开导航" }).click();
   await expect(page.getByRole("dialog", { name: "导航" })).toBeVisible();
   await expectReducedMotionRevealToSettle(page);
-  await expectThemeGeometryParity(page);
+  await expectThemeStructureParity(page);
 });
 
 for (const size of [

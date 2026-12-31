@@ -338,7 +338,7 @@ AGENT_WEB_ALLOW_CIDRS=127.0.0.1/32  # 可选：源 IP 白名单；支持 * 通�
 设置、Provider、任务等较长编辑也使用右侧 Drawer，保留列表上下文，支持焦点陷阱、
 ESC 与未保存修改保护，移动端全屏。Toast 用于保存成功等短暂结果反馈，错误提示延长
 显示；Tooltip 只作控件辅助说明并支持键盘/触摸触发，关键错误、风险与生效时机仍以
-Alert、确认框等持久内容呈现。新版默认「工程图纸」暖纸工程风（工程网格、墨绿强调与几何装饰），可切换「经典墨绿」备案主题；新版两套主题共用工程图纸 的布局与元素坐标，经典墨绿可保留圆角、柔和阴影和差异化微动效，但切换不移动元素。新版单文件内联项目内置「屏显臻宋」WOFF2（`web/src/assets/fonts/pingxian-song.woff2`，与 `data/fonts/屏显臻宋-瘦金风格.ttf` 同源），`--font-sans` 与 `--font-mono` 均优先使用它并保留系统回退，不请求外部字体 CDN，两套主题共用该字体；旧版 `/agent-web/` 目前仍只声明 Inter / JetBrains Mono 字体栈，未加载 `@font-face`。旧版 `/agent-web/` 同样提供蓝图线条/经典墨绿主题切换与「修改密码」入口（与新版共用 localStorage 主题键和服务端密码），原有功能与路由保持可用。
+Alert、确认框等持久内容呈现。新版默认「工程图纸」暖纸工程风（工程网格、墨绿强调与几何装饰），可切换「经典墨绿」备案主题；新版两套主题共用布局与尺寸体系（结构样式一致），经典墨绿使用系统无衬线 + 内嵌 JetBrains Mono 等宽字体，工程图纸保留屏显臻宋；文字度量与元素坐标允许随字体不同，经典墨绿可保留圆角、柔和阴影和差异化微动效。新版单文件内联项目内置「屏显臻宋」WOFF2（`web/src/assets/fonts/pingxian-song.woff2`，与 `data/fonts/屏显臻宋-瘦金风格.ttf` 同源）与 JetBrains Mono WOFF2（`web/src/assets/fonts/jetbrains-mono-latin-400-normal.woff2`、`web/src/assets/fonts/jetbrains-mono-latin-700-normal.woff2`，OFL 许可见 `web/src/assets/fonts/OFL-JetBrainsMono.txt`），工程图纸主题的 `--font-sans` 与 `--font-mono` 均优先使用「屏显臻宋」并保留系统回退，不请求外部字体 CDN；旧版 `/agent-web/` 目前仍只声明 Inter / JetBrains Mono 字体栈，未加载 `@font-face`。旧版 `/agent-web/` 同样提供蓝图线条/经典墨绿主题切换与「修改密码」入口（与新版共用 localStorage 主题键和服务端密码），原有功能与路由保持可用。
 
 **登录（2026-10-31 起）= 访问密码 + 2FA 一步完成**：初始密码来自 `AGENT_WEB_TOKEN`；
 首次登录后必须先在网页端修改初始密码（新密码至少 12 位、仅 ASCII 可见字符），

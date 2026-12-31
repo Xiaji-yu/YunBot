@@ -1,9 +1,10 @@
 .page {
+  --panel-pad: var(--space-5);
   display: flex;
   width: 100%;
   min-width: 0;
   flex-direction: column;
-  gap: 26px;
+  gap: var(--space-6);
 }
 
 .page p,
@@ -25,7 +26,7 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
-  gap: 12px;
+  gap: var(--space-3);
 }
 
 .sync {
@@ -38,20 +39,20 @@
   display: flex;
   min-width: 0;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--space-4);
 }
 
 .sectionHeading {
   display: grid;
   grid-template-columns: 32px minmax(0, 1fr) auto;
   align-items: center;
-  gap: 10px;
+  gap: var(--space-2);
 }
 
 .sectionIndex {
   display: grid;
-  width: 30px;
-  height: 30px;
+  width: 32px;
+  height: 32px;
   place-items: center;
   border-radius: var(--radius-sm);
   background: var(--accent-soft);
@@ -86,7 +87,7 @@
   min-width: 0;
   border: 1px solid var(--line-soft);
   border-radius: var(--radius-md);
-  padding: clamp(14px, 1.5vw, 22px);
+  padding: var(--panel-pad);
   background: var(--paper-raised);
   box-shadow: 0 2px 5px rgb(19 57 45 / 0.035);
 }
@@ -97,7 +98,9 @@
 }
 
 .routeDetails summary {
-  padding-top: 12px;
+  min-height: 44px;
+  padding-top: 0;
+  line-height: 44px;
   cursor: pointer;
   color: var(--accent);
   font-weight: 600;
@@ -110,7 +113,7 @@
   flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
+  gap: var(--space-3);
 }
 
 .panelHeader > div {
@@ -179,16 +182,17 @@
   display: grid;
   min-width: 0;
   grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
-  gap: 14px;
+  gap: var(--space-5);
   align-items: start;
 }
 
 .activeModel {
   display: block;
   margin-top: 16px;
-  color: var(--accent);
+  color: var(--ink);
   font-family: var(--font-mono);
   font-size: clamp(18px, 2vw, 23px);
+  font-weight: 700;
   letter-spacing: -0.035em;
   line-height: 1.3;
 }
@@ -209,9 +213,9 @@
   display: grid;
   min-width: 0;
   grid-template-columns: 104px minmax(0, 1fr);
-  gap: 10px;
+  gap: var(--space-2);
   border-bottom: 1px solid var(--line-soft);
-  padding: 5px 0;
+  padding: var(--space-1) 0;
 }
 
 .facts dt {
@@ -239,7 +243,7 @@
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 8px;
+  gap: var(--space-2);
   margin: 16px 0;
 }
 
@@ -268,20 +272,36 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 12px 0 0;
+  gap: var(--space-2);
+  padding: var(--space-3) 0 0;
 }
 
 .metricGrid {
   display: grid;
   min-width: 0;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
+  gap: var(--space-5);
+}
+
+/* 指标卡底托：灰色底托 + 白卡；底托内边距是唯一新增的内部空间（白卡内边距同步收窄，内容左边线不变） */
+.metricTray {
+  --tray-pad: var(--space-2);
+  --card-pad: calc(var(--panel-pad) - var(--tray-pad));
+  --metric-inner-radius: var(--radius-sm);
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  border-radius: calc(var(--metric-inner-radius) + var(--tray-pad));
+  padding: var(--space-2);
+  background: var(--paper-sunken);
 }
 
 .metric {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
+  border-radius: var(--metric-inner-radius);
+  padding: var(--card-pad);
 }
 
 .metricDanger {
@@ -293,7 +313,7 @@
   display: flex;
   min-width: 0;
   flex-direction: column;
-  gap: 3px;
+  gap: var(--space-1);
 }
 
 .metricHeading h3 {
@@ -329,6 +349,26 @@
   line-height: 1.5;
 }
 
+/* 插槽：固定高度，四张卡等高；无数据时是空占位 */
+.metricSlot {
+  display: flex;
+  min-width: 0;
+  height: 32px;
+  margin-top: var(--space-2);
+  align-items: center;
+}
+
+.metricSlot svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.metricSlot .progress {
+  width: 100%;
+  margin-top: 0;
+}
+
 .progress {
   overflow: hidden;
   border-radius: var(--radius-pill);
@@ -342,7 +382,7 @@
   display: block;
   height: 100%;
   background: var(--accent);
-  transition: width 0.32s var(--ease);
+  transition: width var(--motion-normal) var(--ease);
 }
 
 .progressDanger span {
@@ -354,7 +394,7 @@
   display: inline-flex;
   min-width: 0;
   border: 1px solid var(--line);
-  padding: 2px;
+  padding: var(--space-1);
   background: var(--paper-sunken);
 }
 
@@ -363,7 +403,7 @@
   min-width: 64px;
   min-height: 44px;
   border: 1px solid transparent;
-  padding: 0 12px;
+  padding: 0 var(--space-3);
   background: transparent;
   color: var(--muted);
   font-size: 13px;
@@ -391,7 +431,7 @@
 .trendSummary > div {
   min-width: 0;
   border-right: 1px solid var(--line-soft);
-  padding: 10px 12px;
+  padding: var(--space-3) var(--space-4);
 }
 
 .trendSummary > div:first-child {
@@ -414,40 +454,104 @@
   font-variant-numeric: tabular-nums;
 }
 
-.chart {
-  height: 154px;
-  padding: 12px 0 0;
-  background-image: linear-gradient(to top, var(--line-soft) 1px, transparent 1px);
-  background-size: 100% 25%;
+/* 图例与范围控件同一行，垂直居中对齐 */
+.chartHead {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-3);
 }
 
-.chartBars {
+.chartLegend {
   display: flex;
-  height: 100%;
-  align-items: flex-end;
-  gap: 4px;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-.chartBar {
-  display: flex;
-  min-width: 0;
-  height: 100%;
-  flex: 1 1 0;
-  align-items: flex-end;
-  justify-content: center;
+.chartLegend li {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--ink-soft);
+  font-size: 12px;
 }
 
-.barFill {
+/* 图例色块：与折线同色（Prompt = --ink，Completion = --accent） */
+.chartLegend li::before {
+  content: "";
+  width: 12px;
+  height: 2px;
+  background: var(--ink);
+}
+
+.chartLegend li[data-series="completion"]::before {
+  background: var(--accent);
+}
+
+/* 折线图容器：相对定位承载命中列与提示框 */
+.chartWrap {
+  position: relative;
+  height: 180px;
+  margin-top: var(--space-3);
+}
+
+.chartWrap svg {
   display: block;
-  width: min(66%, 64px);
-  border-radius: 5px 5px 0 0;
-  background: linear-gradient(#108969, #72c3a9);
-  transition:
-    height 0.28s var(--ease),
-    background-color var(--motion-fast) var(--ease);
+  width: 100%;
+  height: 100%;
+}
+
+.chartGrid {
+  pointer-events: none;
+}
+
+/* 透明命中列：鼠标悬停与触屏点按都能选中该日 */
+.chartHit {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: 0;
+  cursor: crosshair;
+}
+
+/* 选中日的竖线：定位在数据点正上方（首末列被夹紧，命中列中心会偏离数据点） */
+.chartGuide {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--line);
+  pointer-events: none;
+}
+
+/* 提示框：整行容器不参与命中，内层药丸靠左/居中/靠右，永不横向溢出 */
+.chartTooltip {
+  position: absolute;
+  top: var(--space-2);
+  right: 0;
+  left: 0;
+  display: flex;
+  margin: 0;
+  pointer-events: none;
+}
+
+.chartTooltip span {
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: var(--space-1) var(--space-2);
+  background: var(--paper-raised);
+  color: var(--ink-soft);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
 }
 
 /* 工程图纸 主题：面板回到暖纸墨绿、直角刻度与硬朗数据标签 */
@@ -456,6 +560,14 @@
   border-color: var(--line-soft);
   border-radius: var(--radius-sm);
   box-shadow: 0 2px 5px rgb(24 32 29 / 0.035);
+  transition:
+    transform var(--motion-fast) var(--ease),
+    border-color var(--motion-fast) var(--ease);
+}
+
+/* 内卡圆角走局部变量，主题覆盖不得把底托的同心圆角盖掉 */
+.metric {
+  border-radius: var(--metric-inner-radius);
 }
 
 .sectionIndex {
@@ -495,15 +607,6 @@
 
 .progress span {
   background: var(--accent);
-}
-
-.barFill {
-  border-radius: 0;
-  background: var(--accent);
-}
-
-.chartBar:hover .barFill {
-  background: color-mix(in srgb, var(--accent) 78%, var(--ink));
 }
 
 .tableWrap {
@@ -569,7 +672,7 @@
 .pendingSummary {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
+  gap: var(--space-3);
 }
 
 .pendingSummary > div {
@@ -578,9 +681,9 @@
   min-width: 0;
   align-items: baseline;
   justify-content: space-between;
-  gap: 10px;
+  gap: var(--space-2);
   border: 1px solid var(--line);
-  padding: 9px 12px;
+  padding: var(--space-2) var(--space-3);
   background: var(--paper-sunken);
 }
 
@@ -603,7 +706,7 @@
 
 .detailList {
   display: grid;
-  gap: 10px;
+  gap: var(--space-2);
   margin: 12px 0 0;
   padding: 0;
   list-style: none;
@@ -612,7 +715,7 @@
 .detailList li {
   min-width: 0;
   border-top: 1px solid var(--line-soft);
-  padding-top: 10px;
+  padding-top: var(--space-2);
 }
 
 .detailHeading {
@@ -621,7 +724,7 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--space-2);
 }
 
 .detailHeading > span {
@@ -641,7 +744,7 @@
 
 .jobList {
   display: grid;
-  gap: 8px;
+  gap: var(--space-2);
   margin: 10px 0 0;
   padding: 0;
   list-style: none;
@@ -650,13 +753,13 @@
 .jobList > li {
   min-width: 0;
   border-top: 1px solid var(--line-soft);
-  padding-top: 8px;
+  padding-top: var(--space-2);
 }
 
 .jobFacts {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px 16px;
+  gap: var(--space-2) var(--space-4);
   margin: 12px 0 0;
 }
 
@@ -679,7 +782,7 @@
   display: grid;
   min-width: 0;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
+  gap: var(--space-5);
 }
 
 .skillList {
@@ -697,9 +800,9 @@
   flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--space-2);
   border-bottom: 1px solid var(--line-soft);
-  padding: 6px 4px;
+  padding: var(--space-1) var(--space-1);
   transition: background-color var(--motion-fast) var(--ease);
 }
 
@@ -732,9 +835,9 @@
   display: grid;
   min-width: 0;
   grid-template-columns: 116px minmax(0, 1fr);
-  gap: 10px;
+  gap: var(--space-2);
   border-bottom: 1px solid var(--line-soft);
-  padding: 7px 4px;
+  padding: var(--space-2) var(--space-1);
   transition:
     background-color var(--motion-fast) var(--ease),
     box-shadow var(--motion-fast) var(--ease);
@@ -779,14 +882,14 @@
 .eventDetails {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 12px;
+  gap: var(--space-1) var(--space-3);
   margin: 4px 0 0;
 }
 
 .eventDetails > div {
   display: flex;
   min-width: 0;
-  gap: 6px;
+  gap: var(--space-1);
 }
 
 .eventDetails dt {
@@ -813,6 +916,7 @@
 @media (max-width: 1100px) {
   .metricGrid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-4);
   }
 }
 
@@ -824,47 +928,42 @@
 
 @media (max-width: 720px) {
   .page {
-    gap: 18px;
+    gap: var(--space-5);
   }
 
   .sectionHeading {
-    grid-template-columns: 36px minmax(0, 1fr);
-    gap: 12px;
+    grid-template-columns: 32px minmax(0, 1fr);
+    gap: var(--space-3);
   }
 
   .sectionIndex {
-    width: 34px;
-    height: 34px;
+    width: 32px;
+    height: 32px;
   }
 
   .sectionMeta {
     grid-column: 2;
   }
 
+  .statusGrid {
+    gap: var(--space-4);
+  }
+
   .componentGrid {
     grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-4);
   }
 
   .eventList > li {
     grid-template-columns: minmax(0, 1fr);
-    gap: 6px;
-  }
-}
-
-@media (max-width: 359px) {
-  .metricGrid {
-    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-1);
   }
 }
 
 @media (max-width: 560px) {
-  .metricGrid,
-  .statusGrid {
-    gap: 10px;
-  }
-
-  .metric {
-    padding: 12px;
+  .metricGrid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-3);
   }
 
   .pendingSummary {
@@ -872,7 +971,7 @@
   }
 
   .pendingSummary > div {
-    padding: 12px 14px;
+    padding: var(--space-3) var(--space-3);
   }
 
   .jobFacts {
@@ -880,8 +979,8 @@
   }
 
   .trendSummary > div {
-    padding-right: 8px;
-    padding-left: 8px;
+    padding-right: var(--space-2);
+    padding-left: var(--space-2);
   }
 
   .trendSummary dd {
@@ -890,44 +989,38 @@
 }
 
 @media (max-width: 420px) {
+  .page {
+    gap: var(--space-4);
+  }
+
   .headerMeta {
     width: 100%;
     justify-content: space-between;
   }
 
-  .panel {
-    padding: 16px;
-  }
-
   .facts > div {
     grid-template-columns: 92px minmax(0, 1fr);
-    gap: 10px;
+    gap: var(--space-2);
   }
 
-  .chart {
+  .chartWrap {
     height: 132px;
-    padding: 8px;
-  }
-
-  .chartBars {
-    gap: 2px;
   }
 
   .trendTable th,
   .trendTable td {
     padding: 8px 4px;
-    font-size: 11px;
   }
 
   .sectionHeading {
-    gap: 10px;
+    gap: var(--space-2);
   }
 }
 
 .historySummary {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 8px;
+  gap: var(--space-2);
   margin: 12px 0 0;
   border-top: 1px solid var(--line-soft);
   border-bottom: 1px solid var(--line-soft);
@@ -936,7 +1029,7 @@
 .historySummary > div {
   min-width: 0;
   border-right: 1px solid var(--line-soft);
-  padding: 10px 12px;
+  padding: var(--space-3) var(--space-4);
 }
 
 .historySummary > div:first-child {
@@ -963,17 +1056,50 @@
   display: grid;
   min-width: 0;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
+  gap: var(--space-5);
+}
+
+/* 收入构成堆叠条：高 8px 的水平分段条，宽度与配色由 ShareBar 内联给出 */
+.shareBar {
+  display: flex;
+  height: 8px;
+  margin-top: var(--space-3);
+  overflow: hidden;
+  border-radius: var(--radius-sm);
+}
+
+.shareBar > span {
+  display: block;
+  min-width: 0;
+  height: 100%;
+}
+
+/* 面板末尾的一条洞察：占比最大的一项 */
+.insight {
+  margin-top: var(--space-3);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* 该栅格的基础规则在文件后半段，媒体查询必须放在它之后才能覆盖 gap */
+@media (max-width: 720px) {
+  .breakdownGrid {
+    gap: var(--space-4);
+  }
 }
 
 @media (max-width: 900px) {
+  .page {
+    --panel-pad: var(--space-4);
+  }
+
   .historySummary {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .historySummary > div {
     border-right: 0;
-    padding: 8px 0;
+    padding: var(--space-2) 0;
   }
 
   .breakdownGrid {
@@ -982,20 +1108,31 @@
 }
 
 /* ===== 经典墨绿：圆角卡片、柔和悬浮与药丸标签/图表 ===== */
+/* 外观属性留在未限定规则上：构建线期间被采样的面板仍保持经典圆角与阴影，不会回落到
+   不分主题的 .panel/.metric 规则、结束后再跳变。 */
 :global(html[data-theme="classic"]) .panel,
 :global(html[data-theme="classic"]) .metric {
   border-color: var(--line-soft);
   border-radius: var(--radius-md);
   box-shadow: 0 12px 30px -26px rgb(20 42 38 / 0.5);
-  transition:
-    box-shadow 0.22s var(--ease),
-    transform 0.22s var(--ease);
 }
 
-:global(html[data-theme="classic"]) .panel:hover,
-:global(html[data-theme="classic"]) .metric:hover {
-  box-shadow: 0 16px 36px -24px rgb(20 42 38 / 0.42);
-  transform: translateY(-1px);
+/* 过渡单独限定：构建线采样的区块带 .site-reveal-block，其 opacity 过渡（global.css，380ms）
+   必须胜出；:not() 里的类名必须包 :global()，否则 CSS Modules 会哈希掉它、限定静默失效。 */
+:global(html[data-theme="classic"]) .panel:not(:global(.site-reveal-block)),
+:global(html[data-theme="classic"]) .metric:not(:global(.site-reveal-block)) {
+  transition:
+    box-shadow var(--motion-fast) var(--ease),
+    transform var(--motion-fast) var(--ease);
+}
+
+/* 经典墨绿：内卡圆角换成 --radius-md，底托外圆角随之同心放大 */
+:global(html[data-theme="classic"]) .metricTray {
+  --metric-inner-radius: var(--radius-md);
+}
+
+:global(html[data-theme="classic"]) .metric {
+  border-radius: var(--metric-inner-radius);
 }
 
 :global(html[data-theme="classic"]) .sectionIndex {
@@ -1019,9 +1156,9 @@
 :global(html[data-theme="classic"]) .segmented button {
   border-radius: var(--radius-pill);
   transition:
-    background-color 0.18s var(--ease),
-    color 0.18s var(--ease),
-    box-shadow 0.18s var(--ease);
+    background-color var(--motion-fast) var(--ease),
+    color var(--motion-fast) var(--ease),
+    box-shadow var(--motion-fast) var(--ease);
 }
 
 :global(html[data-theme="classic"]) .segmented button[aria-pressed="true"] {
@@ -1032,15 +1169,24 @@
   border-radius: var(--radius-pill);
 }
 
-:global(html[data-theme="classic"]) .barFill {
-  border-radius: var(--radius-pill) var(--radius-pill) 2px 2px;
-  background: linear-gradient(180deg, #4fb79f, var(--accent));
-}
+/* 悬停上浮：只在精细指针设备生效，触屏不残留位移；只移动面板与内卡，底托 .metricTray 不动 */
+@media (hover: hover) and (pointer: fine) {
+  /* 工程图纸：-1px + 边框加深，保持硬朗 */
+  :global(html:not([data-theme="classic"])) .panel:hover,
+  :global(html:not([data-theme="classic"])) .metric:hover {
+    border-color: var(--line);
+    transform: translateY(-1px);
+  }
 
-:global(html[data-theme="classic"]) .chartBar:hover .barFill {
-  background: linear-gradient(
-    180deg,
-    #63c5ae,
-    color-mix(in srgb, var(--accent) 86%, var(--ink))
-  );
+  /* 超限内卡：hover 的 border-color 简写会盖掉 .metricDanger 的红色顶边，这里补回 */
+  :global(html:not([data-theme="classic"])) .metric.metricDanger:hover {
+    border-top-color: var(--danger);
+  }
+
+  /* 经典墨绿：-2px + 阴影加深 */
+  :global(html[data-theme="classic"]) .panel:hover,
+  :global(html[data-theme="classic"]) .metric:hover {
+    box-shadow: 0 16px 36px -24px rgb(20 42 38 / 0.42);
+    transform: translateY(-2px);
+  }
 }
