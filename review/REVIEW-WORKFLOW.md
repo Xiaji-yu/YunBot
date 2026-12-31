@@ -239,6 +239,7 @@ FAIL 不得归档。该脚本机械检查：索引覆盖与链接、产物位置
 | [REVIEW-web-overhaul.md](REVIEW-web-overhaul.md) | bed3f3d7..workdir（Web 控制台专题） | H×1 提醒参数丢失；M×6 构建、旧版兼容、并发、改期与计数；阻断推送 |
 | [REVIEW-web-overhaul-ui-20261226.md](REVIEW-web-overhaul-ui-20261226.md) | bed3f3d7..workdir（Web 控制台 UI 复审） | 无新 H；M×2（隐藏设置簇不可达、导航验收文档失配）+ L×3；暂不具备 push 条件 |
 | [REVIEW-pr180-c6ef6103.md](REVIEW-pr180-c6ef6103.md) | PR #180 · bed3f3d7..c6ef6103 | 阻断：H×2 任务条目丢失、跨代回执；M×5 调度重发、改期、确认、旧版 Provider、备份互斥 |
+| [REVIEW-55aa972..workdir.md](REVIEW-55aa972..workdir.md) | 55aa972..workdir（总览页改版，未提交） | 无 H；M×1（e2e 容器宽度白名单窄于设计文档 §75）+ L×9；web 411 用例 / e2e 44 passed / 守卫 39 passed |
 
 ### 9.1 修复记录索引
 
