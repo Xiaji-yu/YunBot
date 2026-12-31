@@ -152,7 +152,7 @@ reasoning 上并返回空 content（issue #137）；推理模型建议显式设�
 **运行期切模型**：superuser 发 `/model`（查看）、`/model <模型[@base_url]>`
 （切换）、`/model reset`（回 `.env` 装配值）。切换前会发一次 16 token 的探测
 请求，失败就不改动；通过后写 `.env` 并同步运行态，重启后仍生效。详见
-[features-interaction.md](features-interaction.md#运行期切换模型)。
+[features-interaction.md](features-interaction.md#运行期切换模型多-provider)。
 
 ## OneBot 反向 WS｜**必配**（协议端启用鉴权时）
 
