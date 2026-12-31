@@ -17,22 +17,24 @@ export const SITE_REVEAL_GUIDE_CLASS = "site-reveal-guide";
 export const SITE_REVEAL_TRACE_CLASS = "site-reveal-trace";
 
 /** 单根构建线从进入、贯穿到离场的时长参数（毫秒）。 */
-export const SITE_REVEAL_GUIDE_DRAW_MS = 620;
-export const SITE_REVEAL_GUIDE_HOLD_MS = 120;
-export const SITE_REVEAL_GUIDE_EXIT_MS = 420;
+export const SITE_REVEAL_GUIDE_DRAW_MS = 496;
+export const SITE_REVEAL_GUIDE_HOLD_MS = 96;
+export const SITE_REVEAL_GUIDE_EXIT_MS = 336;
 /** 相邻区块的起笔间隔，以及同一区块内 4 条边的起笔间隔。 */
-export const SITE_REVEAL_BOX_STAGGER_MS = 60;
-export const SITE_REVEAL_EDGE_STAGGER_MS = 40;
+export const SITE_REVEAL_BOX_STAGGER_MS = 48;
+export const SITE_REVEAL_EDGE_STAGGER_MS = 32;
 /** 构建线阶段的总时长上限：区块很多时压缩起笔间隔，避免整体过长。 */
-export const SITE_REVEAL_GUIDES_BUDGET_MS = 2600;
-/** 构建线全部离场后：文本淡入 → 线条消散 → 清理完成。 */
-export const SITE_REVEAL_TEXT_FADE_MS = 500;
-export const SITE_REVEAL_TOTAL_TAIL_MS = 800;
+export const SITE_REVEAL_GUIDES_BUDGET_MS = 2080;
+/** 构建线全部离场后：文本淡入（310ms，不再错峰）→ 线条消散（300ms）→ 清理完成。 */
+export const SITE_REVEAL_TEXT_FADE_MS = 250;
+export const SITE_REVEAL_TOTAL_TAIL_MS = 550;
+/** 文本在构建线阶段走到该比例时开始显现（其余 40% 构建线在已显现的 UI 上继续走完）。 */
+export const SITE_REVEAL_TEXT_AT_RATIO = 0.5;
 
 const SITE_REVEAL_HIDDEN_ATTR = "data-site-reveal-hidden";
 const SITE_REVEAL_BLANK_ATTR = "data-site-reveal-blank";
-const REVEAL_STAGGER_MS = 30;
-const REVEAL_STAGGER_MAX_MS = 240;
+const REVEAL_STAGGER_MS = 0;
+const REVEAL_STAGGER_MAX_MS = 0;
 const LOADING_TIMEOUT_MS = 1500;
 const LOADING_SELECTOR = "[data-page-loading]";
 const MAX_ROUTE_BLOCKS = 64;
@@ -83,7 +85,7 @@ interface Sweep {
 }
 
 export interface SiteRevealSchedule {
-  /** 所有构建线离场、文本开始淡入的时刻。 */
+  /** 构建线阶段走到 SITE_REVEAL_TEXT_AT_RATIO 时，文本开始淡入的时刻。 */
   textAtMs: number;
   /** 线条开始消散的时刻。 */
   fadeAtMs: number;
@@ -121,7 +123,7 @@ export function siteRevealSchedule(boxCount: number): SiteRevealSchedule {
       SITE_REVEAL_GUIDE_EXIT_MS,
   );
   return {
-    textAtMs: guidesDone,
+    textAtMs: Math.round(guidesDone * SITE_REVEAL_TEXT_AT_RATIO),
     fadeAtMs: guidesDone + SITE_REVEAL_TEXT_FADE_MS,
     totalMs: guidesDone + SITE_REVEAL_TOTAL_TAIL_MS,
   };
@@ -557,7 +559,9 @@ export function playSiteReveal({ shell, routeView, onDone }: SiteRevealOptions):
   const hasLoading = () => Boolean(routeView.querySelector(LOADING_SELECTOR));
   if (hasLoading()) {
     shell.dataset.siteReveal = "pending";
-    // 等待首屏查询替换加载态；等待期间先隐去已经出现的壳层，避免先闪一下再重播。
+    // 等待首屏查询替换加载态；等待期间整页就保持空白（含背景与装饰），
+    // 否则加载完成后新内容会先露出一帧，再被清屏重播构建动画。
+    shell.setAttribute(SITE_REVEAL_BLANK_ATTR, "true");
     const initialBoxes = measureBlocks(shell, routeView, view);
     initialBoxes.forEach((box) => hideBlock(box.element));
     const MutationObserverCtor = view.MutationObserver;

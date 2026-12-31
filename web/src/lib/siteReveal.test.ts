@@ -1,10 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   SITE_REVEAL_BLOCK_CLASS,
+  SITE_REVEAL_EDGE_STAGGER_MS,
   SITE_REVEAL_GUIDE_CLASS,
+  SITE_REVEAL_GUIDE_DRAW_MS,
+  SITE_REVEAL_GUIDE_EXIT_MS,
+  SITE_REVEAL_GUIDE_HOLD_MS,
   SITE_REVEAL_OVERLAY_ATTR,
   SITE_REVEAL_TRACE_CLASS,
   playSiteReveal,
+  siteRevealBoxStaggerMs,
   siteRevealSchedule,
 } from "./siteReveal";
 
@@ -307,6 +312,8 @@ describe("playSiteReveal", () => {
 
     playSiteReveal({ shell, routeView, onDone });
     expect(shell.dataset.siteReveal).toBe("pending");
+    // 等待加载态替换期间整页就应是空白，否则新内容会先亮相再被清屏。
+    expect(shell).toHaveAttribute("data-site-reveal-blank", "true");
     expect(document.querySelector(`[${SITE_REVEAL_OVERLAY_ATTR}]`)).toBeNull();
     expect(sidebar.getAttribute("data-site-reveal-hidden")).toBe("true");
 
@@ -318,5 +325,21 @@ describe("playSiteReveal", () => {
     expect(document.querySelector(`[${SITE_REVEAL_OVERLAY_ATTR}]`)).not.toBeNull();
     vi.advanceTimersByTime(siteRevealSchedule(2).totalMs);
     expect(onDone).toHaveBeenCalledTimes(1);
+  });
+
+  it("reveals text when the guide phase reaches 50% and keeps cleanup after the guides finish", () => {
+    const boxCount = 2;
+    const guidesDone =
+      (boxCount - 1) * siteRevealBoxStaggerMs(boxCount) +
+      3 * SITE_REVEAL_EDGE_STAGGER_MS +
+      SITE_REVEAL_GUIDE_DRAW_MS +
+      SITE_REVEAL_GUIDE_HOLD_MS +
+      SITE_REVEAL_GUIDE_EXIT_MS;
+    const schedule = siteRevealSchedule(boxCount);
+
+    expect(schedule.textAtMs).toBe(Math.round(guidesDone * 0.5));
+    expect(schedule.textAtMs).toBeLessThan(guidesDone);
+    expect(schedule.fadeAtMs).toBeGreaterThan(guidesDone);
+    expect(schedule.totalMs).toBeGreaterThan(schedule.fadeAtMs);
   });
 });

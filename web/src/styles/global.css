@@ -124,19 +124,26 @@ button:disabled {
   }
 }
 
-/* 登录成功后的主页线条构建：区块先隐去，按描线节奏淡入。 */
+/* 登录成功后的主页线条构建：区块先隐去，按描线节奏淡入。
+   淡入用先慢后匀的柔和曲线（ease-in-out），避免 opacity 一开始就冲到高位显得生硬。 */
 .site-reveal-block {
   transition:
-    opacity 380ms var(--ease),
-    transform 380ms var(--ease);
+    opacity 310ms cubic-bezier(0.4, 0, 0.2, 1),
+    transform 310ms cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 .site-reveal-block[data-site-reveal-hidden="true"] {
   opacity: 0;
-  transform: translate3d(0, 6px, 0);
+  transform: translate3d(0, 4px, 0);
 }
 
-/* 构建线游走期间整页空白（含标尺装饰与未被选中的浮层）。 */
+/* 构建线游走期间整页空白（含标尺装饰与未被选中的浮层）。
+   过渡挂在 data-site-reveal（active/pending 期间一直在）上：50% 时移除 blank 属性后
+   底衬也能 310ms 淡入而不是瞬间出现；finish 移除属性时 opacity 已是 1，不会再变。 */
+[data-site-reveal] {
+  transition: opacity 310ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
 [data-site-reveal-blank="true"] {
   opacity: 0;
 }

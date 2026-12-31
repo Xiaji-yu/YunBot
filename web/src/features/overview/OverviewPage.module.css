@@ -1117,7 +1117,7 @@
   box-shadow: 0 12px 30px -26px rgb(20 42 38 / 0.5);
 }
 
-/* 过渡单独限定：构建线采样的区块带 .site-reveal-block，其 opacity 过渡（global.css，380ms）
+/* 过渡单独限定：构建线采样的区块带 .site-reveal-block，其 opacity 过渡（global.css，310ms）
    必须胜出；:not() 里的类名必须包 :global()，否则 CSS Modules 会哈希掉它、限定静默失效。 */
 :global(html[data-theme="classic"]) .panel:not(:global(.site-reveal-block)),
 :global(html[data-theme="classic"]) .metric:not(:global(.site-reveal-block)) {
