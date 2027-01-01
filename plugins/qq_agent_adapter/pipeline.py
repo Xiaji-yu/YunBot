@@ -1593,6 +1593,19 @@ async def _build(event, user_id: str, group_id: str | None, base: dict) -> dict:
 
 
 # ---------- 合并（防抖窗口到期后调用） ----------
+def _ordered_parts(parts: list) -> list:
+    """按 message_id 恢复同一会话内消息真实顺序（载荷构建完成序可能倒置）。"""
+    ids = [str(p.get("message_id") or "") for p in parts]
+    if len(parts) > 1 and all(i.isdigit() for i in ids):
+        return [
+            p
+            for _, p in sorted(
+                zip((int(i) for i in ids), parts, strict=True), key=lambda t: t[0]
+            )
+        ]
+    return parts
+
+
 def merge_parts(parts: list) -> tuple[str, list[str]]:
     """合并多条消息 payload：文本按序拼接、图片保序去重且上限 4 张。纯函数，便于测试。
 
@@ -1600,15 +1613,7 @@ def merge_parts(parts: list) -> tuple[str, list[str]]:
     到返回时才裁剪，随 part/图片数呈 O(n²)（test_perf 实测 400 part/8000 图 520ms、
     800 part/16000 图 2005ms，现为线性）。
     """
-    # M：同一会话内按 message_id 恢复消息真实顺序（payload 构建完成序可能倒置）
-    ids = [str(p.get("message_id") or "") for p in parts]
-    if len(parts) > 1 and all(i.isdigit() for i in ids):
-        parts = [
-            p
-            for _, p in sorted(
-                zip((int(i) for i in ids), parts, strict=True), key=lambda t: t[0]
-            )
-        ]
+    parts = _ordered_parts(parts)
 
     texts: list[str] = []
     images: list[str] = []
@@ -1638,7 +1643,7 @@ def merge_user_texts(parts: list) -> str:
     线上实测：引用里群友自述的海外/留学背景被整段入库）。
     """
     out: list[str] = []
-    for p in parts:
+    for p in _ordered_parts(parts):
         t = str(p.get("user_text") or "").strip()
         if t:
             out.append(t)

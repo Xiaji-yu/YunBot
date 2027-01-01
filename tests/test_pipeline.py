@@ -2424,6 +2424,28 @@ class TestMergeUserTexts:
     def test_all_empty_returns_empty_string(self):
         assert pl.merge_user_texts([{"user_text": ""}, {"user_text": None}]) == ""
 
+    def test_orders_by_message_id_like_merge_parts(self):
+        """#237：防抖乱序时正文与记忆提取文本必须使用同一消息顺序。"""
+        parts = [
+            {
+                "message_id": "102",
+                "text": "引用解析较晚的 B",
+                "user_text": "B 用户原话",
+                "images": [],
+            },
+            {
+                "message_id": "101",
+                "text": "引用解析较早的 A",
+                "user_text": "A 用户原话",
+                "images": [],
+            },
+        ]
+        text, _ = pl.merge_parts(parts)
+        extraction = pl.merge_user_texts(parts)
+        assert text == "引用解析较早的 A\n引用解析较晚的 B"
+        assert extraction == "A 用户原话\nB 用户原话"
+        assert extraction.split("\n")[0].startswith("A")
+
 
 # 来源: 2026-10-10 群 1051425116 身份混淆事故（群上下文围栏 + 提问者名片）
 class TestGroupContextIdentityAnchor:
