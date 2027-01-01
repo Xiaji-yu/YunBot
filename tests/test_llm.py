@@ -1205,6 +1205,62 @@ class TestProviderRouting:
         await client.probe_provider(client.provider_config().providers[0], timeout=0)
         assert recorded == ["m-openai"]
 
+    @pytest.mark.asyncio
+    async def test_probe_provider_rejects_http_200_error_payload(self, monkeypatch):
+        client = self._client_with(monkeypatch, self._providers(), "o")
+        import agentcore.llm.client as lc
+
+        monkeypatch.setattr(lc, "record_chat_usage", lambda u, model=None: None)
+
+        async def fake(self, url, headers, payload, client=None):
+            return {"error": {"message": "model not found"}}
+
+        monkeypatch.setattr(client.__class__, "_post_raw", fake)
+        with pytest.raises(ValueError, match="LLM 返回错误"):
+            await client.probe_provider(
+                client.provider_config().providers[0], timeout=0
+            )
+
+    @pytest.mark.asyncio
+    async def test_chat_rejects_http_200_error_and_falls_back(self, monkeypatch):
+        client = self._client_with(monkeypatch, self._providers(), "o")
+        import agentcore.llm.client as lc
+
+        seen = []
+
+        async def fake(self, url, headers, payload, client=None):
+            seen.append(url)
+            if "http://o" in url:
+                return {"error": {"message": "upstream failed"}}
+            return {
+                "content": [{"type": "text", "text": "backup ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            }
+
+        monkeypatch.setattr(client.__class__, "_post_raw", fake)
+        monkeypatch.setattr(lc, "record_chat_usage", lambda u, model=None: None)
+        data = await client.chat(_MSG)
+        assert data["choices"][0]["message"]["content"] == "backup ok"
+        assert len([u for u in seen if "http://o" in u]) == 1, "确定性错误不重试"
+        assert seen[-1].startswith("http://a")
+
+    @pytest.mark.asyncio
+    async def test_probe_provider_rejects_missing_choices(self, monkeypatch):
+        client = self._client_with(monkeypatch, self._providers(), "o")
+        import agentcore.llm.client as lc
+
+        monkeypatch.setattr(lc, "record_chat_usage", lambda u, model=None: None)
+
+        async def fake(self, url, headers, payload, client=None):
+            return {"usage": {"total_tokens": 2}}
+
+        monkeypatch.setattr(client.__class__, "_post_raw", fake)
+        with pytest.raises(ValueError, match="choices"):
+            await client.probe_provider(
+                client.provider_config().providers[0], timeout=0
+            )
+
     def test_set_active_provider_persists_previous(self, monkeypatch):
         client = self._client_with(monkeypatch, self._providers(), "o")
         client.set_active_provider("a")

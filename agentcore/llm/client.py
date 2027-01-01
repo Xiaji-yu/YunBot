@@ -423,6 +423,7 @@ class LLMClient:
                 data = await self._post_raw(url, headers, body, client=client)
         else:
             data = await self._post_raw(url, headers, body)
+        proto.validate_response(data)
         # 探测是真花钱的请求：usage 照实上报（L11）
         try:
             record_chat_usage(proto.parse(data).get("usage"), model=provider.model)
@@ -463,7 +464,9 @@ class LLMClient:
                         _CFG.max_tokens,
                         protocol_default=proto.protocol_default_max_tokens,
                     )
-                    data = proto.parse(await self._post_raw(url, headers, body))
+                    raw = await self._post_raw(url, headers, body)
+                    proto.validate_response(raw)
+                    data = proto.parse(raw)
                     if isinstance(data, dict):
                         data["_meta"] = {
                             "max_tokens": effective,
@@ -686,6 +689,7 @@ class LLMClient:
             payload,
             client=client,
         )
+        get_protocol("openai").validate_response(data)
         # M7 成本预算：OpenAI 风格 usage 按日累计（主备两条路径都会经过这里）
         record_chat_usage(data.get("usage"), model=cfg.model)
         return data
