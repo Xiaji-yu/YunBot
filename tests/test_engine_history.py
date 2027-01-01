@@ -503,6 +503,33 @@ class TestRollingSummary:
         )
 
     @pytest.mark.asyncio
+    async def test_truncated_nonempty_summary_does_not_overwrite_or_advance(self):
+        """#236：非空但 finish_reason=length 的摘要不得覆盖旧摘要/推进水位。"""
+        memory = InMemoryMemoryStore()
+        sid = await memory.resolve_session("u1", None)
+        for i in range(7):
+            await memory.append_message(sid, "user", f"消息{i}，" + "内容" * 60)
+        await memory.save_session_summary(sid, "旧摘要", 0)
+        engine = self._engine(
+            memory,
+            [
+                {
+                    "choices": [
+                        {
+                            "message": {"content": "被截断的半句"},
+                            "finish_reason": "length",
+                        }
+                    ]
+                },
+                {"choices": [{"message": {"content": "正常回复"}}]},
+            ],
+            history_token_budget=80,
+        )
+        reply = await engine.run({"user_id": "u1"}, "在吗")
+        assert reply == "正常回复"
+        assert await memory.get_session_summary(sid) == ("旧摘要", 0)
+
+    @pytest.mark.asyncio
     async def test_over_budget_history_gets_fenced_summary(self):
         """超预算：旧消息不再原样进 prompt，摘要（带围栏）注入 system prompt。"""
         memory = InMemoryMemoryStore()

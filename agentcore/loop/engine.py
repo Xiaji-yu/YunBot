@@ -1847,12 +1847,30 @@ class AgentEngine:
                 resp = await self.llm.chat(messages, max_tokens=self.summary_max_tokens)
                 choices = resp.get("choices")
                 first = (choices or [{}])[0]
+                finish_reason = str(first.get("finish_reason") or "").lower()
                 text = (first.get("message") or {}).get("content") or ""
                 text = self._safe_text(text).strip()
                 if not text:
                     logger.warning(
                         "rolling summary produced empty text (finish_reason=%s, "
                         "max_tokens=%s); summary watermark not advanced",
+                        first.get("finish_reason"),
+                        self.summary_max_tokens,
+                    )
+                    return None
+                if finish_reason in {
+                    "length",
+                    "max_tokens",
+                    "content_filter",
+                    "safety",
+                    "recitation",
+                    "blocklist",
+                }:
+                    # 截断的半句不能覆盖旧摘要并推进水位（#236）；保留旧摘要，
+                    # 下次再试同一批输入。
+                    logger.warning(
+                        "rolling summary truncated (finish_reason=%s, max_tokens=%s); "
+                        "keeping old summary and watermark",
                         first.get("finish_reason"),
                         self.summary_max_tokens,
                     )
