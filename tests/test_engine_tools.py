@@ -27,8 +27,6 @@ class TestDuplicateToolCallIds:
 
     @staticmethod
     def _engine(tool_calls):
-        from agentcore.skills.registry import SkillRegistry
-
         calls = []
 
         async def write_tool():
@@ -75,7 +73,6 @@ class TestDuplicateToolCallIds:
     @pytest.mark.asyncio
     async def test_duplicate_id_conflicting_args_is_rejected(self):
         calls = []
-        from agentcore.skills.registry import SkillRegistry  # noqa: F401
 
         async def write_tool(**kwargs):
             calls.append(kwargs)

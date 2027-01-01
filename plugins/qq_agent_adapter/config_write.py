@@ -607,7 +607,7 @@ def atomic_write(path: Path, text: str) -> None:
         os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
         0o600,
     )
-    # newline=""：禁止文本模式把已有 \\r\\n 再翻译成 \\r\\r\\n（Windows）。
+    # newline=""：禁止文本模式把已有 CRLF 再翻译成 CRCRLF（Windows）。
     with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
         f.write(text)
         f.flush()
