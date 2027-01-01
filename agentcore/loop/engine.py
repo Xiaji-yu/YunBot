@@ -1541,7 +1541,14 @@ class AgentEngine:
         try:
             from agentcore.memory.facts import extract_facts_from_message
 
-            candidates = await extract_facts_from_message(self.llm, message)
+            ok, reason, reservation = _reserve_chat_budget()
+            if not ok:
+                logger.info("fact extraction skipped by budget gate (%s)", reason)
+                return
+            try:
+                candidates = await extract_facts_from_message(self.llm, message)
+            finally:
+                _release_chat_budget(reservation)
             if not candidates:
                 return
             existing = await self.memory.list_facts(
