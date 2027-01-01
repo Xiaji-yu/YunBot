@@ -209,6 +209,27 @@ class TestRemoteEmbedding:
         assert captured.get("timeout") == 123.0
 
     @pytest.mark.asyncio
+    async def test_batch_post_does_not_explicitly_disable_timeout(self):
+        """#233：未收窄超时时不得向 httpx 传 timeout=None（会关闭所有超时）。"""
+        client = EmbeddingClient(
+            base_url="https://api.test", api_key="k", dim=1, timeout=30.0
+        )
+        captured = {}
+
+        class _HTTP:
+            async def post(self, url, **kwargs):
+                captured.clear()
+                captured.update(kwargs)
+                return httpx.Response(
+                    200, json={"data": [{"index": 0, "embedding": [1.0]}]}
+                )
+
+        await client._post_once(_HTTP(), ["a"])
+        assert "timeout" not in captured
+        await client._post_once(_HTTP(), ["a"], timeout=3.0)
+        assert captured["timeout"] == 3.0
+
+    @pytest.mark.asyncio
     async def test_timeout_exception_is_logged_with_type(self, monkeypatch, caplog):
         """httpx.ReadTimeout 的 ``str()`` 是空串——日志必须带类型名，否则无从排障。
 
