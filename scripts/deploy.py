@@ -18,7 +18,7 @@
    smoke 为止；``systemd`` 也只生成/安装 unit，**不** ``enable/start``——带着占位
    配置静默跑起来比明确失败更糟（fail-loud）。
 2. **不写仓库外文件**：唯一例外是显式 ``systemd --install``（system 级要求 root），
-   其余产物全部落在仓库内。unit 内**零密钥**（``EnvironmentFile`` 指向 .env），
+   其余产物全部落在仓库内。unit 内**零密钥**（``EnvironmentFile`` 指向生效 env 文件），
    全部子进程用 argv 列表起，不经过 shell。
 
 本脚本**纯标准库**：它必须在 venv 建成之前就能跑（引导自身），因此不 import
@@ -132,6 +132,32 @@ def read_env_file(path: Path) -> dict[str, str]:
     return env
 
 
+def _resolve_env_path(raw: str | None, base_dir: Path) -> Path:
+    """AGENT_ENV_FILE（或默认 ``.env``）→ 绝对路径；相对路径按 base_dir 解析。"""
+    value = (raw or "").strip()
+    if not value:
+        return base_dir / ".env"
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = base_dir / path
+    return path.resolve()
+
+
+def resolve_env_file() -> Path:
+    """解析当前部署实际生效的 env 文件。
+
+    优先级与运行时一致：进程环境 ``AGENT_ENV_FILE`` > 基础 ``.env`` 中的
+    ``AGENT_ENV_FILE`` > 基础 ``.env``。相对路径相对基础 ``.env`` 所在目录
+    （部署时即仓库根，systemd 的 WorkingDirectory）。
+    """
+    raw = os.environ.get("AGENT_ENV_FILE", "").strip()
+    if not raw and ENV_FILE.is_file():
+        raw = read_env_file(ENV_FILE).get("AGENT_ENV_FILE", "").strip()
+    if not raw:
+        return ENV_FILE
+    return _resolve_env_path(raw, ENV_FILE.parent)
+
+
 def dsn_host_port(dsn: str) -> tuple[str, int]:
     """从 postgres DSN 取 (host, port)；解析失败回退 (127.0.0.1, 5432)。
 
@@ -173,8 +199,9 @@ def render_unit(
     run_as: str | None = None,
     user_mode: bool = False,
     agent_config: str | None = None,
+    agent_env_file: str | None = None,
 ) -> str:
-    """渲染 systemd unit。**不含任何密钥**（EnvironmentFile 指向 .env）。
+    """渲染 systemd unit。**不含任何密钥**（EnvironmentFile 指向生效 env 文件）。
 
     ProtectSystem=strict 让整个文件系统只读，bot 的写面只有 ``data/``（归档/
     备份/日志/工作区/账本/ssh known_hosts 全在其下）。把 AGENT_*_DIR 指到绝对
@@ -186,19 +213,42 @@ def render_unit(
         raise ValueError("systemd 服务必须指定非 root 用户（--run-as NAME）")
     user_line = f"User={run_as}\nGroup={run_as}" if run_as and not user_mode else ""
     wanted = "default.target" if user_mode else "multi-user.target"
+
+    if agent_env_file is not None:
+        env_file_path = _resolve_env_path(agent_env_file, repo)
+    else:
+        raw_env_file = ""
+        if (repo / ".env").is_file():
+            raw_env_file = (
+                read_env_file(repo / ".env").get("AGENT_ENV_FILE", "").strip()
+            )
+        env_file_path = _resolve_env_path(raw_env_file, repo)
+
     read_write_paths = [f"-{repo}/data"]
-    for name in (".env", "config.yaml"):
-        if (repo / name).exists():
-            read_write_paths.append(str(repo / name))
+
+    def _add_read_write(path: Path) -> None:
+        value = str(path)
+        if value not in read_write_paths:
+            read_write_paths.append(value)
+
+    # Web 写 env/config 走 atomic_write（同目录临时文件 + os.replace）：仅放行
+    # 文件本身不够，必须放行其父目录。生效 env 文件可能在仓库外（AGENT_ENV_FILE）。
+    if env_file_path.exists():
+        _add_read_write(env_file_path.parent)
     # M15：文档部署把 AGENT_CONFIG 指向仓库外；ProtectSystem=strict 下必须显式
-    # 加入可写面。Web 写 YAML 走 atomic_write（同目录临时文件 + os.replace），
-    # 仅放行文件本身仍会在替换时失败，因此放行其父目录。相对路径按 repo 解析。
+    # 加入可写面。相对路径按 repo 解析。
     if agent_config:
         config_path = Path(agent_config).expanduser()
         if not config_path.is_absolute():
             config_path = repo / config_path
-        read_write_paths.append(str(config_path.resolve().parent))
+        _add_read_write(config_path.resolve().parent)
+    elif (repo / "config.yaml").exists():
+        _add_read_write((repo / "config.yaml").parent)
     read_write_line = " ".join(read_write_paths)
+
+    custom_env_line = ""
+    if env_file_path != (repo / ".env").resolve():
+        custom_env_line = f"Environment=AGENT_ENV_FILE={env_file_path}\n"
     return f"""[Unit]
 Description=yunbot (QQ Agent: NoneBot2 reverse-WS + agentcore)
 After=network-online.target
@@ -207,8 +257,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory={repo}
-EnvironmentFile={repo}/.env
-# /update 准入标记：只允许 unit 拉起的生产进程执行在线更新（dev/手工启动没有）
+EnvironmentFile={env_file_path}
+{custom_env_line}# /update 准入标记：只允许 unit 拉起的生产进程执行在线更新（dev/手工启动没有）
 Environment=AGENT_UPDATE_OK=1
 ExecStart={venv_py} bot.py
 Restart=always
@@ -322,11 +372,14 @@ def cmd_check(soft: bool = False) -> int:
     else:
         _warn("没有 docker：跳过本地 PG 选项（可用外部 DATABASE_URL，或 M0 内存模式）")
 
-    env = read_env_file(ENV_FILE) if ENV_FILE.is_file() else {}
-    if ENV_FILE.is_file():
-        _ok(f".env 已存在（{len(env)} 个键）")
+    env_path = resolve_env_file()
+    env = read_env_file(env_path) if env_path.is_file() else {}
+    if env_path.is_file():
+        _ok(f"env 文件已存在（{env_path}，{len(env)} 个键）")
     else:
-        _fail("没有 .env——跑 `python scripts/deploy.py env` 从模板生成")
+        _fail(
+            f"没有 env 文件（{env_path}）——跑 `python scripts/deploy.py env` 从模板生成"
+        )
         problems += 1
 
     def _config_problem(msg: str, hint: str = "") -> None:
@@ -646,11 +699,15 @@ def cmd_systemd(
             "venv 不存在——先跑 `python scripts/deploy.py install`（unit 的 ExecStart 指向它）"
         )
         return 1
-    if not ENV_FILE.is_file():
-        _fail(".env 不存在（unit 的 EnvironmentFile 指向它）——先跑 env 子命令")
+    env_path = resolve_env_file()
+    if not env_path.is_file():
+        _fail(
+            f"env 文件不存在（{env_path}，unit 的 EnvironmentFile 指向它）——"
+            "先跑 env 子命令"
+        )
         return 1
     try:
-        env = read_env_file(ENV_FILE)
+        env = read_env_file(env_path)
         agent_config = os.environ.get("AGENT_CONFIG") or env.get("AGENT_CONFIG") or ""
         unit = render_unit(
             REPO_ROOT,
@@ -658,6 +715,7 @@ def cmd_systemd(
             run_as=run_as,
             user_mode=user_mode,
             agent_config=agent_config,
+            agent_env_file=str(env_path),
         )
     except ValueError as exc:
         _fail(str(exc))
@@ -884,7 +942,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("smoke", help="import + 配置 + 守卫测试冒烟")
 
-    p_all = sub.add_parser("all", help="一键：check→env→install→db→smoke")
+    p_all = sub.add_parser("all", help="一键：env→check→install→db→smoke")
     p_all.add_argument("--skip-db", action="store_true")
     p_all.add_argument("--skip-install", action="store_true")
     p_all.add_argument("--dev", action="store_true")

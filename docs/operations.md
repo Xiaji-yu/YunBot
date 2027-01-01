@@ -328,10 +328,11 @@ docker compose -p yunbot-test up -d
 
 `config.yaml` 必须搬出仓库：它是**被 git 跟踪**的文件，而 web 写面会改它——
 留在生产 clone 里，一次设置保存就把工作树弄脏，`git merge --ff-only` 直接失效。
-`deploy.py systemd` 渲染 unit 时会读取 `.env`（或当前环境）的 `AGENT_CONFIG`，把其**父目录**
-的绝对路径加入 `ReadWritePaths`（Web 写 YAML 使用同目录临时文件 + `os.replace`，仅放行
-文件本身不足以完成原子替换）；相对路径按仓库根解析。手工维护 unit 时也必须手工追加
-该父目录，否则 `ProtectSystem=strict` 下 Web YAML 写面只读。
+`deploy.py systemd` 渲染 unit 时会读取生效 env 文件（`AGENT_ENV_FILE` 可覆盖，默认仓库根
+`.env`）里的 `AGENT_CONFIG`，把其**父目录**的绝对路径加入 `ReadWritePaths`；同时把生效
+env 文件与仓库内 `config.yaml` 的父目录加入可写面。Web 写 YAML/env 使用同目录临时文件 +
+`os.replace`，仅放行文件本身不足以完成原子替换；相对路径按仓库根解析。手工维护 unit 时
+也必须手工追加这些父目录，否则 `ProtectSystem=strict` 下 Web 写面只读。
 
 **为什么不能只靠 `git pull && systemctl restart`**：重启指令要 root（或 sudoers），
 而更新脚本需要在服务重启后继续存活才能回滚。`/update` 的做法是让脚本跑在
