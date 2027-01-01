@@ -2514,14 +2514,16 @@ class AgentEngine:
                     step,
                     tz.format_duration(time.monotonic() - step_started),
                 )
-                return _failure_text("LLM 调用失败，请稍后再试。")
+                return await _abort_turn(session_id, "LLM 调用失败，请稍后再试。")
             finally:
                 _release_chat_budget(reservation)
 
             choices = response.get("choices")
             if not choices:
                 logger.warning("LLM returned empty choices at step %s", step)
-                return _failure_text("LLM 返回空响应，请重试或换个方式提问。")
+                return await _abort_turn(
+                    session_id, "LLM 返回空响应，请重试或换个方式提问。"
+                )
             choice = choices[0].get("message") or {}
             tool_calls = _sanitize_tool_calls(choice.get("tool_calls"))
             # 工具名进日志：只记布尔时，排查"这轮到底调了什么"还得翻上一条

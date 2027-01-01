@@ -103,6 +103,35 @@ class TestAgentEngine:
         assert engine.llm.calls == []
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["exception", "empty_choices"])
+    async def test_unattended_llm_failure_returns_empty_not_error_text(
+        self, engine, failure
+    ):
+        class _RaisingLLM:
+            async def chat(self, messages, tools=None, max_tokens=None):
+                raise RuntimeError("upstream down")
+
+        if failure == "exception":
+            engine.llm = _RaisingLLM()
+        else:
+            engine.llm = FakeLLM([{"choices": []}])
+        reply = await engine.run({"user_id": "cron:j1", "unattended": True}, "hi")
+        assert reply == "", "无人值守失败不得把错误文案当正文投递"
+        assert "LLM 调用失败" not in reply and "LLM 返回空响应" not in reply
+
+        interactive = FakeLLM([] if failure == "exception" else [{"choices": []}])
+        if failure == "exception":
+
+            class _RaisingLLM2:
+                async def chat(self, messages, tools=None, max_tokens=None):
+                    raise RuntimeError("upstream down")
+
+            interactive = _RaisingLLM2()
+        engine.llm = interactive
+        text = await engine.run({"user_id": "111"}, "hi")
+        assert "LLM" in text and ("失败" in text or "空响应" in text)
+
+    @pytest.mark.asyncio
     async def test_unattended_turn_skips_growth(self, engine):
         """M3（REVIEW-63f9444..858afcc）：无人值守轮次不触发成长回顾。
 
