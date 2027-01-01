@@ -139,6 +139,19 @@ class Protocol:
     def parse(self, data: dict) -> dict:
         raise NotImplementedError
 
+    def validate_response(self, data: object) -> dict:
+        """校验 HTTP 200 的响应体确实是成功响应（OCR/网关会用 200 返回 error）。"""
+        if not isinstance(data, dict):
+            raise ValueError("LLM 响应不是 JSON 对象")
+        err = data.get("error")
+        if err:
+            if isinstance(err, dict):
+                detail = err.get("message") or err.get("type") or str(err)
+            else:
+                detail = str(err)
+            raise ValueError(f"LLM 返回错误: {str(detail)[:200]}")
+        return data
+
     def models_request(self, provider) -> tuple[str, dict[str, str]]:
         """模型列表的 GET 请求：返回 ``(url, headers)``。
 
@@ -256,6 +269,13 @@ class OpenAIProtocol(Protocol):
 
     def parse(self, data):
         # OpenAI 响应本来就是引擎要的形状；只保证 usage 键存在
+        return data
+
+    def validate_response(self, data):
+        super().validate_response(data)
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise ValueError("LLM 响应缺少 choices")
         return data
 
 
@@ -482,6 +502,12 @@ class AnthropicProtocol(Protocol):
             **opencode_headers(provider.base_url, session_id),
         }
         return url, headers, body
+
+    def validate_response(self, data):
+        super().validate_response(data)
+        if not isinstance(data.get("content"), list):
+            raise ValueError("LLM 响应缺少 content")
+        return data
 
     def parse(self, data):
         blocks = data.get("content") or []
@@ -829,6 +855,14 @@ class GeminiProtocol(Protocol):
         }
         return url, headers, body
 
+    def validate_response(self, data):
+        super().validate_response(data)
+        if not isinstance(data.get("candidates"), list) and not isinstance(
+            data.get("promptFeedback"), dict
+        ):
+            raise ValueError("LLM 响应缺少 candidates")
+        return data
+
     def parse(self, data):
         candidates = data.get("candidates") or []
         cand = (
@@ -1059,6 +1093,12 @@ class OllamaProtocol(Protocol):
             headers["Authorization"] = f"Bearer {provider.api_key}"
         headers.update(opencode_headers(provider.base_url, session_id))
         return url, headers, body
+
+    def validate_response(self, data):
+        super().validate_response(data)
+        if not isinstance(data.get("message"), dict):
+            raise ValueError("LLM 响应缺少 message")
+        return data
 
     def parse(self, data):
         msg = data.get("message") or {}

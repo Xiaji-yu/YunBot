@@ -752,6 +752,81 @@ class TestGroupFile:
 # ---------------------------------------------------------------- H5 停机顺序
 
 
+class TestSingleTargetDeliveryReceipts:
+    """cron 单目标发送必须走撤销检查与真实回执（#230）。"""
+
+    @pytest.mark.asyncio
+    async def test_revoked_single_target_blocks_before_send(self, monkeypatch):
+        import agentcore.skills.file_sender as fs
+        from agentcore.skills.delivery_receipts import DeliverySession
+        from agentcore.skills.permissions import PermissionChecker
+        from agentcore.skills.registry import SkillRegistry
+
+        calls = []
+
+        async def fake_send(user_id, content, filename="report.md", *, group_id=None):
+            calls.append((user_id, group_id))
+            return fs.FILE_SEND_OK_PREFIX + " ok"
+
+        monkeypatch.setattr(fs, "send_markdown_file", fake_send)
+        reg = SkillRegistry(
+            PermissionChecker(superusers={"cron:j1"}, allowed_groups={"456"})
+        )
+        fs.register_file_skills(reg)
+        with DeliverySession(["private:100"], lambda _target: False) as session:
+            result = await reg.execute(
+                "send_markdown_file",
+                user_id="cron:j1",
+                delivery_user_id="100",
+                content="正文",
+            )
+            assert calls == []
+            assert result.startswith(fs.FILE_SEND_FAILED_PREFIX)
+            assert session.collect() == {
+                "private:100": {"status": "blocked", "errorType": "target_revoked"}
+            }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("result_prefix", "expected_status"),
+        [
+            ("FILE_SEND_OK_PREFIX", "sent"),
+            ("FILE_SEND_UNCERTAIN_PREFIX", "uncertain"),
+            ("FILE_SEND_FAILED_PREFIX", "failed"),
+        ],
+    )
+    async def test_single_target_records_real_receipt(
+        self, monkeypatch, result_prefix, expected_status
+    ):
+        import agentcore.skills.file_sender as fs
+        from agentcore.skills.delivery_receipts import DeliverySession
+        from agentcore.skills.permissions import PermissionChecker
+        from agentcore.skills.registry import SkillRegistry
+
+        prefix = getattr(fs, result_prefix)
+
+        async def fake_send(user_id, content, filename="report.md", *, group_id=None):
+            return prefix + " result"
+
+        monkeypatch.setattr(fs, "send_markdown_file", fake_send)
+        reg = SkillRegistry(PermissionChecker(superusers={"cron:j1"}))
+        fs.register_file_skills(reg)
+        with DeliverySession(["private:100"], lambda _target: True) as session:
+            await reg.execute(
+                "send_markdown_file",
+                user_id="cron:j1",
+                delivery_user_id="100",
+                content="正文",
+            )
+            receipt = session.collect()["private:100"]
+            assert receipt["status"] == expected_status
+            if expected_status != "sent":
+                assert receipt["errorType"] == f"delivery_{expected_status}"
+
+
+# ---------------------------------------------------------------- H5 停机顺序
+
+
 class TestRawWorkspaceFileRead:
     """REVIEW-full-4aa677a H3：path 分支必须读原始字节，不能走 fs_read 截断。"""
 

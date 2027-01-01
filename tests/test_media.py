@@ -435,6 +435,33 @@ class TestMediaQuota:
         assert names == ["b.jpg"]  # a.jpg 被按最旧淘汰
 
     @pytest.mark.asyncio
+    async def test_overwrite_same_name_does_not_prune_other_images(self, tmp_path):
+        """#239：同名覆盖按净增量计算，不能把配额空间重复算两次误删其他图。"""
+        import os
+
+        from plugins.qq_agent_adapter.media import save_image_atomic
+
+        d = tmp_path / "media"
+        save_image_atomic(d, "target.jpg", b"old4", quota_bytes=10)
+        other = d / "other.jpg"
+        other.write_bytes(b"other")
+        os.utime(other, (1, 1))  # 最旧，旧实现会先删它
+        save_image_atomic(d, "target.jpg", b"new4", quota_bytes=10)
+        assert other.exists(), "同名覆盖不得误删其他图片"
+        assert (d / "target.jpg").read_bytes() == b"new4"
+
+    @pytest.mark.asyncio
+    async def test_single_file_over_quota_is_rejected(self, tmp_path):
+        from plugins.qq_agent_adapter.media import save_image_atomic
+
+        d = tmp_path / "media"
+        save_image_atomic(d, "keep.jpg", b"k" * 5, quota_bytes=10)
+        with pytest.raises(ValueError, match="exceeds media quota"):
+            save_image_atomic(d, "huge.jpg", b"x" * 11, quota_bytes=10)
+        assert (d / "keep.jpg").exists(), "超配额文件不得先清理再写入"
+        assert not (d / "huge.jpg").exists()
+
+    @pytest.mark.asyncio
     async def test_save_image_atomic_created_0600(self, tmp_path, monkeypatch):
         """M2（REVIEW-de09478..workdir）：落盘必须在**创建时**即 0600。
 

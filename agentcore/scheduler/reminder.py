@@ -356,14 +356,15 @@ class ReminderService:
         sent = failed = 0
         uncertain = 0
         for row in due:
+            # 先原子占用本轮（next_run 置空但保留 enabled）再发送：既避免崩溃重发，
+            # 又能识别发送批次内被用户取消的行（claim 条件含 enabled）。
+            if not await self.store.schedule_claim(row["id"], row["next_run"]):
+                continue
             next_run = None
             if row["kind"] == "cron" and row["cron"]:
                 next_run = next_cron_time(
                     row["cron"], now, tz_name=row.get("tz") or None
                 )
-            # 先占用本轮再发送：发送成功/结果不确定后若进程崩溃，下一 tick
-            # 也不会把同一条提醒重发。一次性任务先停用，确定失败时再恢复。
-            await self.store.schedule_mark_fired(row["id"], next_run)
             outcome = await self.sink.send_once(
                 row["target"], f"⏰ 提醒：{row['message']}", ref=str(row["id"])
             )
@@ -374,6 +375,7 @@ class ReminderService:
                     row["id"],
                     log_text(str(row["message"] or ""), 60),
                 )
+                await self.store.schedule_mark_fired(row["id"], next_run)
                 continue
             elif outcome == "failed":
                 failed += 1
@@ -383,10 +385,11 @@ class ReminderService:
                     self.retry_delay,
                     log_text(str(row["message"] or ""), 60),
                 )
-                await self.store.schedule_set_enabled(row["id"], True)
-                await self.store.schedule_mark_fired(row["id"], now + self.retry_delay)
+                # 仅对仍启用的行安排重试；期间被取消的行保持停用，不重新启用。
+                await self.store.schedule_retry(row["id"], now + self.retry_delay)
                 continue
             sent += 1
+            await self.store.schedule_mark_fired(row["id"], next_run)
             self._budget.record(str(row["target"]), "remind", now)
         if due:
             logger.info(

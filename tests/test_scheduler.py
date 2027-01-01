@@ -2129,16 +2129,16 @@ class TestFullReviewSchedulerSafety:
                 events.append("send")
                 return await super().send_once(target, message, ref=ref)
 
-        real_mark = store.schedule_mark_fired
+        real_claim = store.schedule_claim
 
-        async def mark(sid, next_run):
-            events.append("mark")
-            await real_mark(sid, next_run)
+        async def claim(sid, expected):
+            events.append("claim")
+            return await real_claim(sid, expected)
 
-        store.schedule_mark_fired = mark
+        store.schedule_claim = claim
         sink = _Sink()
         await ReminderService(store, sink).tick()
-        assert events == ["mark", "send"], "必须先写调度状态再发送"
+        assert events == ["claim", "send"], "必须先写调度状态再发送"
 
         store2 = InMemoryMemoryStore()
         await store2.schedule_add(
@@ -2153,10 +2153,71 @@ class TestFullReviewSchedulerSafety:
         async def denied(*_a, **_k):
             raise RuntimeError("state write failed")
 
-        store2.schedule_mark_fired = denied
+        store2.schedule_claim = denied
         with pytest.raises(RuntimeError, match="state write failed"):
             await ReminderService(store2, sink2).tick()
         assert sink2.sent == [], "状态无法占用时不得发送"
+
+    @pytest.mark.asyncio
+    async def test_reminder_cancelled_during_batch_is_not_sent(self):
+        from agentcore.memory.store import InMemoryMemoryStore
+        from agentcore.scheduler.reminder import ReminderService
+
+        store = InMemoryMemoryStore()
+        first = await store.schedule_add(
+            kind="once",
+            target="private:1",
+            message="第一条",
+            user_id="1",
+            next_run=time.time() - 2,
+        )
+        second = await store.schedule_add(
+            kind="once",
+            target="private:1",
+            message="第二条",
+            user_id="1",
+            next_run=time.time() - 1,
+        )
+        assert first and second
+
+        class _CancellingSink(_FakeSink):
+            async def send_once(self, target, message, *, ref=""):
+                if "第一条" in message:
+                    await store.schedule_cancel(second)
+                return await super().send_once(target, message, ref=ref)
+
+        sink = _CancellingSink()
+        result = await ReminderService(store, sink).tick()
+        assert result["sent"] == 1
+        assert [m for _, m in sink.sent] == ["⏰ 提醒：第一条"]
+        rows = await store.schedule_list(include_disabled=True)
+        row = next(r for r in rows if r["id"] == second)
+        assert row["enabled"] is False
+
+    @pytest.mark.asyncio
+    async def test_reminder_cancelled_during_failed_send_stays_disabled(self):
+        from agentcore.memory.store import InMemoryMemoryStore
+        from agentcore.scheduler.reminder import ReminderService
+
+        store = InMemoryMemoryStore()
+        sid = await store.schedule_add(
+            kind="once",
+            target="private:1",
+            message="失败提醒",
+            user_id="1",
+            next_run=time.time() - 1,
+        )
+
+        class _CancelThenFailSink(_FakeSink):
+            async def send_once(self, target, message, *, ref=""):
+                await store.schedule_cancel(sid)
+                return "failed"
+
+        result = await ReminderService(store, _CancelThenFailSink()).tick()
+        assert result["failed"] == 1
+        rows = await store.schedule_list(include_disabled=True)
+        row = next(r for r in rows if r["id"] == sid)
+        assert row["enabled"] is False, "失败重试不得重新启用已取消的提醒"
 
     @pytest.mark.asyncio
     async def test_push_claims_before_send(self):

@@ -454,10 +454,14 @@ class TestReservation:
         assert sent == 2, f"上限 2 只准放行 2 条，实际放行 {sent}（{results}）"
         assert b.spent("g:1") == 2, "放行数必须与账面一致"
 
-    def test_unlimited_and_ungated_need_no_settlement(self, tmp_path):
-        """不限（limit=0）与非 gated 类型返回 (True, None)——没有可占的额度。"""
+    def test_unlimited_still_counts_gated_kinds(self, tmp_path):
+        """全局不限（limit=0）时仍须为 gated 类型记账，独立每日上限才有效（#234）。"""
         b = _mk(tmp_path, daily_limit=0)
-        assert b.reserve("g:1", "push") == (True, None)
+        ok, handle = b.reserve("g:1", "push")
+        assert ok is True and handle is not None
+        assert b.by_kind("g:1") == {"push": 1}
+        handle.rollback()
+        assert b.by_kind("g:1") == {}
         b2 = _mk(tmp_path, daily_limit=1)
         assert b2.reserve("g:1", "remind") == (True, None)
 

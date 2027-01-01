@@ -72,6 +72,35 @@ class TestAgentEngine:
         assert "remembered 2 new fact(s)" not in caplog.text
 
     @pytest.mark.asyncio
+    async def test_fact_extraction_respects_chat_budget(self, engine, monkeypatch):
+        """#235：每日硬预算耗尽后不得继续调用事实抽取模型。"""
+        import agentcore.loop.engine as eng
+
+        calls = []
+
+        async def extract(_llm, _message):
+            calls.append(_message)
+            return []
+
+        class _Denied:
+            def reserve_chat(self):
+                return False, None
+
+            def chat_blocked(self):
+                return True, "（今日 LLM 预算已用完）"
+
+            def release_chat(self, _handle):
+                pass
+
+        monkeypatch.setattr(
+            "agentcore.memory.facts.extract_facts_from_message", extract
+        )
+        monkeypatch.setattr(eng, "get_budget", lambda: _Denied())
+        engine.embedding = FakeEmbedding()
+        await engine._remember_facts("111", "s1", "记住我喜欢猫")
+        assert calls == [], "预算拒绝时不得调用事实抽取"
+
+    @pytest.mark.asyncio
     async def test_hard_gate_blocks_at_entry(self, engine, monkeypatch):
         """预算硬闸在入口拦截：一次 LLM 都不该发（REVIEW-bbd8913..f6dffcc.md M1）。"""
         import agentcore.loop.engine as eng
@@ -101,6 +130,35 @@ class TestAgentEngine:
         )
         assert reply == "", "无人值守通道不得投递预算文案"
         assert engine.llm.calls == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["exception", "empty_choices"])
+    async def test_unattended_llm_failure_returns_empty_not_error_text(
+        self, engine, failure
+    ):
+        class _RaisingLLM:
+            async def chat(self, messages, tools=None, max_tokens=None):
+                raise RuntimeError("upstream down")
+
+        if failure == "exception":
+            engine.llm = _RaisingLLM()
+        else:
+            engine.llm = FakeLLM([{"choices": []}])
+        reply = await engine.run({"user_id": "cron:j1", "unattended": True}, "hi")
+        assert reply == "", "无人值守失败不得把错误文案当正文投递"
+        assert "LLM 调用失败" not in reply and "LLM 返回空响应" not in reply
+
+        interactive = FakeLLM([] if failure == "exception" else [{"choices": []}])
+        if failure == "exception":
+
+            class _RaisingLLM2:
+                async def chat(self, messages, tools=None, max_tokens=None):
+                    raise RuntimeError("upstream down")
+
+            interactive = _RaisingLLM2()
+        engine.llm = interactive
+        text = await engine.run({"user_id": "111"}, "hi")
+        assert "LLM" in text and ("失败" in text or "空响应" in text)
 
     @pytest.mark.asyncio
     async def test_unattended_turn_skips_growth(self, engine):

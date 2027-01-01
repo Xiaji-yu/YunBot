@@ -194,6 +194,7 @@ class CostBudget:
         self._loaded_month: str | None = None
         self._loaded_sig: tuple[int, int, int] | None = None
         self._days: dict[str, dict] = {}
+        self._read_failed_month: str | None = None
         # M6：在途 LLM 调用的保守预占。与账本分离结算，避免 provider 的
         # record_chat_usage 与预占重复计数；只保护本进程内的账号级并发。
         self._chat_pending: dict[object, tuple[str, int]] = {}
@@ -256,7 +257,18 @@ class CostBudget:
         days: dict = {}
         if sig is not None:
             try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
+                text = path.read_text(encoding="utf-8")
+            except OSError:
+                # 临时读取失败（权限/IO）不能缓存成空账本，否则后续 record
+                # 会用空快照覆盖整月历史；保留旧快照并禁止本进程覆盖写入。
+                logger.warning(
+                    "budget: cannot read usage file %s, keeping previous snapshot",
+                    path,
+                )
+                self._read_failed_month = month
+                return
+            try:
+                raw = json.loads(text)
                 candidate = raw.get("days") if isinstance(raw, dict) else None
                 if isinstance(candidate, dict):
                     days = {k: v for k, v in candidate.items() if isinstance(v, dict)}
@@ -273,8 +285,15 @@ class CostBudget:
         self._days = days
         self._loaded_month = month
         self._loaded_sig = sig
+        self._read_failed_month = None
 
     def _save(self, month: str) -> None:
+        if self._read_failed_month == month:
+            logger.error(
+                "budget: skip saving %s because the original ledger could not be read",
+                self._month_file(month),
+            )
+            return
         self.root.mkdir(parents=True, exist_ok=True)
         path = self._month_file(month)
         # 临时名带 pid：多进程/多实例并发时不再互踩同一个 .part（评审 L9/M3）；
