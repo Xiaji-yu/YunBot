@@ -444,25 +444,45 @@ erDiagram
 
 ## 7. 配置项总表
 
-| 配置 | 默认 | 含义 |
+`agent.*` 与 `rag.*` 在 `config.yaml`，带 `AGENT_` / `EMBEDDING_` 前缀的键在 `.env`。逐项作用、取值范围与调参影响见下表（与《记忆架构速查表》§6 保持同步）。
+
+| 参数 | 默认 | 作用与取值说明 |
 |---|---|---|
-| `agent.extract_facts` | `true` | 每轮是否抽取长期事实 |
-| `agent.memory_facts_top_k` | `5` | 召回事条数 |
-| `agent.memory_facts_threshold` | `0.15` | 召回相似度下限 |
-| `agent.summary_enabled` | `true` | 超预算才激活；`false` = 永不裁剪/摘要 |
-| `agent.history_token_budget` | `3000` | 单 turn 历史 token 预算 |
-| `agent.summary_max_tokens` | `4096` | 摘要输出上限（推理模型烧思维链，别调小） |
-| `agent.summary_fetch_limit` | `200` | 取数窗口条数 |
-| `agent.summary_max_chars` | `2000` | 注入 prompt 的摘要硬截断 |
-| `agent.history_stale_after` | `21600` | 历史最早或最后一条距今超此秒数 → 注入时间线警示；0 = 关闭 |
-| `agent.history_max_age_hours` | `72` | 超过该小时数的历史原文不进 prompt（交给摘要）；0 = 关闭 |
-| `rag.enabled` / `top_k` / `threshold` | `true` / `4` / `0.3` | 知识库开关与检索参数 |
-| `rag.digest_cron` / `distill_max_tokens` | `0 3 * * *` / `4096` | 蒸馏时间与输出上限 |
-| `AGENT_PERSONA_GROWTH_INTERVAL` | `30` | 成长触发轮数阈值；0 = 关闭 |
-| `AGENT_PERSONA_GROWTH_MAX_CHARS` | `500` | 成长层字符上限 |
-| `AGENT_GROUP_CONTEXT` | 视部署 | 群聊片段环形缓冲 |
-| `PERSONAS_DIR` | `agentcore/personas` | 人格目录 |
-| `PERSONAS_DEFAULT` | 空（按 md `default`） | 默认人格名覆盖（本地用：优先于 md 的 default 字段；空白/不存在时回退 md 默认） |
+| `agent.extract_facts` | `true` | 每轮对话后是否从用户消息抽取长期事实写入 `facts`。关闭后不再产生新事实，已有事实仍可参与召回。 |
+| `agent.memory_facts_top_k` | `5` | 每次组装 prompt 时最多召回并注入多少条相关事实，取值 1–50。条数越多越容易带入弱相关旧事，也会占用更多上下文预算。 |
+| `agent.memory_facts_threshold` | `0.15` | 事实召回的相似度下限，取值 0–1；低于该值的候选不注入。阈值按纯余弦计算，时间衰减只影响排序。本地 hash embedding 下建议 0.1–0.2；切换远程 embedding 后需要重新标定。 |
+| `agent.summary_enabled` | `true` | 历史超出 token 预算时，是否启用预算裁剪并把更早历史压缩进 `sessions.summary`。设为 `false` 只关闭这两项（回到永不裁剪、永不摘要的旧路径）；历史年龄边界、时间前缀和时间线警示仍然生效。 |
+| `agent.history_token_budget` | `3000` | 单轮注入历史段的 token 预算上限，取值 200–200000；按中文约 1 字/token、英文约 1/4 字符保守估算。只约束历史段，system prompt 中的摘要、事实、人格和知识库区块不计入；每条带时间戳的历史在估算时会预留固定前缀津贴。 |
+| `agent.summary_fetch_limit` | `200` | 每次做预算裁剪或摘要时，从数据库读取最近多少条消息作为取数窗口，取值 10–5000。更早的消息靠已生成的摘要补漏，不直接进入 prompt。 |
+| `agent.summary_max_chars` | `2000` | 注入 prompt 的摘要文本硬截断长度，取值 100–50000 字符；用来防止摘要模型不遵守字数约定，截断只影响本次注入，不删除原历史。 |
+| `agent.summary_max_tokens` | `4096` | 摘要 LLM 调用的最大输出 token，取值 256–65536。推理型模型会把思维链 token 也计入该预算，不要调得太小：实测 `400` 会返回空 content，导致摘要水位静默停更。 |
+| `agent.history_stale_after` | `21600` | 历史窗口最早或最后一条距现在超过该秒数时，向 system prompt 注入「对话时间线」警示（默认 6 小时；`0` 关闭）。警示会说明事情发生在多久以前，提醒模型不要当成刚刚发生；只提示时间跨度，不丢弃历史。 |
+| `agent.history_max_age_hours` | `72` | 超过该小时数的历史原文不再进入 prompt，交给滚动摘要补位（默认 72 小时；`0` 关闭；取值 0–8760）。该裁剪在 token 预算裁剪之前执行，并至少保留最新 1 条；与时间线警示互补：前者提示时间跨度，后者截断超龄原文。 |
+| `rag.enabled` | `true` | 知识库总开关（`.env` 中对应 `AGENT_KB_ENABLED`）。设为 `false` 时既不检索也不蒸馏，知识库写入、删除类命令同时被拒绝。 |
+| `rag.top_k` | `4` | 每次注入 prompt 的知识库检索结果条数上限，取值 1–20。越大覆盖越广，也会占用更多上下文预算。 |
+| `rag.threshold` | `0.3` | 知识库检索的相似度下限，取值 0–1；低于该值的结果不注入。更换 embedding 模型或维度后应重新标定。 |
+| `rag.chunk_chars` | `600` | 摄取知识文件时的目标切块字符数，取值 100–5000。块太大容易超过 embedding 输入限制并降低检索粒度，太小会把完整语义切碎。 |
+| `rag.max_chunks_per_source` | `1000` | 单个来源最多保留的块数，取值 10–100000；`.env` 可用 `AGENT_KB_MAX_CHUNKS_PER_SOURCE` 覆盖。超出部分会被丢弃并记录 WARNING，调整后需要重新灌入该来源。 |
+| `rag.digest_cron` | `0 3 * * *` | 每日从记忆蒸馏知识入库的 5 段 cron 表达式（默认每天 03:00）。调度失败时水位线不推进，下次重试续跑；也可用 `/kb digest` 手动触发。 |
+| `rag.digest_batch` | `200` | 每次蒸馏最多处理的新消息条数，取值 1–10000。积压较多时按批继续处理，不丢消息。 |
+| `rag.max_entries` | `8` | 每次蒸馏最多沉淀进知识库的条目数，取值 1–200。 |
+| `rag.min_chars` | `200` | 待蒸馏内容少于该字符数时跳过本次（默认 200；`0` 表示不限制），且不推进水位线，等内容继续积累后再处理。 |
+| `rag.distill_max_tokens` | `4096` | 蒸馏 LLM 调用的最大输出 token，取值 256–65536；代码侧兜底为 2048。 |
+| `rag.distill_per_message_cap` | `1000` | 单条消息进入蒸馏 prompt 前最多保留的字符数（不小于 100）；超出会截断并留痕。 |
+| `rag.distill_total_cap` | `20000` | 单次蒸馏 transcript 的总字符上限（不小于 1000），超过后停止收集本批剩余消息。 |
+| `AGENT_PERSONA_GROWTH_ENABLED` | `true` | 人格成长层总开关；设为 `0`、`false`、`no` 或 `off` 可关闭（默认开启）。关闭后不再生成或注入成长层，不影响人格基础设定。 |
+| `AGENT_PERSONA_GROWTH_INTERVAL` | `30` | 每个用户的对话轮数达到该阈值时触发一次人格成长回顾（默认 30 轮）；`0` 或负值关闭该功能；Web 设置可选 0/30/50/100。 |
+| `AGENT_PERSONA_GROWTH_MAX_CHARS` | `500` | 成长层注入 prompt 的最大字符数（默认 500，构造层下限为 50），用于限制成长层对人格的覆盖面积；Web 设置可选 200/300/500/800。 |
+| `AGENT_GROUP_CONTEXT` | `true` | 群聊上下文缓冲开关（默认开；`0` 关闭）。开启后只在内存中保留机器人所在群最近的文本消息（不落库），被唤醒时作为不可信上下文注入；无引用的裸唤醒才附加群流，本条带回复或转发时不附加，避免无关群聊带偏回答。 |
+| `AGENT_GROUP_CONTEXT_LINES` | `10` | 每个群保留并注入的最近消息条数上限（默认 10；实际还受 2400 字符缓冲上限约束；行首带发送时间，同日为 `HH:MM`、跨日为 `MM-DD HH:MM`）。 |
+| `AGENT_GROUP_CONTEXT_TTL` | `900` | 内存中群消息的保留秒数（默认 900 秒 = 15 分钟；非有限值回退默认），超时自动丢弃；只存在于内存，重启即清空。 |
+| `EMBEDDING_BASE_URL` | 空 | 远程 OpenAI 兼容 embedding 服务地址（`/embeddings`）。与 `EMBEDDING_API_KEY` 同时留空时降级为本地 hash 向量（仅词面近似、无语义召回）；地址缺少协议或写错会导致探测/调用失败并重试。 |
+| `EMBEDDING_API_KEY` | 空 | 远程 embedding 服务 API key。启用远程后 401/403 通常是 key 无效或过期；与 `EMBEDDING_BASE_URL` 配套配置。 |
+| `EMBEDDING_MODEL` | `text-embedding-3-small` | 远程 embedding 模型名，必须与服务商实际部署的模型一致；404 常见原因是模型名或地址错误。 |
+| `EMBEDDING_DIM` | `1024` | 向量维度配置，必须等于所选模型的实际输出维度且不超过 2000（pgvector hnsw/ivfflat 索引上限）。启动时 probe 会探测真实维度并据此建表；与既有 vector 列维度不一致时默认只告警不改库，确认可清空数据后设 `AGENT_MIGRATE_VECTOR=1` 才会执行 TRUNCATE/ALTER（有数据丢失风险）；probe 失败回落配置值时即使开启迁移也会拒绝并报 `vector_blocked`。 |
+| `AGENT_ARCHIVE_KEEP_DAYS` | `7` | 聊天 JSONL 归档的保留天数（`archive.keep_days` 为 `config.yaml` 对应项，环境变量优先；代码下限为 1 天），超期文件由每日任务清理；归档位于 `data/archive/messages-YYYY-MM-DD.jsonl`。 |
+| `PERSONAS_DIR` | `agentcore/personas` | 人格 Markdown 文件所在目录（`config.yaml`）。每个 `*.md` 为一份人格设定，修改后按热加载/重启规则生效。 |
+| `PERSONAS_DEFAULT` | 空 | 默认人格名；留空时使用人格 Markdown 中的 `default` 标记。本地覆盖优先于 Markdown 里的 default；配置为空或指向不存在的人格时回退到 Markdown 默认值。 |
 
 ---
 
