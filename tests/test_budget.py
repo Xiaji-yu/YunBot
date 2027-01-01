@@ -399,6 +399,33 @@ class TestEnvRobustness:
 class TestCorruptLedger:
     """REVIEW-bbd8913..f6dffcc.md 的 M4：结构异常的账本不得让闸门抛错（fail-open）。"""
 
+    def test_transient_read_failure_does_not_overwrite_month_history(
+        self, tmp_path, monkeypatch
+    ):
+        from pathlib import Path
+
+        d = tmp_path / "b-read-fail"
+        d.mkdir()
+        today = tz_mod.today_date()
+        path = d / f"usage-{today.strftime('%Y-%m')}.json"
+        original = json.dumps({"days": {today.isoformat(): {"prompt": 123}}})
+        path.write_text(original, encoding="utf-8")
+        orig_read_text = Path.read_text
+
+        def denied(self, *args, **kwargs):
+            if self == path:
+                raise PermissionError("temporary read failure")
+            return orig_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", denied)
+        b = CostBudget(root=d, daily_tokens=1000, enforce=True)
+        assert b.today()["prompt"] == 0
+        b.record("chat", prompt_tokens=5)
+        monkeypatch.setattr(Path, "read_text", orig_read_text)
+        assert path.read_text(encoding="utf-8") == original, "读取失败后不得覆盖整月历史"
+        fresh = CostBudget(root=d, daily_tokens=1000, enforce=True)
+        assert fresh.today()["prompt"] == 123
+
     @pytest.mark.parametrize(
         "template",
         [
