@@ -2526,6 +2526,43 @@ class AgentEngine:
                 )
             choice = choices[0].get("message") or {}
             tool_calls = _sanitize_tool_calls(choice.get("tool_calls"))
+            # 同一响应可能返回重复 tool_call id（上游网关/模型异常）。重复 id 若
+            # 原样执行，会让写工具执行两次、历史出现两条相同编号并破坏配对；
+            # 保留首次出现，丢弃后续重复（同参复用结果，冲突内容也拒绝执行）。
+            if tool_calls:
+                deduped: list[dict] = []
+                seen_calls: dict[str, tuple[str, str]] = {}
+                for tc in tool_calls:
+                    tc_id = str(tc.get("id") or "").strip() if isinstance(tc, dict) else ""
+                    if not tc_id:
+                        deduped.append(tc)
+                        continue
+                    fn = _tool_call_function(tc) if isinstance(tc, dict) else {}
+                    name = str(fn.get("name") or "")
+                    raw_args = str(fn.get("arguments") or "")
+                    try:
+                        canon_args = json.dumps(
+                            json.loads(raw_args or "{}"),
+                            sort_keys=True,
+                            ensure_ascii=False,
+                        )
+                    except Exception:
+                        canon_args = raw_args
+                    signature = (name, canon_args)
+                    if tc_id in seen_calls:
+                        if seen_calls[tc_id] != signature:
+                            logger.warning(
+                                "duplicate tool_call id with conflicting payload dropped: %s",
+                                tc_id,
+                            )
+                        else:
+                            logger.warning(
+                                "duplicate tool_call id dropped: %s", tc_id
+                            )
+                        continue
+                    seen_calls[tc_id] = signature
+                    deduped.append(tc)
+                tool_calls = deduped
             # 工具名进日志：只记布尔时，排查"这轮到底调了什么"还得翻上一条
             # skill call（且并发/畸形调用会漏）。名称不含参数，隐私面不变
             tool_names = [

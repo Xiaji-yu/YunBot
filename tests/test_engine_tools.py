@@ -22,6 +22,92 @@ def _superuser_registry(*user_ids: str):
     return SkillRegistry(permission_checker=PermissionChecker(superusers=set(user_ids)))
 
 
+class TestDuplicateToolCallIds:
+    """同一响应内重复 tool_call id 不得让写工具执行两次（#232）。"""
+
+    @staticmethod
+    def _engine(tool_calls):
+        from agentcore.skills.registry import SkillRegistry
+
+        calls = []
+
+        async def write_tool():
+            calls.append("write")
+            return "written"
+
+        reg = _superuser_registry("u1")
+        reg.register("write_tool", "write", {"type": "object"}, read_only=False)(
+            write_tool
+        )
+        llm = FakeLLM(
+            [
+                {
+                    "choices": [
+                        {"message": {"content": "", "tool_calls": tool_calls}}
+                    ]
+                },
+                {"choices": [{"message": {"content": "done"}}]},
+            ]
+        )
+        return AgentEngine(llm, reg, InMemoryMemoryStore()), calls, llm
+
+    @pytest.mark.asyncio
+    async def test_duplicate_id_same_args_executes_once(self):
+        tc = {
+            "id": "dup-1",
+            "type": "function",
+            "function": {"name": "write_tool", "arguments": "{}"},
+        }
+        engine, calls, llm = self._engine([tc, dict(tc)])
+        reply = await engine.run({"user_id": "u1"}, "写两次？")
+        assert reply == "done"
+        assert calls == ["write"], "同 id 同参只应执行一次"
+        tool_msgs = [m for m in llm.calls[1]["messages"] if m.get("role") == "tool"]
+        assert len(tool_msgs) == 1 and tool_msgs[0]["tool_call_id"] == "dup-1"
+        session = await engine.memory.resolve_session("u1", None)
+        history = await engine.memory.get_history(session)
+        assert sum(1 for m in history if m.get("role") == "tool") == 1
+        assistant = next(
+            m for m in history if m.get("role") == "assistant" and m.get("tool_calls")
+        )
+        assert [t["id"] for t in assistant["tool_calls"]] == ["dup-1"]
+
+    @pytest.mark.asyncio
+    async def test_duplicate_id_conflicting_args_is_rejected(self):
+        calls = []
+        from agentcore.skills.registry import SkillRegistry  # noqa: F401
+
+        async def write_tool(**kwargs):
+            calls.append(kwargs)
+            return "written"
+
+        reg = _superuser_registry("u1")
+        reg.register("write_tool", "write", {"type": "object"}, read_only=False)(
+            write_tool
+        )
+        tc1 = {
+            "id": "dup-2",
+            "type": "function",
+            "function": {"name": "write_tool", "arguments": '{"n": 1}'},
+        }
+        tc2 = {
+            "id": "dup-2",
+            "type": "function",
+            "function": {"name": "write_tool", "arguments": '{"n": 2}'},
+        }
+        llm = FakeLLM(
+            [
+                {"choices": [{"message": {"content": "", "tool_calls": [tc1, tc2]}}]},
+                {"choices": [{"message": {"content": "done"}}]},
+            ]
+        )
+        engine = AgentEngine(llm, reg, InMemoryMemoryStore())
+        await engine.run({"user_id": "u1"}, "冲突")
+        assert calls == [{"n": 1}], "冲突重复 id 不得把第二个参数也执行掉"
+        tool_msgs = [m for m in llm.calls[1]["messages"] if m.get("role") == "tool"]
+        assert len(tool_msgs) == 1
+
+
 class TestReadOnlyToolParallel:
     """一步内全部只读工具并行执行；含副作用工具保持串行（审查 C3 回归）。
 
