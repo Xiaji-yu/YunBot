@@ -282,6 +282,36 @@ class TestLLMProviders:
         assert loaded.default_active == "b"
         assert loaded.default_provider_id() == "b"
 
+    def test_disable_active_provider_falls_back_and_status_matches_chain(
+        self, monkeypatch, tmp_path
+    ):
+        """#238：停用当前主 provider 后 active 必须回落到 enabled 线路。"""
+        c, _envf = self._mount(monkeypatch, tmp_path)
+        self._save(c, self._provider(id="a", name="A", model="m-a"))
+        self._save(c, self._provider(id="b", name="B", model="m-b", api_key="k-b"))
+        from agentcore.llm import providers as store
+        from agentcore.skills.registry import get_shared_llm_client
+
+        cfg = store.load()
+        cfg.active = "a"
+        store.save(cfg)
+        client = get_shared_llm_client()
+        client.reload_providers()
+        r = self._save(
+            c,
+            self._provider(
+                id="a", name="A", model="m-a", api_key="", enabled=False
+            ),
+        )
+        assert r.status_code == 200, r.text
+        loaded = store.load()
+        assert loaded.active != "a"
+        active = loaded.by_id(loaded.active)
+        assert active is not None and active.enabled
+        client.reload_providers()
+        assert client.provider_status()["active_id"] == loaded.active
+        assert client.provider_chain()[0].id == loaded.active
+
     def test_save_disabled_default_falls_back_to_first_enabled(
         self, monkeypatch, tmp_path
     ):

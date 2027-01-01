@@ -334,6 +334,13 @@ def mount(app, _auth, ctx) -> None:
                 by_id = {p.id: p for p in cfg.providers}
                 cfg.providers = [by_id[i] for i in ids]
 
+            # active 必须指向仍启用的 provider：停用当前主线路后同步回落，
+            # 否则状态/面板显示已停用的 active，而实际调用链只能落到 enabled 备线。
+            active_provider = cfg.by_id(cfg.active)
+            if active_provider is None or not active_provider.enabled:
+                cfg.active = next(
+                    (p.id for p in cfg.providers if p.enabled), cfg.active
+                )
             # 强制排序：active 永远在首位，其余保持现有相对顺序（set_active /
             # delete / reorder / save 全部走同一归一化，避免列表顺序漂移）。
             # save() 同时维护 default_active：切换主备不改默认目标，删除/停用
