@@ -364,9 +364,23 @@ def save_image_atomic(
     是 0o644，崩溃/被杀就留下全局可读的 .part 残留（用户图片属私有内容）。
     """
     save_dir.mkdir(parents=True, exist_ok=True)
-    if quota_bytes:
-        prune_media_dir(save_dir, quota_bytes, incoming=len(data))
     path = save_dir / name
+    if quota_bytes:
+        if quota_bytes > 0 and len(data) > quota_bytes:
+            raise ValueError(
+                f"image ({len(data)} bytes) exceeds media quota ({quota_bytes} bytes)"
+            )
+        try:
+            old_size = path.stat().st_size if path.exists() else 0
+        except OSError:
+            old_size = 0
+        # 同名覆盖按净增量计算，且保护目标文件不被清理误删。
+        prune_media_dir(
+            save_dir,
+            quota_bytes,
+            incoming=max(0, len(data) - old_size),
+            protect=path,
+        )
     tmp = path.with_name(path.name + ".part")
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -385,13 +399,22 @@ def save_image_atomic(
     return path
 
 
-def prune_media_dir(media_dir: Path, quota_bytes: int, incoming: int = 0) -> None:
-    """目录总大小超过配额时按最旧优先删除，直到容纳 incoming 后仍不超配额。"""
+def prune_media_dir(
+    media_dir: Path,
+    quota_bytes: int,
+    incoming: int = 0,
+    *,
+    protect: Path | None = None,
+) -> None:
+    """目录总大小超过配额时按最旧优先删除，直到容纳 incoming 后仍不超配额。
+
+    ``protect`` 指定的文件（即将被同名覆盖的目标）不参与清理。
+    """
     try:
         files = [
             (p.stat().st_mtime, p.stat().st_size, p)
             for p in media_dir.iterdir()
-            if p.is_file() and not p.name.endswith(".part")
+            if p.is_file() and not p.name.endswith(".part") and p != protect
         ]
     except OSError:
         return

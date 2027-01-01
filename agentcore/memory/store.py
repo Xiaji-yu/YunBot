@@ -661,6 +661,22 @@ class BaseMemoryStore(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    async def schedule_claim(
+        self, schedule_id: str, expected_next_run: float | None
+    ) -> bool:
+        """原子占用到点的启用行：仅当行仍启用且 next_run 未变化时置空 next_run。
+
+        保留 enabled 用于区分「已被本轮占用」与「用户已取消」，避免发送期间
+        取消后仍投递或失败时被重新启用。命中返回 True。
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    async def schedule_retry(self, schedule_id: str, next_run: float) -> bool:
+        """仅当行仍启用时为其设置下一次重试时间；不会重新启用已取消行。"""
+        raise NotImplementedError
+
+    @abstractmethod
     async def schedule_set_enabled(self, schedule_id: str, enabled: bool) -> bool:
         """单独改 ``enabled``（不碰 ``next_run``）；命中行返回 True。
 
@@ -1764,6 +1780,24 @@ class InMemoryMemoryStore(BaseMemoryStore):
             row["enabled"] = False
         else:
             row["next_run"] = next_run
+
+    async def schedule_claim(
+        self, schedule_id: str, expected_next_run: float | None
+    ) -> bool:
+        row = self.schedules.get(str(schedule_id))
+        if not row or not row["enabled"]:
+            return False
+        if row.get("next_run") != expected_next_run:
+            return False
+        row["next_run"] = None
+        return True
+
+    async def schedule_retry(self, schedule_id: str, next_run: float) -> bool:
+        row = self.schedules.get(str(schedule_id))
+        if not row or not row["enabled"]:
+            return False
+        row["next_run"] = next_run
+        return True
 
     async def schedule_set_enabled(self, schedule_id: str, enabled: bool) -> bool:
         row = self.schedules.get(str(schedule_id))
@@ -3054,6 +3088,35 @@ class PgMemoryStore(BaseMemoryStore):
                     sid,
                     _to_dt(next_run),
                 )
+
+    async def schedule_claim(
+        self, schedule_id: str, expected_next_run: float | None
+    ) -> bool:
+        try:
+            sid = int(schedule_id)
+        except (TypeError, ValueError):
+            return False
+        async with self._pool.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE schedules SET next_run=NULL "
+                "WHERE id=$1 AND enabled=TRUE AND next_run=$2::timestamptz",
+                sid,
+                _to_dt(expected_next_run),
+            )
+        return result.endswith(" 1")
+
+    async def schedule_retry(self, schedule_id: str, next_run: float) -> bool:
+        try:
+            sid = int(schedule_id)
+        except (TypeError, ValueError):
+            return False
+        async with self._pool.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE schedules SET next_run=$2 WHERE id=$1 AND enabled=TRUE",
+                sid,
+                _to_dt(next_run),
+            )
+        return result.endswith(" 1")
 
     async def schedule_set_enabled(self, schedule_id: str, enabled: bool) -> bool:
         try:

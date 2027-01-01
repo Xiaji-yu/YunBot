@@ -1,7 +1,7 @@
 # YunBot
 
 ![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue)
-![Version](https://img.shields.io/badge/version-2.3.0-blue)
+![Version](https://img.shields.io/badge/version-2.3.1-blue)
 ![Status](https://img.shields.io/badge/status-stable-green)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -179,10 +179,11 @@ python scripts/deploy.py all          # env → 预检 → 装依赖 → 起本�
 | `env` | 最小模板 → `.env`（默认只含 6 个核心键；`--full` 用全量 `.env.example`；已存在则拒绝覆盖，`--force` 先备份再重建，备份 0600） |
 | `install [--dev]` | 建 `.venv` + `uv sync --locked`（`--dev` 连带 pytest/ruff）；**需要 uv**，缺失时明确报错，不回退 pip（避免绕过 `uv.lock`） |
 | `db [--down]` | `docker compose up -d db` 并轮询到 healthy；`--down` 只停、保留数据卷 |
-| `systemd [--install] [--user] [--run-as NAME]` | 生成常驻 unit（绝对路径 `WorkingDirectory`、`EnvironmentFile=.env`、`Restart=always` + `ProtectSystem=strict` 等硬化）；默认只预览，`--install` 才落盘（system 级需 sudo），**不 enable/start** |
+| `docker [--up]` | 容器部署自举：生成 `.env`(0600) + 建 `data/` 运行期目录 + 预建 `config.yaml` + compose 预检；`--up` 再起 `db bot` |
+| `systemd [--install\|--uninstall] [--user] [--run-as NAME]` | 生成常驻 unit（绝对路径 `WorkingDirectory`、`EnvironmentFile` 指向生效 env 文件（支持 `AGENT_ENV_FILE`）、`Restart=always` + `ProtectSystem=strict` 等硬化）；默认只预览，`--install` 才落盘（system 级需 sudo），**不 enable/start** |
 | `smoke` | `import bot` + `config.yaml` 解析 + 仓库不变量守卫测试 |
 
-**两条硬边界**：脚本不自动启动 bot、不写仓库外文件（`systemd --install` 是唯一例外且需显式 flag，system 级要求 root）；生成的 unit 内**零密钥**（全靠 `EnvironmentFile` 指向 `.env`）；全部子进程以 argv 列表起，不经过 shell。部署假设（同进程多平台、CWD 相对路径、默认时区、reboot 执行链）见[平台支持与移植边界](#平台支持与移植边界)。
+**两条硬边界**：脚本不自动启动 bot、不写仓库外文件（`systemd --install` 是唯一例外且需显式 flag，system 级要求 root）；生成的 unit 内**零密钥**（全靠 `EnvironmentFile` 指向生效 env 文件）；全部子进程以 argv 列表起，不经过 shell。部署假设（同进程多平台、CWD 相对路径、默认时区、reboot 执行链）见[平台支持与移植边界](#平台支持与移植边界)。
 
 ## Docker 部署
 

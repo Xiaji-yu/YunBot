@@ -292,6 +292,22 @@ class TestReviewFixM1M2M3:
         cw.atomic_write(f, "K=3\n")
         assert stat.S_IMODE(f.stat().st_mode) == 0o640
 
+    def test_atomic_write_preserves_crlf_bytes(self, tmp_path, monkeypatch):
+        """#240：原子写不得在 Windows 文本模式下把 CRLF 再翻成 CRCRLF。"""
+        f = tmp_path / ".env"
+        f.write_bytes(b"A=1\r\nB=2\r\n")
+        seen = {}
+        real_fdopen = os.fdopen
+
+        def spy_fdopen(fd, mode="r", *a, **kw):
+            seen.update(kw)
+            return real_fdopen(fd, mode, *a, **kw)
+
+        monkeypatch.setattr(cw.os, "fdopen", spy_fdopen)
+        cw.atomic_write(f, "A=1\r\nB=3\r\n")
+        assert seen.get("newline") == "", "文本写入必须禁用换行翻译"
+        assert f.read_bytes() == b"A=1\r\nB=3\r\n"
+
     def test_atomic_write_missing_file_defaults_600(self, tmp_path):
         """M3 兜底：文件不存在时新文件按 0600（凭据文件的安全默认）。"""
         import os

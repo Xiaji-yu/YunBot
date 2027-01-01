@@ -1541,7 +1541,14 @@ class AgentEngine:
         try:
             from agentcore.memory.facts import extract_facts_from_message
 
-            candidates = await extract_facts_from_message(self.llm, message)
+            ok, reason, reservation = _reserve_chat_budget()
+            if not ok:
+                logger.info("fact extraction skipped by budget gate (%s)", reason)
+                return
+            try:
+                candidates = await extract_facts_from_message(self.llm, message)
+            finally:
+                _release_chat_budget(reservation)
             if not candidates:
                 return
             existing = await self.memory.list_facts(
@@ -1840,12 +1847,30 @@ class AgentEngine:
                 resp = await self.llm.chat(messages, max_tokens=self.summary_max_tokens)
                 choices = resp.get("choices")
                 first = (choices or [{}])[0]
+                finish_reason = str(first.get("finish_reason") or "").lower()
                 text = (first.get("message") or {}).get("content") or ""
                 text = self._safe_text(text).strip()
                 if not text:
                     logger.warning(
                         "rolling summary produced empty text (finish_reason=%s, "
                         "max_tokens=%s); summary watermark not advanced",
+                        first.get("finish_reason"),
+                        self.summary_max_tokens,
+                    )
+                    return None
+                if finish_reason in {
+                    "length",
+                    "max_tokens",
+                    "content_filter",
+                    "safety",
+                    "recitation",
+                    "blocklist",
+                }:
+                    # 截断的半句不能覆盖旧摘要并推进水位（#236）；保留旧摘要，
+                    # 下次再试同一批输入。
+                    logger.warning(
+                        "rolling summary truncated (finish_reason=%s, max_tokens=%s); "
+                        "keeping old summary and watermark",
                         first.get("finish_reason"),
                         self.summary_max_tokens,
                     )
@@ -2514,16 +2539,55 @@ class AgentEngine:
                     step,
                     tz.format_duration(time.monotonic() - step_started),
                 )
-                return _failure_text("LLM 调用失败，请稍后再试。")
+                return await _abort_turn(session_id, "LLM 调用失败，请稍后再试。")
             finally:
                 _release_chat_budget(reservation)
 
             choices = response.get("choices")
             if not choices:
                 logger.warning("LLM returned empty choices at step %s", step)
-                return _failure_text("LLM 返回空响应，请重试或换个方式提问。")
+                return await _abort_turn(
+                    session_id, "LLM 返回空响应，请重试或换个方式提问。"
+                )
             choice = choices[0].get("message") or {}
             tool_calls = _sanitize_tool_calls(choice.get("tool_calls"))
+            # 同一响应可能返回重复 tool_call id（上游网关/模型异常）。重复 id 若
+            # 原样执行，会让写工具执行两次、历史出现两条相同编号并破坏配对；
+            # 保留首次出现，丢弃后续重复（同参复用结果，冲突内容也拒绝执行）。
+            if tool_calls:
+                deduped: list[dict] = []
+                seen_calls: dict[str, tuple[str, str]] = {}
+                for tc in tool_calls:
+                    tc_id = (
+                        str(tc.get("id") or "").strip() if isinstance(tc, dict) else ""
+                    )
+                    if not tc_id:
+                        deduped.append(tc)
+                        continue
+                    fn = _tool_call_function(tc) if isinstance(tc, dict) else {}
+                    name = str(fn.get("name") or "")
+                    raw_args = str(fn.get("arguments") or "")
+                    try:
+                        canon_args = json.dumps(
+                            json.loads(raw_args or "{}"),
+                            sort_keys=True,
+                            ensure_ascii=False,
+                        )
+                    except Exception:
+                        canon_args = raw_args
+                    signature = (name, canon_args)
+                    if tc_id in seen_calls:
+                        if seen_calls[tc_id] != signature:
+                            logger.warning(
+                                "duplicate tool_call id with conflicting payload dropped: %s",
+                                tc_id,
+                            )
+                        else:
+                            logger.warning("duplicate tool_call id dropped: %s", tc_id)
+                        continue
+                    seen_calls[tc_id] = signature
+                    deduped.append(tc)
+                tool_calls = deduped
             # 工具名进日志：只记布尔时，排查"这轮到底调了什么"还得翻上一条
             # skill call（且并发/畸形调用会漏）。名称不含参数，隐私面不变
             tool_names = [

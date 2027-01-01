@@ -460,7 +460,33 @@ def register_file_skills(registry: SkillRegistry) -> None:
         # 投递目标——产物投到 job.to 解析出的目标会话（agentcore/scheduler/
         # agent_turn.py 写入 context，registry 按参数名注入）。
         if delivery_user_id or delivery_group_id:
+            target = (
+                f"group:{delivery_group_id}"
+                if delivery_group_id
+                else f"private:{delivery_user_id}"
+            )
+            try:
+                split_delivery_target(target)
+            except ValueError as e:
+                return f"Error: {e}"
+            if not delivery_allowed(target):
+                record_delivery(target, "blocked", "target_revoked")
+                return f"{FILE_SEND_FAILED_PREFIX} 目标已撤销"
             user_id, group_id = delivery_user_id, delivery_group_id
+            result = await send_markdown_file(
+                user_id, content, filename, group_id=group_id or None
+            )
+            state = _file_result_state(result)
+            record_delivery(
+                target,
+                state,
+                ""
+                if state == "sent"
+                else "delivery_uncertain"
+                if state == "uncertain"
+                else "delivery_failed",
+            )
+            return result
         return await send_markdown_file(
             user_id, content, filename, group_id=group_id or None
         )

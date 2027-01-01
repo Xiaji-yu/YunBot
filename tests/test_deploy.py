@@ -145,10 +145,26 @@ class TestUnitRendering:
         unit = deploy.render_unit(
             tmp_path, tmp_path / ".venv" / "bin" / "python", run_as="qqbot"
         )
-        assert (
-            f"ReadWritePaths=-{tmp_path}/data {tmp_path}/.env {tmp_path}/config.yaml"
-            in unit
+        # atomic_write 在同目录建 *.tmp.write 再 os.replace：必须放行父目录，
+        # 仅放行文件本身不够。
+        assert f"ReadWritePaths=-{tmp_path}/data {tmp_path}\n" in unit
+
+    def test_agent_env_file_is_effective_environment_and_read_write(self, tmp_path):
+        """AGENT_ENV_FILE 指向的 env 文件应成为 unit 的生效环境文件与可写面。"""
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        external_dir = tmp_path / "state"
+        external_dir.mkdir()
+        external = external_dir / "yunbot.env"
+        external.write_text("LLM_MODEL=m\n", encoding="utf-8")
+        (repo / ".env").write_text(f"AGENT_ENV_FILE={external}\n", encoding="utf-8")
+        unit = deploy.render_unit(
+            repo, repo / ".venv" / "bin" / "python", run_as="qqbot"
         )
+        assert f"EnvironmentFile={external}\n" in unit
+        assert f"Environment=AGENT_ENV_FILE={external}\n" in unit
+        assert f"ReadWritePaths=-{repo}/data {external_dir}\n" in unit
+        assert f"EnvironmentFile={repo}/.env\n" not in unit
 
     def test_external_agent_config_is_read_write(self, tmp_path, monkeypatch):
         """M15：仓库外 AGENT_CONFIG 必须进入 ReadWritePaths。"""
@@ -162,7 +178,7 @@ class TestUnitRendering:
             run_as="qqbot",
             agent_config=str(external),
         )
-        assert f"ReadWritePaths=-{repo}/data {repo}/.env {external.parent}" in unit
+        assert f"ReadWritePaths=-{repo}/data {repo} {external.parent}" in unit
         assert f" {external}\n" not in unit, "atomic_write 需父目录可写，仅文件路径不够"
 
     def test_relative_agent_config_resolves_against_repo(self, tmp_path):
@@ -333,6 +349,7 @@ class TestCheckSoftMode:
         (tmp_path / ".env").write_text(content, encoding="utf-8")
         # 不隐式继承本地 .env（CI #91 同款教训：测试环境必须用例内显式给）
         for key in (
+            "AGENT_ENV_FILE",
             "DATABASE_URL",
             "LLM_API_KEY",
             "LLM_BASE_URL",
@@ -430,6 +447,7 @@ class TestCheckSoftMode:
     def test_missing_env_file_fails_both_modes(self, monkeypatch, tmp_path: Path):
         monkeypatch.setattr(deploy, "ENV_FILE", tmp_path / ".env.nope")
         for key in (
+            "AGENT_ENV_FILE",
             "DATABASE_URL",
             "LLM_API_KEY",
             "LLM_BASE_URL",
@@ -439,6 +457,29 @@ class TestCheckSoftMode:
             monkeypatch.delenv(key, raising=False)
         assert deploy.cmd_check(soft=True) == 1
         assert deploy.cmd_check() == 1
+
+    def test_reads_agent_env_file_from_base_env(self, monkeypatch, tmp_path: Path):
+        """check 应读取 AGENT_ENV_FILE 指向的生效文件，而非固定仓库 .env。"""
+        custom = tmp_path / "state" / "yunbot.env"
+        custom.parent.mkdir()
+        custom.write_text(
+            "LLM_BASE_URL=https://api.openai.com/v1\nLLM_API_KEY=sk-real\n"
+            "LLM_MODEL=step-3\nSUPERUSERS=12345\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(deploy, "ENV_FILE", tmp_path / ".env")
+        (tmp_path / ".env").write_text(f"AGENT_ENV_FILE={custom}\n", encoding="utf-8")
+        for key in (
+            "AGENT_ENV_FILE",
+            "DATABASE_URL",
+            "LLM_API_KEY",
+            "LLM_BASE_URL",
+            "LLM_MODEL",
+            "SUPERUSERS",
+        ):
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setattr(deploy, "_have", lambda _exe: False)
+        assert deploy.cmd_check() == 0
 
 
 class TestDockerBootstrap:

@@ -382,15 +382,18 @@ class EmbeddingClient:
         H1（REVIEW 2026-11-02）：``timeout`` 可逐次收窄——墙钟上限不能只夹
         退避 sleep，不夹 POST 本身。
         """
-        return await client.post(
-            f"{self.base_url}/embeddings",
-            headers={
+        kwargs = {
+            "headers": {
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
             },
-            json={"model": self.model, "input": batch},
-            timeout=timeout,
-        )
+            "json": {"model": self.model, "input": batch},
+        }
+        # 不能把 None 显式传给 httpx：timeout=None 会关闭所有超时，
+        # 批量/探测路径将失去 EMBEDDING_TIMEOUT 保护。省略即用客户端默认值。
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        return await client.post(f"{self.base_url}/embeddings", **kwargs)
 
     async def _post_embeddings(
         self,
