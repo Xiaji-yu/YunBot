@@ -252,18 +252,20 @@ class NotifyBudget:
 
         句柄语义：投递**确认送达**后无需操作（预占的计数正好是这次投递）；
         失败或 ``uncertain``（没到用户手上）调 ``handle.rollback()`` 归还，
-        与旧口径「只记确认送达」一致。非 gated 类型与 ``daily_limit<=0``
-        （不限）都返回 ``(True, None)``——没有可占的额度，也不必结算。
+        与旧口径「只记确认送达」一致。非 gated 类型返回 ``(True, None)``；
+        ``daily_limit<=0``（全局不限）仍为 gated 类型计数并返回句柄——否则
+        push/nudge/agent_turn 的独立每日上限会因共享账本恒为 0 而失效。
         """
-        if kind not in self.gated_kinds or self.daily_limit <= 0:
+        if kind not in self.gated_kinds:
             return True, None
         ts = time.time() if now is None else now
         day = self.day_key(ts)
         key = str(target)
         with self._lock:
-            spent = sum(self._days.get(day, {}).get(key, {}).values())
-            if spent >= self.daily_limit:
-                return False, None
+            if self.daily_limit > 0:
+                spent = sum(self._days.get(day, {}).get(key, {}).values())
+                if spent >= self.daily_limit:
+                    return False, None
             bucket = self._days.setdefault(day, {}).setdefault(key, {})
             bucket[kind] = int(bucket.get(kind, 0)) + 1
             self._prune(day)
