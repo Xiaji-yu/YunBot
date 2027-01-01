@@ -2558,7 +2558,9 @@ class AgentEngine:
                 deduped: list[dict] = []
                 seen_calls: dict[str, tuple[str, str]] = {}
                 for tc in tool_calls:
-                    tc_id = str(tc.get("id") or "").strip() if isinstance(tc, dict) else ""
+                    tc_id = (
+                        str(tc.get("id") or "").strip() if isinstance(tc, dict) else ""
+                    )
                     if not tc_id:
                         deduped.append(tc)
                         continue
@@ -2581,9 +2583,7 @@ class AgentEngine:
                                 tc_id,
                             )
                         else:
-                            logger.warning(
-                                "duplicate tool_call id dropped: %s", tc_id
-                            )
+                            logger.warning("duplicate tool_call id dropped: %s", tc_id)
                         continue
                     seen_calls[tc_id] = signature
                     deduped.append(tc)

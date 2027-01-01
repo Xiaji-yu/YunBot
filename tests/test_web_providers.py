@@ -299,9 +299,7 @@ class TestLLMProviders:
         client.reload_providers()
         r = self._save(
             c,
-            self._provider(
-                id="a", name="A", model="m-a", api_key="", enabled=False
-            ),
+            self._provider(id="a", name="A", model="m-a", api_key="", enabled=False),
         )
         assert r.status_code == 200, r.text
         loaded = store.load()

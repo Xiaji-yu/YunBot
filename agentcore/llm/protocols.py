@@ -272,11 +272,11 @@ class OpenAIProtocol(Protocol):
         return data
 
     def validate_response(self, data):
-        super().validate_response(data)
-        choices = data.get("choices")
+        validated = super().validate_response(data)
+        choices = validated.get("choices")
         if not isinstance(choices, list) or not choices:
             raise ValueError("LLM 响应缺少 choices")
-        return data
+        return validated
 
 
 def _data_image(url: str) -> tuple[str, str] | None:
@@ -504,10 +504,10 @@ class AnthropicProtocol(Protocol):
         return url, headers, body
 
     def validate_response(self, data):
-        super().validate_response(data)
-        if not isinstance(data.get("content"), list):
+        validated = super().validate_response(data)
+        if not isinstance(validated.get("content"), list):
             raise ValueError("LLM 响应缺少 content")
-        return data
+        return validated
 
     def parse(self, data):
         blocks = data.get("content") or []
@@ -856,12 +856,12 @@ class GeminiProtocol(Protocol):
         return url, headers, body
 
     def validate_response(self, data):
-        super().validate_response(data)
-        if not isinstance(data.get("candidates"), list) and not isinstance(
-            data.get("promptFeedback"), dict
+        validated = super().validate_response(data)
+        if not isinstance(validated.get("candidates"), list) and not isinstance(
+            validated.get("promptFeedback"), dict
         ):
             raise ValueError("LLM 响应缺少 candidates")
-        return data
+        return validated
 
     def parse(self, data):
         candidates = data.get("candidates") or []
@@ -1095,10 +1095,10 @@ class OllamaProtocol(Protocol):
         return url, headers, body
 
     def validate_response(self, data):
-        super().validate_response(data)
-        if not isinstance(data.get("message"), dict):
+        validated = super().validate_response(data)
+        if not isinstance(validated.get("message"), dict):
             raise ValueError("LLM 响应缺少 message")
-        return data
+        return validated
 
     def parse(self, data):
         msg = data.get("message") or {}

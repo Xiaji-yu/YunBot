@@ -422,7 +422,9 @@ class TestCorruptLedger:
         assert b.today()["prompt"] == 0
         b.record("chat", prompt_tokens=5)
         monkeypatch.setattr(Path, "read_text", orig_read_text)
-        assert path.read_text(encoding="utf-8") == original, "读取失败后不得覆盖整月历史"
+        assert path.read_text(encoding="utf-8") == original, (
+            "读取失败后不得覆盖整月历史"
+        )
         fresh = CostBudget(root=d, daily_tokens=1000, enforce=True)
         assert fresh.today()["prompt"] == 123
 

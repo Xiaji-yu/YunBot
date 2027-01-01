@@ -672,9 +672,7 @@ class BaseMemoryStore(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    async def schedule_retry(
-        self, schedule_id: str, next_run: float
-    ) -> bool:
+    async def schedule_retry(self, schedule_id: str, next_run: float) -> bool:
         """仅当行仍启用时为其设置下一次重试时间；不会重新启用已取消行。"""
         raise NotImplementedError
 
@@ -1794,9 +1792,7 @@ class InMemoryMemoryStore(BaseMemoryStore):
         row["next_run"] = None
         return True
 
-    async def schedule_retry(
-        self, schedule_id: str, next_run: float
-    ) -> bool:
+    async def schedule_retry(self, schedule_id: str, next_run: float) -> bool:
         row = self.schedules.get(str(schedule_id))
         if not row or not row["enabled"]:
             return False
@@ -3109,9 +3105,7 @@ class PgMemoryStore(BaseMemoryStore):
             )
         return result.endswith(" 1")
 
-    async def schedule_retry(
-        self, schedule_id: str, next_run: float
-    ) -> bool:
+    async def schedule_retry(self, schedule_id: str, next_run: float) -> bool:
         try:
             sid = int(schedule_id)
         except (TypeError, ValueError):

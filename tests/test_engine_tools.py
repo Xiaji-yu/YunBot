@@ -39,11 +39,7 @@ class TestDuplicateToolCallIds:
         )
         llm = FakeLLM(
             [
-                {
-                    "choices": [
-                        {"message": {"content": "", "tool_calls": tool_calls}}
-                    ]
-                },
+                {"choices": [{"message": {"content": "", "tool_calls": tool_calls}}]},
                 {"choices": [{"message": {"content": "done"}}]},
             ]
         )
