@@ -270,13 +270,40 @@ async def test_m16_long_title_is_truncated_not_o_n_squared(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_l14_render_has_concurrency_gate():
+async def test_l14_render_has_concurrency_gate(monkeypatch):
     """L14：渲染走专用信号量（不是裸 to_thread）——多会话同时渲染时排队受控，
-    且 wait_for 的 10s 计时含排队时间，池满载不会无限堆积。"""
+    且 wait_for 的 10s 计时含排队时间，池满载不会无限堆积。
+
+    L6②（REVIEW-25cf3de..dae2db8）：旧断言 `_value <= 2` 把闸门改成 1 也照样
+    通过；改为实测同时在跑的渲染数必须正好是 2。
+    """
     import asyncio
+    import threading
 
     assert isinstance(ti._RENDER_SEMAPHORE, asyncio.Semaphore)
-    assert ti._RENDER_SEMAPHORE._value <= 2
+
+    state = {"in_flight": 0, "max": 0}
+    lock = threading.Lock()
+
+    def fake_render(text, title):
+        with lock:
+            state["in_flight"] += 1
+            state["max"] = max(state["max"], state["in_flight"])
+        time.sleep(0.05)
+        with lock:
+            state["in_flight"] -= 1
+        return TextCardResult(b"\x89PNG-fake")
+
+    monkeypatch.setattr(ti, "render_text_card_png", fake_render)
+    await asyncio.gather(
+        *(
+            ti.send_text_image(
+                "123", f"正文{i}", bot=FakeBot(), throttle=_throttle()
+            )
+            for i in range(4)
+        )
+    )
+    assert state["max"] == 2, f"渲染并发闸门应为 2，实测 {state['max']}"
 
 
 @pytest.mark.asyncio
@@ -403,3 +430,100 @@ async def test_multi_target_uncertain_never_retries(monkeypatch):
     )
     assert result.startswith(ti.IMAGE_SEND_UNCERTAIN_PREFIX), result
     assert len(bot.calls) == 2
+
+
+# ---- REVIEW-25cf3de..dae2db8 M7 回归：单目标投递必须过闸并记回执 ----
+
+
+@pytest.mark.asyncio
+async def test_m7_single_target_revoked_is_blocked_and_recorded(monkeypatch):
+    """M7：单目标分支旧实现既不过 delivery_allowed 也不记 record_delivery——
+    运行中撤目标仍会把已渲染的图发出去；正文为空时 agent_turn 因无回执把已送达
+    的媒体改写成 failed/empty_output，/cron run 可能重复投递。"""
+    from agentcore.skills.delivery_receipts import DeliverySession
+
+    monkeypatch.setattr(
+        ti, "render_text_card_png", lambda *a, **k: TextCardResult(b"\x89PNG-fake")
+    )
+    bot = FakeBot()
+    session = DeliverySession(["private:123"], lambda target: False)
+    with session:
+        result = await ti.send_text_image(
+            "123", "正文", bot=bot, throttle=_throttle()
+        )
+
+    assert result.startswith(ti.IMAGE_SEND_FAILED_PREFIX), result
+    assert "目标已撤销" in result
+    assert bot.calls == [], "撤权目标必须零投递"
+    assert session.collect() == {
+        "private:123": {"status": "blocked", "errorType": "target_revoked"}
+    }
+
+
+@pytest.mark.asyncio
+async def test_m7_single_group_target_revoked_is_blocked(monkeypatch):
+    """M7：群目标按 group:<群号> 组装闸门 key（与 job.delivery_targets 同格式）。"""
+    from agentcore.skills.delivery_receipts import DeliverySession
+
+    monkeypatch.setattr(
+        ti, "render_text_card_png", lambda *a, **k: TextCardResult(b"\x89PNG-fake")
+    )
+    bot = FakeBot()
+    session = DeliverySession(["group:456"], lambda target: False)
+    with session:
+        result = await ti.send_text_image(
+            "123", "正文", group_id="456", bot=bot, throttle=_throttle()
+        )
+
+    assert result.startswith(ti.IMAGE_SEND_FAILED_PREFIX), result
+    assert bot.calls == []
+    assert session.collect() == {
+        "group:456": {"status": "blocked", "errorType": "target_revoked"}
+    }
+
+
+@pytest.mark.asyncio
+async def test_m7_single_target_records_sent_receipt(monkeypatch):
+    """M7：目标仍有效时必须记 sent 回执（agent_turn 凭它结算，不回滚预算）。"""
+    from agentcore.skills.delivery_receipts import DeliverySession
+
+    monkeypatch.setattr(
+        ti, "render_text_card_png", lambda *a, **k: TextCardResult(b"\x89PNG-fake")
+    )
+    bot = FakeBot()
+    session = DeliverySession(["group:456"], lambda target: True)
+    with session:
+        result = await ti.send_text_image(
+            "123", "正文", group_id="456", bot=bot, throttle=_throttle()
+        )
+
+    assert result.startswith(ti.IMAGE_SEND_OK_PREFIX), result
+    assert [(kind, ident) for kind, ident, _msg in bot.calls] == [("group", 456)]
+    assert session.collect() == {"group:456": {"status": "sent"}}
+
+
+@pytest.mark.asyncio
+async def test_m7_single_target_uncertain_is_recorded(monkeypatch):
+    """M7：结果不确定必须记 uncertain 回执（不能被改写成 failed 后重跑）。"""
+    from agentcore.skills.delivery_receipts import DeliverySession
+
+    class UncertainBot(FakeBot):
+        async def send_private_msg(self, user_id=0, message=None):
+            self.calls.append(("private", user_id, message))
+            raise TimeoutError("websocket timed out")
+
+    monkeypatch.setattr(
+        ti, "render_text_card_png", lambda *a, **k: TextCardResult(b"\x89PNG-fake")
+    )
+    bot = UncertainBot()
+    session = DeliverySession(["private:123"], lambda target: True)
+    with session:
+        result = await ti.send_text_image(
+            "123", "正文", bot=bot, throttle=_throttle()
+        )
+
+    assert result.startswith(ti.IMAGE_SEND_UNCERTAIN_PREFIX), result
+    assert len(bot.calls) == 1, "结果未知时绝不能重发"
+    assert session.collect() == {
+        "private:123": {"status": "uncertain", "errorType": "delivery_uncertain"}
+    }

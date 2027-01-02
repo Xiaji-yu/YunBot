@@ -145,6 +145,15 @@ async def deliver_image(
             )
         return summarize_image_results(results) + note
 
+    # M7：单目标与多目标同一纪律——发送前过闸、发送后记回执。cron 运行中撤
+    # 目标时零投递（不再把已渲染的图发给已撤权目标）；正文为空时 agent_turn
+    # 也能凭回执结算，不会把已送达的媒体改写成 failed/empty_output 后重跑。
+    target = f"group:{group_id}" if group_id else f"private:{user_id}"
+    if not delivery_allowed(target):
+        record_delivery(target, "blocked", "target_revoked")
+        logger.warning("%s目标已撤销，零投递：target=%s", label, target)
+        return f"{IMAGE_SEND_FAILED_PREFIX} 图片未发送：目标已撤销（{target}）"
+
     try:
         if group_id:
             await _send_image(
@@ -172,9 +181,12 @@ async def deliver_image(
                 exc,
                 exc_info=True,
             )
+            record_delivery(target, "uncertain", "delivery_uncertain")
             return f"{IMAGE_SEND_UNCERTAIN_PREFIX} 图片发送结果未确认：{exc}"
         logger.warning("%s发送失败：%s", label, exc, exc_info=True)
+        record_delivery(target, "failed")
         base = f"图片发送失败：{exc}"
         return f"{base}\n{fallback_text}" if fallback_text else base
 
+    record_delivery(target, "sent")
     return f"{IMAGE_SEND_OK_PREFIX} 图片已发送（{len(png)} bytes）{note}"
