@@ -62,6 +62,9 @@ class RoundContext:
 _turn_context: ContextVar[RoundContext | None] = ContextVar(
     "qq_agent_round_context", default=None
 )
+# 每次安装轮次身份时生成的新序号：用于识别「确认码签发轮」与「确认轮」，
+# 阻止模型在同一轮内 prepare→confirm 自确认（REVIEW-25cf3de..dae2db8 M5）。
+_turn_seq: ContextVar[str] = ContextVar("qq_agent_turn_seq", default="")
 
 
 def turn_context_var() -> ContextVar[RoundContext | None]:
@@ -91,9 +94,11 @@ def turn_context(context: RoundContext) -> Iterator[None]:
     if not bot_self_id or bot_self_id != str(context.self_id):
         raise ValueError("bot self_id does not match round context")
     token = _turn_context.set(context)
+    seq_token = _turn_seq.set(secrets.token_hex(8))
     try:
         yield
     finally:
+        _turn_seq.reset(seq_token)
         _turn_context.reset(token)
 
 
@@ -226,15 +231,53 @@ _GROUP_ACTION_TIMEOUT_SECONDS = 8.0
 _MAX_PENDING_GROUP_ACTIONS = 32
 
 _pending_group_actions: dict[str, dict] = {}
+# 同一 (bot, 群, 操作者, 动作, 目标) 上一次结果不确定时，TTL 内拒绝重新签发
+# 确认码，避免模型换码重放同一副作用（REVIEW-25cf3de..dae2db8 M4）。
+_uncertain_group_actions: dict[tuple[str, str, str, str, str], float] = {}
+_MAX_UNCERTAIN_GROUP_ACTIONS = 64
+
+
+def _uncertain_key(
+    context: RoundContext, action: str, target: str
+) -> tuple[str, str, str, str, str]:
+    return (
+        str(context.self_id),
+        str(context.group_id),
+        str(context.user_id),
+        action,
+        target,
+    )
+
+
+def _remember_uncertain_group_action(key: tuple[str, str, str, str, str]) -> None:
+    now = time.monotonic()
+    for stale in [k for k, expires in _uncertain_group_actions.items() if expires <= now]:
+        _uncertain_group_actions.pop(stale, None)
+    _uncertain_group_actions[key] = now + GROUP_ACTION_TTL_SECONDS
+    while len(_uncertain_group_actions) > _MAX_UNCERTAIN_GROUP_ACTIONS:
+        _uncertain_group_actions.pop(next(iter(_uncertain_group_actions)))
 
 
 def _user_id(value) -> str:
+    """规范化目标 QQ：只接受 ASCII 数字，去掉前导零后再比较与执行。
+
+    前导零会让字符串保护比较与 `int()` 指向不同对象（"000900" != "900"
+    但 `int` 相同），必须先规范化再校验受保护目标
+    （REVIEW-25cf3de..dae2db8 M3）。
+    """
     text = str(value or "").strip()
-    return text if text.isascii() and text.isdigit() and len(text) <= 20 else ""
+    if not (text.isascii() and text.isdigit()) or len(text) > 20:
+        return ""
+    canonical = str(int(text))
+    return canonical if canonical != "0" else ""
 
 
 def _audit_group_action(action: str, status: str, **fields) -> None:
     """结构化留痕：只有标识符与状态，不包含昵称、群名或消息正文。"""
+    # 进程内 diagnostics 环形缓冲会丢事件且重启即失，同时写一条持久日志行
+    # （仅标识符与状态），满足危险操作可追溯（REVIEW-25cf3de..dae2db8 L4）。
+    detail = " ".join(f"{key}={value}" for key, value in sorted(fields.items()))
+    logger.warning("group admin action=%s status=%s %s", action, status, detail)
     try:
         from agentcore import diagnostics
 
@@ -255,7 +298,8 @@ def _group_action_context(
     target = _user_id(user_id)
     if not target:
         return None, _denied("invalid_user_id")
-    if target in {context.self_id, context.user_id} or acl.is_superuser_id(target):
+    protected = {_user_id(context.self_id), _user_id(context.user_id)}
+    if target in protected or acl.is_superuser_id(target):
         return None, _denied("protected_target")
     if action == "mute":
         if (
@@ -279,7 +323,13 @@ async def _call_group_action(
         "ban": "set_group_ban",
         "unban": "set_group_unban",
     }[action]
-    params: dict[str, Any] = {"user_id": int(target)}
+    # 群号必须显式传给协议端：只带 user_id 时协议端无从判断作用到哪个群
+    # （REVIEW-25cf3de..dae2db8 M1）。动作名沿用协议端自定义 action，
+    # 不支持时由下方 action_unsupported 分支如实回报。
+    params: dict[str, Any] = {
+        "group_id": int(context.group_id),
+        "user_id": int(target),
+    }
     if action == "mute":
         params["duration"] = duration
     try:
@@ -299,6 +349,11 @@ async def _call_group_action(
         if "unsupported" in text or "unknown action" in text:
             return _unsupported("action_unsupported", action=api)
         return _uncertain("group_action_failed", action=api, retryable=False)
+    if response is None:
+        # 无返回体的写动作（OneBot v11 常见形态）以「无异常即成功」判定，
+        # 与 _delete_one 口径一致；把 None 当 uncertain 会把已成功的操作
+        # 误报成不确定并诱发重放（REVIEW-25cf3de..dae2db8 M2）。
+        return _ok()
     if not isinstance(response, dict):
         return _uncertain("invalid_group_action_response", action=api, retryable=False)
     status = str(response.get("status") or "").lower()
@@ -323,15 +378,23 @@ def _prepare_group_action(action: str, user_id, duration: int = 0) -> dict:
     if error is not None:
         return error
     assert context is not None
+    target = _user_id(user_id)
+    key = _uncertain_key(context, action, target)
+    blocked_until = _uncertain_group_actions.get(key)
+    if blocked_until is not None:
+        if time.monotonic() < blocked_until:
+            return _denied("previous_result_uncertain", action=action, target=target)
+        _uncertain_group_actions.pop(key, None)
     code = secrets.token_urlsafe(24)
     entry = {
         "code": code,
         "action": action,
-        "target": _user_id(user_id),
+        "target": target,
         "duration": duration,
         "self_id": context.self_id,
         "group_id": context.group_id,
         "user_id": context.user_id,
+        "turn_seq": _turn_seq.get(),
         "expires": time.monotonic() + GROUP_ACTION_TTL_SECONDS,
     }
     while len(_pending_group_actions) >= _MAX_PENDING_GROUP_ACTIONS:
@@ -345,12 +408,24 @@ def _prepare_group_action(action: str, user_id, duration: int = 0) -> dict:
             action
         ]
     return _ok(
-        confirmation_code=code, preview=preview, expires_in=GROUP_ACTION_TTL_SECONDS
+        confirmation_code=code,
+        preview=preview,
+        expires_in=GROUP_ACTION_TTL_SECONDS,
+        next_step=(
+            "把预览发给操作者确认；确认码只在本轮可见，必须由操作者在之后的"
+            "群消息里原文回传后才能调用 qq_group_confirm，不要在同一轮自确认，"
+            "也不要在回复里展示确认码。"
+        ),
     )
 
 
-async def confirm_group_action(confirmation_code: str) -> dict:
-    """执行同一 bot/群/操作者签发、尚未使用的确认码；不确定结果也不重放。"""
+async def confirm_group_action(confirmation_code: str, user_message: str = "") -> dict:
+    """执行同一 bot/群/操作者签发、尚未使用的确认码；不确定结果也不重放。
+
+    ``user_message`` 是引擎注入的**本轮用户原文**（模型不可控）：确认码必须
+    由操作者在签发之后的群消息里回传，模型不能在同一轮自确认
+    （REVIEW-25cf3de..dae2db8 M5）。
+    """
     code = str(confirmation_code or "").strip()
     entry = _pending_group_actions.get(code)
     # 无论后续校验成败都消费确认码，避免同一个码在异常后还能再次尝试。
@@ -359,6 +434,26 @@ async def confirm_group_action(confirmation_code: str) -> dict:
         return _denied("invalid_confirmation_code")
     if time.monotonic() >= entry["expires"]:
         return _denied("confirmation_expired")
+    if entry.get("turn_seq") and entry["turn_seq"] == _turn_seq.get():
+        _audit_group_action(
+            entry["action"],
+            "denied",
+            reason="same_turn_confirmation",
+            group_id=entry["group_id"],
+            operator=entry["user_id"],
+            target=entry["target"],
+        )
+        return _denied("same_turn_confirmation")
+    if code not in str(user_message or ""):
+        _audit_group_action(
+            entry["action"],
+            "denied",
+            reason="code_not_in_user_message",
+            group_id=entry["group_id"],
+            operator=entry["user_id"],
+            target=entry["target"],
+        )
+        return _denied("confirmation_code_not_in_user_message")
     context, error = _group_action_context(
         entry["action"], entry["target"], entry["duration"]
     )
@@ -388,6 +483,10 @@ async def confirm_group_action(confirmation_code: str) -> dict:
         operator=context.user_id,
         target=entry["target"],
     )
+    if result["status"] == "uncertain":
+        _remember_uncertain_group_action(
+            _uncertain_key(context, entry["action"], entry["target"])
+        )
     if result["status"] == "ok":
         result.update(group_id=context.group_id, target=entry["target"])
     return result
@@ -925,8 +1024,8 @@ def register_management_skills(registry) -> list[str]:
     async def unban_member(target_user_id: str) -> str:
         return _json_result(await unban_group_member(target_user_id))
 
-    async def confirm_action(confirmation_code: str) -> str:
-        return _json_result(await confirm_group_action(confirmation_code))
+    async def confirm_action(confirmation_code: str, user_message: str = "") -> str:
+        return _json_result(await confirm_group_action(confirmation_code, user_message))
 
     async def list_files(limit: int = 20) -> str:
         return _json_result(await list_group_files(limit))
@@ -1028,8 +1127,9 @@ def register_management_skills(registry) -> list[str]:
         ),
         (
             "qq_group_confirm",
-            "执行刚取得的群管理一次性确认码（禁言/解禁/踢出/封禁/解封）；"
-            "确认码 180 秒内有效且只能使用一次，必须在同一群的同一轮操作。",
+            "执行群管理一次性确认码（禁言/解禁/踢出/封禁/解封）；确认码 180 秒内"
+            "有效且只能使用一次，且必须由操作者在签发之后的群消息里原文回传——"
+            "签发当轮不能自确认。",
             {
                 "type": "object",
                 "properties": {

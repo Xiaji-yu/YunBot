@@ -90,6 +90,12 @@ _STEP_LIMIT_NOTICE = (
     "（提示：本轮工具调用步数已用完（上限 {limit} 步），部分任务可能未完成；"
     "可回复「继续」接着做，或在设置中调大 agent.max_iterations。）"
 )
+# 无人值守轮次（cron 等）会话隔离、无法续聊，也不能由被投递者改设置：
+# 给不可执行的恢复路径等于误导（REVIEW-25cf3de..dae2db8 L3）。
+_STEP_LIMIT_NOTICE_UNATTENDED = (
+    "（提示：本轮工具调用步数已用完（上限 {limit} 步），部分任务可能未完成；"
+    "无人值守轮次无法续聊，请联系管理员调大 agent.max_iterations 后重跑。）"
+)
 # 主动联系（generate_proactive）的输出预算下限：推理型模型会把 max_tokens 整个
 # 耗在思维链上，正文长度上限不能直接当输出预算用（实测见该方法内注释）。
 _PROACTIVE_MIN_OUTPUT_TOKENS = 512
@@ -142,6 +148,7 @@ _REGISTRY_ERROR_RE = re.compile(
     r"^(?:"
     r"Error: unknown skill |"
     r"Error: skill \S+ missing required parameters: |"
+    r"Error: skill \S+ invalid parameters: |"
     r"Error: permission denied for skill |"
     r"Error: tool call 缺少函数名|"
     r"Error: tool 执行异常|"
@@ -452,6 +459,47 @@ def _redact_ha_control_result(result: Any) -> str:
     return _HA_CONFIRM_CODE_RE.sub(
         r"\1<ha_control confirmation code hidden>", str(result)
     )
+
+
+_GROUP_CONFIRM_CODE_RE = re.compile(r'("confirmation_code"\s*:\s*")[^"]*(")')
+
+
+def _redact_group_confirm_result(result: Any) -> str:
+    """群管理确认码同样只供当轮模型使用（REVIEW-25cf3de..dae2db8 L4）。"""
+    return _GROUP_CONFIRM_CODE_RE.sub(
+        r"\1<qq_group confirmation code hidden>\2", str(result)
+    )
+
+
+_UNCERTAIN_RESULT_PREFIXES = (
+    "uncertain:",
+    "IMAGE_UNCERTAIN:",
+    "IMAGE_PARTIAL:",
+    "FILE_UNCERTAIN:",
+    "FILE_PARTIAL:",
+)
+
+
+def _result_is_uncertain(raw: Any) -> bool:
+    """工具结果是否「副作用可能已发出但结果不确定」。
+
+    除 registry/engine 的 `uncertain:` 前缀外，还识别图片/文件投递层的
+    `IMAGE_UNCERTAIN:` / `IMAGE_PARTIAL:`（及 FILE_ 同族）与结构化
+    `{"status": "uncertain", ...}`（群管理工具）。未识别时模型可在同一轮
+    换码重放副作用（REVIEW-25cf3de..dae2db8 M4）。
+    """
+    text = str(raw or "")
+    if text.startswith(_UNCERTAIN_RESULT_PREFIXES):
+        return True
+    stripped = text.strip()
+    if stripped.startswith("{"):
+        try:
+            payload = json.loads(stripped)
+        except Exception:
+            return False
+        if isinstance(payload, dict):
+            return str(payload.get("status") or "").lower() == "uncertain"
+    return False
 
 
 def _valid_image_ref(image) -> bool:
@@ -2268,7 +2316,12 @@ class AgentEngine:
         search_state = {"succeeded": False}
         search_nudges = 0  # 模型跳过强制搜索时的纠偏次数（有上限，避免空转）
         step_budget_nudged = False
-        step_limit_notice = _STEP_LIMIT_NOTICE.format(limit=self.max_iterations)
+        # 轮首快照：热更新 max_iterations 时文案与实际循环步数必须一致
+        # （REVIEW-25cf3de..dae2db8 L3）。
+        step_limit = self.max_iterations
+        step_limit_notice = (
+            _STEP_LIMIT_NOTICE_UNATTENDED if unattended else _STEP_LIMIT_NOTICE
+        ).format(limit=step_limit)
 
         def _failure_text(text: str) -> str:
             if require_search and not search_state["succeeded"]:
@@ -2306,7 +2359,7 @@ class AgentEngine:
                 )
             ]
         active_schemas = tool_schemas  # 抓取熔断后收窄（见下方 budget 分支）
-        for step in range(self.max_iterations):
+        for step in range(step_limit):
             if step > 0:
                 # M1 修复：中途越过预算必须立即停手，否则一次 tool-loop 还能再打多次 LLM
                 blocked, reason = get_budget().chat_blocked()
@@ -2326,16 +2379,19 @@ class AgentEngine:
                 # 若已在第 2+ 步，降级会让模型"看不到"用户发来的图
                 # （线上实测 2026-10-02，群 6675****，review/FIX-images-lost-after-tool-call.md）
                 messages[image_msg_index] = {"role": "user", "content": user_message}
-            remaining_steps = self.max_iterations - step
+            remaining_steps = step_limit - step
+            # 只在已经消耗过额度后提示：max_iterations<=3 时第 1 步就注入会
+            # 劝退唯一一次工具调用（REVIEW-25cf3de..dae2db8 L3）。
             if (
-                remaining_steps <= _STEP_BUDGET_WARN_REMAINING
+                step > 0
+                and remaining_steps <= _STEP_BUDGET_WARN_REMAINING
                 and not step_budget_nudged
             ):
                 messages.append(
                     {
                         "role": "user",
                         "content": _STEP_BUDGET_NUDGE.format(
-                            limit=self.max_iterations,
+                            limit=step_limit,
                             step=step + 1,
                             remaining=remaining_steps,
                         ),
@@ -2345,7 +2401,7 @@ class AgentEngine:
                 logger.info(
                     "step budget nudge injected: step %s/%s, remaining=%s",
                     step + 1,
-                    self.max_iterations,
+                    step_limit,
                     remaining_steps,
                 )
             step_started = time.monotonic()
@@ -2437,6 +2493,8 @@ class AgentEngine:
                         func_name, func_args = "", {}
                     func_args.pop("user_id", None)
                     func_args.pop("group_id", None)
+                    # 本轮用户原文由引擎注入，模型不得自带（群管确认码门禁）。
+                    func_args.pop("user_message", None)
                     calls.append((tc, func_name, func_args))
 
                 async def _exec_tool(func_name: str, func_args: dict) -> str:
@@ -2452,6 +2510,9 @@ class AgentEngine:
                             # TTS 返回值是固定状态；只记状态，不记任何正文。
                             status = text.split(":", 1)[0] if ":" in text else "unknown"
                             outcome = f"status={status[:40]}"
+                        elif _result_is_uncertain(text):
+                            # 不确定副作用不能记成 ok（REVIEW-25cf3de..dae2db8 L6）。
+                            outcome = "uncertain"
                         elif _REGISTRY_ERROR_RE.match(text):
                             # 调用层错误（固定模板，见 _REGISTRY_ERROR_RE 注）：
                             # 折叠空白避免多行结果把日志拆行
@@ -2532,6 +2593,7 @@ class AgentEngine:
                             delivery_group_id=delivery_group_id or None,
                             delivery_targets=delivery_targets,
                             perm_user_id=perm_user_id or None,
+                            user_message=user_message,
                             **func_args,
                         )
 
@@ -2546,7 +2608,7 @@ class AgentEngine:
                                         "本轮不再重试。"
                                     )
                                 raw_result = await _execute_skill()
-                                if str(raw_result or "").startswith("uncertain:"):
+                                if _result_is_uncertain(raw_result):
                                     uncertain_skills.add(func_name)
                                     active_schemas = [
                                         schema
@@ -2556,8 +2618,8 @@ class AgentEngine:
                                     ]
                         else:
                             raw_result = await _execute_skill()
-                            if str(raw_result or "").startswith(
-                                "uncertain:"
+                            if _result_is_uncertain(
+                                raw_result
                             ) and not self.skills.is_read_only(func_name):
                                 uncertain_skills.add(func_name)
                                 active_schemas = [
@@ -2621,11 +2683,12 @@ class AgentEngine:
                     tool_call_id = tc.get("id") or None
                     # 敏感域确认码只供当前轮模型继续二次调用；落库前替换，
                     # 避免短期凭据被长期会话历史保留。
-                    stored_result = (
-                        _redact_ha_control_result(result)
-                        if func_name == "ha_control"
-                        else str(result)
-                    )
+                    if func_name == "ha_control":
+                        stored_result = _redact_ha_control_result(result)
+                    elif str(func_name or "").startswith("qq_group_"):
+                        stored_result = _redact_group_confirm_result(result)
+                    else:
+                        stored_result = str(result)
                     model_safe_result = self._safe_text(str(result))
                     stored_safe_result = self._safe_text(stored_result)
                     # M2（REVIEW-6867995..e079b8d）：存库即存「模型实际看到的
@@ -2929,7 +2992,13 @@ class AgentEngine:
                 final_content = ""
                 try:
                     messages.append({"role": "user", "content": _FINAL_ANSWER_NUDGE})
-                    final = await self.llm.chat(messages, tools=None)
+                    final_kwargs: dict[str, Any] = {"tools": None}
+                    if retry_max_tokens is not None:
+                        # 收尾同样沿用自适应预算：否则最需要预算的终局路径又回到
+                        # 默认上限，#137 的空正文症状会复现
+                        # （REVIEW-25cf3de..dae2db8 M8）。
+                        final_kwargs["max_tokens"] = retry_max_tokens
+                    final = await self.llm.chat(messages, **final_kwargs)
                     choices = final.get("choices") or []
                     if choices:
                         choice = choices[0].get("message") or {}
@@ -2951,7 +3020,7 @@ class AgentEngine:
                     logger.warning(
                         "tool loop exhausted at max_iterations=%s; "
                         "final answer returned with user-visible notice",
-                        self.max_iterations,
+                        step_limit,
                     )
                 logger.info(
                     "final answer after tool loop: %s | content=%r",
@@ -2974,18 +3043,28 @@ class AgentEngine:
 
         if last_step_empty:
             # 最后一步是空响应：步数耗尽同样要发可见提示，不能只记日志。
+            empty_tail = (
+                "无人值守轮次无法续聊，请联系管理员调大 agent.max_iterations 后重跑。）"
+                if unattended
+                else "请重试或调大 agent.max_iterations。）"
+            )
             return await _abort_turn(
                 session_id,
-                f"（本轮工具调用步数已用完（上限 {self.max_iterations} 步），"
-                "且最后一次模型未返回内容；未完成的操作没有执行。"
-                "请重试或调大 agent.max_iterations。）",
+                f"（本轮工具调用步数已用完（上限 {step_limit} 步），"
+                "且最后一次模型未返回内容；未完成的操作没有执行。" + empty_tail,
             )
+        long_tail = (
+            "无人值守轮次无法续聊，请联系管理员调大 agent.max_iterations 后重跑。）"
+            if unattended
+            else (
+                "直接换个说法再问就行，或在设置中调大 agent.max_iterations；"
+                "想彻底重新开始可以发 /reset。）"
+            )
+        )
         return await _abort_turn(
             session_id,
             "（这轮想得太久了：本轮工具调用步数已用完（上限 "
-            f"{self.max_iterations} 步），后续步骤未执行，部分任务可能尚未完成。"
-            "直接换个说法再问就行，或在设置中调大 agent.max_iterations；"
-            "想彻底重新开始可以发 /reset。）",
+            f"{step_limit} 步），后续步骤未执行，部分任务可能尚未完成。" + long_tail,
         )
 
     async def run(

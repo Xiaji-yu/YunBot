@@ -87,6 +87,42 @@ class TestSkillRegistry:
         assert "internal secret detail" not in result
         assert result.startswith("uncertain:")
 
+    @pytest.mark.asyncio
+    async def test_extra_parameter_is_invalid_not_uncertain(self, reg):
+        """M6（REVIEW-25cf3de..dae2db8）：模型多传未定义参数是**可自纠**错误，
+        不得落进 except 被标成 uncertain:（那会让引擎熔断整轮工具）。"""
+
+        async def handler(x=1):
+            return str(x + 1)
+
+        reg.register("add", "加法", {"type": "object"}, permission="public")(handler)
+        result = await reg.execute(
+            "add", user_id="222", group_id=None, x=2, bogus=1
+        )
+        assert result.startswith("Error: skill add invalid parameters:")
+        assert "uncertain" not in result
+
+    @pytest.mark.asyncio
+    async def test_missing_required_parameter_is_error_not_uncertain(self, reg):
+        """M6：schema 必填项缺失同样指名报错，不进 uncertain。"""
+
+        async def handler(path: str = ""):
+            return path
+
+        reg.register(
+            "send",
+            "发送",
+            {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+            permission="public",
+        )(handler)
+        result = await reg.execute("send", user_id="222", group_id=None)
+        assert result.startswith("Error: skill send missing required parameters:")
+        assert "uncertain" not in result
+
     def test_is_allowed(self, reg):
         reg.register("public_skill", "公开", {"type": "object"}, permission="public")(
             lambda: "ok"

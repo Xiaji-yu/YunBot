@@ -222,6 +222,7 @@ class SkillRegistry:
         delivery_group_id: str | None = None,
         delivery_targets: list[str] | None = None,
         perm_user_id: str | None = None,
+        user_message: str | None = None,
         **kwargs,
     ) -> str:
         self._warn_unknown_extras()
@@ -244,6 +245,9 @@ class SkillRegistry:
             return f"Error: unknown skill {name}"
         try:
             params = dict(kwargs)
+            # 本轮用户原文由引擎注入，模型不可控：模型自带的同名参数一律丢弃，
+            # 避免伪造「用户已回传确认码」（REVIEW-25cf3de..dae2db8 M5）。
+            params.pop("user_message", None)
             # schema 必填项缺失：返回指名错误让模型自纠（此前与真异常同文案，
             # 模型只会原样空转重试）；只查 required，不做类型强校验（避免把
             # "5" 这类能被 handler 容忍的调用打破）
@@ -255,10 +259,15 @@ class SkillRegistry:
                 )
             try:
                 sig = inspect.signature(skill.handler)
+            except (TypeError, ValueError):
+                sig = None
+            if sig is not None:
                 if "user_id" in sig.parameters and user_id is not None:
                     params["user_id"] = user_id
                 if "group_id" in sig.parameters and group_id is not None:
                     params["group_id"] = group_id
+                if "user_message" in sig.parameters and user_message is not None:
+                    params["user_message"] = user_message
                 multi_target = bool(delivery_targets and len(delivery_targets) > 1)
                 if (
                     multi_target
@@ -289,8 +298,12 @@ class SkillRegistry:
                     and delivery_group_id is not None
                 ):
                     params["delivery_group_id"] = delivery_group_id
-            except (TypeError, ValueError):
-                pass
+                try:
+                    sig.bind(**params)
+                except TypeError as exc:
+                    # 参数签名不匹配是模型可自纠的错误：不能落进下面的 except 变成
+                    # uncertain 并熔断整轮（REVIEW-25cf3de..dae2db8 M6）。
+                    return f"Error: skill {name} invalid parameters: {exc}"
             # trusted cron 的权限身份只在 handler 调用期间生效；数据身份
             # （user_id / 会话键 / 预算 / growth）仍按伪用户走。
             with (

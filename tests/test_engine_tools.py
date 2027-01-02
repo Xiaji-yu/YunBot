@@ -334,9 +334,12 @@ class TestTimingLogs:
         with caplog.at_level(logging.INFO, logger="agentcore.loop.engine"):
             await engine.run({"user_id": "111"}, "炸一下")
 
+        # L6（REVIEW-25cf3de..dae2db8）：不确定副作用不能记成 ok——运维必须能
+        # 从这一行区分「已执行但结果不确定」与普通成功。
         assert re.search(
-            r"skill done: boom \(\d+\.\d{2}s\) -> ok, 31 chars", caplog.text
+            r"skill done: boom \(\d+\.\d{2}s\) -> uncertain", caplog.text
         )
+        assert "ok, 31 chars" not in caplog.text
 
     @pytest.mark.asyncio
     async def test_handler_error_text_is_ok_not_error(self, engine, caplog):
@@ -703,3 +706,87 @@ class TestToolCallAppendFailure:
         roles = [m["role"] for m in msgs]
         assert "tool" in roles, "append 恢复后 tool 结果必须照常入库"
         assert "assistant" in roles, "assistant 正文也必须入库"
+
+
+class TestUncertainNoReexec:
+    """L6②（REVIEW-25cf3de..dae2db8）：结果不确定的写技能本轮不得重放。
+
+    旧实现只有 eval/cases/batch3.yaml 覆盖，pytest 里没有对应回归——
+    副作用类技能（发消息/改配置）一旦重放就是双发。
+    """
+
+    @staticmethod
+    def _call(name: str, call_id: str) -> dict:
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": call_id,
+                                "type": "function",
+                                "function": {"name": name, "arguments": "{}"},
+                            }
+                        ],
+                    }
+                }
+            ]
+        }
+
+    @pytest.mark.asyncio
+    async def test_uncertain_skill_is_not_executed_twice(self, caplog):
+        llm = FakeLLM(
+            [
+                self._call("danger", "c1"),
+                self._call("danger", "c2"),
+                {"choices": [{"message": {"content": "收尾"}}]},
+            ]
+        )
+        engine = AgentEngine(llm, _superuser_registry("1"), InMemoryMemoryStore())
+        executed: list[int] = []
+
+        @engine.skills.register(
+            "danger",
+            "写技能",
+            {"type": "object", "properties": {}},
+            permission="public",
+        )
+        async def _danger(user_id: str = "", group_id: str = ""):
+            executed.append(1)
+            raise RuntimeError("副作用可能已发出")
+
+        with caplog.at_level(logging.INFO, logger="agentcore.loop.engine"):
+            reply = await engine.run({"user_id": "1"}, "动手")
+
+        assert executed == [1], "结果不确定的写技能本轮不得再次执行"
+        assert reply == "收尾"
+        assert re.search(r"skill uncertain \(skip re-exec\): danger", caplog.text)
+
+    @pytest.mark.asyncio
+    async def test_structured_uncertain_result_is_not_executed_twice(self):
+        """M4：群管工具返回 {"status": "uncertain"}（无 uncertain: 前缀）同样熔断。"""
+        llm = FakeLLM(
+            [
+                self._call("danger_json", "c1"),
+                self._call("danger_json", "c2"),
+                {"choices": [{"message": {"content": "收尾"}}]},
+            ]
+        )
+        engine = AgentEngine(llm, _superuser_registry("1"), InMemoryMemoryStore())
+        executed: list[int] = []
+
+        @engine.skills.register(
+            "danger_json",
+            "写技能",
+            {"type": "object", "properties": {}},
+            permission="public",
+        )
+        async def _danger(user_id: str = "", group_id: str = ""):
+            executed.append(1)
+            return json.dumps({"status": "uncertain", "retryable": False})
+
+        reply = await engine.run({"user_id": "1"}, "动手")
+
+        assert executed == [1], "结构化 uncertain 结果同样不得重放"
+        assert reply == "收尾"
