@@ -92,8 +92,9 @@ AGENT_WEB_SESSION_TTL_MIN=720
 `LLM_MAX_TOKENS` > 协议默认/省略。旧版未配置时默认 1024，推理模型会把预算耗在
 reasoning 上并返回空 content（issue #137）；推理模型建议显式设置 4096 或更高，
 或在 web「模型」页给对应 provider 配 `max_tokens`。tool-loop 遇到空正文且
-`finish_reason=length` 时会把下一次重试预算自适应提高（至少 4096、上限 32768），
-并在日志记录本次生效的 `max_tokens`/来源及 reasoning token 数。
+`finish_reason=length` 时会把输出预算自适应提高（至少 4096、上限 32768），并在
+**本轮后续所有调用**（含步数耗尽后的收尾强制回答）沿用该预算；每次调用都会在
+日志记录本次生效的 `max_tokens`/来源及 reasoning token 数。
 
 **多 provider**：聊天模型配置在 `data/llm-providers.json`（见
 [features-interaction.md](features-interaction.md#运行期切换模型多-provider)），
