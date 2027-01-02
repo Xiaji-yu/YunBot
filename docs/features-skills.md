@@ -245,8 +245,10 @@ AGENT_HA_PLATFORM_PRIORITY=xiaomi_home,xiaomi_miot  # 可选：跨集成重复�
 - **安全与降级**：不读取本地文件、不联网、不执行用户公式、不渲染 HTML/JS/Mermaid；单元格
   仅作为纯文本绘制。无字体、渲染失败、超时、图片过大、无可用 bot 或发送确定失败时，降级为
   可直接发送的 Markdown 文本表格（最多 2000 字并标注截断）；多目标任务只渲染一次、逐目标
-  发送，目标撤销跳过并记回执，发送结果未知（`IMAGE_UNCERTAIN`）绝不重发。日志只记规模和结果，
-  不记录原始单元格内容。
+  发送，目标撤销跳过并记回执，发送结果未知（`IMAGE_UNCERTAIN`）绝不重发。`render_text_image`
+  与 `render_pivot_image` 共享单轮成功投递上限 3 次：达到上限后移除图片工具 schema 并提示模型
+  直接用文字收尾，继续调用会被拒绝，本轮累计 2 次拒绝则中止循环，避免模型反复改写正文连续
+  发图。日志只记规模和结果，不记录原始单元格内容。
 - **权限**：`permission=public`、`min_level=low`，并通过注册元数据 `group_member_allowed=True`
   显式允许 `ALLOWED_GROUPS` 白名单群内的普通数字成员看到和调用（`render_text_image` 同样启用）；
   只影响真实白名单群，不开放私聊、非白名单群或 `__cron_multi_group__` 伪群；仍保持

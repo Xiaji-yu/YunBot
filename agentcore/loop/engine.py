@@ -297,6 +297,19 @@ _UNCERTAIN_RESULT_PREFIXES = (
     "FILE_PARTIAL:",
 )
 _IMAGE_RENDER_SKILLS = frozenset({"render_text_image", "render_pivot_image"})
+# 单轮图片成功投递上限（render_text_image / render_pivot_image 共享）：
+# 模型会在收到 IMAGE_OK 后继续改写正文并再次调用，参数每次都不同，按签名去重
+# 拦不住（2027-01-02 线上：cron 摘要任务一轮 17 次成功调用，双目标共发出 34 张图）。
+# 3 张覆盖“正文超长分 2–3 段发送”的合法需求；达到后移除图片工具 schema，
+# 仍被调用则拒绝，拒绝次数超限直接中止本轮。
+_MAX_IMAGE_DELIVERIES_PER_TURN = 3
+_MAX_IMAGE_LIMIT_REJECTIONS = 2
+_IMAGE_DELIVERED_PREFIXES = ("IMAGE_OK:", "IMAGE_PARTIAL:")
+_IMAGE_BUDGET_NUDGE = (
+    "（本轮图片已成功发送 {sent} 次，达到单轮上限 {limit} 次，"
+    "已停用图片渲染工具。不要再调用 render_text_image / render_pivot_image，"
+    "请直接基于已发送的图片内容用文字完成剩余回复。）"
+)
 
 
 def _is_uncertain_result(result: Any) -> bool:
@@ -2412,6 +2425,12 @@ class AgentEngine:
         unknown_calls = 0  # L9：幻觉调用的「unknown skill」回包计数（每轮重建）
         same_failures: dict[str, int] = {}  # 签名 → 连续失败次数
         call_counts: dict[str, int] = {}  # 签名 → 本轮调用次数
+        # 本轮图片成功投递计数、超限拒绝计数与限额提示状态（图片技能共享）。
+        image_state = {
+            "deliveries": 0,  # 本轮图片技能成功投递次数（跨两个图片技能共享）
+            "rejections": 0,  # 达到图片投递上限后仍被调用的次数
+            "notified": False,
+        }
         fetch_fail_streak = 0  # summarize_url/fetch_url 连续失败次数
         fetch_blocked = False  # 抓取失败预算是否已触发
         blocked_skills: set[str] = set()  # 本轮因抓取预算被停用的技能
@@ -2710,6 +2729,25 @@ class AgentEngine:
                             "（本轮已确认无权限，请勿重试）"
                         )
                     if (
+                        func_name in _IMAGE_RENDER_SKILLS
+                        and image_state["deliveries"] >= _MAX_IMAGE_DELIVERIES_PER_TURN
+                    ):
+                        image_state["rejections"] += 1
+                        logger.warning(
+                            "image delivery cap reached (%s/%s); rejecting %s (%s)",
+                            image_state["deliveries"],
+                            _MAX_IMAGE_DELIVERIES_PER_TURN,
+                            func_name,
+                            image_state["rejections"],
+                        )
+                        return _done(
+                            "Error: 本轮图片已成功发送 "
+                            f"{image_state['deliveries']} 次，达到单轮上限"
+                            f"（{_MAX_IMAGE_DELIVERIES_PER_TURN} 次），"
+                            "不再渲染或重发；请停止调用图片渲染工具，"
+                            "直接用文字完成剩余回复。"
+                        )
+                    if (
                         require_search
                         and not search_state["succeeded"]
                         and func_name not in _SEARCH_TOOLS
@@ -2790,6 +2828,18 @@ class AgentEngine:
                             # 串行批次里搜索先于副作用时，后续工具必须立刻
                             # 看到成功状态；不能等整批结果回填才放行。
                             search_state["succeeded"] = True
+                        if (
+                            func_name in _IMAGE_RENDER_SKILLS
+                            and isinstance(raw_result, str)
+                            and raw_result.strip().startswith(_IMAGE_DELIVERED_PREFIXES)
+                        ):
+                            image_state["deliveries"] += 1
+                            logger.info(
+                                "image delivery counted %s/%s: %s",
+                                image_state["deliveries"],
+                                _MAX_IMAGE_DELIVERIES_PER_TURN,
+                                func_name,
+                            )
                         return _done(raw_result)
                     except Exception as exc:
                         # 工具结果**不能**变成空：消息序列要求 tool 消息紧跟
@@ -2924,6 +2974,44 @@ class AgentEngine:
                         same_failures[sig] = same_failures.get(sig, 0) + 1
                     else:
                         same_failures.pop(sig, None)
+                if (
+                    image_state["deliveries"] >= _MAX_IMAGE_DELIVERIES_PER_TURN
+                    and not image_state["notified"]
+                ):
+                    image_state["notified"] = True
+                    kept_schemas = []
+                    for schema in active_schemas:
+                        schema_name = str(
+                            (schema.get("function") or {}).get("name") or ""
+                        )
+                        if schema_name not in _IMAGE_RENDER_SKILLS:
+                            kept_schemas.append(schema)
+                    active_schemas = kept_schemas
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": _IMAGE_BUDGET_NUDGE.format(
+                                sent=image_state["deliveries"],
+                                limit=_MAX_IMAGE_DELIVERIES_PER_TURN,
+                            ),
+                        }
+                    )
+                    logger.warning(
+                        "image delivery budget reached (%s/%s); "
+                        "disabling image render tools for this turn",
+                        image_state["deliveries"],
+                        _MAX_IMAGE_DELIVERIES_PER_TURN,
+                    )
+                if image_state["rejections"] >= _MAX_IMAGE_LIMIT_REJECTIONS:
+                    logger.warning(
+                        "aborting loop: %s image render calls rejected "
+                        "after delivery cap",
+                        image_state["rejections"],
+                    )
+                    return await _abort_turn(
+                        session_id,
+                        "（本轮图片发送已达上限，已停止重复调用。）",
+                    )
                 if denied_retries > _MAX_DENIED_RETRIES:
                     logger.warning(
                         "aborting loop: %s retries on permission-denied skills %s",

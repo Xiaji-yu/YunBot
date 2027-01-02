@@ -673,6 +673,137 @@ class TestSameCallFuse:
         assert await engine.run({"user_id": "1"}, "x") == "撑过去了"
 
 
+class TestImageDeliveryBudget:
+    """图片单轮成功投递预算（2027-01-02 线上事故）。
+
+    摘要 cron 同一轮连续 17 次调用 ``render_text_image``：每次正文都被模型重新
+    改写（参数签名各不相同，躲过 ``_MAX_IDENTICAL_CALLS``），14 次工具回执都是
+    ``IMAGE_OK`` 仍继续调用，双目标实际发出 34 张图。这里按成功投递次数设单轮
+    上限：达到上限后移除图片工具 schema，继续调用则拒绝并中止循环。
+    """
+
+    @staticmethod
+    def _call(name, args, call_id):
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": call_id,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": json.dumps(args, ensure_ascii=False),
+                                },
+                            }
+                        ],
+                    }
+                }
+            ]
+        }
+
+    @staticmethod
+    def _image_registry(calls):
+        reg = _superuser_registry("1")
+
+        def add(name):
+            schema = {
+                "type": "object",
+                "properties": {"content": {"type": "string"}},
+                "required": ["content"],
+            }
+
+            @reg.register(name, "img", schema, permission="public")
+            async def _render(content: str = "", **kwargs):
+                calls.append((name, content))
+                return "IMAGE_OK: 图片已发送到 2 个目标（private:1=sent；group:2=sent）"
+
+        add("render_text_image")
+        add("render_pivot_image")
+        return reg
+
+    @pytest.mark.asyncio
+    async def test_changing_content_cannot_bypass_delivery_cap(self):
+        executed: list[tuple[str, str]] = []
+        reg = self._image_registry(executed)
+        llm = FakeLLM(
+            [
+                self._call("render_text_image", {"content": f"第{i}版摘要"}, f"c{i}")
+                for i in range(8)
+            ]
+            + [{"choices": [{"message": {"content": "好了"}}]}]
+        )
+        engine = AgentEngine(llm, reg, InMemoryMemoryStore())
+
+        reply = await engine.run({"user_id": "1"}, "生成今天的摘要")
+
+        assert [content for _, content in executed] == [
+            "第0版摘要",
+            "第1版摘要",
+            "第2版摘要",
+        ], "同一轮最多执行 3 次图片投递，后续改写正文不得再发图"
+        assert "上限" in reply
+        assert len(llm.calls) == 5, "3 次成功 + 2 次超限拒绝后应中止，不再空转"
+
+    @pytest.mark.asyncio
+    async def test_cap_is_shared_across_image_skills_and_then_finalizes(self):
+        executed: list[tuple[str, str]] = []
+        reg = self._image_registry(executed)
+        llm = FakeLLM(
+            [
+                self._call("render_text_image", {"content": "图一"}, "c0"),
+                self._call("render_text_image", {"content": "图二"}, "c1"),
+                self._call("render_pivot_image", {"content": "表一"}, "c2"),
+                self._call("render_pivot_image", {"content": "表二"}, "c3"),
+                {"choices": [{"message": {"content": "完成"}}]},
+            ]
+        )
+        engine = AgentEngine(llm, reg, InMemoryMemoryStore())
+
+        reply = await engine.run({"user_id": "1"}, "做图")
+
+        assert reply == "完成"
+        assert executed == [
+            ("render_text_image", "图一"),
+            ("render_text_image", "图二"),
+            ("render_pivot_image", "表一"),
+        ], "两个图片技能共享单轮投递预算，第 4 张应被拒绝"
+        tool_msgs = [m for m in llm.calls[-1]["messages"] if m.get("role") == "tool"]
+        assert "上限" in tool_msgs[-1]["content"]
+
+    @pytest.mark.asyncio
+    async def test_failed_render_result_does_not_consume_delivery_budget(self):
+        executed: list[tuple[str, str]] = []
+        reg = _superuser_registry("1")
+
+        @reg.register(
+            "render_text_image",
+            "img",
+            {"type": "object", "properties": {"content": {"type": "string"}}},
+            permission="public",
+        )
+        async def _render_fallback(content: str = "", **kwargs):
+            executed.append(("render_text_image", content))
+            return "[图片渲染失败：没有可用的中文字体，返回文本内容]\n正文"
+
+        llm = FakeLLM(
+            [
+                self._call("render_text_image", {"content": f"第{i}版"}, f"c{i}")
+                for i in range(4)
+            ]
+            + [{"choices": [{"message": {"content": "好了"}}]}]
+        )
+        engine = AgentEngine(llm, reg, InMemoryMemoryStore())
+
+        reply = await engine.run({"user_id": "1"}, "生成摘要")
+
+        assert reply == "好了"
+        assert len(executed) == 4, "未成功投递的降级文本不占用图片投递预算"
+        assert len(llm.calls) == 5
+
+
 # ---------------------------------------------------------------- F4
 # tool-loop 里 assistant.tool_calls 的 append 失败不得杀掉整回合
 
