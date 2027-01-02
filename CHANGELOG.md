@@ -3,6 +3,26 @@
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)与 [Keep a Changelog](https://keepachangelog.com/zh-CN/) 格式。
 版本号以 `pyproject.toml` 为准（PEP 440：`1.0.3b1` = 1.0.3-beta）。
 
+## [Unreleased]
+
+### 新增
+
+- **Home Assistant 实体发现、区域过滤与跨集成去重**：`ha_state` / `ha_capabilities` 读取设备/区域/实体注册表，支持 `area` 过滤与 `limit` / `offset` 分页；按物理设备身份 + 能力合并不同集成平台的重复实体，新增可选 `AGENT_HA_PLATFORM_PRIORITY` 指定首选平台。同一能力桶内按名称一对一配对，配不上的独有实体保留并在去重提示里标注。
+
+### 变更
+
+- **工具循环步数预算**：默认 `agent.max_iterations` 由 8 调整为 20（`config.yaml` 与 Web 设置默认值同步）；步数将耗尽时向模型注入剩余步数提示，耗尽后发送收尾提示，无人值守轮次改用不可续聊文案。
+
+### 修复
+
+- **OneBot 鉴权不再被空值新键遮蔽**：`.env` 同时存在非空旧键 `ONEBOT_ONEV11_*` 与空值新键 `ONEBOT_V11_*` 时，旧实现判定「新键已存在」而跳过映射，反向 WebSocket 鉴权静默失效；现改为只有非空新键才优先，空新键回退映射旧键并告警，新旧键都为空时明确告警无鉴权。
+- **群成员管理工具**：调用补齐 `group_id`；协议端返回空 data 的成功写操作不再误报 `uncertain`；目标 QQ 号先规范化再校验，前导零/全零不能绕过受保护目标；确认码必须由操作者在签发之后的群消息里原文回传，同轮自确认与换码重放一律拒绝；同一（动作, 目标）结果不确定后在 180 秒内不再签发新确认码；确认码不再写入持久化会话历史，动作审计追加持久日志行。
+- **技能参数错误不再误判为结果不确定**：registry 在调用 handler 前做签名绑定，多余或缺失参数返回 `Error: skill ... invalid parameters`，不再落入异常分支把未执行的写技能标成 `uncertain:` 并熔断整轮。
+- **不确定回执统一熔断**：引擎除 `uncertain:` 前缀外，同时识别结构化 `{"status":"uncertain"}` 与 `IMAGE_UNCERTAIN:` / `IMAGE_PARTIAL:` / `FILE_*` 回执，本轮停用该工具并禁止重试。
+- **步数耗尽后的收尾回答沿用自适应预算**：此前已因空正文提升 `retry_max_tokens` 时，收尾强制回答同样传入该预算。
+- **单目标图片投递过闸并记回执**：cron 单目标轮次发送前复核目标是否仍有效（撤销即零投递），发送后按 sent / failed / uncertain / blocked 记回执，正文为空时不再把已送达媒体改写成失败。
+- **用量缓存边界、设置写面与图表渲染**：`LLM_MAX_TOKENS` 可在 Web 设置清空回「留空=省略」；缓存用量按字段独立读取，缺失或 `null` 不再误报 0%；透视表输入归一化换行、饼图按聚合结果判缺失、图表长标签与大数值不再溢出画布。
+
 ## [2.0.5] - 2026-12-24
 
 ### 新增
@@ -12,7 +32,7 @@
 
 ### 修复
 
-- **管理 QQ 命令权限回归默认级别**：`/2fa`、`/export`、`/openclaw`、`/skill`、`/skill install`、`/skill uninstall` 的 QQ 命令门禁由 `high` 调整为 `medium`，在默认 `AGENT_PERMISSION_LEVEL=medium` 下恢复可用；继续保留 superuser、群白名单与私聊限制，不改变 Agent 工具权限。
+- **管理 QQ 命令权限回归默认级别**：`/2fa`、`/export`、`/openclaw`、`/skill`、`/skill install`、`/skill uninstall` 的 QQ 命令门禁由 `high` 调整为 `medium`，在默认 `AGENT_PERMISSION_LEVEL=medium` 下恢复可用；继续保留 superuser 与群白名单限制；其中 `/2fa` 与 `/skill` 仍限定 superuser 私聊，`/export`、`/openclaw`、`/skill install`、`/skill uninstall` 无私聊限制，不改变 Agent 工具权限。
 
 ## [2.0.4] - 2026-12-24
 
@@ -34,32 +54,32 @@
 
 ## [2.0.3] - 2026-12-23
 
-### 修复
-
-- **自更新回滚账本判定**：仅当更新前、回滚前都明确未配置数据库（空账本 `()`）时允许自动回滚；账本被清空/丢失变为 `()`、或提前读取失败时一律拒绝并保留当前代码，避免旧版本撞上未知 schema。
-- **写工具不确定结果禁重放**：非只读技能 handler 返回 `None` 或抛异常时标记 `uncertain:`，复用引擎本轮熔断，禁止后续步骤再次执行同名副作用工具；离线评测 `handler-none-and-exception-never-replay` 从 XFAIL 转为通过。
-- **日志测试门禁恢复**：模拟 loguru 缺失改为 `sys.modules` 注入，不再替换全局 `builtins.__import__`，避免 pytest 生成失败报告时崩溃退出。
-- **Home Assistant WebSocket 总时限**：认证、订阅与命令等待改为整轮统一 deadline；命令已发出后超时标记结果不确定，避免重复执行。
-
-## [2.0.2] - 2026-12-23
-
-### 新增
-
-- **Home Assistant API 完善**：在 `ha_state` / `ha_control` 之外新增 `ha_capabilities`（实体能力与服务发现）、`ha_history`（详细状态历史）、`ha_logbook`（事件记录）与 `ha_statistics`（长期统计，通过本地 WebSocket 获取）；历史/日志限单实体、31 天，统计限单实体、366 天。`ha_control` 支持按 domain/action 白名单的 `data` 参数（亮度等类型、范围、枚举校验），覆盖更多设备域，仍无任意 service/template/fire_event 调用面；敏感域（含 scene）继续两段确认。所有工具仍限管理员，设备输出过不可信围栏。
-
 ### 变更
 
 - **Home Assistant 移除实体登记表**：删除 `AGENT_HA_ENTITIES`，`ha_*` 只需 `AGENT_HA_BASE_URL` + `AGENT_HA_TOKEN` 即可启用；合法 `entity_id` 均可查询，`ha_control` 继续受 domain/action、参数字段白名单与敏感域两段确认约束。该调整扩大了对 HA 令牌可访问实体范围，仅管理员可用。
 
 ### 修复
 
+- **自更新回滚账本判定**：仅当更新前、回滚前都明确未配置数据库（空账本 `()`）时允许自动回滚；账本被清空/丢失变为 `()`、或提前读取失败时一律拒绝并保留当前代码，避免旧版本撞上未知 schema。
+- **写工具不确定结果禁重放**：非只读技能 handler 返回 `None` 或抛异常时标记 `uncertain:`，复用引擎本轮熔断，禁止后续步骤再次执行同名副作用工具；离线评测 `handler-none-and-exception-never-replay` 从 XFAIL 转为通过。
+- **日志测试门禁恢复**：模拟 loguru 缺失改为 `sys.modules` 注入，不再替换全局 `builtins.__import__`，避免 pytest 生成失败报告时崩溃退出。
+- **Home Assistant WebSocket 总时限**：认证、订阅与命令等待改为整轮统一 deadline；命令已发出后超时标记结果不确定，避免重复执行。
+- **Home Assistant 控制安全边界**：`ha_control` 对 POST 超时、连接错误、5xx、2xx 非 JSON 与空 2xx 响应标记为结果不确定，引擎对非只读技能本轮禁重试；确认码不再进入日志或持久化会话历史（仅当前轮模型上下文可用），确认码签发/消费/拒绝留审计。`ha_capabilities` 改为先输出可执行动作摘要、仅为实际出现的可控 domain 请求 service；`ha_state` 支持 domain 过滤并返回实体总数/截断提示。
+- **超管群聊权限放开**：superuser 在 `ALLOWED_GROUPS` 白名单群内，agent 技能、handler 可见级别与 QQ 命令统一按 `AGENT_PERMISSION_LEVEL` 的真实级别放行；`high` 档可在群内使用 high 写/执行技能（如 `run_shell`、`run_command`），`low` 档仍纯只读。群白名单与身份门禁不变；普通群成员默认仍限制为 public low 只读，不能借全局 high 获得写/执行能力。群聊仍不是 trusted 提示通道；`/2fa`（滚动码）与 `/skill`（任意技能安装）继续限定 superuser 私聊。
+- **cron 管理降为 medium**：`/cron` 命令与 `cron_job_add/update/cancel` 技能改为要求 `medium` 而非 `high`，superuser 在默认 medium 档即可在私聊或白名单群管理定时任务；`cron_job_list` 保持 low 只读，`/openclaw` 仍为 high。
+- **多目标 cron 工具面回归**：恢复非 trusted 的群/私混合目标 cron 对 public low 只读技能（`search_web`、`search_multi`、`render_text_image` 等）的可见性，避免请求被过滤成空工具列表后模型输出 DSML 伪调用、强制联网任务被抑制投递；写/执行、medium/high 与 private 技能仍严格隐藏。
+
+## [2.0.2] - 2026-12-23
+
+### 新增
+
+- **Home Assistant API 完善**：在 `ha_state` / `ha_control` 之外新增 `ha_capabilities`（实体能力与服务发现）、`ha_history`（详细状态历史）、`ha_logbook`（事件记录）与 `ha_statistics`（长期统计，通过本地 WebSocket 获取）；历史/日志限单实体、31 天，统计限单实体、366 天。`ha_control` 支持按 domain/action 白名单的 `data` 参数（亮度等类型、范围、枚举校验），覆盖更多设备域，仍无任意 service/template/fire_event 调用面；敏感域（含 scene）继续两段确认。所有工具仍限管理员与实体登记表，设备输出过不可信围栏。
+
+### 修复
+
 - **向量维度默认与 HNSW 上限**：默认维度从 2048 降为 1024（`DEFAULT_DIM`、`PgMemoryStore` 兜底、`scripts/migrate.py`、`.env.example`、Web 设置默认值与占位符），与生产使用的 bge-m3 一致，且落在 pgvector hnsw/ivfflat 对 `vector` 列的 **2000 维上限**内；`client.py` 里「与 facts 表 vector(2048) 一致」的过期注释已改（列维度以运行期探测为准）。`schema_repair` 建 HNSW 前先读该表 `embedding` 列的实际维度，超过 2000 维不再发 DDL，改为跳过并告警「维度超上限」（结果新增 `hnsw_skipped`，仍计入 `hnsw_failed`）；真正建失败时告警带上异常类型与消息，不再一律归因「pgvector 太老」。**升级注意**：本地 hash 模式下已建出 `vector(2048)` 列的部署，升级后运行期维度 1024 与列不匹配（默认只 ERROR 不迁移），需显式 `AGENT_MIGRATE_VECTOR=1` 迁移（会清空 facts/kb_chunks）或显式保留 `EMBEDDING_DIM=2048`（那样仍无 HNSW 索引）。
 - **embedding 上游间歇 400 与事实漏记**：非鉴权/非配置的 4xx 不再一律归因「请检查 EMBEDDING_MODEL / EMBEDDING_BASE_URL」——401/403 提示 `EMBEDDING_API_KEY`、404 保留模型名/地址指引并立即失败，其余 4xx（如上游对合法请求间歇返回 `400 / code 20015`）在批量路径按既有退避预算有界重试、交互路径（召回/事实抽取）仍快速失败，失败日志只记各条输入长度、不记正文。embedding 失败或返回条数不符时，已抽取的事实不再静默丢弃：先以「无向量」落库（`facts.embedding IS NULL`，向量召回排除），下次触发事实抽取前补嵌向量（`_backfill_pending_facts`；存储新增 `list_pending_facts` / `set_fact_embedding`，内存与 PG 双实现）。实测来源：2026-12-14 与 2026-12-22 两次合法短句被上游间歇性 400 拒绝（328 轮对话中 2 次），旧行为会丢掉该轮事实并误报配置错误。
 - **QQ 空间图片发送**：`qq_zone_send` 增加可选 `images`，只接受工作区 `media/` 直属图片文件的相对路径（最多 3 张、单张 20 MiB），拒绝 URL、绝对路径、路径穿越、符号链接与非图片；读成 `base64://` 交给 SnowLuma 自动上传（兼容两端独立容器），默认仍仅自己可见，写操作不重试。
-- **Home Assistant 控制安全边界**：`ha_control` 对 POST 超时、连接错误、5xx、2xx 非 JSON 与空 2xx 响应标记为结果不确定，引擎对非只读技能本轮禁重试；确认码不再进入日志或持久化会话历史（仅当前轮模型上下文可用），确认码签发/消费/拒绝留审计。`ha_capabilities` 改为先输出可执行动作摘要、仅为实际出现的可控 domain 请求 service；`ha_state` 支持 domain 过滤并返回实体总数/截断提示。
-- **超管群聊权限放开**：superuser 在 `ALLOWED_GROUPS` 白名单群内，agent 技能、handler 可见级别与 QQ 命令统一按 `AGENT_PERMISSION_LEVEL` 的真实级别放行；`high` 档可在群内使用 high 写/执行技能（如 `run_shell`、`run_command`），`low` 档仍纯只读。群白名单与身份门禁不变；普通群成员默认仍限制为 public low 只读（仅显式 `group_member_allowed=True` 的工具例外），不能借全局 high 获得写/执行能力。群聊仍不是 trusted 提示通道；`/2fa`（滚动码）与 `/skill`（任意技能安装）继续限定 superuser 私聊。
-- **cron 管理降为 medium**：`/cron` 命令与 `cron_job_add/update/cancel` 技能改为要求 `medium` 而非 `high`，superuser 在默认 medium 档即可在私聊或白名单群管理定时任务；`cron_job_list` 保持 low 只读，`/openclaw` 仍为 high。
-- **多目标 cron 工具面回归**：恢复非 trusted 的群/私混合目标 cron 对 public low 只读技能（`search_web`、`search_multi`、`render_text_image` 等）的可见性，避免请求被过滤成空工具列表后模型输出 DSML 伪调用、强制联网任务被抑制投递；写/执行、medium/high 与 private 技能仍严格隐藏。
 
 ## [2.0.1] - 2026-12-22
 

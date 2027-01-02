@@ -819,3 +819,64 @@ class TestWebWriteMounts:
         assert "/app/.env" in entry and "/app/config.yaml" in entry, (
             "entrypoint 必须修两个单文件挂载的属权（web 写面落点）"
         )
+
+
+class TestOneBotKeyCheck:
+    """L11（REVIEW-25cf3de..dae2db8）：`check` 必须检出废弃 OneBot 旧键、
+    「非空旧键 + 空新键」组合与完全未配鉴权——旧实现全文件无 ONEBOT 键校验，
+    2.0.4 的「同步部署检查」声称不成立。只读告警，不阻断部署。"""
+
+    _BASE = (
+        "LLM_BASE_URL=https://api.openai.com/v1\n"
+        "LLM_API_KEY=sk-real\n"
+        "LLM_MODEL=step-3\n"
+        "SUPERUSERS=12345\n"
+    )
+
+    def _patch_env(self, monkeypatch, tmp_path: Path, content: str):
+        monkeypatch.setattr(deploy, "ENV_FILE", tmp_path / ".env")
+        (tmp_path / ".env").write_text(content, encoding="utf-8")
+        for key in (
+            "DATABASE_URL",
+            "LLM_API_KEY",
+            "LLM_BASE_URL",
+            "LLM_MODEL",
+            "SUPERUSERS",
+            "ONEBOT_V11_ACCESS_TOKEN",
+            "ONEBOT_V11_SECRET",
+            "ONEBOT_ONEV11_ACCESS_TOKEN",
+            "ONEBOT_ONEV11_SECRET",
+        ):
+            monkeypatch.delenv(key, raising=False)
+
+    def test_legacy_key_with_empty_new_key_warns_fallback(
+        self, monkeypatch, tmp_path: Path, capsys
+    ):
+        self._patch_env(
+            monkeypatch,
+            tmp_path,
+            self._BASE
+            + "ONEBOT_ONEV11_ACCESS_TOKEN=legacy-token\n"
+            + "ONEBOT_V11_ACCESS_TOKEN=\n",
+        )
+        assert deploy.cmd_check() == 0
+        out = capsys.readouterr().out
+        assert "ONEBOT_ONEV11_ACCESS_TOKEN 已废弃" in out
+        assert "回退映射旧键" in out
+
+    def test_missing_token_warns_no_auth(self, monkeypatch, tmp_path: Path, capsys):
+        self._patch_env(monkeypatch, tmp_path, self._BASE)
+        assert deploy.cmd_check() == 0
+        out = capsys.readouterr().out
+        assert "不鉴权" in out
+
+    def test_new_key_filled_has_no_onebot_warning(
+        self, monkeypatch, tmp_path: Path, capsys
+    ):
+        self._patch_env(
+            monkeypatch, tmp_path, self._BASE + "ONEBOT_V11_ACCESS_TOKEN=real-token\n"
+        )
+        assert deploy.cmd_check() == 0
+        out = capsys.readouterr().out
+        assert "不鉴权" not in out
+        assert "已废弃" not in out

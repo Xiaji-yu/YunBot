@@ -360,6 +360,36 @@ def cmd_check(soft: bool = False) -> int:
             "SUPERUSERS 含 '*' 通配——该语义已删除（构造期剔除+告警），请填具体 QQ 号"
         )
 
+    # OneBot 反向 WS 鉴权键（2.0.4 起为 ONEBOT_V11_*；ONEBOT_ONEV11_* 已废弃）。
+    # H1/L11：空值新键曾让旧键映射被跳过、鉴权静默失效——这里只读检出，不阻断。
+    for old_key, new_key in (
+        ("ONEBOT_ONEV11_ACCESS_TOKEN", "ONEBOT_V11_ACCESS_TOKEN"),
+        ("ONEBOT_ONEV11_SECRET", "ONEBOT_V11_SECRET"),
+    ):
+        old_value = (env.get(old_key) or os.environ.get(old_key) or "").strip()
+        if not old_value:
+            continue
+        new_value = (env.get(new_key) or os.environ.get(new_key) or "").strip()
+        if is_placeholder(new_value):
+            _warn(
+                f"{old_key} 已废弃且 {new_key} 未填：启动期会回退映射旧键，"
+                f"请把值迁到 {new_key} 并删除旧键"
+            )
+        else:
+            _warn(f"{old_key} 已废弃（NoneBot 不读取）：请删除旧键，只保留 {new_key}")
+
+    token = (
+        env.get("ONEBOT_V11_ACCESS_TOKEN")
+        or os.environ.get("ONEBOT_V11_ACCESS_TOKEN")
+        or ""
+    ).strip()
+    if is_placeholder(token):
+        _warn(
+            "未配 ONEBOT_V11_ACCESS_TOKEN：反向 WebSocket 不鉴权，"
+            "任何能访问该端口的客户端都可注入 OneBot 事件"
+        )
+        _hint("docker-compose 默认发布 0.0.0.0:8080；仅回环/内网隔离部署才可不配")
+
     dsn = (env.get("DATABASE_URL") or os.environ.get("DATABASE_URL") or "").strip()
     if not dsn:
         _warn("未配 DATABASE_URL：M0 纯内存模式（重启丢历史）；M1+ 建议配 PostgreSQL")
