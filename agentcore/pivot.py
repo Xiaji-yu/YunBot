@@ -28,7 +28,6 @@ MAX_ROW_FIELDS = 2
 MAX_VALUE_FIELDS = 3
 MAX_ROW_GROUPS = 30
 MAX_COLUMN_GROUPS = 6
-MAX_SERIES = 6
 MAX_PIE_SLICES = 8
 MAX_ABS_NUMBER = 1e15
 
@@ -97,6 +96,15 @@ def _md_cell(text: str) -> str:
     return str(text).replace("\r", " ").replace("\n", " ").replace("|", "｜")
 
 
+def _flatten_text(raw: str) -> str:
+    """把内部换行/制表与连续空白归并成单个空格（首尾顺带 strip）。
+
+    L5（REVIEW-25cf3de..dae2db8）：旧实现只做 strip()，列名/单元格/指标名内部的
+    换行与回车会让 Pillow 按多行绘制、越出预留标签高度，也会破坏表格行结构。
+    """
+    return " ".join(str(raw).split())
+
+
 def _require_list(value: Any, name: str) -> list[Any]:
     if isinstance(value, str | bytes) or not isinstance(value, Sequence):
         raise PivotError(f"{name} 必须是数组")
@@ -126,7 +134,7 @@ def _parse_columns(raw: Any) -> list[str]:
     for item in items:
         if not isinstance(item, str) or not item.strip():
             raise PivotError("columns 每项必须是非空字符串")
-        name = item.strip()
+        name = _flatten_text(item)
         if len(name) > MAX_COLUMN_NAME_CHARS:
             raise PivotError(f"列名 {name[:20]}… 超过 {MAX_COLUMN_NAME_CHARS} 字上限")
         if name in seen:
@@ -157,7 +165,7 @@ def _parse_rows(raw: Any, columns: list[str]) -> list[list[str | float | None]]:
             if isinstance(cell, bool):
                 raise PivotError(f"rows[{row_index}] 字段 {field} 不能是布尔值")
             if isinstance(cell, str):
-                text = cell.strip()
+                text = _flatten_text(cell)
                 if len(text) > MAX_CELL_CHARS:
                     raise PivotError(
                         f"rows[{row_index}] 字段 {field} 超过 {MAX_CELL_CHARS} 字"
@@ -213,9 +221,11 @@ def _parse_measures(
             label_raw = item.get("label", "")
         else:
             raise PivotError("values 每项必须是对象，包含 field 和 agg")
-        if not isinstance(field_raw, str) or field_raw.strip() not in column_set:
+        if not isinstance(field_raw, str):
             raise PivotError(f"指标字段不存在：{field_raw!r}")
-        field = field_raw.strip()
+        field = _flatten_text(field_raw)
+        if field not in column_set:
+            raise PivotError(f"指标字段不存在：{field_raw!r}")
         if not isinstance(agg_raw, str):
             raise PivotError(f"指标 {field} 的 agg 必须是字符串")
         agg = agg_raw.strip().lower()
@@ -228,7 +238,7 @@ def _parse_measures(
             label_raw = ""
         if not isinstance(label_raw, str):
             raise PivotError(f"指标 {field} 的 label 必须是字符串")
-        label = label_raw.strip()
+        label = _flatten_text(label_raw)
         if len(label) > MAX_COLUMN_NAME_CHARS:
             raise PivotError(
                 f"指标 {field} 的 label 超过 {MAX_COLUMN_NAME_CHARS} 字上限"
@@ -342,17 +352,20 @@ def format_number(value: float | int | None) -> str:
 
 
 def format_axis_number(value: float | int | None) -> str:
-    """坐标轴刻度：大数用 k/M，普通数走 format_number。"""
+    """坐标轴刻度：大数用 k/M/B/T 短格式，普通数走 format_number。
+
+    L5：旧实现只到 M，聚合值可达 2e17 时会输出 200000000000M 这种超长刻度，
+    超出图表左侧预留宽度被画布裁掉。
+    """
     if value is None:
         return ""
     number = float(value)
     if not math.isfinite(number):
         return ""
     magnitude = abs(number)
-    if magnitude >= 1e6:
-        return f"{number / 1e6:.1f}".rstrip("0").rstrip(".") + "M"
-    if magnitude >= 1e3:
-        return f"{number / 1e3:.1f}".rstrip("0").rstrip(".") + "k"
+    for threshold, suffix in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "k")):
+        if magnitude >= threshold:
+            return f"{number / threshold:.1f}".rstrip("0").rstrip(".") + suffix
     return format_number(number)
 
 
@@ -381,7 +394,7 @@ def build_pivot(
     for item in raw_row_fields:
         if not isinstance(item, str) or not item.strip():
             raise PivotError("row_fields 每项必须是非空字符串")
-        name = item.strip()
+        name = _flatten_text(item)
         if name not in column_index:
             raise PivotError(f"row_fields 字段不存在：{name}")
         if name in clean_row_fields:
@@ -394,7 +407,7 @@ def build_pivot(
     else:
         if not isinstance(column_field, str) or not column_field.strip():
             raise PivotError("column_field 必须是非空字符串或 null")
-        clean_column_field = column_field.strip()
+        clean_column_field = _flatten_text(column_field)
         if clean_column_field not in column_index:
             raise PivotError(f"column_field 字段不存在：{clean_column_field}")
         if clean_column_field in clean_row_fields:
@@ -476,8 +489,9 @@ def build_pivot(
 
     series: tuple[PivotSeries, ...] = ()
     if clean_chart_type in ("line", "bar"):
-        if len(column_headers) > MAX_SERIES:
-            raise PivotError(f"图表系列超过上限 {MAX_SERIES}")
+        # 系列数已被上游门禁钉死：交叉列最多 MAX_COLUMN_GROUPS(6) 组，
+        # 无交叉列时最多 MAX_VALUE_FIELDS(3) 个指标——旧实现这里的 MAX_SERIES
+        # 检查永远不可达（REVIEW-25cf3de..dae2db8 L5）。
         series = tuple(
             PivotSeries(
                 name=header,
@@ -495,13 +509,8 @@ def build_pivot(
                 f"饼图最多 {MAX_PIE_SLICES} 个扇区，当前 {len(result_rows)} 个；"
                 "请先汇总或改用柱状图"
             )
-        pie_field_index = measure_indices[0]
-        for indices in row_groups.values():
-            if not any(
-                clean_rows[row_index][pie_field_index] is not None
-                for row_index in indices
-            ):
-                raise PivotError("饼图数据存在缺失值，无法计算比例")
+        # L5：按聚合结果判缺失——「分组存在但全空」在 count/sum 语义下是 0
+        # （文档与 test_pivot 口径），旧实现在这里按原始行预检一律报缺失值。
         pie_values: list[float | int | None] = [row[0] for row in result_cells]
         if any(value is None for value in pie_values):
             raise PivotError("饼图数据存在缺失值，无法计算比例")

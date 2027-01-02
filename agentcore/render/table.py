@@ -156,10 +156,14 @@ def _parse_rows(table_md: str) -> tuple[list[str], list[list[str]]]:
 
     ``#`` 开头的行作为标题——`/usage` 统计表带 `#`/`##` 小节标题，混进表格
     会渲染成孤立的单格行；标题在 render_table_png 里渲染为独立标题条。
-    分隔行（``|---|``）按正则剔除（此前按 lineno==1，标题混入后行号漂移）。
+    分隔行（``|---|``）按正则剔除（此前按 lineno==1，标题混入后行号漂移），
+    但首个表格行按表头保留：列名/指标名全 --- 时表头本身匹配分隔行正则。
     """
     titles: list[str] = []
     rows: list[list[str]] = []
+    # L5：首个表格行按表头保留——列名/指标名全 --- 时表头本身匹配分隔行
+    # 正则，剔除后整表少一行且首行变成数据行（REVIEW-25cf3de..dae2db8 L5）。
+    header_seen = False
     for line in table_md.split("\n"):
         s = line.strip()
         if not s:
@@ -168,10 +172,11 @@ def _parse_rows(table_md: str) -> tuple[list[str], list[list[str]]]:
         if m:
             titles.append(m.group(1).strip())
             continue
-        if _SEP_LINE.match(s):
+        if header_seen and _SEP_LINE.match(s):
             continue
         cells = split_pipe_cells(s)
         rows.append(cells)
+        header_seen = True
     return titles, rows
 
 

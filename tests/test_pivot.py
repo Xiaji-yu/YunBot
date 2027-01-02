@@ -301,11 +301,13 @@ def test_validation_pie_negative_missing_all_zero_and_too_many_slices():
                 chart_type="pie",
             )
         )
+    # L5：缺失按聚合结果判定——avg/min/max 的全空分组仍是 None（缺失），
+    # sum/count 的全空分组是 0（见 test_pie_all_null_group_counts_as_zero）。
     with pytest.raises(PivotError, match="缺失"):
         build_pivot(
             **_args(
                 rows=[["A", "x", None, 1]],
-                values=[{"field": "金额", "agg": "sum"}],
+                values=[{"field": "金额", "agg": "avg"}],
                 chart_type="pie",
             )
         )
@@ -326,6 +328,28 @@ def test_validation_pie_negative_missing_all_zero_and_too_many_slices():
                 chart_type="pie",
             )
         )
+
+
+def test_pie_all_null_group_counts_as_zero():
+    """L5：分组存在但全空时，sum/count 语义是 0（不是缺失），饼图可画。"""
+    summed = build_pivot(
+        **_args(
+            rows=[["A", "x", None, 1], ["B", "x", 5, 1]],
+            values=[{"field": "金额", "agg": "sum"}],
+            chart_type="pie",
+        )
+    )
+    assert summed.cells == ((0,), (5.0,))
+    assert summed.series[0].values == (0, 5.0)
+
+    counted = build_pivot(
+        **_args(
+            rows=[["A", "x", None, 1], ["B", "x", 5, 1]],
+            values=[{"field": "金额", "agg": "count"}],
+            chart_type="pie",
+        )
+    )
+    assert counted.series[0].values == (0, 1)
 
 
 def test_row_column_group_and_total_char_limits():

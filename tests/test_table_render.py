@@ -379,3 +379,20 @@ class TestTotalCharsGuard:
         assert _MAX_TOTAL_CHARS > 0
         # 与"秒级"目标相称：按 0.055 ms/字 ≈ 1.1s
         assert _MAX_TOTAL_CHARS <= 100_000
+
+
+class TestDashOnlyHeaderKept:
+    """L5（REVIEW-25cf3de..dae2db8）：列名/指标名全 --- 时，表头本身匹配分隔行
+    正则，必须按首个表格行保留；否则整表少一行且首行变成数据行。"""
+
+    def test_parse_keeps_first_row_even_if_separator_like(self):
+        from agentcore.render.table import _parse_rows
+
+        titles, rows = _parse_rows("| --- | --- |\n| --- | --- |\n| 1 | 2 |")
+        assert titles == []
+        assert rows == [["---", "---"], ["1", "2"]]
+
+    def test_renders_dash_header_table(self):
+        png = render_table_png("| --- | --- |\n| --- | --- |\n| 1 | 2 |")
+        assert png is not None
+        assert png[:8] == PNG_MAGIC

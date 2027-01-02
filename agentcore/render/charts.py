@@ -395,6 +395,9 @@ def _draw_cartesian(
         return plot_bottom - ratio * plot_h
 
     tick_font_size = scale_px(11, scale)
+    # L5：刻度文本右对齐到绘图区左缘，超长时按左侧预留宽度截断，
+    # 避免越出画布被裁掉（format_axis_number 已扩到 B/T 短格式）。
+    tick_avail = left - scale_px(8, scale) - scale_px(PANEL_PAD, scale)
     for index in range(tick_count):
         tick_value = nice_lo + index * step
         y = y_pos(tick_value)
@@ -406,13 +409,15 @@ def _draw_cartesian(
         )
         label = format_axis_number(tick_value)
         tick_font = font_for(label, tick_font_size)
-        draw.text(
-            (left - scale_px(8, scale), y),
-            label,
-            font=tick_font,
-            fill=MUTED,
-            anchor="rm",
-        )
+        tick_text = _fit_text(draw, label, tick_font, tick_avail)
+        if tick_text:
+            draw.text(
+                (left - scale_px(8, scale), y),
+                tick_text,
+                font=tick_font,
+                fill=MUTED,
+                anchor="rm",
+            )
 
     n = len(result.row_labels)
     x_size = scale_px(11, scale)
@@ -522,13 +527,23 @@ def _draw_cartesian(
         max_ticks = max(1, int(plot_w / min_spacing))
         stride = max(1, math.ceil(n / max_ticks))
         gap = scale_px(8, scale)
-        available = max(scale_px(18, scale), int(label_band * stride) - gap)
+        pad = scale_px(PANEL_PAD, scale)
+        # L5：可用宽度不得超过画布内边距之间的宽度；标签按实际文本宽度向内
+        # 夹紧，避免 max_ticks=1 时首/末标签的居中锚点把文字画出画布。
+        available = min(
+            max(scale_px(18, scale), int(label_band * stride) - gap),
+            max(1, width - 2 * pad),
+        )
         for index in range(0, n, stride):
             text = _fit_text(draw, labels[index], label_fonts[index], available)
             if not text:
                 continue
+            half = draw.textlength(text, font=label_fonts[index]) / 2
+            center = min(
+                max(label_centers[index], pad + half), width - pad - half
+            )
             draw.text(
-                (label_centers[index], plot_bottom + scale_px(10, scale)),
+                (center, plot_bottom + scale_px(10, scale)),
                 text,
                 font=label_fonts[index],
                 fill=INK_SOFT,
