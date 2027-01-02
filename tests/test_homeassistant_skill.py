@@ -1239,6 +1239,99 @@ class TestCrossPlatformDedup:
         assert "sensor.miot_temp" in out
         assert "未做跨平台去重" in out
 
+    @pytest.mark.asyncio
+    async def test_m9_unpaired_entities_in_same_bucket_are_kept(self, monkeypatch):
+        """M9：同能力桶内跨平台实体数不等时，旧实现整平台丢弃——三相电表
+        3 个 power/W 在 xiaomi_home、1 个在 xiaomi_miot 且 miot 优先时，
+        home 侧 3 个全被丢弃，其中 2 个独有传感器从 ha_state/ha_capabilities
+        消失并被 stats["merged"] 误报为重复。修复后按名称一对一配对，
+        配不上的独有实体必须保留。"""
+        states = [
+            _state(
+                "sensor.home_power_a",
+                "100",
+                friendly_name="A相功率",
+                device_class="power",
+                unit_of_measurement="W",
+            ),
+            _state(
+                "sensor.home_power_b",
+                "200",
+                friendly_name="B相功率",
+                device_class="power",
+                unit_of_measurement="W",
+            ),
+            _state(
+                "sensor.home_power_c",
+                "300",
+                friendly_name="C相功率",
+                device_class="power",
+                unit_of_measurement="W",
+            ),
+            _state(
+                "sensor.miot_power",
+                "100",
+                friendly_name="A相功率",
+                device_class="power",
+                unit_of_measurement="W",
+            ),
+        ]
+        _install(monkeypatch, lambda req: httpx.Response(200, json=states))
+        _dedup_registries(
+            monkeypatch,
+            devices=[
+                {
+                    "id": "d_home",
+                    "name": "三相电表",
+                    "area_id": "a1",
+                    "connections": [["mac", "AA:BB:CC:DD:EE:20"]],
+                },
+                {
+                    "id": "d_miot",
+                    "name": "三相电表",
+                    "area_id": "a1",
+                    "connections": [["mac", "aa:bb:cc:dd:ee:20"]],
+                },
+            ],
+            entities=[
+                {
+                    "entity_id": "sensor.home_power_a",
+                    "platform": "xiaomi_home",
+                    "device_id": "d_home",
+                    "original_name": "A相功率",
+                },
+                {
+                    "entity_id": "sensor.home_power_b",
+                    "platform": "xiaomi_home",
+                    "device_id": "d_home",
+                    "original_name": "B相功率",
+                },
+                {
+                    "entity_id": "sensor.home_power_c",
+                    "platform": "xiaomi_home",
+                    "device_id": "d_home",
+                    "original_name": "C相功率",
+                },
+                {
+                    "entity_id": "sensor.miot_power",
+                    "platform": "xiaomi_miot",
+                    "device_id": "d_miot",
+                    "original_name": "A相功率",
+                },
+            ],
+        )
+        monkeypatch.setenv("AGENT_HA_PLATFORM_PRIORITY", "xiaomi_miot,xiaomi_home")
+
+        out = await _registry().execute("ha_state", user_id=ADMIN, domain="sensor")
+
+        assert "匹配 3 个" in out
+        assert "sensor.miot_power" in out
+        assert "sensor.home_power_a" not in out, "同名实体应按首选平台合并"
+        assert "sensor.home_power_b" in out, "独有实体必须保留"
+        assert "sensor.home_power_c" in out, "独有实体必须保留"
+        assert "去重：已合并 1 个跨平台重复实体" in out
+        assert "无法按名称配对，已保留" in out
+
 
 class TestControl:
     @pytest.mark.asyncio

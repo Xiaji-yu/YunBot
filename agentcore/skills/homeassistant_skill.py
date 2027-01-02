@@ -947,11 +947,22 @@ def _capability_key(state: dict, entry: dict[str, str]) -> tuple[str, ...]:
     return (domain, _norm_text(name))
 
 
+def _pair_name(state: dict, entry: dict[str, str]) -> str:
+    """桶内一对一配对用的归一化名称；缺失返回空串（不可配对，只能保留）。"""
+    name = (
+        str(entry.get("original_name") or "").strip()
+        or str(entry.get("entity_name") or "").strip()
+    )
+    if not name:
+        name = _line_text(_state_attrs(state).get("friendly_name"), 80)
+    return _norm_text(name)
+
+
 def _dedup_states(
     states: list[dict], registries: dict[str, dict[str, str]]
 ) -> tuple[list[dict], dict[str, dict], dict[str, int]]:
     """按物理设备身份 + 能力合并跨集成平台重复实体，保留首选平台。"""
-    stats = {"merged": 0, "conflicts": 0}
+    stats = {"merged": 0, "conflicts": 0, "unpaired": 0}
     if len(states) < 2 or not registries:
         return states, {}, stats
 
@@ -970,6 +981,7 @@ def _dedup_states(
             parent[root_r] = root_l
 
     meta: list[tuple[str, tuple[str, ...]]] = []
+    pair_names: list[str] = []
     key_owner: dict[str, int] = {}
     fallback_owner: dict[str, int] = {}
     for index, state in enumerate(states):
@@ -983,6 +995,7 @@ def _dedup_states(
         platform = str(entry.get("platform") or "")
         fallback = str(entry.get("fallback_key") or "")
         meta.append((platform, _capability_key(state, entry)))
+        pair_names.append(_pair_name(state, entry))
         if keys:
             for key in keys:
                 owner = key_owner.get(key)
@@ -1027,6 +1040,13 @@ def _dedup_states(
         )
         best_ids = by_platform[best]
         usable_best = [i for i in best_ids if _state_usable(states[i])]
+        # M9：桶内按名称一对一配对——配不上的非首选实体是独有实体，必须保留。
+        # 旧实现整平台丢弃，三相电表这类 3 vs 1 的桶会连带丢掉独有传感器。
+        pair_pool: dict[str, int] = {}
+        for index in best_ids:
+            name = pair_names[index]
+            if name:
+                pair_pool[name] = pair_pool.get(name, 0) + 1
         canonical_pool = usable_best or best_ids
         canonical_index = min(
             canonical_pool,
@@ -1040,6 +1060,12 @@ def _dedup_states(
             if platform == best:
                 continue
             for index in platform_ids:
+                name = pair_names[index]
+                if not name or pair_pool.get(name, 0) <= 0:
+                    # 无名称或首选平台已无同名实体可配对：按独有实体保留，不计入合并。
+                    stats["unpaired"] += 1
+                    continue
+                pair_pool[name] -= 1
                 keep.discard(index)
                 stats["merged"] += 1
                 other_state = states[index]
@@ -1100,12 +1126,19 @@ def _dedup_suffix(info: dict | None) -> str:
 
 def _dedup_note(stats: dict[str, int]) -> str:
     merged = int(stats.get("merged") or 0)
-    if merged <= 0:
+    unpaired = int(stats.get("unpaired") or 0)
+    if merged <= 0 and unpaired <= 0:
         return ""
-    note = f"去重：已合并 {merged} 个跨平台重复实体"
+    note = (
+        f"去重：已合并 {merged} 个跨平台重复实体"
+        if merged > 0
+        else "去重：未合并任何实体"
+    )
     conflicts = int(stats.get("conflicts") or 0)
     if conflicts:
         note += f"，{conflicts} 组数值不同（保留首选并标注另一平台值）"
+    if unpaired:
+        note += f"；另有 {unpaired} 个同能力跨平台实体无法按名称配对，已保留（可能重复）"
     return note
 
 
