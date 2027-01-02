@@ -28,7 +28,7 @@ dependencies = [
     # lark-oapi 1.10 的 WS 客户端基于 websockets 15.x，需锁定兼容范围
     "websockets>=15,<16",
     # 飞书官方 SDK（仅 plugins/feishu_agent_adapter 使用，其他模块不直接依赖）
-    "lark-oapi>=1.10,<1.11",
+    "lark-oapi>=1.10,<1.13",
     "asyncpg>=0.30",
     "apscheduler>=3.10",
     "trafilatura>=1.6",
@@ -60,7 +60,7 @@ dev = [
     # CI 非 PG 回归按文件分发；PG 用例仍单独串行运行
     "pytest-xdist>=3.5",
     # 与 .pre-commit-config.yaml 的 rev 对齐，避免本地钩子与 CI 的规则集漂移
-    "ruff==0.17.6",
+    "ruff==0.17.8",
     # M2 类型门禁：版本 pin 与 ruff 同理——新版本会新增检查项，不 pin 会让
     # "本地绿、CI 红"随发布日期随机发生
     "pyright==1.1.414",
