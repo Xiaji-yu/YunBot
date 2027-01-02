@@ -32,6 +32,20 @@ archive:
 """
 
 
+class TestSpecDefaults:
+    def test_max_iterations_default_matches_config_yaml(self):
+        """L2：YAML_SPECS 的 agent.max_iterations 默认必须与 config.yaml 一致——
+        旧实现仍是 "8"，Web 设置页默认值与实际默认（20）漂移。"""
+        import yaml
+        from pathlib import Path
+
+        spec = next(s for s in cy.YAML_SPECS if s.path == "agent.max_iterations")
+        root = Path(__file__).resolve().parent.parent
+        cfg = yaml.safe_load((root / "config.yaml").read_text(encoding="utf-8"))
+        assert spec.default == "20"
+        assert str(cfg["agent"]["max_iterations"]) == spec.default
+
+
 class TestPatch:
     def test_preserves_comments_and_other_bytes(self):
         new, old_line, new_line = cy.patch_yaml_text(

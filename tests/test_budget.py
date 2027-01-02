@@ -276,6 +276,67 @@ class TestUsageHooks:
         old.record("chat", prompt_tokens=100)
         assert old.today()["cache_reported_requests"] == 0
 
+    def test_anthropic_write_only_cache_is_reported(self, tmp_path, monkeypatch):
+        """L1：Anthropic 只给 cache_creation_input_tokens（无读键）时，旧实现
+        reported=False 把缓存写与「已上报」计数整体丢弃。"""
+        monkeypatch.setattr(budget_mod, "_default", CostBudget(root=tmp_path))
+        budget_mod.record_chat_usage(
+            {
+                "input_tokens": 40,
+                "output_tokens": 5,
+                "cache_creation_input_tokens": 10,
+            },
+            model="claude",
+        )
+        day = budget_mod._default.today()
+        assert day["prompt"] == 40, "缓存统计不得改变原有输入 token 口径"
+        assert day["cache_read_tokens"] == 0
+        assert day["cache_write_tokens"] == 10
+        assert day["cache_input_tokens"] == 50
+        assert day["cache_reported_requests"] == 1
+
+    def test_openai_null_cached_tokens_is_not_reported(self, tmp_path, monkeypatch):
+        """L1：prompt_tokens_details.cached_tokens 为 None 时不算已上报——
+        旧实现因「键存在」把这次请求记成已上报 0% 命中。"""
+        monkeypatch.setattr(budget_mod, "_default", CostBudget(root=tmp_path))
+        budget_mod.record_chat_usage(
+            {
+                "prompt_tokens": 100,
+                "completion_tokens": 5,
+                "prompt_tokens_details": {"cached_tokens": None},
+            },
+            model="gpt",
+        )
+        day = budget_mod._default.today()
+        assert day["prompt"] == 100
+        assert day["cache_reported_requests"] == 0
+        assert day["cache_input_tokens"] == 0
+
+    def test_legacy_ledger_json_without_cache_keys_reads_clean(self, tmp_path):
+        """L1：真正的旧账本 JSON 完全没有 cache_* 键（不是先 record() 写新格式）
+        ——today()/total() 必须按 0/未上报兜底，不抛 KeyError、不把缺失当已上报。"""
+        legacy_day = {
+            "prompt": 100,
+            "completion": 50,
+            "embedding_tokens": 10,
+            "chat_requests": 4,
+            "embedding_requests": 2,
+        }
+        (tmp_path).mkdir(exist_ok=True)
+        (tmp_path / "usage-2026-08.json").write_text(
+            json.dumps({"days": {"2026-08-01": legacy_day}}), encoding="utf-8"
+        )
+        b = CostBudget(root=tmp_path)
+        totals = b.total()
+        assert totals["prompt"] == 100
+        assert totals["cache_read_tokens"] == 0
+        assert totals["cache_write_tokens"] == 0
+        assert totals["cache_input_tokens"] == 0
+        assert totals["cache_reported_requests"] == 0
+        today = b.today()
+        assert today["cache_input_tokens"] == 0
+        assert today["cache_reported_requests"] == 0
+
     @pytest.mark.asyncio
     async def test_embedding_records_usage(self, tmp_path, monkeypatch):
         def handler(request: httpx.Request) -> httpx.Response:

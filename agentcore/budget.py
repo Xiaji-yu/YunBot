@@ -616,27 +616,33 @@ def _token_count(value: object) -> int:
 def _cache_usage(usage: dict) -> tuple[int, int, int]:
     """提取 OpenAI / Anthropic 缓存字段，返回 (读, 写, 缓存口径总输入)。
 
-    字段缺失返回 (0, 0, 0)，调用方据此不把这次请求计入「已上报缓存」，
-    避免把供应商不支持统计伪装成 0% 命中。OpenAI 的 prompt_tokens 含缓存读；
-    Anthropic 的 input_tokens 不含缓存读写，需相加。
+    任一缓存字段存在且非 None 即视为「已上报」；字段缺失或为 None 时返回
+    (0, 0, 0)，调用方据此不把这次请求计入「已上报缓存」，避免把供应商不支持
+    统计伪装成 0% 命中（L1：旧实现要求 Anthropic 必须带 cache_read_input_tokens，
+    只给 cache_creation_input_tokens 时缓存写与计数被整体丢弃；OpenAI 的
+    cached_tokens 为 None 时又因「键存在」被误判为已上报 0%）。读/写各自独立
+    读取。OpenAI 的 prompt_tokens 含缓存读；Anthropic 的 input_tokens 不含缓存
+    读写，需相加。
     """
     details = usage.get("prompt_tokens_details")
     read = 0
     write = 0
     reported = False
-    if isinstance(details, dict) and "cached_tokens" in details:
+    anthropic_style = any(
+        usage.get(key) is not None
+        for key in ("cache_read_input_tokens", "cache_creation_input_tokens")
+    )
+    if isinstance(details, dict) and details.get("cached_tokens") is not None:
         read = _token_count(details.get("cached_tokens"))
         reported = True
-    if "cache_read_input_tokens" in usage:
+    if anthropic_style:
         read = _token_count(usage.get("cache_read_input_tokens"))
         write = _token_count(usage.get("cache_creation_input_tokens"))
         reported = True
     if not reported:
         return 0, 0, 0
     prompt = _token_count(usage.get("prompt_tokens") or usage.get("input_tokens"))
-    input_tokens = (
-        prompt + read + write if "cache_read_input_tokens" in usage else prompt
-    )
+    input_tokens = prompt + read + write if anthropic_style else prompt
     return min(read, input_tokens), write, input_tokens
 
 

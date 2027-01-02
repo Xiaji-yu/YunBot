@@ -34,6 +34,27 @@ class TestValidateValue:
         _, v, ft = cw.validate_value("AGENT_BUDGET_DAILY_TOKENS", "0")
         assert v == 0 and ft == "0"
 
+    def test_numeric_key_with_empty_default_accepts_empty(self):
+        """L2（REVIEW-25cf3de..dae2db8）：default=="" 的数值键必须能写空/清除回
+        「留空 = 未配置」——旧实现对 int/float 一律 empty_value，且 can_clear 只放行
+        str/csv，设过值后只能写 0（启动期按未配置处理）。"""
+        spec, normalized, file_text = cw.validate_value("LLM_MAX_TOKENS", "")
+        assert normalized is None and file_text == ""
+        assert cw.can_clear(spec) is True
+        _, normalized2, file_text2 = cw.validate_value(
+            "LLM_MAX_TOKENS", "", allow_empty=True
+        )
+        assert normalized2 is None and file_text2 == ""
+        _, v, ft = cw.validate_value("LLM_MAX_TOKENS", "4096")
+        assert v == 4096 and ft == "4096"
+
+    def test_numeric_key_with_default_still_rejects_empty(self):
+        """守卫：default 非空的数值键仍不允许写空（不能顺手放宽全部数值键）。"""
+        with pytest.raises(cw.ValueValidationError, match="empty_value"):
+            cw.validate_value("AGENT_GROUP_CONTEXT_LINES", "")
+        with pytest.raises(cw.ValueValidationError, match="empty_value"):
+            cw.validate_value("AGENT_BUDGET_DAILY_TOKENS", "", allow_empty=True)
+
     def test_csv_limits(self):
         _, items, ft = cw.validate_value("AGENT_WAKE_WORDS", " 云崽 , 小助手 ")
         assert items == ["云崽", "小助手"] and ft == "云崽,小助手"

@@ -150,8 +150,24 @@ _PERMISSION_LEVELS = frozenset({"low", "medium", "high"})
 _WEB_TOKEN_MIN_LEN = 16
 
 
+def _numeric_empty_ok(spec: KeySpec) -> bool:
+    """数值键且「空 = 未配置」（default==""，读取端把空串当未设置）。
+
+    L2（REVIEW-25cf3de..dae2db8）：这类键（当前只有 LLM_MAX_TOKENS 与两个单价键）
+    设过值后必须能写空/清除回「留空 = 省略」，否则只能写 0——启动期按未配置处理，
+    文件里却留下一行 0，回不到文档推荐的口径。
+    """
+    return (
+        spec.kind in {"int", "float"}
+        and spec.default == ""
+        and spec.key not in _NO_CLEAR
+    )
+
+
 def can_clear(spec: KeySpec) -> bool:
     """是否提供「清除此值」（写空字符串）。只给值本身可空且不会自锁的键。"""
+    if _numeric_empty_ok(spec):
+        return True
     return (
         spec.kind in {"str", "csv"}
         and (spec.secret or spec.default == "" or spec.key in _EMPTY_ALLOWED)
@@ -239,6 +255,9 @@ def validate_value(
     if not s:
         if key in _REQUIRE_NON_EMPTY:
             raise ValueValidationError(_REQUIRE_NON_EMPTY[key])
+        if _numeric_empty_ok(spec):
+            # L2：留空 = 未配置；normalized 用 None 表示「没有值」，file_text 写空串
+            return spec, None, ""
         if spec.kind not in {"str", "csv"}:
             # bool/int/float 没有「空」这个取值：写空串只会让读取端回落默认，
             # 却在 .env 里留下一行看起来像配置的空值，直接拒（AGENT_WEB_WRITE
