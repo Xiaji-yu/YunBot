@@ -40,19 +40,33 @@ _LEGACY_ONEBOT_ENV = {
 for _old_key, _new_key in _LEGACY_ONEBOT_ENV.items():
     if _old_key not in os.environ:
         continue
-    if _new_key in os.environ:
+    old_value = (os.environ.get(_old_key) or "").strip()
+    new_value = (os.environ.get(_new_key) or "").strip()
+    if new_value:
+        # 只有**非空**新键才优先；空串不算「已配置」，否则升级时追加的
+        # 空模板行会遮蔽仍在生效的旧键，把鉴权静默关掉（REVIEW-25cf3de..dae2db8 H1）。
         logging.getLogger(__name__).warning(
             "环境变量 %s 已废弃（NoneBot 不读取）；已采用 %s，请删除旧键",
             _old_key,
             _new_key,
         )
-    else:
-        os.environ[_new_key] = os.environ[_old_key]
+        continue
+    if not old_value:
         logging.getLogger(__name__).warning(
-            "环境变量 %s 已废弃（NoneBot 不读取），已兼容映射为 %s；请改用新键",
+            "环境变量 %s 已废弃（NoneBot 不读取），且 %s 与 %s 均为空："
+            "反向 WS 不做鉴权，请配置 %s",
+            _old_key,
             _old_key,
             _new_key,
+            _new_key,
         )
+        continue
+    os.environ[_new_key] = old_value
+    logging.getLogger(__name__).warning(
+        "环境变量 %s 已废弃（NoneBot 不读取），已兼容映射为 %s；请改用新键",
+        _old_key,
+        _new_key,
+    )
 
 # NoneBot + pydantic v2 兼容：SUPERUSERS 期望 set[str]，
 # 但纯数字 env var 会被推断为 int，这里提前转成 JSON 数组。

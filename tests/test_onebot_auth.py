@@ -53,6 +53,9 @@ def _run_probe(tmp_path: Path, **env_updates: str) -> tuple[dict, str, str]:
         "HOME": str(tmp_path),
         "PYTHONPATH": str(_REPO_ROOT),
         "PYTHONUNBUFFERED": "1",
+        # 隔离仓库根 .env：find_dotenv 从调用方文件路径向上找，不看 cwd，
+        # 开发机 .env 里的 ONEBOT_V11_* 会污染探针（REVIEW-25cf3de..dae2db8 L12）。
+        "PYTHON_DOTENV_DISABLED": "1",
     }
     env.update(env_updates)
     proc = subprocess.run(
@@ -129,3 +132,37 @@ class TestOneBotAuthEnv:
         assert "ONEBOT_ONEV11_SECRET" in log
         assert "legacy-token" not in log
         assert "legacy-secret" not in log
+
+    def test_empty_new_key_falls_back_to_legacy(self, tmp_path):
+        """空值新键不得遮蔽非空旧键（REVIEW-25cf3de..dae2db8 H1）。"""
+        result, _stdout, log = _run_probe(
+            tmp_path,
+            ONEBOT_V11_ACCESS_TOKEN="",
+            ONEBOT_V11_SECRET="",
+            ONEBOT_ONEV11_ACCESS_TOKEN="legacy-token",
+            ONEBOT_ONEV11_SECRET="legacy-secret",
+        )
+        assert result["token"] == "legacy-token"
+        assert result["secret"] == "legacy-secret"
+        assert result["ws"]["missing"]["accepted"] is False
+        assert result["ws"]["missing"]["code"] == 1008
+        assert result["ws"]["wrong"]["accepted"] is False
+        assert result["ws"]["correct"]["accepted"] is True
+        assert "WARNING" in log
+        assert "ONEBOT_ONEV11_ACCESS_TOKEN" in log
+        assert "legacy-token" not in log
+        assert "legacy-secret" not in log
+
+    def test_empty_new_and_legacy_keys_mean_no_auth(self, tmp_path):
+        """新旧键都为空时如实无鉴权，不把空值当成「已配置」。"""
+        result, _stdout, _log = _run_probe(
+            tmp_path,
+            ONEBOT_V11_ACCESS_TOKEN="",
+            ONEBOT_V11_SECRET="",
+            ONEBOT_ONEV11_ACCESS_TOKEN="",
+            ONEBOT_ONEV11_SECRET="",
+        )
+        assert not result["token"]
+        assert not result["secret"]
+        assert result["ws"]["missing"]["accepted"] is True
+
